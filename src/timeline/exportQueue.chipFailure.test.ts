@@ -34,11 +34,16 @@ const WORDS: Partial<Record<ExportReasonCode, string>> = {
   unknown: "it stopped",
   helper_blocked:
     "ffmpeg render failed (code=-1): Windows blocked ArtDaddy's own video helper on this PC (os error 4551), not the file",
+  too_many_clips:
+    "this timeline has too many clips to render in one pass on this computer (412 inputs)",
+  picture_unreadable: "render aborted: 'a.heic' could not be decoded into a picture",
+  source_changed: "native render failed: export dependency changed during rendering",
+  size_limit: "native render failed: export scratch budget exceeded before write",
 };
 const FAILURES = Object.entries(WORDS) as Array<[ExportReasonCode, string]>;
 /** What the page finds wrong by itself. It puts its words in front of the app process's account, so they count wherever they stand
  *  (api/exportReason.ts), and none of them is a failure of an encoder. */
-const FOUND_BY_THE_PAGE = ["helper_blocked"] as const;
+const FOUND_BY_THE_PAGE = ["helper_blocked", "too_many_clips", "picture_unreadable"] as const;
 
 const ENCODERS: readonly EncoderKind[] = ["x264", "x264_fast", ...CHIP_MAKERS];
 const ENGINES = ["file-sequence-v1", "partition-pipes-v1", "segments-v1"] as const;
@@ -66,6 +71,12 @@ const onChip = (encoder: EncoderKind): encoder is ChipMaker =>
 const JOIN_REFUSED =
   account({ chip: false, ended: "unknown", final: true, status: "not started" }) +
   "export source changed; recovery refused\nrender step 4 of 4 failed\n";
+/** The same join refused at its start because Windows would not tie its worker to the export's job: words no reason has of its own, so
+ *  what another step printed is what the whole output reads as. */
+const JOIN_NOT_TIED =
+  account({ chip: false, ended: "unknown", final: true, status: "not started" }) +
+  "could not start ffmpeg: could not tie the render worker to the export's job: " +
+  "Not enough quota is available to process this command. (os error 1816)\nrender step 4 of 4 failed\n";
 /** A segment that decoded a source holding more slices in a picture than FFmpeg's decoder was built for, warned so, and ended well on
  *  the chip. */
 const SEGMENT_WARNED = `${H264_SLICES_WARNING}${account({ chip: true, ended: "completed", final: false, status: "exit 0" })}`;
@@ -195,6 +206,10 @@ describe("the one rule for a failure the graphics chip can cause", () => {
       "storage_unavailable",
       "memory_limit",
       "helper_blocked",
+      "too_many_clips",
+      "picture_unreadable",
+      "source_changed",
+      "size_limit",
     ] as const)
       expect(
         chipFailureOf(choiceOf("apple"), WORDS[code]!, {
@@ -283,27 +298,33 @@ describe("the one rule for a failure the graphics chip can cause", () => {
   // Review 187-r3, round 7 (its blocker and both witnesses): the reason the failure's words give used to blame the chip before the
   // step the run failed on was read, and those words can carry the job's whole output. Two segments ended well on AMD's chip, having
   // decoded a source whose pictures hold more slices than FFmpeg's decoder was built for ("recompile if there are artifacts"), and the
-  // join was then refused at its start: the whole output reads as a check that failed, the join's own evidence as a render that failed
-  // on no chip. An export the page found ended after the app restarted, refused at its recovery because a source is now an empty file,
+  // join was then refused at its start. Refused for words no reason has of its own, the whole output reads as a check that failed, the
+  // join's own evidence as a render that failed on no chip; refused because a source changed, which has a reason of its own, both read
+  // as that. An export the page found ended after the app restarted, refused at its recovery because a source is now an empty file,
   // names no step and carries only that error, which reads as a check that failed too and holds no account of the app process's.
   it("never takes a reason the job's whole output gives for a failure of the chip: a refused join, a refused recovery", () => {
-    const whole = `${SEGMENT_WARNED}${SEGMENT_WARNED}${JOIN_REFUSED}`;
-    const error = `ffmpeg render failed (code=-1): ${whole}`;
-    expect(failureOf(error).code).toBe("verification_failed");
-    expect(failureOf(`ffmpeg render failed (code=-1): ${JOIN_REFUSED}`).code).toBe("render_failed");
-    expect(failureOf(JOIN_REFUSED).code).toBe("render_failed");
-    for (const encoder of ENCODERS)
-      for (const engine of [undefined, ...ENGINES])
-        for (const [what, step] of [
-          ["its own", JOIN_REFUSED],
-          ["the whole output", whole],
-          ["no step named", null],
-          ["no app process", undefined],
-        ] as const)
-          expect(
-            chipFailureOf(choiceOf(encoder), error, { step, engine }),
-            `${encoder} / ${engine} / ${what}`,
-          ).toBeNull();
+    for (const [why, join, wholeReads, ownReads] of [
+      ["not tied", JOIN_NOT_TIED, "verification_failed", "render_failed"],
+      ["a source changed", JOIN_REFUSED, "source_changed", "source_changed"],
+    ] as const) {
+      const whole = `${SEGMENT_WARNED}${SEGMENT_WARNED}${join}`;
+      const error = `ffmpeg render failed (code=-1): ${whole}`;
+      expect(failureOf(error).code, why).toBe(wholeReads);
+      expect(failureOf(`ffmpeg render failed (code=-1): ${join}`).code, why).toBe(ownReads);
+      expect(failureOf(join).code, why).toBe(ownReads);
+      for (const encoder of ENCODERS)
+        for (const engine of [undefined, ...ENGINES])
+          for (const [what, step] of [
+            ["its own", join],
+            ["the whole output", whole],
+            ["no step named", null],
+            ["no app process", undefined],
+          ] as const)
+            expect(
+              chipFailureOf(choiceOf(encoder), error, { step, engine }),
+              `${why} / ${encoder} / ${engine} / ${what}`,
+            ).toBeNull();
+    }
     const recovered = "export artifact is empty or not a file";
     for (const said of [`ffmpeg render failed (code=-1): ${recovered}`, `Error: ${recovered}`]) {
       expect(failureOf(said).code, said).toBe("verification_failed");
@@ -321,7 +342,7 @@ describe("the one rule for a failure the graphics chip can cause", () => {
   // hangs uses no processor). The same words without the event, or a stop at the busy ceiling, are not the chip's, and a reason no
   // chip causes in the failure's words still rules the chip out.
   it("holds a failed check of the finished file and an idle stop against the chip as events, never as words", () => {
-    expect(failureOf(CHECK_FAILED).code).toBe("render_failed");
+    expect(failureOf(CHECK_FAILED).code).toBe("verification_failed");
     expect(failureOf(STALLED).code).toBe("time_limit");
     const gone =
       "rendered video failed validation (ffprobe failed (code=1): D:/Exports/film.mp4: No such file or directory)";
@@ -363,6 +384,7 @@ describe("the one rule for a failure the graphics chip can cause", () => {
         CHIP_BANNER,
         CHIP_WORDS,
         JOIN_REFUSED,
+        JOIN_NOT_TIED,
         SEGMENT_WARNED,
         CHECK_FAILED,
         STALLED,
@@ -389,6 +411,7 @@ describe("the one rule for a failure the graphics chip can cause", () => {
         warned.failedStep,
         warned.stderr,
         JOIN_REFUSED,
+        JOIN_NOT_TIED,
         `${CHIP_WORDS}\n${account({ chip: true, ended: "failed", final: true, status: "exit 1" })}`,
         account({ chip: true, ended: "faulted", final: true, status: "exit 0xc0000005" }),
       ),
@@ -434,10 +457,12 @@ describe("the one rule for a failure the graphics chip can cause", () => {
   // holds against the chip, from the same failure read the same way.
   it("starts again on the processor exactly the failures it holds against the chip", () => {
     const joinRefused: FailedRunEvidence = { step: JOIN_REFUSED, engine: "segments-v1" };
+    const joinNotTied: FailedRunEvidence = { step: JOIN_NOT_TIED, engine: "segments-v1" };
     const steps: ReadonlyArray<FailedRunEvidence> = [
       {},
       { step: null },
       joinRefused,
+      joinNotTied,
       { step: warned.failedStep, engine: "segments-v1" },
       { step: `${CHIP_WORDS}\n`, engine: "file-sequence-v1" },
       {
@@ -450,6 +475,10 @@ describe("the one rule for a failure the graphics chip can cause", () => {
       [
         `ffmpeg render failed (code=-1): ${SEGMENT_WARNED}${SEGMENT_WARNED}${JOIN_REFUSED}`,
         joinRefused,
+      ],
+      [
+        `ffmpeg render failed (code=-1): ${SEGMENT_WARNED}${SEGMENT_WARNED}${JOIN_NOT_TIED}`,
+        joinNotTied,
       ],
       ["ffmpeg render failed (code=-1): export artifact is empty or not a file", { step: null }],
       [CHECK_FAILED, { step: null, checkFailed: true }],

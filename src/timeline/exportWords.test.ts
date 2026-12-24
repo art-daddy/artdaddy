@@ -753,8 +753,11 @@ describe("what a place with no Try again button says about a failed export", () 
 describe("Try again", () => {
   const stops = FAILURE_REASONS.filter((code) => !REASONS_WITHOUT_TEXT.includes(code));
 
-  it("is offered after every failure but the one the same export would meet again: Windows blocks our program", () => {
-    expect(stops.filter((code) => !canTryAgain(code))).toEqual(["helper_blocked"]);
+  it("is offered after every failure but the two the same export would meet again: Windows blocks our program, and a timeline too big for one pass", () => {
+    expect(stops.filter((code) => !canTryAgain(code))).toEqual([
+      "helper_blocked",
+      "too_many_clips",
+    ]);
   });
 
   it("is not in the sentence of a failure the card offers no Try again for, which says instead that trying again will not help, and no other does", () => {

@@ -615,6 +615,10 @@ const OFFERS: Readonly<
   declined: { again: false, elsewhere: false },
   unknown: { again: true, elsewhere: false },
   helper_blocked: { again: false, elsewhere: false },
+  too_many_clips: { again: false, elsewhere: false },
+  picture_unreadable: { again: true, elsewhere: false },
+  source_changed: { again: true, elsewhere: false },
+  size_limit: { again: true, elsewhere: false },
 };
 
 /** Whether the card offers Try again after this failure. */
@@ -649,6 +653,14 @@ const PLAIN: Record<ExportReasonCode, string> = {
   unknown: "Something went wrong while exporting. Your project was not changed.",
   helper_blocked:
     "Windows blocked ArtDaddy's video helper on this PC, not your file. Nothing can be exported while Windows blocks it, so trying again will not help. On a work or school PC, ask whoever manages it to allow ArtDaddy.",
+  too_many_clips:
+    "This timeline has too many clips to export in one pass on this PC, so trying again will not help. Export a shorter section, or combine some clips first.",
+  picture_unreadable:
+    "A picture in this video couldn't be read. It may be damaged, too large or not fully downloaded. Replace it, then try again.",
+  source_changed:
+    "A file in this video changed while it was being exported, so the video wasn't saved. Try again when nothing is changing it.",
+  size_limit:
+    "This export needs more working space than ArtDaddy allows for one video. Lower the picture size, or export a shorter section.",
 };
 
 export function plainFailure(code: ExportReasonCode): string {

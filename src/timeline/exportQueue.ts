@@ -662,12 +662,14 @@ export function offerExportRetry(jobId: string, retry: ExportRetry): void {
   patch(jobId, { canRetry: true });
 }
 
-/** The failures no recipe can cause: the drive is full or cannot be written, a source file is gone, or Windows will not let the app's own ffmpeg run. A Try again after one of them keeps the recipe the export had (a lean export is not made plain: 0.27.0's recipe would only be slower). */
+/** The failures no recipe can cause: the drive is full or cannot be written, a source file is gone or changed under the export, a picture cannot be made ready, or Windows will not let the app's own ffmpeg run. A Try again after one of them keeps the recipe the export had (a lean export is not made plain: 0.27.0's recipe would only be slower). */
 const ENVIRONMENT_FAILURES: ReadonlySet<string> = new Set([
   "source_unavailable",
   "storage_unavailable",
   "storage_full",
   "helper_blocked",
+  "picture_unreadable",
+  "source_changed",
 ]);
 
 /** Whether starting a failed export again builds 0.27.0's recipe (`plain` of {@link ExportRetry}): it ran a lean render path or joined spans (fix 4), so that

@@ -52,8 +52,12 @@ const ADVICE: Record<ExportReasonCode, "memory" | "time" | null> = {
   cancelled: null,
   declined: null,
   unknown: null,
-  // it says what to do in the failure's own sentence
+  // these say what to change in the failure's own sentence
   helper_blocked: null,
+  too_many_clips: null,
+  picture_unreadable: null,
+  source_changed: null,
+  size_limit: null,
 };
 
 const MEMORY =

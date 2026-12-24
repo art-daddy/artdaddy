@@ -3487,68 +3487,83 @@ describe("a long export drawn in segments, when it stops", () => {
 
   // Review 187-r3, round 7 (its blocker), its replay: both segments decoded a source whose pictures hold more slices than FFmpeg's
   // decoder was built for, warned "recompile if there are artifacts", decoded on and ended well on the chip; then the join was refused
-  // at its start, because a source changed while a segment ran. The app process says the join never ran, and its error carries no
-  // account of a failure (jobs.rs `end_with_own_words`, the refused start of jobs/parallel_tests.rs). The job's whole output reads as a
-  // check that failed, for the report; the step the export failed on ran no chip's encoder. It fails once, the chip is not set aside,
-  // and the person's Try again keeps the chip.
+  // at its start. The app process says the join never ran, and its error carries no account of a failure (jobs.rs
+  // `end_with_own_words`, the refused start of jobs/parallel_tests.rs). Refused for words no reason has of its own, the job's whole
+  // output reads as a check that failed, for the report; refused because a source changed while a segment ran, it reads as that. The
+  // step the export failed on ran no chip's encoder. It fails once, the chip is not set aside, and the person's Try again keeps the
+  // chip.
   const SEGMENT_WARNED = H264_SLICES_WARNING + encoderWord("completed", false, true, "exit 0");
-  const refusedAtStart = (step: number) =>
+  const refusedAtStart = (step: number, words: string) =>
     encoderWord("unknown", step === 4, false, "not started") +
-    `export source changed; recovery refused\nrender step ${step} of 4 failed\n`;
+    `${words}\nrender step ${step} of 4 failed\n`;
+  const REFUSALS = [
+    [
+      "because its worker could not be tied to the export's job",
+      "could not start ffmpeg: could not tie the render worker to the export's job: Not enough quota is available to process this command. (os error 1816)",
+      "verification_failed",
+    ],
+    ["because a source changed", "export source changed; recovery refused", "source_changed"],
+  ] as const;
 
-  it("refused at the start of its join after each segment warned of artifacts and ended well, it is not started again, the chip is not set aside and Try again keeps the chip", async () => {
-    const { t, first } = await longEdit();
-    t.jobs.stdout(
-      first,
-      mark(0) +
-        block(0, 82_000, 40, true) +
-        mark(1) +
-        block(1230, 41_000, 6, true) +
-        mark(2) +
-        block(1230, 41_000, 6, true),
-    );
-    vi.mocked(markChipSuspect).mockClear();
-    const join = refusedAtStart(4);
-    t.jobs.exit(first, -1, SEGMENT_WARNED + SEGMENT_WARNED + join, join);
-    await flush(40);
-    expect(t.jobs.submitted).toHaveLength(1);
-    const ended = await whenExportEnds(first);
-    expect(ended).toMatchObject({ state: "failed" });
-    expect(failureOf(ended?.error).code, "the whole output's reading").toBe("verification_failed");
-    expect(ended?.chipFailed).toBeUndefined();
-    expect(markChipSuspect).not.toHaveBeenCalled();
-    await retryExport(first);
-    await flush(40);
-    expect(t.jobs.submitted).toHaveLength(2);
-    const again = t.jobs.submitted[1];
-    expect((again.meta.telemetry as Any).choice?.encoder ?? "x264", "on the chip").toBe("amd");
-    t.jobs.exit(again.id, 0);
-    await whenExportsSettle();
-  });
+  it.each(REFUSALS)(
+    "refused at the start of its join %s, after each segment warned of artifacts and ended well, it is not started again, the chip is not set aside and Try again keeps the chip",
+    async (_why, words, reading) => {
+      const { t, first } = await longEdit();
+      t.jobs.stdout(
+        first,
+        mark(0) +
+          block(0, 82_000, 40, true) +
+          mark(1) +
+          block(1230, 41_000, 6, true) +
+          mark(2) +
+          block(1230, 41_000, 6, true),
+      );
+      vi.mocked(markChipSuspect).mockClear();
+      const join = refusedAtStart(4, words);
+      t.jobs.exit(first, -1, SEGMENT_WARNED + SEGMENT_WARNED + join, join);
+      await flush(40);
+      expect(t.jobs.submitted).toHaveLength(1);
+      const ended = await whenExportEnds(first);
+      expect(ended).toMatchObject({ state: "failed" });
+      expect(failureOf(ended?.error).code, "the whole output's reading").toBe(reading);
+      expect(ended?.chipFailed).toBeUndefined();
+      expect(markChipSuspect).not.toHaveBeenCalled();
+      await retryExport(first);
+      await flush(40);
+      expect(t.jobs.submitted).toHaveLength(2);
+      const again = t.jobs.submitted[1];
+      expect((again.meta.telemetry as Any).choice?.encoder ?? "x264", "on the chip").toBe("amd");
+      t.jobs.exit(again.id, 0);
+      await whenExportsSettle();
+    },
+  );
 
   // The same warning beside a segment refused at its start, in both orders the app process can hear the two segments end: the segment
   // beside it ended well first, or was stopped for the refusal. The refused segment never ran the chip's encoder.
-  it.each([
+  const BESIDE = [
     ["after the segment beside it ended well", SEGMENT_WARNED],
     [
       "and the segment beside it was stopped for it",
       H264_SLICES_WARNING + encoderWord("stopped", false, true, "exit 0x53544f50"),
     ],
-  ])(
-    "refused at the start of a segment %s, after a warning of artifacts, it is not started again and the chip is not set aside",
-    async (_order, beside) => {
+  ] as const;
+  it.each(
+    BESIDE.flatMap(([order, beside]) =>
+      REFUSALS.map(([why, words, reading]) => [order, why, beside, words, reading] as const),
+    ),
+  )(
+    "refused at the start of a segment %s, %s, after a warning of artifacts, it is not started again and the chip is not set aside",
+    async (_order, _why, beside, words, reading) => {
       const { t, first } = await longEdit();
       early(t, first);
       vi.mocked(markChipSuspect).mockClear();
-      const refused = refusedAtStart(3);
+      const refused = refusedAtStart(3, words);
       t.jobs.exit(first, -1, beside + refused, refused);
       await flush(40);
       expect(t.jobs.submitted).toHaveLength(1);
       const ended = await whenExportEnds(first);
       expect(ended).toMatchObject({ state: "failed" });
-      expect(failureOf(ended?.error).code, "the whole output's reading").toBe(
-        "verification_failed",
-      );
+      expect(failureOf(ended?.error).code, "the whole output's reading").toBe(reading);
       expect(ended?.chipFailed).toBeUndefined();
       expect(markChipSuspect).not.toHaveBeenCalled();
       await whenExportsSettle();

@@ -24,7 +24,14 @@ export const EXPORT_REASON_CODES = [
 export type ReportedReasonCode = (typeof EXPORT_REASON_CODES)[number];
 
 /** Every reason the app gives the person and the assistant: the report's, and the ones only the app knows. */
-export const FAILURE_REASONS = [...EXPORT_REASON_CODES, "helper_blocked"] as const;
+export const FAILURE_REASONS = [
+  ...EXPORT_REASON_CODES,
+  "helper_blocked",
+  "too_many_clips",
+  "picture_unreadable",
+  "source_changed",
+  "size_limit",
+] as const;
 export type ExportReasonCode = (typeof FAILURE_REASONS)[number];
 
 type AppOnlyReason = Exclude<ExportReasonCode, ReportedReasonCode>;
@@ -32,6 +39,10 @@ type AppOnlyReason = Exclude<ExportReasonCode, ReportedReasonCode>;
 /** What the report files a reason only the app knows as. */
 const FILED_AS: Readonly<Record<AppOnlyReason, ReportedReasonCode>> = {
   helper_blocked: "render_failed",
+  too_many_clips: "render_failed",
+  picture_unreadable: "render_failed",
+  source_changed: "render_failed",
+  size_limit: "render_failed",
 };
 
 /** The reason as the report files it: always one the server knows. */
@@ -150,6 +161,29 @@ function blockedByWindows(said: string, cause: string, refusedStart: string | un
   );
 }
 
+/** The app's own words for the failures it names itself (timeline/render.ts, src-tauri/src/jobs.rs, jobs/workspace.rs and
+ *  jobs/stream): too many clips for one command, a picture that could not be made ready, a file that changed under the export,
+ *  and more room, or more files, than the app lets exports use. The budget for its own records (its "infrastructure") is not that
+ *  one: nothing about the video makes it fit. */
+const TOO_MANY_CLIPS =
+  /too many clips to render in one pass|exceeds the safe process command-line limit|too many simultaneous source inputs|continuous audio mix exceeds the native command budget|export dependency count exceeds (?:admission|journal) budget/;
+const PICTURE_UNREADABLE = /\brender aborted: '/;
+const SOURCE_CHANGED =
+  /\b(?:export|copy) source changed\b|\bexport dependency changed\b|\bcopied artifact differs from the admitted\b/;
+const PAST_A_BUDGET =
+  /(?:workspace|scratch|staging|staged text) (?:\w+ )?budget (?:already )?exceeded|exceeds its (?:native handle|temporary|allocation) budget|no temporary capacity for its pending output|native output capacity exceeded/;
+/** The app process's account of a finished file it did not keep (src-tauri/src/jobs/stream.rs `FinalOutput::finish`): the most the
+ *  app let it grow to, and how far it got. It is printed after every failed run, so only a file that got there says anything. */
+const NOT_KEPT = /write boundary refused completion: \{[^{}]*?"limit":(\d+),"observed":(\d+)/;
+const grewToItsLimit = (error: string): boolean => {
+  const told = NOT_KEPT.exec(error);
+  return told !== null && Number(told[2]) >= Number(told[1]);
+};
+/** The finished file did not pass its check: the app process's words for it, and the page's own (timeline/render.ts
+ *  `validateRendered`), whether the check found something wrong or could not be made. */
+const CHECK_FAILED =
+  /artifact|verification|destination identity|frame.*count|duration.*mismatch|failed validation|could not be validated/;
+
 /** The reason a failure's text points at, read from its cause ({@link causeOf}); what the page itself found wrong is read from the
  *  whole text, because it can stand in front of the app process's account. Only the first 32 KiB of each is read. The order is the
  *  order of confidence: a failure the app names itself, then the place the file was going, then the words and numbers of the system
@@ -164,6 +198,9 @@ export function reasonOfError(text: string): ExportReasonCode {
   const foundGone = cause !== read;
   const refusedStart = [...cause.matchAll(REFUSED_START)].pop()?.[1];
   if (blockedByWindows(said, cause, refusedStart)) return "helper_blocked";
+  if (TOO_MANY_CLIPS.test(said)) return "too_many_clips";
+  if (PICTURE_UNREADABLE.test(said)) return "picture_unreadable";
+  if (SOURCE_CHANGED.test(cause)) return "source_changed";
 
   const error = cause.toLowerCase();
   const aboutTheSave = reasonOfSave(error);
@@ -187,9 +224,9 @@ export function reasonOfError(text: string): ExportReasonCode {
     number === PAGING_FILE_TOO_SMALL
   )
     return "memory_limit";
+  if (PAST_A_BUDGET.test(error) || grewToItsLimit(error)) return "size_limit";
   if (/deadline|execution.*expired|timed out|\bstalled\b/.test(error)) return "time_limit";
-  if (/artifact|verification|frame.*count|duration.*mismatch/.test(error))
-    return "verification_failed";
+  if (CHECK_FAILED.test(error)) return "verification_failed";
   if (/interrupted|restart|crash/.test(error)) return "interrupted";
   if (/ffmpeg|encoder|render/.test(error)) return "render_failed";
   return "unknown";

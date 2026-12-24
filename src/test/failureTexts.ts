@@ -22,6 +22,14 @@ export const FAILURE_TEXTS: Readonly<Partial<Record<ExportReasonCode, string>>> 
   helper_blocked:
     "ffmpeg render failed (code=-1): Windows blocked ArtDaddy's own video helper on this PC (os error 4551), not the file: " +
     "do not retry, and do not ask for another copy of it.",
+  too_many_clips:
+    "ffmpeg render failed (code=-1): render command exceeds the safe process command-line limit",
+  picture_unreadable:
+    "ffmpeg render failed (code=-1): render aborted: 'holiday.heic' could not be decoded into a picture. It may be damaged or " +
+    "not fully downloaded; replace it, or convert it to JPEG or PNG and import that.",
+  source_changed: "ffmpeg render failed (code=-1): export source changed; recovery refused",
+  size_limit:
+    "ffmpeg render failed (code=-1): export workspace allocation budget exceeded before write",
 };
 
 /** The table as rows: the reason, and a text that means it. */

@@ -388,6 +388,112 @@ describe("a helper of the app's that Windows would not let run", () => {
   });
 });
 
+// The rest of what the app says of a failure in its own words, each of which read as "Something went wrong while exporting." or as
+// a video that could not be finished.
+describe("what the app itself found wrong", () => {
+  it.each<[ExportReasonCode, string]>([
+    [
+      "too_many_clips",
+      "this timeline has too many clips to render in one pass on this computer (412 inputs). Render a shorter section, or combine " +
+        `clips first.\nnative streaming render failed: producer 2 could not start: ${WINDOWS.pagingDe}`,
+    ],
+    ["too_many_clips", "export dependency count exceeds admission budget"],
+    ["too_many_clips", "export dependency count exceeds journal budget"],
+    [
+      "too_many_clips",
+      "ffmpeg render failed (code=-1): render command exceeds the safe process command-line limit",
+    ],
+    [
+      "too_many_clips",
+      "too many simultaneous source inputs at project frame 120 for the safe render command/native reader budget",
+    ],
+    [
+      "too_many_clips",
+      "continuous audio mix exceeds the native command budget; active-source audio scheduling is required",
+    ],
+    [
+      "picture_unreadable",
+      "render aborted: 'x.heic' could not be decoded into a picture. It may be damaged or not fully downloaded; replace it, or " +
+        "convert it to JPEG or PNG and import that.",
+    ],
+    [
+      "picture_unreadable",
+      "render aborted: 'logo.svg' could not be drawn into a picture. It may have been changed or damaged since it was imported; " +
+        "replace it.",
+    ],
+    [
+      "picture_unreadable",
+      "render aborted: 'big.png' 20000x20000 is past the video renderer's decode limit (~268 megapixels)",
+    ],
+    ["source_changed", "copy source changed before execution"],
+    ["source_changed", "export source changed; recovery refused"],
+    ["source_changed", "export dependency changed during rendering"],
+    ["source_changed", "copied artifact differs from the admitted library source"],
+    ["size_limit", "export scratch budget exceeded before write"],
+    ["size_limit", "native streaming render failed: export scratch budget already exceeded"],
+    ["size_limit", "export workspace allocation budget exceeded by retained scratch"],
+    [
+      "size_limit",
+      "ffmpeg render failed (code=-1): could not start ffmpeg: export workspace budget exceeded before write",
+    ],
+    [
+      "size_limit",
+      "ffmpeg render failed (code=-1): could not start ffmpeg: streaming partition count exceeds its native handle budget",
+    ],
+    ["size_limit", "could not start ffmpeg: export workspace already exceeds its temporary budget"],
+    ["size_limit", "could not start ffmpeg: pending output exceeds its allocation budget"],
+    [
+      "size_limit",
+      "could not start ffmpeg: export has no temporary capacity for its pending output",
+    ],
+    [
+      "size_limit",
+      "native streaming render failed: native output capacity exceeded: offset=0, bytes=1048576, cap=1024",
+    ],
+    // The finished file grew to the most the app lets one export write: ffmpeg ended for it (macOS and Linux), or was content (`-fs`).
+    [
+      "size_limit",
+      "native render failed: worker exited with signal: 25 (SIGXFSZ)\nnative output write boundary refused completion: " +
+        '{"cleaned":true,"limit":17999838842,"observed":17999838842,"producer_complete":false,"sink_error":null}',
+    ],
+    [
+      "size_limit",
+      "native render failed: native output write boundary refused completion: " +
+        '{"cleaned":true,"limit":17999838842,"observed":17999838842,"producer_complete":true,"sink_error":null}',
+    ],
+    // The page's own check of the finished file (timeline/render.ts `validateRendered`): what it found, and that it could not look.
+    [
+      "verification_failed",
+      "rendered video failed validation (ffprobe reported 1920x1080, 599 frames, 30 fps, 19.97s; expected 1920x1080, 600 frames " +
+        "at 30 fps)",
+    ],
+    [
+      "verification_failed",
+      "rendered audio failed validation (ffprobe reported video=20s audio=NaNs audio_streams=0)",
+    ],
+    [
+      "verification_failed",
+      `rendered video could not be validated: spawn failed: ${WINDOWS.refusedDe}`,
+    ],
+  ])("files %s: %j", (code, text) => {
+    expect(reasonOfError(text)).toBe(code);
+  });
+
+  it("keeps the memory and the clock apart from the room an export may use", () => {
+    expect(reasonOfError("render resident memory budget exceeded: sampled=2, limit=1")).toBe(
+      "memory_limit",
+    );
+    expect(reasonOfError("export deadline exceeded after 28800 s")).toBe("time_limit");
+    // Every failed run ends with the account of its file, which says nothing when the file did not get to its limit.
+    expect(
+      reasonOfError(
+        "native render failed: worker exited with exit code: 1\nnative output write boundary refused completion: " +
+          '{"cleaned":true,"limit":17999838842,"observed":41943040,"producer_complete":false,"sink_error":null}',
+      ),
+    ).toBe("render_failed");
+  });
+});
+
 describe("reportedReason", () => {
   it("files every reason under one the server knows: its own when it has one", () => {
     for (const code of EXPORT_REASON_CODES) expect(reportedReason(code)).toBe(code);
