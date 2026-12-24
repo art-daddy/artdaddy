@@ -135,7 +135,7 @@ describe("Export Video → Save As", () => {
     // And the result names where it actually went. The old copy said "to Downloads"
     // unconditionally, which becomes a lie the moment the user chooses anywhere else.
     await waitFor(() =>
-      expect(screen.getByText(/Saved to D:\/Client Work\/hero cut\.mp4/)).toBeInTheDocument(),
+      expect(screen.getByText(/Saved to D:\\Client Work\\hero cut\.mp4/)).toBeInTheDocument(),
     );
     expect(screen.queryByText(/Downloads/)).not.toBeInTheDocument();
   });
@@ -313,7 +313,7 @@ describe("Export Video → Save As: an export moved to another folder", () => {
     runTool.mockResolvedValue({ ok: true, job_id: "job-gone", saved_to: "hero cut.mp4" });
     startExport();
     await waitFor(() =>
-      expect(screen.getByText(/Saved to D:\/Client Work\/hero cut\.mp4/)).toBeInTheDocument(),
+      expect(screen.getByText(/Saved to D:\\Client Work\\hero cut\.mp4/)).toBeInTheDocument(),
     );
   });
 });

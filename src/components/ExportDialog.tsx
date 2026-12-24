@@ -18,6 +18,7 @@ import {
   type ExportQuality,
   type ExportResolution,
 } from "../timeline/exportOptions";
+import { displayFolder } from "../timeline/exportQuestions";
 import {
   cancelExport,
   listExportRecords,
@@ -622,7 +623,9 @@ function Progress({
         <p className="for-person mt-2 break-all">
           {/* The user picks the folder on desktop, so name it. Only the web build (no save
               dialog) gets a bare filename back, and only that build still means Downloads. */}
-          {/[\\/]/.test(savedTo) ? `Saved to ${savedTo}` : `Saved ${savedTo} to Downloads.`}
+          {/[\\/]/.test(savedTo)
+            ? `Saved to ${displayFolder(savedTo)}`
+            : `Saved ${savedTo} to Downloads.`}
         </p>
       )}
       {error && (

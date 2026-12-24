@@ -145,7 +145,7 @@ export function folderOf(path: string): string {
   return /^[A-Za-z]:$/.test(head) ? `${head}/` : head;
 }
 
-/** A folder as the person's own system writes it: backslashes for a path on a drive or on a share. */
+/** A folder or a file's path as the person's own system writes it: backslashes for a path on a drive or on a share. */
 export function displayFolder(path: string): string {
   return /^([A-Za-z]:|\/\/[^/])/.test(path) ? path.replace(/\//g, "\\") : path;
 }
