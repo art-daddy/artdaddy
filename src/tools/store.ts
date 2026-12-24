@@ -153,9 +153,13 @@ function parentDir(path: string): string {
     ? path.lastIndexOf("/")
     : Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
   if (cut <= 0) return "";
-  const parent = path.slice(0, cut);
-  return /^(?:[a-zA-Z]:|[\\/]{2}[^\\/]*(?:[\\/]+[^\\/]+)?)$/.test(parent) ? "" : parent;
+  const parent = path.slice(0, cut).replace(posix ? /\/+$/ : /[\\/]+$/, "");
+  return WINDOWS_ROOT.test(parent) ? "" : parent;
 }
+
+/** A drive, a share (`\\server\share`) or the extended spelling of one (`\\?\UNC\server\share`): nothing to make. */
+const WINDOWS_ROOT =
+  /^(?:[a-z]:|[\\/]{2}\?[\\/]UNC(?:[\\/]+[^\\/]+){0,2}|[\\/]{2}[^\\/]*(?:[\\/]+[^\\/]+)?)$/i;
 
 /** True when `ref` is a raw system path an AGENT must never supply — a bare absolute path or a
  *  `..` escape. Absolute paths are INTERNAL only; the agent deals in library refs (media id /

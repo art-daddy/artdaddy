@@ -863,6 +863,14 @@ describe("the folder a write makes first is the file's own, however its path is 
     ["a share's root, forward slashes", "//nas/media/bundle.zip", []],
     ["the filesystem's root", "/bundle.zip", []],
     ["a bare name", "bundle.zip", []],
+    ["a drive root, doubled slash", "D:\\\\bundle.zip", []],
+    ["a doubled slash before the name", "D:\\Out\\\\bundle.zip", ["D:\\Out"]],
+    ["an extended-length share's root", "\\\\?\\UNC\\nas\\media\\bundle.zip", []],
+    [
+      "an extended-length share's folder",
+      "\\\\?\\UNC\\nas\\media\\out\\bundle.zip",
+      ["\\\\?\\UNC\\nas\\media\\out"],
+    ],
   ])("%s", async (_where, path, folders) => {
     for (const [name, write] of Object.entries(writers)) {
       const fs = new FolderFs();

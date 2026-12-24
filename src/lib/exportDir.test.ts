@@ -33,9 +33,9 @@ describe("savedToPath", () => {
     expect(savedToPath("D:\\a.mp4", null)).toBe("D:\\a.mp4");
     expect(savedToPath("D:\\a.mp4", undefined)).toBe("D:\\a.mp4");
     expect(savedToPath("D:\\a.mp4", "  ")).toBe("D:\\a.mp4");
-    // Nothing chosen (the web build has no Save As): the real place as it was given, unchanged.
+    // Nothing chosen (the web build has no Save As): the real place, written as its system writes it.
     expect(savedToPath(null, "C:/Users/test/Downloads/a.mp4")).toBe(
-      "C:/Users/test/Downloads/a.mp4",
+      "C:\\Users\\test\\Downloads\\a.mp4",
     );
     expect(savedToPath(null, null)).toBeNull();
     expect(savedToPath("", undefined)).toBeNull();

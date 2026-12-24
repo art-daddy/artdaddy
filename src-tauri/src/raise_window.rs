@@ -22,6 +22,8 @@ impl<R: Runtime> Raisable for WebviewWindow<R> {
 }
 
 /// Out of the taskbar or out of hiding, then to the front. Each step is asked even if the one before it failed.
+/// Focus on Linux is not verified: tao only queues the restore and the show there, and drops a focus asked while the
+/// window still counts as minimized or hidden.
 fn raise(window: &impl Raisable) {
   let warn = |step: &str, done: tauri::Result<()>| {
     if let Err(error) = done {

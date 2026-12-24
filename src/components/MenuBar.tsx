@@ -28,6 +28,7 @@ import { useProjects } from "../store/projects";
 import { CHIP_ROW_NOTES } from "../timeline/chipRow";
 import { holdExportPreparation } from "../timeline/exportPreparation";
 import { frameAtSeconds } from "../timeline/frames";
+import { displayFolder } from "../timeline/exportQuestions";
 import { summarizeRenderWorkload, type RenderWorkload } from "../timeline/renderPlan";
 import ExportDialog, { type ExportSettings } from "./ExportDialog";
 import { DiscordIcon } from "./DiscordIcon";
@@ -173,7 +174,7 @@ export default function MenuBar() {
     const dir = lastExportDir() ?? (await store.downloadDir());
     return await save({
       title: "Export video",
-      defaultPath: dir ? joinPath(dir, name) : name,
+      defaultPath: dir ? displayFolder(joinPath(dir, name)) : name,
       filters: [{ name: "MP4 video", extensions: ["mp4"] }],
     });
   };

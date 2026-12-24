@@ -163,7 +163,7 @@ describe("Export Video → Save As", () => {
     await waitFor(() =>
       expect(save).toHaveBeenCalledWith(
         expect.objectContaining({
-          defaultPath: "C:/Users/test/Downloads/Alpha Cut.mp4",
+          defaultPath: "C:\\Users\\test\\Downloads\\Alpha Cut.mp4",
         }),
       ),
     );
@@ -174,7 +174,7 @@ describe("Export Video → Save As", () => {
     restartExport();
     await waitFor(() =>
       expect(save).toHaveBeenCalledWith(
-        expect.objectContaining({ defaultPath: "D:/Client Work/Alpha Cut.mp4" }),
+        expect.objectContaining({ defaultPath: "D:\\Client Work\\Alpha Cut.mp4" }),
       ),
     );
   });
@@ -194,7 +194,7 @@ describe("Export Video → Save As", () => {
       await waitFor(() =>
         expect(save).toHaveBeenCalledWith(
           expect.objectContaining({
-            defaultPath: "C:/Users/test/Downloads/Summer Reel (final).mp4",
+            defaultPath: "C:\\Users\\test\\Downloads\\Summer Reel (final).mp4",
           }),
         ),
       );
@@ -214,7 +214,7 @@ describe("Export Video → Save As", () => {
     restartExport();
     await waitFor(() =>
       expect(save).toHaveBeenCalledWith(
-        expect.objectContaining({ defaultPath: "C:/Users/test/Downloads/Alpha Cut.mp4" }),
+        expect.objectContaining({ defaultPath: "C:\\Users\\test\\Downloads\\Alpha Cut.mp4" }),
       ),
     );
   });
@@ -276,7 +276,7 @@ describe("Export Video → Save As: an export moved to another folder", () => {
     restartExport();
     await waitFor(() =>
       expect(save).toHaveBeenCalledWith(
-        expect.objectContaining({ defaultPath: "E:/Elsewhere/Alpha Cut.mp4" }),
+        expect.objectContaining({ defaultPath: "E:\\Elsewhere\\Alpha Cut.mp4" }),
       ),
     );
   });
