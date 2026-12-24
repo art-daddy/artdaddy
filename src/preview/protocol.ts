@@ -68,13 +68,18 @@ export interface PreviewTextBitmapMsg {
   /** Omitted when rasterization failed; the worker just skips that layer. */
   bitmap?: ImageBitmap;
 }
+/** The end of the preview: close every decoder and every picture, then answer `disposed`. */
+export interface PreviewDispose {
+  type: "dispose";
+}
 export type PreviewInbound =
   | PreviewProbe
   | PreviewInit
   | PreviewRenderMsg
   | PreviewSeekMsg
   | PreviewCaptureMsg
-  | PreviewTextBitmapMsg;
+  | PreviewTextBitmapMsg
+  | PreviewDispose;
 
 export interface PreviewRendered {
   type: "rendered";
@@ -156,6 +161,10 @@ export interface PreviewLighterFailed {
   source: string;
   url: string;
 }
+/** The last thing a preview says, in answer to `dispose`: nothing is open any more, and its worker can be ended. */
+export interface PreviewDisposed {
+  type: "disposed";
+}
 export type PreviewOutbound =
   | PreviewCapabilities
   | PreviewRendered
@@ -167,7 +176,8 @@ export type PreviewOutbound =
   | PreviewFirstFrame
   | PreviewPicture
   | PreviewFailureMsg
-  | PreviewLighterFailed;
+  | PreviewLighterFailed
+  | PreviewDisposed;
 
 export interface PreviewEndpoint {
   postMessage(message: PreviewInbound, transfer?: Transferable[]): void;

@@ -43,7 +43,7 @@ export interface PreviewClient {
   /** Grab the current composited frame as JPEG bytes (project thumbnail), or
    *  null if capture failed / timed out. */
   capture(maxEdge?: number): Promise<Uint8Array | null>;
-  /** Tear down the worker. */
+  /** Tear down the worker, which closes what it holds first. */
   dispose(): void;
 }
 
@@ -81,6 +81,23 @@ const CHECK_LIGHTER_MS = 3_000;
 
 /** A stretch where the picture stood still shorter than this is the ordinary catching up after a seek, not worth a record. */
 const MIN_STALL_MS = 1_000;
+
+/** How long a worker may take to close what it holds. One that has not by then hangs, and is ended as it is. */
+const SHUTDOWN_MS = 1_000;
+
+/** End a worker that draws. Ended at once, it would leave open the pictures its decoders gave out, and their memory would
+ *  come back only when the browser gets to it. So it is asked to close them, and ended when it says that it has. */
+function retire(worker: Worker): void {
+  const end = (): void => {
+    clearTimeout(limit);
+    worker.terminate();
+  };
+  const limit = setTimeout(end, SHUTDOWN_MS);
+  worker.onmessage = (event: MessageEvent<PreviewOutbound>) => {
+    if (event.data.type === "disposed") end();
+  };
+  worker.postMessage({ type: "dispose" } satisfies PreviewInbound);
+}
 
 /** Cold-start timing, as standard performance entries so a driver session (or DevTools) can read
  *  them without the app carrying its own log. Each phase is marked ONCE: what matters is the first
@@ -189,13 +206,22 @@ export function createPreviewClient(
       if (pending.message.type === "textBitmap") pending.message.bitmap?.close();
     }
   };
+  /** End whatever draws, once. A worker that never got the canvas has nothing open. */
+  const end = (): void => {
+    if (worker && endpoint === worker && ready) retire(worker);
+    else {
+      endpoint?.terminate();
+      if (endpoint !== worker) worker?.terminate();
+    }
+    endpoint = worker = null;
+  };
   const fail = (message: string): void => {
     if (disposed || failed) return;
     failed = true;
     if (probeTimer !== null) clearTimeout(probeTimer);
     retireQueued();
     settleCaptures();
-    endpoint?.terminate();
+    end();
     failureOnce("", "worker_failed");
     deps.onError?.(message);
   };
@@ -483,8 +509,7 @@ export function createPreviewClient(
       if (probeTimer !== null) clearTimeout(probeTimer);
       retireQueued();
       settleCaptures();
-      endpoint?.terminate();
-      if (endpoint !== worker) worker?.terminate();
+      end();
     },
   };
 }

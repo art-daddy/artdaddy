@@ -177,6 +177,9 @@ export function startPreviewRuntime(scope: PreviewScope): () => void {
           message.bitmap.close();
         }
       }
+    } else if (message.type === "dispose") {
+      dispose();
+      scope.postMessage({ type: "disposed" });
     }
   };
 
@@ -563,7 +566,8 @@ export function startPreviewRuntime(scope: PreviewScope): () => void {
     post({ type: "rendered", time: at });
   }
 
-  return () => {
+  /** The end: every decoder and every picture is closed, what is still being read is given up, and no more is said. */
+  function dispose(): void {
     if (disposed) return;
     disposed = true;
     if (timer !== null) clearTimeout(timer);
@@ -581,5 +585,6 @@ export function startPreviewRuntime(scope: PreviewScope): () => void {
     failed.clear();
     textPending.clear();
     timeline = null;
-  };
+  }
+  return dispose;
 }

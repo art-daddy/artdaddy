@@ -193,7 +193,7 @@ export class VideoSource {
   // that scheduled from fedIndex would re-request the same span every frame
   private wantedEnd = -1; // last sample the playhead needs NOW: what is queued past it is not handed over
   private feeding: Promise<void> = Promise.resolve();
-  private feedEpoch = 0; // bumped on restart/seek so in-flight reads drop their output
+  private feedEpoch = 0; // bumped when a run ends, so in-flight reads drop their output
   /** Where the file could not be read last (a sample), when it is asked for again, and how many reads in a row that were.
    *  A read that works ends it. */
   private unread: { at: number; again: number; times: number } | null = null;
@@ -203,11 +203,13 @@ export class VideoSource {
   private maxOutputTs = -1; // highest presentation timestamp output in this run
   private keepTs = -1; // ts currently wanted on screen; everything before it is closed
   private readonly held = new HeldBack(); // the pictures this file's decoder keeps back
+  private readonly over = new AbortController(); // aborted by close(): what is still being read is for nobody
 
-  /** `onFailure` hears a decoder that stopped with an error (the decoder reports it on its own, long after any call that
-   *  could have been given it). A failure to read the file is the rejection of `whenReady()`, with a typed reason.
+  /** `onFailure` hears what goes wrong later, long after any call that could have been given it: a decoder that stopped
+   *  with an error, a part of the film that cannot be read. A file that cannot be opened, or was closed before it was, is
+   *  the rejection of `whenReady()`, with a typed reason.
    *  `onUnreadable` hears a read of the frames that failed or came back short after that, for a caller with another file
-   *  to go on with (a lighter copy, whose original is there). Without it such a frame is not shown, and nothing said.
+   *  to go on with (a lighter copy, whose original is there).
    *  `clock` is the original's, for a lighter copy: its pictures are then shown at the original's own ticks, whatever the
    *  copy counts in, and end where the original's do. */
   constructor(
@@ -217,6 +219,7 @@ export class VideoSource {
     private readonly clock?: PictureClock,
   ) {
     this.ready = this.load();
+    this.ready.catch(() => undefined); // no error by itself: whoever waits for it hears it
   }
 
   whenReady(): Promise<void> {
@@ -324,6 +327,7 @@ export class VideoSource {
             );
             return;
           }
+          this.over.signal.throwIfAborted(); // closed meanwhile: it does not come back to life
           this.config = config;
           const own = clockOf(samples, this.timescale);
           const clock = this.clock ?? own;
@@ -348,7 +352,7 @@ export class VideoSource {
     start: number,
     end: number,
   ): Promise<{ bytes: Uint8Array; start: number; total: number }> {
-    return readRange(this.url, start, end);
+    return readRange(this.url, start, end, this.over.signal);
   }
 
   /** The stream's decoder description: its avcC, hvcC, vpcC or av1C payload, byte for byte as the file has it, taken
@@ -547,15 +551,18 @@ export class VideoSource {
 
   private ensureDecoder(): void {
     if (this.decoder) return;
-    this.decoder = new VideoDecoder({
-      output: (frame) => this.onOutput(frame),
+    // What a decoder says after it was let go is not this run's: its picture is closed, or nobody would close it.
+    const decoder: VideoDecoder = new VideoDecoder({
+      output: (frame) => (this.decoder === decoder ? this.onOutput(frame) : frame.close()),
       error: () => {
+        if (this.decoder !== decoder) return;
         this.onFailure?.("decoder_error");
         if (this.pending) this.settle(this.pending, null, false);
         this.disposeDecoder();
       },
     });
-    this.decoder.configure(this.config as VideoDecoderConfig);
+    this.decoder = decoder;
+    decoder.configure(this.config as VideoDecoderConfig);
     this.decoderStarts += 1;
     this.runStart = -1;
     this.fedIndex = -1;
@@ -583,7 +590,6 @@ export class VideoSource {
     this.runStart = ki;
     this.fedIndex = ki - 1;
     this.requestedIndex = ki - 1;
-    this.feedEpoch += 1; // strand any read still in flight for the previous run
     this.maxOutputTs = -1;
   }
 
@@ -714,9 +720,12 @@ export class VideoSource {
     this.buffer.clear();
     this.runStart = -1;
     this.fedIndex = -1;
+    this.feedEpoch += 1; // strand any read still in flight for it
   }
 
+  /** For good: nothing more is read or decoded, and every picture is closed. */
   close(): void {
+    this.over.abort();
     if (this.pending) this.settle(this.pending, null, false);
     this.disposeDecoder();
     this.samples = [];

@@ -117,6 +117,14 @@ test("backward seek replaces the live worker picture with the original early fra
   }
 });
 
+// A decoder's pictures are memory outside the page: 12 MB each at 4K. A worker that is ended while some are open leaves
+// them to the browser to find; this one is asked to close them first.
+test("a worker is ended when every picture its decoders gave out is closed", () => {
+  test.skip(liveSeek.backend !== "worker", "this browser draws the preview on the main thread");
+  expect(liveSeek.lastWord).toEqual({ type: "disposed", given: expect.any(Number), open: 0 });
+  expect(liveSeek.lastWord?.given).toBeGreaterThan(liveSeek.shots.length);
+});
+
 test("unavailable worker graphics use the same live preview frames on the main thread", async ({
   browser,
 }) => {

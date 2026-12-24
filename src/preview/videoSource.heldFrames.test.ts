@@ -84,7 +84,7 @@ class FakeDecoder {
   private queue: Array<{ type: string; timestamp: number }> = [];
   private inside: number[] = [];
   private work = 0;
-  constructor(private readonly on: { output: (picture: unknown) => void }) {}
+  constructor(private readonly on: { output: (picture: unknown) => void; error: () => void }) {}
   get decodeQueueSize(): number {
     const inHand = decoder.begun ? 1 : 0;
     return decoder.countsQueue ? Math.max(0, this.queue.length - inHand) : 0;
@@ -109,6 +109,9 @@ class FakeDecoder {
   /** Give a picture out that is on nobody's list. */
   output(timestamp: number): void {
     this.on.output(frame(timestamp));
+  }
+  fail(): void {
+    this.on.error();
   }
   private take(): void {
     const { type, timestamp } = this.queue.shift()!;
@@ -369,6 +372,31 @@ describe("the pictures held open stay few, wherever the playhead goes meanwhile"
       ),
       { numRuns: 300 },
     );
+  });
+});
+
+// What it was handed may still come out of it, or make it fail, when the reader has long gone on to another.
+describe("a decoder that was let go", () => {
+  it.each(["idle", "close"] as const)("gives out one more picture after %s: it is closed", async (leave) => {
+    const source = clip("inOrder");
+    expect(await rest(source, 10)).toBe(true);
+    const [running] = live;
+    source[leave]();
+    running.output(stamp(10));
+    expect(open).toBe(0);
+    expect(source.nearestFrame(during(10))).toBeNull();
+  });
+
+  it("fails: the one after it goes on, and no failure is said", async () => {
+    const said: string[] = [];
+    const source = clip("inOrder", 100, (reason) => said.push(reason));
+    expect(await rest(source, 10)).toBe(true);
+    const [first] = live;
+    expect(await rest(source, 70)).toBe(true); // in another group: with a decoder of its own
+    first.fail();
+    expect(await turn(source, 70)).toBe(70);
+    expect(source.decoderStarts).toBe(2);
+    expect(said).toEqual([]);
   });
 });
 

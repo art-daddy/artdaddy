@@ -25,11 +25,14 @@ class FakeWorker {
   onmessage: ((e: MessageEvent) => void) | null = null;
   onerror: ((event: ErrorEvent) => void) | null = null;
   terminated = false;
+  /** Whether it says that everything is closed as soon as it is asked to. */
+  closes = true;
   constructor(readonly available: boolean | null = true) {}
   postMessage(msg: unknown, transfer?: Transferable[]): void {
     this.posted.push({ msg: msg as Msg, transfer });
     if ((msg as Msg).type === "probe" && this.available !== null)
       this.emit({ type: "capabilities", webgl2: this.available });
+    if ((msg as Msg).type === "dispose" && this.closes) this.emit({ type: "disposed" });
   }
   terminate(): void {
     this.terminated = true;
@@ -140,6 +143,54 @@ describe("createPreviewClient", () => {
     expect(transferControlToOffscreen).toHaveBeenCalledOnce();
     expect(worker.terminated).toBe(true);
     client.dispose();
+  });
+
+  // Ended outright, a worker leaves its decoders and the pictures they gave out open (art-daddy/backlog#119).
+  describe("a worker that draws is ended when it says that it has closed what it held", () => {
+    type Preview = ReturnType<typeof setup>;
+    it.each([
+      ["when the preview is left", ({ client }: Preview) => client.dispose()],
+      [
+        "when it cannot draw any more, and the preview is left right after",
+        ({ worker, client, onError }: Preview) => {
+          worker.emit({ type: "error", message: "nothing to draw with" });
+          expect(onError).toHaveBeenCalledWith("nothing to draw with");
+          client.dispose();
+        },
+      ],
+    ])("%s", (_when, leave) => {
+      const preview = setup();
+      const { worker } = preview;
+      worker.closes = false;
+      leave(preview);
+      expect(worker.ofType("dispose")).toHaveLength(1);
+      worker.emit({ type: "rendered", time: 1 }); // said before it heard
+      expect(worker.terminated).toBe(false);
+      worker.emit({ type: "disposed" });
+      expect(worker.terminated).toBe(true);
+    });
+
+    it("or a second later, when it says nothing", () => {
+      vi.useFakeTimers();
+      try {
+        const { worker, client } = setup();
+        worker.closes = false;
+        client.dispose();
+        vi.advanceTimersByTime(900);
+        expect(worker.terminated).toBe(false);
+        vi.advanceTimersByTime(200);
+        expect(worker.terminated).toBe(true);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("but at once while it has no canvas yet: it holds nothing", () => {
+      const { worker, client } = setup(undefined, null);
+      worker.closes = false;
+      client.dispose();
+      expect(worker.terminated).toBe(true);
+    });
   });
 
   it("uses the original canvas and preserves rendering and captures when worker graphics are unavailable", async () => {
