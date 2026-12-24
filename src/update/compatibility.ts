@@ -83,6 +83,7 @@ function remember(cacheKey: string, supported: boolean): void {
     requiredBuilds.add(cacheKey);
     supportedBuilds.delete(cacheKey);
     persist(cacheKey, false);
+    openedOnReceipt = false;
   }
 }
 
@@ -107,10 +108,10 @@ export const useCompatibility = create<CompatibilityState>((set) => ({
     const controller = new AbortController();
     let timeout: ReturnType<typeof setTimeout> | undefined;
     let started = false;
-    // The first check of an editor that opened on this build's receipt leaves it open while it runs
-    // (art-daddy/backlog#224): only its answer moves it, to "required" or back to "allowed". Later checks are as before.
+    // An editor that opened on this build's receipt stays open while a check runs, and through a check that got no
+    // answer: a start without a connection has one fail before the server was ever asked (art-daddy/backlog#224). It is
+    // taken away by the answer "you must update" (`remember`) or by a change of server.
     const keepOpen = openedOnReceipt && alreadyAllowed;
-    openedOnReceipt = false;
     if (!keepOpen) set({ status: "checking", error: null });
     try {
       beginCheck(cacheKey, alreadyAllowed);
@@ -173,6 +174,7 @@ export const useCompatibility = create<CompatibilityState>((set) => ({
 
 onApiBaseChange(() => {
   epoch += 1;
+  openedOnReceipt = false;
   useCompatibility.setState({
     status: "unverified",
     error: "Verify this build with the selected service before continuing.",
@@ -189,6 +191,7 @@ export function compatibilityAllowsWork(): boolean {
   return platform.name !== "tauri" || useCompatibility.getState().status === "allowed";
 }
 
+/** Whether the editor opened on the receipt and nothing has taken that back since (see `check`). */
 let openedOnReceipt = false;
 
 /** Allow work at once on the receipt a check of this very build on this server left (the server said it is supported),

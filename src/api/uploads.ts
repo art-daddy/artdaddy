@@ -10,7 +10,7 @@ import { authedFetch } from "./auth";
 import { apiBase } from "./config";
 import { creditWallFromBody } from "./creditWall";
 import { identityEpoch } from "./identity";
-import { accountFetch, owned, workNow, type Work } from "./sessionGate";
+import { owned, transferFetch, workNow, type Work } from "./sessionGate";
 import { fetchCompatibleClient } from "../update/compatibility";
 
 const CLIP_TYPE = "video/mp4";
@@ -136,10 +136,9 @@ export async function uploadClip(
   const ticket = await askForTicket(bytes.byteLength, signal, work);
   if (!ticket) return null;
   try {
-    // A plain request to the bucket: the address carries its own permission, so no account token goes with it (the bucket refuses a
-    // request that carries both), and it is not one of our own server's calls. The clip is still its owner's: it leaves only while
-    // they are the one signed in.
-    const res = await accountFetch(
+    // Straight to the bucket: the address carries its own permission, so no account token goes with it (the bucket refuses a request
+    // that carries both). The clip is still its owner's: it leaves only while they are the one signed in (./sessionGate.ts).
+    const res = await transferFetch(
       ticket.url,
       owned(work, {
         method: "PUT",

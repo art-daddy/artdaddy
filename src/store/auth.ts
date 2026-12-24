@@ -9,7 +9,7 @@ import { create } from "zustand";
 import { fetchProfile, verifyAccess, type Profile } from "../api/auth";
 import { apiBase } from "../api/config";
 import { identityEpoch } from "../api/identity";
-import { sessionSettled, setSessionChecker } from "../api/sessionGate";
+import { confirmedAccount, sessionSettled, setSessionChecker } from "../api/sessionGate";
 import { clearUsage, refreshUsage } from "../api/usage";
 
 export type AuthStatus = "checking" | "unlocked" | "locked" | "offline";
@@ -23,6 +23,9 @@ export interface ProfileScope {
 interface AuthState {
   /** unlocked = signed in; locked = must sign in; offline = server unreachable. */
   status: AuthStatus;
+  /** The account the server's check confirmed (src/api/sessionGate.ts): who is signed in, known before /me answers and
+   *  also when it never does. Null until the first yes and once signed out, and on the web, where only /me says who. */
+  account: string | null;
   /** Identity behind the avatar/profile page. Null until /me answers. */
   profile: Profile | null;
   /** Where and for whom `profile` was read; null with no profile. A /me answer is kept only while both are still the
@@ -52,6 +55,7 @@ const checksOut = new Set<ProfileScope>();
 
 export const useAuth = create<AuthState>((set) => ({
   status: "checking",
+  account: null,
   profile: null,
   profileFor: null,
   profileAsked: null,
@@ -88,7 +92,18 @@ export const useAuth = create<AuthState>((set) => ({
     }
     // Requests held for the confirmation go first, so the profile and the balance read below are not queued behind it.
     sessionSettled(ok ? "verified" : "refused");
-    set(ok ? { status: "unlocked", profileAsked: asked } : { status: "locked" });
+    const account = confirmedAccount();
+    // Another account than the one on the screen: its name and its balance go now, whatever becomes of the reads below.
+    const shown = useAuth.getState().profile;
+    if (ok && account !== null && shown !== null && shown.user_id !== account) {
+      clearUsage();
+      set({ profile: null, profileFor: null });
+    }
+    set(
+      ok
+        ? { status: "unlocked", account, profileAsked: asked }
+        : { status: "locked", account: null },
+    );
     // The balance belongs to the identity, so every transition that changes who
     // we are must move it — not just the meter's mount. Signing in mid-session
     // left the readout blank until a reload; a revoked token left the previous
@@ -101,7 +116,12 @@ export const useAuth = create<AuthState>((set) => ({
     try {
       void refreshUsage();
       const profile = await fetchProfile();
-      if (profile && asked.server === apiBase() && asked.epoch === identityEpoch())
+      if (
+        profile &&
+        asked.server === apiBase() &&
+        asked.epoch === identityEpoch() &&
+        (account === null || profile.user_id === account)
+      )
         set({ profile, profileFor: asked });
     } catch {
       /* identity is known; the decoration around it can wait for the next verify */
@@ -111,7 +131,13 @@ export const useAuth = create<AuthState>((set) => ({
   },
   markLocked: () => {
     sessionSettled("refused");
-    set({ status: "locked", profile: null, profileFor: null, hasStoredSession: false });
+    set({
+      status: "locked",
+      account: null,
+      profile: null,
+      profileFor: null,
+      hasStoredSession: false,
+    });
     clearUsage();
   },
   markOffline: () => {

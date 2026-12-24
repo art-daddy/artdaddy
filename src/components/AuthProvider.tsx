@@ -93,10 +93,11 @@ export default function AuthProvider({ children }: { children: React.ReactNode }
   // its place whenever one is needed (`gated`).
   const openedEarly = useAuth((s) => s.early);
   const gated = openedEarly && isSignedOutGate({ status, hasStoredSession });
-  // The account the editor was opened for, and the key that builds it afresh for another one.
+  // The account the editor was opened for, and the key that builds it afresh for another one. Who is signed in is what
+  // the server's check said, so a /me that fails does not leave the editor with the account before.
   const editorAccount = useRef<string | null>(earlyAccount());
   const [editorKey, setEditorKey] = useState(0);
-  const signedInAs = useAuth((s) => s.profile?.user_id ?? null);
+  const signedInAs = useAuth((s) => s.account ?? s.profile?.user_id ?? null);
   const gate = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const restoreDesktopSession = async (): Promise<void> => {
@@ -309,6 +310,8 @@ export default function AuthProvider({ children }: { children: React.ReactNode }
   // forgotten once it says no.
   useEffect(() => {
     if (platform.name !== "tauri" || authBypassed()) return;
+    // Without an early start the sign-in screen replaces the editor, so the next one is new whoever signs in.
+    if (!openedEarly && isSignedOutGate({ status, hasStoredSession })) editorAccount.current = null;
     if (status === "locked") {
       clearSignInHint();
       return;
@@ -317,12 +320,13 @@ export default function AuthProvider({ children }: { children: React.ReactNode }
     const account = getDesktopUserId();
     if (!account) return;
     writeSignInHint(account);
-    // Signed in as someone other than the one the kept editor was opened for: nothing of theirs stays on screen or in
-    // memory. The open project is saved and closed as on any change of route, then opened again for the one now here.
-    if (openedEarly && editorAccount.current !== null && editorAccount.current !== account)
+    // Signed in as someone other than the one the editor was opened for (a sign-in link can do that over an open editor):
+    // nothing of theirs stays on screen or in memory. The open project is saved and closed as on any change of route,
+    // then opened again for the one now here.
+    if (editorAccount.current !== null && editorAccount.current !== account)
       setEditorKey((key) => key + 1);
     editorAccount.current = account;
-  }, [status, signedInAs, openedEarly]);
+  }, [status, hasStoredSession, signedInAs, openedEarly]);
 
   // While the sign-in screen stands in for the kept editor, nothing reaches the editor: no click, key or paste
   // (CompatibilityGate guards the same way).
@@ -458,5 +462,5 @@ export default function AuthProvider({ children }: { children: React.ReactNode }
         <SignInScreen offline={status === "offline"} />
       </BeforeSignIn>
     );
-  return <>{children}</>;
+  return <Fragment key={editorKey}>{children}</Fragment>;
 }

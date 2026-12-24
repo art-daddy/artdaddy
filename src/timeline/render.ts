@@ -25,6 +25,7 @@ import { undecodableImageReason } from "../tools/imageDims";
 import { runProjectMutation } from "../tools/coordinator";
 import { useExportJob } from "../store/exportJob";
 import { fetchExportPolicy } from "../api/auth";
+import { resumedWork, type Work } from "../api/sessionGate";
 import { isSignedOutGate, useAuth, whenAccountKnown } from "../store/auth";
 import { compileAnim, sampleAnim } from "./anim";
 import { brandRatio, endcardFile, watermarkFile, type Branding } from "./branding";
@@ -967,18 +968,22 @@ export async function exportBranding(
   runner: ClientToolContext["runner"],
   canvas: { width: number; height: number },
   cancel: AbortSignal | undefined,
+  work?: Work,
 ): Promise<{ branding: Branding | null; warning?: string }> {
   // An editor that opened before its saved session was confirmed does not know whose export this is until the check
   // answers: the account's choice of branding waits for that, briefly, and then goes on with what is known.
   await whenAccountKnown(ACCOUNT_WAIT_MS, cancel);
   if (cancel?.aborted) return { branding: null };
   const account = useAuth.getState().profile;
+  // An export is for whoever asked for it (`work`) and can have waited in the queue since: its policy is asked for them, and not at all when
+  // another account is the one signed in by now.
+  const owner = resumedWork(work);
   // The account's export policy is asked first, because it decides what the export carries (art-daddy/backlog#12): a part the person turned
   // off on a paid plan is neither looked for nor waited on. No answer, an answer that comes after the account changed, or a sign-out on the
   // way is the full branding.
   const policy =
-    account?.user_id && !isSignedOutGate()
-      ? await untilAborted(fetchExportPolicy(account.user_id), cancel)
+    account?.user_id && owner !== null && !isSignedOutGate()
+      ? await untilAborted(fetchExportPolicy(account.user_id, owner), cancel)
       : null;
   // A cancelled export is not branded: nothing more is read or fetched for it.
   if (cancel?.aborted) return { branding: null };
@@ -5623,7 +5628,7 @@ export async function loadForRender(
 
   let branding: Branding | undefined;
   if (kind === "deliverable") {
-    const b = await exportBranding(ctx.store, ctx.runner, seconds.canvas, ctx.signal);
+    const b = await exportBranding(ctx.store, ctx.runner, seconds.canvas, ctx.signal, ctx.work);
     branding = b.branding ?? undefined;
     if (b.warning) extraWarnings.push(b.warning);
   }

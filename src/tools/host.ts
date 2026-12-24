@@ -22,7 +22,7 @@ import {
   type ToolTrace,
 } from "../api/agentEvents";
 import { useLiveWait } from "../store/liveWait";
-import { workNow, type Work } from "../api/sessionGate";
+import type { Work } from "../api/sessionGate";
 
 export interface ToolRunOptions {
   surface: "app" | "mcp";
@@ -36,8 +36,10 @@ export interface ToolRunOptions {
   /** Where an outside agent's call says how far it is (mcp/bridge.ts): it has no row in the chat, but the
    *  bridge keeps the agent's wait alive while the call moves. An in-app call's progress goes to its row. */
   progress?: ClientToolContext["progress"];
-  /** Whose call it is (tools/context.ts). By default, whoever is signed in when it is made. */
-  work?: Work;
+  /** Whose call it is (tools/context.ts): who was signed in when the door it came through took it (the chat's turn, the
+   *  MCP bridge, the Export dialog). Always given, undefined where nothing is held: a call waits here for its project,
+   *  and another account can sign in while it does. */
+  work: Work | undefined;
 }
 
 /** A tool runtime bound to ONE project. The agent runner captures the host for
@@ -137,6 +139,7 @@ class ProjectToolHost implements ToolHost {
     const submitted = agentEventContext();
     const labels: AgentEventContext = {
       ...submitted,
+      work: options.work,
       surface: options.surface,
       project_id: this.projectId,
       model: options.surface === "mcp" ? "" : (options.model ?? submitted.model),
@@ -146,9 +149,8 @@ class ProjectToolHost implements ToolHost {
           : (options.transcriptId ?? options.origin?.chatSessionId ?? submitted.transcript_id),
     };
     const trace = options.trace ?? createToolTrace(name, args, labels);
-    const work = options.work ?? workNow();
     try {
-      const result = await this.execute(name, args, { ...options, work }, trace);
+      const result = await this.execute(name, args, options, trace);
       trace.result(result);
       return result;
     } catch (error) {

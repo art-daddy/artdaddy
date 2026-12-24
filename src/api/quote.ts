@@ -7,22 +7,28 @@
 import type { HoldInputs } from "../tools/holdInputs";
 import { authedFetch } from "./auth";
 import { apiBase } from "./config";
+import { owned, type Work } from "./sessionGate";
 
 export interface GenerationQuote {
   credits: number;
 }
 
+/** Asked for whoever the call waiting for a yes is for, never for whoever is signed in by the time it is asked. */
 export async function quoteHold(
   inputs: HoldInputs,
+  work: Work | undefined,
   signal?: AbortSignal,
 ): Promise<GenerationQuote | null> {
   try {
-    const res = await authedFetch(`${apiBase()}/ai/${inputs.proxy}/quote`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ args: inputs.args }),
-      signal,
-    });
+    const res = await authedFetch(
+      `${apiBase()}/ai/${inputs.proxy}/quote`,
+      owned(work, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ args: inputs.args }),
+        signal,
+      }),
+    );
     if (!res.ok) return null;
     const body = (await res.json()) as { priced?: unknown; credits?: unknown } | null;
     const credits = body?.credits;

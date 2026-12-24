@@ -19,6 +19,7 @@ import { apiBase } from "./config";
 import { SessionRenewalUnavailableError } from "./http";
 import { identityChanged } from "./identity";
 import { noteServerAnswered } from "./serverContact";
+import { sessionEnded } from "./sessionGate";
 import { clearSignInHint } from "./signInHint";
 import { accountOf, claimsOf, type TokenClaims } from "./tokenClaims";
 
@@ -166,6 +167,14 @@ function mutateKeychain<T>(run: () => Promise<T>): Promise<T> {
     () => undefined,
   );
   return started;
+}
+
+/** Forget the access token, and with it the server's yes to the session it stood for (./sessionGate.ts): nothing of the
+ *  account leaves again before the server's next yes. */
+function dropAccessToken(): void {
+  accessToken = null;
+  tokenLife = null;
+  sessionEnded();
 }
 
 export function getAccessToken(): string | null {
@@ -623,8 +632,7 @@ async function refreshDesktopSessionOnce(
         );
         if (current !== stored) return false;
         await withTimeout(invoke("clear_refresh_token", undefined), KEYCHAIN_TIMEOUT_MS);
-        accessToken = null;
-        tokenLife = null;
+        dropAccessToken();
         desiredRefreshToken = null;
         storedSession = false;
         return true;
@@ -647,8 +655,7 @@ async function refreshDesktopSessionOnce(
       clearSignInHint();
       const dropped = await mutateKeychain(async () => {
         if (sessionGeneration !== expectedGeneration) return false;
-        accessToken = null;
-        tokenLife = null;
+        dropAccessToken();
         desiredRefreshToken = null;
         storedSession = false;
         try {
@@ -714,8 +721,7 @@ export async function signOutDesktop(): Promise<void> {
     } catch {
       stored = null;
     }
-    accessToken = null;
-    tokenLife = null;
+    dropAccessToken();
     try {
       await withTimeout(invoke("clear_refresh_token", undefined), KEYCHAIN_TIMEOUT_MS);
     } catch {

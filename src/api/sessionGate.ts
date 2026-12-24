@@ -4,10 +4,16 @@
 // while work of the account before is still going. So a request that carries an account goes out only
 //   - while the server it is for has confirmed the session that is held now, and
 //   - for whoever it was asked for: the sign-in it was started under or, for a paid order, the account that placed it.
-// `accountFetch` checks both at the moment of the send, for a first try and for every retry alike. `authedFetch`
-// (./auth.ts) is how the app gets there: it writes down whose the request is, waits here for the confirmation and puts
-// the current token on it. Every other `fetch` of the app is listed, with why it carries no account, in
+// `accountFetch` checks both at the moment of the send, for a first try and for every retry alike, and that the request
+// names its account to the server at all: one without a token stays here. `authedFetch` (./auth.ts) is how the app gets
+// there: it writes down whose the request is, waits here for the confirmation and puts the current token on it. A file
+// of the account that goes to or comes from an address signed for it has a door of its own, `transferFetch`: the same
+// two checks, and never a token. Every other `fetch` of the app is listed, with why it carries no account, in
 // sendBoundary.test.ts.
+//
+// Whose a request is, is settled when it is ACCEPTED: at the send button, at the approval, when an agent app's call
+// arrives. Where work waits on the way (for a project to open, for an answer of the person), what was written down then
+// goes along with it (`Work`), and nothing further down asks again who is signed in.
 //
 // It is on in the desktop app from before its first request (`holdUntilVerified`). Where it is not (the web build, the
 // local/e2e bypass, a test that does not turn it on), nothing waits and nothing is refused.
@@ -44,6 +50,9 @@ type Waiter = { work: Work; settle: (error?: unknown) => void };
 
 let holding = false;
 let confirmed: Confirmation | null = null;
+/** Whose each sign-in of this process was. Kept after the sign-in is over: work that waits for its person (an approval,
+ *  "Try again") is still theirs when they sign in again, and still nobody else's. */
+const accounts = new Map<number, string | null>();
 const waiters = new Set<Waiter>();
 const confirmedListeners = new Set<() => void>();
 let stopWatching: (() => void) | null = null;
@@ -61,6 +70,11 @@ export function holdUntilVerified(): void {
   // A sign-out, a sign-in or another server while a request waits: it was asked for someone who is gone, and must not
   // go out under whoever comes next.
   stopWatching ??= onIdentityChange(() => fail(() => new SessionExpiredError()));
+}
+
+/** The editor opens for `account` before the check (./earlyStart.ts): what is asked for under this sign-in is theirs. */
+export function openedForAccount(account: string): void {
+  accounts.set(identityEpoch(), account);
 }
 
 /** Work asked for now, by whoever is signed in now. Undefined where nothing is held. */
@@ -102,28 +116,68 @@ export function isSomeoneElses(work: Work | undefined): boolean {
   return work.account !== undefined && now !== null && now.account !== work.account;
 }
 
-/** What keeps this request here right now, or null when it may go. */
+/** `work` that stood still until its person pressed something (an approval, "Continue", "Try again"), as it goes on
+ *  now: as it was while its sign-in lasts, under the sign-in of now when the same account has signed in again, and null
+ *  when another account has, or when nobody can say whose it was. A press never hands work to another account. While the
+ *  new sign-in is still being checked it goes on for its own account, and is held at the send like any other. */
+export function resumedWork(work: Work | undefined): Work | undefined | null {
+  const now = workNow();
+  if (!now) return work; // nothing is held here
+  if (!work) return null;
+  if (!isSomeoneElses(work)) return work;
+  const owner = work.account ?? (work.epoch === undefined ? null : accounts.get(work.epoch));
+  if (!owner || !sameServer(work.server, now.server)) return null;
+  const current = confirmation();
+  return current && current.account !== owner ? null : { ...now, account: owner };
+}
+
+/** What keeps a request of `work` here right now, or null when its owner is the one the server has confirmed. */
+function heldBack(work: Work | undefined): Error | null {
+  if (!work || isSomeoneElses(work)) return new SessionExpiredError();
+  return confirmation() ? null : new SessionRenewalUnavailableError();
+}
+
+function tokenOn(init: RequestInit): string | null {
+  return new Headers(init.headers).get("Authorization")?.replace(/^Bearer\s+/i, "") || null;
+}
+
+/** What keeps this request to the app's server here right now, or null when it may go. */
 function refusal(url: string, init: RequestInit): Error | null {
   if (!holding) return null;
-  const work = workOf(init);
-  const token = new Headers(init.headers).get("Authorization")?.replace(/^Bearer\s+/i, "") ?? null;
-  if (!work && token === null) return null; // nothing of an account in it
-  // A token on a request that nobody answers for, or on its way to another server than the app's, does not go either.
-  if (!work || isSomeoneElses(work) || (token !== null && !isOurApi(url, apiBase())))
-    return new SessionExpiredError();
-  const now = confirmation();
-  if (now && (token === null || accountOf(token) === now.account)) return null;
-  // Not confirmed, or the token is not the confirmed account's: whoever holds it has to be checked before it goes.
+  const token = tokenOn(init);
+  // Without a token the server could not tell whose it is, and its body would have left the PC all the same. With one,
+  // it goes to no other server than the app's.
+  if (token === null || !isOurApi(url, apiBase())) return new SessionExpiredError();
+  const held = heldBack(workOf(init));
+  if (held) return held;
+  if (accountOf(token) === confirmation()?.account) return null;
+  // The token is not the confirmed account's: whoever holds it has to be checked before it goes.
   confirmed = null;
   return new SessionRenewalUnavailableError();
 }
 
-/** `fetch` for everything of an account: a prompt, a paid call, an upload, a poll, a download, an acknowledgement, a
- *  report. Nothing is awaited between the check and the send, so no wait, renewal or retry before it can let a request
- *  out under another account or an unconfirmed session. Refused, it rejects and nothing was sent. */
-export function accountFetch(url: string, init: RequestInit = {}): Promise<Response> {
-  const error = refusal(url, init);
+function sendUnless(error: Error | null, url: string, init: RequestInit): Promise<Response> {
   return error ? Promise.reject(error) : fetch(url, init);
+}
+
+/** `fetch` for everything of an account at the app's server: a prompt, a paid call, a poll, an acknowledgement, a
+ *  report. Nothing is awaited between the check and the send, so no wait, renewal or retry before it can let a request
+ *  out under another account, an unconfirmed session or no session at all. Refused, it rejects and nothing was sent. */
+export function accountFetch(url: string, init: RequestInit = {}): Promise<Response> {
+  return sendUnless(refusal(url, init), url, init);
+}
+
+/** `fetch` for a file of an account at an address the server signed for it: a clip on its way to the bucket, a finished
+ *  result on its way back. The address is the permission, so the account's token never goes with it: a request with one
+ *  is refused. It is still its owner's file, and leaves or arrives only while they are the one confirmed. */
+export function transferFetch(url: string, init: RequestInit = {}): Promise<Response> {
+  const error =
+    tokenOn(init) !== null
+      ? new Error("a signed address takes no token")
+      : holding
+        ? heldBack(workOf(init))
+        : null;
+  return sendUnless(error, url, init);
 }
 
 /** The server said yes to the session asked about (verifyAccess, ./auth.ts). A yes about a session that is no longer the
@@ -131,9 +185,19 @@ export function accountFetch(url: string, init: RequestInit = {}): Promise<Respo
 export function sessionConfirmed(by: Confirmation): void {
   if (!holding || by.server !== apiBase() || by.epoch !== identityEpoch()) return;
   confirmed = by;
+  accounts.set(by.epoch, by.account);
   for (const waiter of [...waiters])
     waiter.settle(isSomeoneElses(waiter.work) ? new SessionExpiredError() : undefined);
-  for (const heard of [...confirmedListeners]) heard();
+  for (const heard of [...confirmedListeners]) {
+    try {
+      heard();
+    } catch (error) {
+      // Reported as any uncaught error is, and never taken for the check's own failure: the server did say yes.
+      queueMicrotask(() => {
+        throw error;
+      });
+    }
+  }
 }
 
 /** The check came to `verdict` (src/store/auth.ts reports every one). Refused takes the confirmation away and fails the
@@ -151,6 +215,13 @@ export function sessionSettled(verdict: SessionVerdict): void {
   fail(() =>
     verdict === "refused" ? new SessionExpiredError() : new SessionRenewalUnavailableError(),
   );
+}
+
+/** The token the session was confirmed with is gone (src/api/desktopAuth.ts drops it when a renewal is refused), and the
+ *  confirmation goes with it: whatever is asked for from now on waits for the server's next yes. The sign-in itself is
+ *  ended by the check that follows, so its number stays. */
+export function sessionEnded(): void {
+  confirmed = null;
 }
 
 /** How a request that finds the session unconfirmed gets it checked (src/store/auth.ts). `ask` returns true when an
@@ -223,6 +294,11 @@ export function whenOwnerConfirmed(work: Work): Promise<void> {
   });
 }
 
+/** The account the server has confirmed as signed in now; null while there is none, and where nothing is held. */
+export function confirmedAccount(): string | null {
+  return confirmation()?.account ?? null;
+}
+
 /** True when `account` is the one the server has confirmed as signed in now. Always true where nothing is held. */
 export function isConfirmedAccount(account: string | null): boolean {
   if (!holding) return true;
@@ -236,6 +312,7 @@ export const __testing = {
     stopWatching?.();
     stopWatching = null;
     confirmed = null;
+    accounts.clear();
     holding = false;
   },
 };

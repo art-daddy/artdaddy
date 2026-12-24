@@ -21,7 +21,7 @@ import { apiBase } from "./config";
 import { creditWallWords } from "./creditWall";
 import { RateLimitError, SessionExpiredError } from "./http";
 import { identityEpoch } from "./identity";
-import { accountFetch, owned, workNow, type Work } from "./sessionGate";
+import { owned, transferFetch, workNow, type Work } from "./sessionGate";
 import { balanceSeqOf, CreditLimitError } from "./usage";
 
 /** The numbers the server accepts: the same rule as its `ORDER_ID`. */
@@ -539,7 +539,7 @@ async function attemptDownload(
 ): Promise<Attempt> {
   let res: Response;
   try {
-    res = await accountFetch(url, owned(work, { method: "GET", signal }));
+    res = await transferFetch(url, owned(work, { method: "GET", signal }));
   } catch (e) {
     if (signal?.aborted) throw e;
     if (work && e instanceof SessionExpiredError) throw new OrderOwnerAwayError();

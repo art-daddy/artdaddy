@@ -12,7 +12,7 @@ import { platform } from "../platform";
 import { authBypassed, useAuth } from "../store/auth";
 import { allowFromReceipt } from "../update/compatibility";
 import { expectSessionOf } from "./desktopAuth";
-import { holdUntilVerified } from "./sessionGate";
+import { holdUntilVerified, openedForAccount } from "./sessionGate";
 import { readSignInHint } from "./signInHint";
 
 let decided: boolean | null = null;
@@ -30,6 +30,7 @@ export function decideEarlyStart(): boolean {
   const hint = readSignInHint();
   if (!hint || !allowFromReceipt()) return decided;
   expectSessionOf(hint.account);
+  openedForAccount(hint.account);
   useAuth.setState({ early: true });
   openedFor = hint.account;
   decided = true;

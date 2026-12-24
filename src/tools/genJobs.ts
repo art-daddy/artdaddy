@@ -19,7 +19,6 @@ import {
   isSomeoneElses,
   whenOwnerConfirmed,
   whenSessionVerified,
-  workNow,
   workOfAccount,
   type Work,
 } from "../api/sessionGate";
@@ -272,8 +271,9 @@ export interface SubmitSpec {
   origin?: MutationOrigin;
   /** Provider model id, so concurrency is capped PER MODEL as well as overall. */
   model?: string;
-  /** Whose generation it is (tools/context.ts). By default, whoever is signed in when it is submitted. */
-  work?: Work;
+  /** Whose generation it is (tools/context.ts): the call's that asked for it, never whoever is signed in by the time it is
+   *  submitted. Always said, undefined where nothing is held. */
+  work: Work | undefined;
   /** The turn's Stop, heard only while the submit waits for the sign-in to be confirmed: nothing is recorded or paid for yet. */
   signal?: AbortSignal;
   /** Makes the paid call. Runs detached; must not take the turn's signal. */
@@ -310,7 +310,7 @@ async function refuseIfOutOfCredit(): Promise<void> {
 
 /** Publish placeholders, record the job, fire the paid call, and return immediately. */
 export async function submitGeneration(spec: SubmitSpec): Promise<SubmitResult> {
-  const { store, work = workNow() } = spec;
+  const { store, work } = spec;
   // The record says whose order it is, and only they are ever asked about it: so not before the server has confirmed them.
   await whenSessionVerified(spec.signal, work);
   const sentAs = { ...(signedInUser() ? { owner: signedInUser() } : {}), api: apiBase() };
@@ -357,9 +357,7 @@ export async function submitGeneration(spec: SubmitSpec): Promise<SubmitResult> 
   }
   jobsChanged(store.projectDir);
 
-  const task = settleLater({ ...spec, work }, ledger, jobId, ids, orderId, sentAs).finally(
-    refreshUsage,
-  );
+  const task = settleLater(spec, ledger, jobId, ids, orderId, sentAs).finally(refreshUsage);
   inflight.add(task);
   void task.finally(() => inflight.delete(task));
   return { media_refs: ids, job_id: jobId };

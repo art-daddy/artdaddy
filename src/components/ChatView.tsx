@@ -193,6 +193,7 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
     closing,
     streaming,
     pending,
+    execWork,
     waitedNote,
     notePrice,
     session,
@@ -961,6 +962,7 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
         <ApprovalBar
           key={p.call_id}
           pending={p}
+          work={execWork}
           onApprove={() => approve(p.call_id)}
           onDeny={() => deny(undefined, p.call_id)}
           onPrice={notePrice}

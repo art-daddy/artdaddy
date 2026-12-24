@@ -17,6 +17,7 @@ import {
   whenSessionVerified,
   workNow,
   workOf,
+  type Work,
 } from "./sessionGate";
 import { accountOf } from "./tokenClaims";
 
@@ -110,6 +111,12 @@ async function sendRenewing(
     // Before the token is even asked for: one that is read only after the confirmation is the one the server confirmed.
     if (held && sessionHeld(work)) await whenSessionVerified(init.signal, work);
     const token = await getAccessToken();
+    // The session ended while this waited, or its renewal has just been refused. Without a token the server could not say
+    // whose request it is, so it stays here, and the session is checked again.
+    if (held && work && token === null) {
+      if (!isSomeoneElses(work)) notifyAuthFailure();
+      throw new SessionExpiredError();
+    }
     // The computer's hash goes only where the server asked for it (src/api/device.ts: off until then, and the desktop
     // is not even asked), only with a session, and only to that server. The permission is checked again after the
     // read, so a sign-out or a change of server while it was read keeps it home.
@@ -227,7 +234,12 @@ export interface ExportPolicy {
   end_card_optional?: boolean;
 }
 
-export async function fetchExportPolicy(userId: string): Promise<ExportPolicy | null> {
+/** What `userId`'s exports carry, asked for `work` (an export's own, which can have waited in the queue) or, for what is
+ *  on the screen, for whoever is signed in now. Null for no answer, and for one about anyone else. */
+export async function fetchExportPolicy(
+  userId: string,
+  work?: Work,
+): Promise<ExportPolicy | null> {
   if (!userId || !clerkTokenProvider) return null;
   const base = apiBase();
   const revision = authRevision;
@@ -236,7 +248,7 @@ export async function fetchExportPolicy(userId: string): Promise<ExportPolicy | 
   const request = (async (): Promise<ExportPolicy | null> => {
     const res = await authedFetch(
       `${base}/exports/policy`,
-      { cache: "no-store", signal: controller.signal },
+      owned(work, { cache: "no-store", signal: controller.signal }),
       (url, init) => {
         sentToken = new Headers(init.headers).get("Authorization")?.slice(7) ?? null;
         return accountFetch(url, init);
