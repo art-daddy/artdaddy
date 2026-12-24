@@ -87,9 +87,7 @@ export function workOf(init: RequestInit): Work | undefined {
 }
 
 function confirmation(): Confirmation | null {
-  return confirmed !== null &&
-    confirmed.server === apiBase() &&
-    confirmed.epoch === identityEpoch()
+  return confirmed !== null && confirmed.server === apiBase() && confirmed.epoch === identityEpoch()
     ? confirmed
     : null;
 }

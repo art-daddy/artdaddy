@@ -594,9 +594,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       // start a turn now (speechWakeHost.ts); an export or a generation is never asked. Words carry no account of
       // their own: they are held while the turn that asked for them was for someone who is not signed in now.
       admit: (job) =>
-        isSomeoneElses(currentExec?.work)
-          ? "hold"
-          : admitWordsWake(dir, get().transcriptId, job),
+        isSomeoneElses(currentExec?.work) ? "hold" : admitWordsWake(dir, get().transcriptId, job),
     });
   }
 

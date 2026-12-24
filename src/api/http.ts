@@ -127,7 +127,8 @@ export async function fetchWithRetry(
     } catch (e) {
       // Dropped / timed-out connection. A user Stop is an abort, not a transient, and a request held back for want of
       // a confirmed session was never sent (./sessionGate.ts): asking again here would not send it either.
-      const unsent = e instanceof SessionExpiredError || e instanceof SessionRenewalUnavailableError;
+      const unsent =
+        e instanceof SessionExpiredError || e instanceof SessionRenewalUnavailableError;
       if (signal?.aborted || unsent || transient >= transientCap) throw e;
       transient += 1;
       await sleep(rateLimitConfig.transientBackoffS * 1000, signal);

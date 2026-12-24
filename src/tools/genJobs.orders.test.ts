@@ -984,32 +984,35 @@ describe("whose generation it is", () => {
     it.each([
       ["the server still holds", false],
       ["had landed but was not confirmed when the app closed", true],
-    ])("leaves a result that %s for its owner, who gets it when they are back", async (_, landed) => {
-      const ids = await stampedClosedOn({ owner: A, api: apiBase() });
-      if (landed) {
-        await fs.writeBytes(joinPath(DIR, `library/${ids[0]}.png`), PNG);
-        const cat = JSON.parse(await fs.readTextFile(joinPath(DIR, "internals/library.json")));
-        delete cat.clips[0].status;
-        await fs.writeTextFile(joinPath(DIR, "internals/library.json"), JSON.stringify(cat));
-      }
-      const order = server.seed(ID, "generate_image", "ready", ANSWERS.generate_image);
-      await signIn(B);
-      await openProjectJobs(store);
-      await quiet();
-      expect(asked).toEqual([]);
-      expect(order.state).toBe("ready");
-      expect((await jobs())[0]).toMatchObject({ status: "running" });
-      expect(pendingJobNotes(DIR)).toEqual([]);
+    ])(
+      "leaves a result that %s for its owner, who gets it when they are back",
+      async (_, landed) => {
+        const ids = await stampedClosedOn({ owner: A, api: apiBase() });
+        if (landed) {
+          await fs.writeBytes(joinPath(DIR, `library/${ids[0]}.png`), PNG);
+          const cat = JSON.parse(await fs.readTextFile(joinPath(DIR, "internals/library.json")));
+          delete cat.clips[0].status;
+          await fs.writeTextFile(joinPath(DIR, "internals/library.json"), JSON.stringify(cat));
+        }
+        const order = server.seed(ID, "generate_image", "ready", ANSWERS.generate_image);
+        await signIn(B);
+        await openProjectJobs(store);
+        await quiet();
+        expect(asked).toEqual([]);
+        expect(order.state).toBe("ready");
+        expect((await jobs())[0]).toMatchObject({ status: "running" });
+        expect(pendingJobNotes(DIR)).toEqual([]);
 
-      await signIn(A);
-      await whenGenerationsSettle();
-      expect(asked).toEqual(
-        landed ? [`confirm, ${A}`] : [`poll, ${A}`, "download, nobody", `confirm, ${A}`],
-      );
-      expect(order.state).toBe("collected");
-      expect((await jobs())[0]).toMatchObject({ status: "done", media_refs: ids });
-      expect(await pendingMediaState(store, ids[0])).toBe("ready");
-    });
+        await signIn(A);
+        await whenGenerationsSettle();
+        expect(asked).toEqual(
+          landed ? [`confirm, ${A}`] : [`poll, ${A}`, "download, nobody", `confirm, ${A}`],
+        );
+        expect(order.state).toBe("collected");
+        expect((await jobs())[0]).toMatchObject({ status: "done", media_refs: ids });
+        expect(await pendingMediaState(store, ids[0])).toBe("ready");
+      },
+    );
 
     it("stops asking about a generation in the middle of the wait, and collects it for its owner later", async () => {
       server.behaviour.pollsUntilDone = 3;

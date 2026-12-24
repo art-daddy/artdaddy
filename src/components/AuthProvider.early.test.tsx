@@ -286,39 +286,42 @@ describe("AuthProvider, a start whose session is renewed at once while the serve
   it.each([
     ["an editor that opened early", true],
     ["a start that waited", false],
-  ])("goes on offline after 15 s in %s, and is signed in by itself when the answer comes", async (_, early) => {
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    useAuth.setState({ early });
-    mocks.storedSessionKnown.mockReturnValue(true);
-    mocks.userId = "user_a";
-    mocks.refresh.mockImplementationOnce(
-      () =>
-        new Promise((resolve) =>
-          setTimeout(() => resolve({ status: "refreshed", hasStoredSession: true }), 1_000),
-        ),
-    );
-    let answer!: (ok: boolean) => void;
-    vi.mocked(verifyAccess).mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
-    app();
-    const pass = (ms: number) =>
-      act(async () => {
-        await vi.advanceTimersByTimeAsync(ms);
-      });
+  ])(
+    "goes on offline after 15 s in %s, and is signed in by itself when the answer comes",
+    async (_, early) => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      useAuth.setState({ early });
+      mocks.storedSessionKnown.mockReturnValue(true);
+      mocks.userId = "user_a";
+      mocks.refresh.mockImplementationOnce(
+        () =>
+          new Promise((resolve) =>
+            setTimeout(() => resolve({ status: "refreshed", hasStoredSession: true }), 1_000),
+          ),
+      );
+      let answer!: (ok: boolean) => void;
+      vi.mocked(verifyAccess).mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+      app();
+      const pass = (ms: number) =>
+        act(async () => {
+          await vi.advanceTimersByTimeAsync(ms);
+        });
 
-    await pass(14_999);
-    expect(useAuth.getState().status).toBe("checking");
-    await pass(1);
-    expect(useAuth.getState().status).toBe("offline");
-    expect(title()).toBeVisible();
-    await pass(45_000);
-    expect(screen.queryByText(/couldn't read your saved session/)).toBeNull();
-    expect(screen.queryByRole("button", { name: "Sign in again" })).toBeNull();
-    answer(true);
-    await pass(0);
-    expect(useAuth.getState().status).toBe("unlocked");
-    expect(title()).toBeVisible();
-    expect(mounts).toBe(1);
-  });
+      await pass(14_999);
+      expect(useAuth.getState().status).toBe("checking");
+      await pass(1);
+      expect(useAuth.getState().status).toBe("offline");
+      expect(title()).toBeVisible();
+      await pass(45_000);
+      expect(screen.queryByText(/couldn't read your saved session/)).toBeNull();
+      expect(screen.queryByRole("button", { name: "Sign in again" })).toBeNull();
+      answer(true);
+      await pass(0);
+      expect(useAuth.getState().status).toBe("unlocked");
+      expect(title()).toBeVisible();
+      expect(mounts).toBe(1);
+    },
+  );
 });
 
 describe("AuthProvider, what the next start goes on", () => {

@@ -35,9 +35,7 @@ export function setFirstPrompt(
 ): void {
   const message = text.trim();
   pending =
-    projectId && message
-      ? { projectId, text: message, footage: [...footage], identity }
-      : null;
+    projectId && message ? { projectId, text: message, footage: [...footage], identity } : null;
 }
 
 export function peekFirstPrompt(projectId: string): string | null {

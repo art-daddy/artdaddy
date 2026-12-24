@@ -51,8 +51,7 @@ function fetchesIn(file: string, text: string): number {
     if (ts.isIdentifier(node) && node.text === "fetch") {
       const { parent } = node;
       const member = ts.isPropertyAccessExpression(parent) && parent.name === node;
-      const platforms =
-        !member || /^(?:globalThis|window|self)$/.test(parent.expression.getText());
+      const platforms = !member || /^(?:globalThis|window|self)$/.test(parent.expression.getText());
       if (platforms && !ts.isTypeQueryNode(parent) && !ts.isTypeElement(parent)) calls += 1;
     }
     ts.forEachChild(node, visit);

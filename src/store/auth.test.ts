@@ -307,24 +307,27 @@ describe("whenAccountKnown", () => {
   it.each([
     ["has named the account", named],
     ["could not be read", null],
-  ])("waits as well when it is asked for after the check's yes, until /me %s", async (_, answer) => {
-    useAuth.setState({ early: true });
-    let answerMe!: (p: Profile | null) => void;
-    mockVerify.mockResolvedValue(true);
-    mockProfile.mockReturnValue(new Promise((resolve) => (answerMe = resolve)));
-    const check = useAuth.getState().verify();
-    await vi.waitFor(() => expect(mockProfile).toHaveBeenCalled());
-    expect(useAuth.getState().status).toBe("unlocked");
-    let known = false;
-    void whenAccountKnown(10_000).then(() => (known = true));
-    await tick();
-    expect(known).toBe(false);
-    answerMe(answer);
-    await check;
-    await tick();
-    expect(known).toBe(true);
-    expect(useAuth.getState().profile).toEqual(answer);
-  });
+  ])(
+    "waits as well when it is asked for after the check's yes, until /me %s",
+    async (_, answer) => {
+      useAuth.setState({ early: true });
+      let answerMe!: (p: Profile | null) => void;
+      mockVerify.mockResolvedValue(true);
+      mockProfile.mockReturnValue(new Promise((resolve) => (answerMe = resolve)));
+      const check = useAuth.getState().verify();
+      await vi.waitFor(() => expect(mockProfile).toHaveBeenCalled());
+      expect(useAuth.getState().status).toBe("unlocked");
+      let known = false;
+      void whenAccountKnown(10_000).then(() => (known = true));
+      await tick();
+      expect(known).toBe(false);
+      answerMe(answer);
+      await check;
+      await tick();
+      expect(known).toBe(true);
+      expect(useAuth.getState().profile).toEqual(answer);
+    },
+  );
 
   it("goes on without it when nothing has answered in time", async () => {
     vi.useFakeTimers();

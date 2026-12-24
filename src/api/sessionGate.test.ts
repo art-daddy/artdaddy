@@ -93,7 +93,10 @@ describe("while the saved session is being checked", () => {
     session.token = tokenFor(A, 2); // the start renews the session before it asks
     await confirm();
     expect((await prompt).status).toBe(200);
-    expect(received(server)).toEqual(["/auth/verify user_a (token 2)", "/inference user_a (token 2)"]);
+    expect(received(server)).toEqual([
+      "/auth/verify user_a (token 2)",
+      "/inference user_a (token 2)",
+    ]);
   });
 
   it("lets the check itself go out at once", async () => {
