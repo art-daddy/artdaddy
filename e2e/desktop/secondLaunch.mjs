@@ -83,7 +83,9 @@ async function settle(h, want) {
 }
 
 async function press(h, command, want) {
-  ps(`[void][QA.Win]::PostMessage([IntPtr]${h}, ${WM_SYSCOMMAND}, [IntPtr]${command}, [IntPtr]::Zero)`);
+  ps(
+    `[void][QA.Win]::PostMessage([IntPtr]${h}, ${WM_SYSCOMMAND}, [IntPtr]${command}, [IntPtr]::Zero)`,
+  );
   const { state, ok } = await settle(h, want);
   if (!ok) throw new Error(`the window could not be set up: ${JSON.stringify(state)}`);
 }
