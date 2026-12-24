@@ -3,15 +3,16 @@
 // One account that can move at any moment (on the website, at a renewal, when a payment fails) and the plan list it is
 // shown beside. Every answer is built from payloads the real service produced (./billingKit.ts), so no test invents a
 // shape; what this adds is the behaviour, in the service's order: a request id that was used before brings back the change
-// made under it, whatever has become of that change since; a request that says what the person saw (`seen`) is made only
-// while all of it still holds; and one that does not say it is made as whatever the plan's name means by then. `knows` is
-// how much of `seen` the service understands. `made` is what each change really did, for a test to hold beside what was on
-// screen. `storeOn` puts the app's own store, billing calls and readers in front of it.
+// made under it, whatever has become of that change since (unless it took back its payment page for a later one); a request
+// that says what the person saw (`seen`) is made only while all of it still holds; and one that does not say it is made as
+// whatever the plan's name means by then. `knows` is how much of `seen` the service understands. `made` is what each change
+// really did and `withdrawn` which switch was undone, for a test to hold beside what was on screen. `storeOn` puts the app's
+// own store, billing calls and readers in front of it.
 import { vi } from "vitest";
 
 import { billingApi } from "../billing/api";
 import { createBillingStore } from "../billing/store";
-import type { SeenChange } from "../billing/types";
+import type { SeenChange, SeenSwitch } from "../billing/types";
 import { grantBilling, samples, type Sample } from "./billingKit";
 
 const LIST = samples.plans.plans as { key: string; rank: number; price_cents: number }[];
@@ -22,6 +23,7 @@ const MONTH = 30 * DAY;
 
 export const CHANGE = "/billing/plan-change";
 export const PREVIEW = "/billing/plan-change/preview";
+export const KEEP = "/billing/plan-change/scheduled";
 export const STATE = "/billing/state";
 export const REFRESH = "/billing/refresh";
 export const PLAN_LIST = "/billing/plans";
@@ -38,6 +40,13 @@ const UNDERSTOOD = {
 };
 export type Knows = keyof typeof UNDERSTOOD;
 
+/** The plan of a switch to something that is not in the plan list: the service has no name to give it. */
+export const UNNAMED = "not in the plan list";
+
+/** The service asks its payment provider about an account at most this often. A refresh in between is answered from its
+ *  record. */
+const ASKS_EVERY_MS = 5_000;
+
 /** An upgrade that is not paid yet: the request that started it, and the page it is paid on. */
 export interface Upgrade {
   id: string;
@@ -50,7 +59,7 @@ export interface PlanAccount {
   plan: string | null;
   /** The last payment failed: the plan is kept for now and cannot be changed. */
   unpaid: boolean;
-  /** The lower plan it is set to switch to at the next renewal. */
+  /** The lower plan it is set to switch to at the next renewal, or `UNNAMED`. */
   scheduled: string | null;
   /** It is set to end at the next renewal. */
   ending: boolean;
@@ -60,8 +69,8 @@ export interface PlanAccount {
   credits: number;
 }
 
-/** What a change of plan really did: the move, the switch it took the place of, the renewal it was worked out from (the
- *  day a move down starts), and the page an upgrade is paid on. */
+/** What a change of plan really did: the move, the switch it took the place of, the renewal it starts from (the day a move
+ *  down starts), and the page an upgrade is paid on. */
 export interface MadeChange extends Required<SeenChange> {
   link: string | null;
 }
@@ -93,20 +102,30 @@ export class FakePlanServer {
   collect: "payment_link" | "saved_method" = "payment_link";
   /** The day it is, in epoch seconds: an upgrade's new month starts today, and costs more the less is left of this one. */
   today: number;
+  /** The time by the app's clock and the service's, in milliseconds. */
+  clock = 1_700_000_000_000;
   /** Payment pages say when they run out. One that does not is never listed with the account. */
   dated = true;
   /** Every change of plan it made, as what it really did. */
   readonly made: MadeChange[] = [];
+  /** Every switch of plan it withdrew. */
+  readonly withdrawn: SeenSwitch[] = [];
+  /** The requests of the upgrades that were paid. */
+  readonly paid = new Set<string>();
   /** Every request the app sent it, in order, a lost one too, with the status the app was answered with: null when no
    *  whole answer of the service's came back. */
   readonly requests: { call: string; body?: Sample; got: number | null }[] = [];
   private readonly changes = new Map<string, Sample>();
+  /** The requests whose payment page was taken back, unpaid, when a later change was made. */
+  private readonly retired = new Set<string>();
   private readonly meanwhile = new Map<string, () => void>();
+  private asMade: (() => void) | null = null;
   private readonly losses = new Map<string, Loss>();
   private readonly failures = new Map<string, Response>();
   private readonly monthStarted: number;
   private record: PlanAccount | null = null;
   private lagging = false;
+  private askedAt = -Infinity;
   private pages = 0;
 
   constructor(
@@ -131,6 +150,12 @@ export class FakePlanServer {
     this.meanwhile.set(path, happens);
   }
 
+  /** This happens as the next change of plan is made: after the service compared the account with what the person saw, and
+   *  before its payment provider makes the change. The change is then made on the account as it is by that time. */
+  asItIsMade(happens: () => void): void {
+    this.asMade = happens;
+  }
+
   /** This is lost of the next request for this route. */
   lose(path: string, what: Loss): void {
     this.losses.set(path, what);
@@ -143,14 +168,15 @@ export class FakePlanServer {
 
   /** Forget what was arranged above for a request that never came. */
   calm(): void {
+    this.asMade = null;
     this.meanwhile.clear();
     this.losses.clear();
     this.failures.clear();
   }
 
   /** The service's own record of the account falls behind, as it does until a notification of a move lands: `STATE` is
-   *  answered from it until the service asks again (a refresh) or changes the plan itself. A preview and a change always
-   *  look at the account as it is. */
+   *  answered from it until the service asks again (a refresh, unless it asked a moment ago) or changes the plan itself. A
+   *  preview and a change always look at the account as it is. */
   fallBehind(): void {
     this.record ??= { ...this.account };
   }
@@ -198,7 +224,9 @@ export class FakePlanServer {
   offer(to: string): SeenChange | null {
     if (this.refusal(to) !== null || this.listed(this.account) !== null) return null;
     const { scheduled_plan, current_renews_at, ...change } = this.move(to);
-    return this.knows === "the account" ? { ...change, scheduled_plan, current_renews_at } : change;
+    return this.knows === "the account" && scheduled_plan !== UNNAMED
+      ? { ...change, scheduled_plan, current_renews_at }
+      : change;
   }
 
   /** All that a question about a change to this plan says or rests on, as it really is: two of these are equal exactly
@@ -246,12 +274,17 @@ export class FakePlanServer {
       case `GET ${STATE}`:
         return Response.json(this.state(this.record ?? this.account));
       case `POST ${REFRESH}`:
-        if (!this.lagging) this.record = null;
-        return Response.json(this.state(this.known));
+        if (this.clock - this.askedAt >= ASKS_EVERY_MS) {
+          this.askedAt = this.clock;
+          if (!this.lagging) this.record = null;
+        }
+        return Response.json(this.state(this.record ?? this.account));
       case `POST ${PREVIEW}`:
         return this.preview(String(body.plan));
       case `POST ${CHANGE}`:
         return this.change(body as unknown as ChangeRequest);
+      case `DELETE ${KEEP}`:
+        return this.keep(body.seen as SeenSwitch | undefined);
       default:
         return refuse(404, "not_found");
     }
@@ -285,7 +318,7 @@ export class FakePlanServer {
         plan,
         renews_at: renewsAt,
         cancels_at: ending ? renewsAt : null,
-        scheduled_plan: scheduled,
+        scheduled_plan: scheduled === UNNAMED ? null : scheduled,
         scheduled_at: scheduled === null ? null : renewsAt,
       },
       wallet: { ...(paid.wallet as Sample), plan: credits, spendable: credits },
@@ -331,7 +364,9 @@ export class FakePlanServer {
         : { ...samples.preview_downgrade, effective_at: current_renews_at, new_price_cents }),
       from_plan,
       to_plan: to,
-      ...(this.knows === "the account" ? { scheduled_plan, current_renews_at } : {}),
+      ...(this.knows === "the account"
+        ? { ...(scheduled_plan === UNNAMED ? {} : { scheduled_plan }), current_renews_at }
+        : {}),
     });
   }
 
@@ -340,10 +375,13 @@ export class FakePlanServer {
     if (seen !== undefined && !Object.keys(seen).every((field) => understood.includes(field)))
       return refuse(400, "invalid_request");
     const before = this.changes.get(request_id);
-    if (before !== undefined)
-      return before.to_plan === plan
-        ? Response.json(before)
-        : refuse(409, "billing_request_conflict");
+    if (before !== undefined) {
+      if (before.to_plan !== plan) return refuse(409, "billing_request_conflict");
+      if (!this.retired.has(request_id)) return Response.json(before);
+      return this.knows === "the account"
+        ? Response.json({ ...before, state: "rejected", payment_link: null, expires_at: null })
+        : refuse(409, "billing_change_unresolved");
+    }
     const refused = this.refusal(plan);
     if (refused !== null) return refused;
     const change = this.move(plan);
@@ -364,24 +402,31 @@ export class FakePlanServer {
           })
         : refuse(409, "billing_change_pending");
 
+    this.asMade?.();
+    this.asMade = null;
+    const then = this.account;
+    // The provider makes no change to the plan that is there, and none in the place of a switch it was not told of.
+    const untold = this.knows === "the account" && account.scheduled === null && !!then.scheduled;
+    if (then.plan === null || then.plan === plan || untold)
+      return refuse(502, "billing_provider_unavailable");
+    const done = { ...this.move(plan), kind };
     let link: string | null = null;
     if (kind === "downgrade") {
-      this.account = { ...account, scheduled: plan };
+      this.account = { ...then, scheduled: plan, waiting: null };
     } else if (this.collect === "saved_method") {
-      this.account = { ...account, scheduled: null, plan };
+      this.account = { ...then, scheduled: null, waiting: null, plan };
     } else {
       link = this.newPage();
-      this.account = {
-        ...account,
-        scheduled: null,
-        waiting: { id: request_id, to: plan, link },
-      };
+      this.account = { ...then, scheduled: null, waiting: { id: request_id, to: plan, link } };
     }
-    this.made.push({ ...change, link });
+    this.made.push({ ...done, link });
+    for (const [id, { payment_link }] of this.changes)
+      if (payment_link !== null && !this.paid.has(id)) this.retired.add(id);
     if (!this.lagging) this.record = null;
+    const from = this.knows === "the account" ? then : account; // the older one names the day it compared
     const answer: Sample = {
       ...(kind === "downgrade"
-        ? { ...samples.change_downgrade, effective_at: account.renewsAt }
+        ? { ...samples.change_downgrade, effective_at: from.renewsAt }
         : { ...samples.change_upgrade, payment_link: link }),
       request_id,
       from_plan,
@@ -391,6 +436,21 @@ export class FakePlanServer {
     this.changes.set(request_id, answer);
     return Response.json(answer);
   }
+
+  /** Keep the plan: withdraw the switch that is set. A service that knows what was seen withdraws no other than that. */
+  private keep(seen?: SeenSwitch): Response {
+    const { plan, scheduled, renewsAt } = this.account;
+    if (plan === null) return refuse(404, "billing_no_subscription");
+    if (scheduled === null) return refuse(409, "billing_no_scheduled_change");
+    const compared = this.knows === "the account" && seen !== undefined;
+    const same =
+      seen?.plan === plan && seen.scheduled_plan === scheduled && seen.scheduled_at === renewsAt;
+    if (compared && !same) return refuse(409, "billing_change_stale");
+    this.withdrawn.push({ plan, scheduled_plan: scheduled, scheduled_at: renewsAt });
+    this.account = { ...this.account, scheduled: null };
+    if (!this.lagging) this.record = null;
+    return Response.json(this.state(this.known));
+  }
 }
 
 /** The billing store of a signed-in person whose service this is, with a clock the test moves. What it sends goes
@@ -398,16 +458,17 @@ export class FakePlanServer {
 export function storeOn(server: FakePlanServer) {
   vi.stubGlobal("fetch", server.fetch);
   grantBilling();
-  let clock = 1_700_000_000_000;
+  const advance = (ms: number) => void (server.clock += ms);
   const openLink = vi.fn(async (_url: string) => true);
   const store = createBillingStore({
     api: billingApi,
     openLink,
-    now: () => clock,
+    now: () => server.clock,
+    wait: async (ms) => advance(ms),
     onChanged: () => {},
     account: () => "user_test",
   });
-  return { store, openLink, advance: (ms: number) => void (clock += ms) };
+  return { store, openLink, advance };
 }
 
 /** What was started and not waited for has come back: the service answers at once, so a few turns of the loop do. */
@@ -452,10 +513,10 @@ export const HAPPENINGS = {
     plan === "max" ? {} : { waiting: s.startedElsewhere("max"), scheduled: null },
   ),
   "the upgrade's payment page ran out": account(() => ({ waiting: null })),
-  "the upgrade was paid": account(({ plan, waiting }) => ({
-    plan: waiting?.to ?? plan,
-    waiting: null,
-  })),
+  "the upgrade was paid": account(({ plan, waiting }, s) => {
+    if (waiting !== null) s.paid.add(waiting.id);
+    return { plan: waiting?.to ?? plan, waiting: null };
+  }),
   "the plan renewed": account(({ plan, scheduled, ending, renewsAt }) => ({
     plan: ending ? null : (scheduled ?? plan),
     scheduled: null,

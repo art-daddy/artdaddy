@@ -429,12 +429,14 @@ function PreviewPanel({
         ? ""
         : ` Your plan renews on ${formatDate(preview.renews_at)}${ifToday}.`;
     const terms = `${credits} ${to} costs ${monthly}.${renews}${replaces}`;
-    const pay = amount ?? "the difference for the rest of this period";
+    const difference = "the difference for the rest of this period";
     if (preview.collect === "payment_link") {
-      text = `You'll pay ${pay} now (tax included) to move from ${from} to ${to}.${terms}`;
+      // The payment is made up when the page is, so until then the amount is an estimate and the page has the last word.
+      const pay = amount === null ? difference : `about ${amount}`;
+      text = `You'll pay ${pay} now (tax included) to move from ${from} to ${to}. The payment page shows the exact amount.${terms}`;
       confirm = "Continue to payment";
     } else if (preview.collect === "saved_method") {
-      text = `We'll charge ${pay} (tax included) to your saved payment method now, to move from ${from} to ${to}.${terms}`;
+      text = `We'll charge ${amount ?? difference} (tax included) to your saved payment method now, to move from ${from} to ${to}.${terms}`;
       confirm = "Upgrade now";
     } else {
       text = `There is nothing to pay now. Your plan changes to ${to} right away.${terms}`;
@@ -665,7 +667,28 @@ export default function BillingPage({
 
   return frame(
     <>
-      {s.error && <Banner tone="error">{s.error}</Banner>}
+      {s.error && (
+        <Banner tone="error">
+          {s.unseen ? (
+            <span className="flex flex-wrap items-center gap-3">
+              <span>{s.error}</span>
+              <Button disabled={busy} onClick={() => void store.getState().checkAgain()}>
+                Check again
+              </Button>
+            </span>
+          ) : (
+            s.error
+          )}
+        </Banner>
+      )}
+      {working("check") && (
+        <Banner tone="info">
+          <span className="flex flex-wrap items-center gap-3">
+            <Spinner />
+            <span>Checking your plan again…</span>
+          </span>
+        </Banner>
+      )}
       {s.notice && <Banner tone="info">{s.notice}</Banner>}
       {standing && (
         <Banner tone={standing.tone}>
@@ -734,7 +757,7 @@ export default function BillingPage({
               <ConfirmButton
                 className="mt-2"
                 disabled={busy}
-                question={`keep ${sub.plan}, not ${sub.scheduled_plan}`}
+                question={`keep ${sub.plan}, not ${sub.scheduled_plan} on ${sub.scheduled_at}`}
                 onConfirm={() => void store.getState().keepPlan()}
               >
                 {working("keep") ? <Spinner /> : "Keep my current plan"}

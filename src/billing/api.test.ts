@@ -17,7 +17,7 @@ import { BillingError } from "./errors";
 import fixtures from "./fixtures/server.json";
 import { BillingParseError } from "./parse";
 import { BillingClosed, type BillingGrant } from "./session";
-import type { SeenChange } from "./types";
+import type { SeenChange, SeenSwitch } from "./types";
 
 type Sample = Record<string, unknown>;
 const samples = fixtures.samples as unknown as Record<string, Sample>;
@@ -42,6 +42,9 @@ const SEEN: SeenChange = {
   new_price_cents: 7900,
 };
 
+/** The switch that was on screen when a person chose to keep their plan. */
+const SEEN_SWITCH: SeenSwitch = { plan: "max", scheduled_plan: "pro", scheduled_at: 1_798_070_400 };
+
 const lastCall = () => {
   const [url, init] = mocks.authedFetch.mock.calls.at(-1)! as [string, RequestInit];
   return { url, init, body: init.body === undefined ? undefined : JSON.parse(init.body as string) };
@@ -57,13 +60,6 @@ describe("what each call sends, and what it makes of the answer", () => {
       "POST",
       "/billing/refresh",
       samples.state_subscribed,
-    ],
-    [
-      "cancelScheduledChange",
-      () => billingApi.cancelScheduledChange(grant),
-      "DELETE",
-      "/billing/plan-change/scheduled",
-      samples.state_after_cancelling_the_change,
     ],
     ["portal", () => billingApi.portal(grant), "POST", "/billing/portal", samples.portal],
   ])("%s", async (_name, call, method, path, answer) => {
@@ -131,6 +127,17 @@ describe("what each call sends, and what it makes of the answer", () => {
     });
     expect(view).toEqual(samples.change_upgrade);
   });
+
+  it("keeps the plan by naming the switch the person saw, so that no other one is withdrawn", async () => {
+    mocks.authedFetch.mockResolvedValue(json(samples.state_after_cancelling_the_change));
+    const state = await billingApi.cancelScheduledChange(grant, SEEN_SWITCH);
+    expect(lastCall().url).toBe(`${apiBase()}/billing/plan-change/scheduled`);
+    expect(lastCall().init.method).toBe("DELETE");
+    expect(lastCall().body).toEqual({
+      seen: { plan: "max", scheduled_plan: "pro", scheduled_at: 1_798_070_400 },
+    });
+    expect(state.subscription?.scheduled_plan).toBeNull();
+  });
 });
 
 /** Every billing call, under the grant of the test in progress. */
@@ -145,7 +152,7 @@ const CALLS: [string, () => Promise<unknown>][] = [
   ["checkout", () => billingApi.checkout(grant, "r")],
   ["previewChange", () => billingApi.previewChange(grant, "pro")],
   ["changePlan", () => billingApi.changePlan(grant, "r", SEEN)],
-  ["cancelScheduledChange", () => billingApi.cancelScheduledChange(grant)],
+  ["cancelScheduledChange", () => billingApi.cancelScheduledChange(grant, SEEN_SWITCH)],
   ["portal", () => billingApi.portal(grant)],
 ];
 
@@ -248,7 +255,7 @@ describe("the grant, checked at the last moment", () => {
       () => billingApi.checkout(grant, "r"),
       () => billingApi.previewChange(grant, "pro"),
       () => billingApi.changePlan(grant, "r", SEEN),
-      () => billingApi.cancelScheduledChange(grant),
+      () => billingApi.cancelScheduledChange(grant, SEEN_SWITCH),
       () => billingApi.portal(grant),
     ])
       await expect(call()).rejects.toBeInstanceOf(BillingClosed);
@@ -302,7 +309,7 @@ describe("a call that fails", () => {
     const attempts: (() => Promise<unknown>)[] = [
       () => billingApi.createCheckout(grant, { request_id: "r", kind: "plan", plan: "pro" }),
       () => billingApi.changePlan(grant, "r", SEEN),
-      () => billingApi.cancelScheduledChange(grant),
+      () => billingApi.cancelScheduledChange(grant, SEEN_SWITCH),
       () => billingApi.portal(grant),
     ];
     for (const attempt of attempts) {

@@ -13,6 +13,7 @@ import {
   clearIntent,
   heldIntent,
   intentId,
+  intentsStored,
   newRequestId,
   planIntent,
   topupIntent,
@@ -208,6 +209,54 @@ describe("the id of a purchase", () => {
     expect(intentId(grant, ME, "plan:pro")).toBe(first);
     clearIntent(grant, ME, "plan:pro", first);
     expect(intentId(grant, ME, "plan:pro")).not.toBe(first);
+  });
+
+  /** The webview's storage, which can fill up: then it goes on reading, and takes nothing more. */
+  function fillable() {
+    const items = new Map<string, string>();
+    const storage = { full: false };
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => items.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        if (storage.full) throw new DOMException("no room", "QuotaExceededError");
+        items.set(key, value);
+      },
+      removeItem: (key: string) => void items.delete(key),
+    });
+    return storage;
+  }
+
+  it("is the session's own once storage is full: the copy storage still has is from before", async () => {
+    const storage = fillable();
+    const key = changeIntent("pro");
+    const old = intentId(grant, ME, key);
+    storage.full = true;
+    clearIntent(grant, ME, key, old); // that change ended, and storage does not take it
+    expect(heldIntent(grant, ME, key)).toBeNull();
+    const next = intentId(grant, ME, key);
+    expect(next).not.toBe(old);
+    expect(intentId(grant, ME, key), "a retry in this session").toBe(next);
+
+    storage.full = false;
+    intentId(grant, ME, changeIntent("max")); // the next write takes every id along
+    vi.resetModules();
+    const reloaded = await import("./intents");
+    expect(reloaded.heldIntent(grant, ME, key)).toBe(next);
+  });
+
+  it("is said to outlive the session only while storage has it", () => {
+    const storage = fillable();
+    intentId(grant, ME, changeIntent("pro"));
+    expect(intentsStored()).toBe(true);
+    storage.full = true;
+    intentId(grant, ME, changeIntent("max"));
+    expect(intentsStored()).toBe(false);
+    storage.full = false;
+    intentId(grant, ME, changeIntent("starter"));
+    expect(intentsStored()).toBe(true);
+    vi.stubGlobal("localStorage", undefined); // a webview without any
+    intentId(grant, ME, planIntent("pro"));
+    expect(intentsStored()).toBe(false);
   });
 
   it("holds as a property: an id repeats until its purchase ends, and an ended id never comes back", () => {

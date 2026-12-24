@@ -63,6 +63,7 @@ export interface SubscriptionView {
   status: string;
   renews_at: number | null;
   cancels_at: number | null;
+  /** The plan the switch that is set goes to. Null beside a `scheduled_at`: to a plan the server has no name for. */
   scheduled_plan: string | null;
   scheduled_at: number | null;
   past_due_until: number | null;
@@ -146,6 +147,15 @@ export interface SeenChange {
    *  down starts. Both are there only for a server that compares them (`PlansView.seen_fields`); null says "none". */
   scheduled_plan?: string | null;
   current_renews_at?: number | null;
+}
+
+/** The switch of plan that was on screen when the person chose to keep the plan they have. It goes with the request, and
+ *  the server withdraws that switch or none. */
+export interface SeenSwitch {
+  /** The plan the account is on. */
+  plan: string | null;
+  scheduled_plan: string | null;
+  scheduled_at: number | null;
 }
 
 export interface PlanChangeView {

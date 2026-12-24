@@ -23,6 +23,7 @@ import type {
   PlanChangeView,
   PlanPreviewView,
   SeenChange,
+  SeenSwitch,
 } from "../billing/types";
 
 export type Sample = Record<string, unknown>;
@@ -116,7 +117,7 @@ export function harness(options: { account?: string | null } = {}) {
       async (_grant: BillingGrant, id: string, seen: SeenChange): Promise<PlanChangeView> =>
         changeOf(seen, id),
     ),
-    cancelScheduledChange: vi.fn(async (_grant: BillingGrant) =>
+    cancelScheduledChange: vi.fn(async (_grant: BillingGrant, _seen: SeenSwitch) =>
       stateOf("state_after_cancelling_the_change"),
     ),
     portal: vi.fn(async (_grant: BillingGrant) => parsePortal(samples.portal)),
@@ -128,6 +129,7 @@ export function harness(options: { account?: string | null } = {}) {
     api,
     openLink,
     now: () => t,
+    wait: async (ms) => void (t += ms),
     onChanged,
     account: () => account,
   });

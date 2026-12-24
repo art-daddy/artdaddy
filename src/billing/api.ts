@@ -18,7 +18,7 @@ import {
   parsePortal,
 } from "./parse";
 import { BillingClosed, assertBilling, type BillingGrant } from "./session";
-import type { SeenChange } from "./types";
+import type { SeenChange, SeenSwitch } from "./types";
 
 const TIMEOUT_MS = 90_000;
 
@@ -93,8 +93,11 @@ export const billingApi = {
       plan: seen.to_plan,
       seen,
     }),
-  cancelScheduledChange: (grant: BillingGrant) =>
-    call(grant, "DELETE", "/billing/plan-change/scheduled", parseBillingState),
+  /** Keep the plan: withdraw the switch the person saw, and only that one. The server compares `seen` with the switch that
+   *  is set at that moment and otherwise withdraws none (409 billing_change_stale). A server that does not compare them
+   *  withdraws whichever is set, so the account is read again right before this. */
+  cancelScheduledChange: (grant: BillingGrant, seen: SeenSwitch) =>
+    call(grant, "DELETE", "/billing/plan-change/scheduled", parseBillingState, { seen }),
   portal: (grant: BillingGrant) => call(grant, "POST", "/billing/portal", parsePortal),
 };
 

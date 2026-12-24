@@ -47,6 +47,7 @@ import type { SeenChange } from "./types";
 const STALE = messageForCode("billing_change_stale")!;
 const UNRESOLVED = messageForCode("billing_change_unresolved")!;
 const NOT_SHOWN = messageForCode("billing_change_not_shown")!;
+const UNSEEN = messageForCode("billing_change_unseen")!;
 
 // The pause before an answer takes a press (./ConfirmButton.tsx) is the test's to end. Nothing else here waits on a timer.
 beforeEach(() => {
@@ -313,6 +314,56 @@ it("does not say that a switch is set when it was undone elsewhere and an old an
   expect(server.made).toHaveLength(2);
   expect(server.account.scheduled).toBe("pro");
   expect(screen.getByRole("status")).toHaveTextContent("Your plan will switch to Pro on");
+});
+
+it("says that a change could not be checked when the account cannot be read after it, and looks again when asked to", async () => {
+  const { server } = await open("max");
+  await choose("Pro");
+  server.lose(REFRESH, "the request");
+  await sayYes();
+  const alert = screen.getByRole("alert");
+  expect(alert).toHaveTextContent(UNSEEN);
+  expect(screen.queryByText(/^Your plan switches to/)).toBeNull();
+  fireEvent.click(within(alert).getByRole("button", { name: "Check again" }));
+  await settle();
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.getByText(/^Your plan switches to Pro on/)).toBeInTheDocument();
+  expect(server.made).toHaveLength(1);
+});
+
+it("keeps the plan from the switch on screen alone: one that was set since is shown, and left until it is asked about", async () => {
+  const keep = async () => {
+    act(() => {
+      vi.advanceTimersByTime(CONFIRM_ARM_MS);
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Keep my current plan" }));
+    await settle();
+  };
+  const { server, comeBack } = await open("max");
+  HAPPENINGS["a switch to Pro was set"](server);
+  await comeBack();
+  HAPPENINGS["a switch to Starter was set"](server);
+  await keep();
+  expect(server.withdrawn).toEqual([]);
+  expect(screen.getByRole("alert")).toHaveTextContent(STALE);
+  expect(screen.getByText(/^Your plan switches to Starter on/)).toBeInTheDocument();
+  await keep();
+  expect(server.withdrawn).toMatchObject([{ plan: "max", scheduled_plan: "starter" }]);
+  expect(screen.getByRole("status")).toHaveTextContent("Your plan will stay as it is.");
+});
+
+it("gives what the payment page will ask for as an estimate, and what is charged at once as it is", async () => {
+  const { server } = await open("starter");
+  await choose("Pro");
+  expect(panel()).toHaveTextContent(
+    /^You'll pay about \$\d+\.\d\d now \(tax included\) to move from Starter to Pro\. The payment page shows the exact amount\./,
+  );
+  fireEvent.click(within(panel()!).getByRole("button", { name: "Cancel" }));
+  server.collect = "saved_method";
+  await choose("Pro");
+  expect(panel()).toHaveTextContent(
+    /^We'll charge \$\d+\.\d\d \(tax included\) to your saved payment method now, to move from Starter to Pro\./,
+  );
 });
 
 describe("a question left open while the person is elsewhere", () => {

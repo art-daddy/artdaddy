@@ -11,8 +11,12 @@
 //     (`sameQuestion`).
 //  4. What the person saw goes with the request (`seen`), and the server compares it with the account and the price it
 //     has then, right before it makes the change. Only that covers a move between the last read here and the change there.
+//     A few moments remain between that comparison and the change itself, and the plan can renew in them.
 //  5. What is announced, or opened to be paid, is what the account shows once the server has answered (`changeInAccount`).
 //     The answer alone may be an old one: the server repeats the one it kept for a request id it has dealt with before.
+//     A switch that starts on another day than the one shown, or from another plan, is told of as that.
+//
+// Undoing a switch is held to what was on screen in the same way (`sameSwitch`): that switch is withdrawn, or none.
 //
 // Two facts about the account are part of what the person sees, as long as the server holds the change to them in step 4
 // (its plan list says so): the switch that is already set, which the change takes the place of, and the day the plan
@@ -27,6 +31,8 @@ import type {
   PlanPreviewView,
   PlansView,
   SeenChange,
+  SeenSwitch,
+  SubscriptionView,
 } from "./types";
 
 /** A change of plan the person is asked about: the server's preview of it, what they agree to by answering it (`seen`),
@@ -62,6 +68,14 @@ const holdsToFacts = (plans: PlansView): boolean =>
 const sameMoment = (a: number | null | undefined, b: number | null | undefined): boolean =>
   typeof a === "number" && typeof b === "number" ? Math.abs(a - b) < 1 : a === b;
 
+/** Stands for the plan of a switch the server has no name for. No plan has this key, so such a switch is never taken for
+ *  one the person was shown, nor for none at all. */
+const UNNAMED_SWITCH = "?";
+
+/** The plan the switch that is set goes to; null when none is set. */
+const switchOf = (sub: SubscriptionView): string | null =>
+  sub.scheduled_plan ?? (sub.scheduled_at !== null ? UNNAMED_SWITCH : null);
+
 /** What about the account a question about its plan rests on: the plan, its status, a switch or an end that is set, an
  *  upgrade waiting for payment, whether the plan can be changed, a block. When any of it moves the question closes.
  *  Credits and dates are not in it: spending credits changes nothing about a change of plan, and the one date a question
@@ -71,7 +85,7 @@ export function planShape(state: BillingState): string {
   return JSON.stringify([
     sub?.plan ?? null,
     sub?.status ?? null,
-    sub?.scheduled_plan ?? null,
+    sub === null ? null : switchOf(sub),
     sub !== null && sub.cancels_at !== null,
     state.pending_change !== null,
     state.pending_change?.to_plan ?? null,
@@ -92,7 +106,7 @@ export function questionStands(
   if (state === null || plans === null || !state.can_change_plan) return false;
   const sub = state.subscription;
   if (sub?.plan !== seen.from_plan || planShape(state) !== shape) return false;
-  if (seen.scheduled_plan !== undefined && seen.scheduled_plan !== sub.scheduled_plan) return false;
+  if (seen.scheduled_plan !== undefined && seen.scheduled_plan !== switchOf(sub)) return false;
   if (seen.current_renews_at !== undefined && !sameMoment(seen.current_renews_at, sub.renews_at))
     return false;
   const to = plans.plans.find((p) => p.key === seen.to_plan);
@@ -159,7 +173,8 @@ export function downgradeQuestion(
     renews_at: null,
     effective_at: sub.renews_at,
     new_price_cents: plan.price_cents,
-    scheduled_plan: sub.scheduled_plan,
+    // The server's preview does not name a switch it has no name for either.
+    ...(switchOf(sub) === UNNAMED_SWITCH ? {} : { scheduled_plan: sub.scheduled_plan }),
     current_renews_at: sub.renews_at,
   };
   return planQuestion(preview, state, plans);
@@ -171,8 +186,9 @@ const sameDay = (a: number | null, b: number | null): boolean =>
 
 /** Whether the question as the server puts it now is still the one the person answered: the same change, beside the same
  *  account, taking the place of the same switch, at the same renewal, paid the same way. Of an upgrade that is charged or
- *  made at once, the amount and the day it renews are compared too. What is paid on the payment page is not: that page
- *  names the amount again before anything is paid, and the day depends on when it is. */
+ *  made at once, the amount and the day it renews are compared too. What is paid on the payment page is not: the question
+ *  gives that amount as an estimate, the page names the exact one before anything is paid, and the day depends on when
+ *  it is. */
 export function sameQuestion(shown: PlanQuestion, now: PlanQuestion): boolean {
   if (
     shown.seen.from_plan !== now.seen.from_plan ||
@@ -207,7 +223,8 @@ export function isChangeSeen(view: PlanChangeView, seen: SeenChange): boolean {
  *  it was before ("behind"), or something else ("gone"). "behind" has two readings. The answer to a request made just now
  *  is about that request, and the account is a moment late to show it. An answer that may be an old one the server
  *  repeats is about a change that was undone since, or whose payment link has run out: the caller knows which it can be.
- *  An upgrade that waits for its payment under another link is another upgrade. */
+ *  An upgrade that waits for its payment under another link is another upgrade, and one that waits on another plan than
+ *  the person was shown is not the one they agreed to pay for. */
 export function changeInAccount(
   view: PlanChangeView,
   question: Pick<PlanQuestion, "seen" | "shape">,
@@ -218,8 +235,23 @@ export function changeInAccount(
   const shows =
     sub?.plan === seen.to_plan ||
     (view.payment_link !== null
-      ? waiting?.to_plan === seen.to_plan && waiting.payment_link === view.payment_link
+      ? sub?.plan === seen.from_plan &&
+        waiting?.to_plan === seen.to_plan &&
+        waiting.payment_link === view.payment_link
       : seen.kind === "downgrade" && sub?.scheduled_plan === seen.to_plan);
   if (shows) return "made";
   return planShape(state) === shape ? "behind" : "gone";
 }
+
+/** The switch the account shows, as the person sees it when they choose to keep their plan; null when none is set. */
+export function switchShown(state: BillingState | null): SeenSwitch | null {
+  const sub = state?.subscription ?? null;
+  if (sub === null || switchOf(sub) === null) return null;
+  return { plan: sub.plan, scheduled_plan: sub.scheduled_plan, scheduled_at: sub.scheduled_at };
+}
+
+/** Whether two looks at the account show the same switch: from the same plan, to the same plan, at the same renewal. */
+export const sameSwitch = (a: SeenSwitch, b: SeenSwitch): boolean =>
+  a.plan === b.plan &&
+  a.scheduled_plan === b.scheduled_plan &&
+  sameMoment(a.scheduled_at, b.scheduled_at);

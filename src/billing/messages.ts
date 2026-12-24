@@ -62,7 +62,14 @@ const BY_CODE: Record<string, string> = {
     "Your plan or its price changed after you saw this change. Look at it again before you confirm.",
   billing_change_not_shown:
     "Your account doesn't show this change now. Look at it again before you confirm.",
+  // The change was answered, and the account could not be read after it.
+  billing_change_unseen:
+    "We couldn't check whether this change went through. Check your plan again before you try again.",
 };
+
+/** Added to what is said of a lost answer when this computer did not take the request's id (./intents.ts). */
+export const UNSAVED_REQUEST =
+  "This computer couldn't save your request. Check your plan before you close ArtDaddy: after a restart, another try would be a new one.";
 
 /** The sentence for a server error code, or null when the code has none (a test fails on that). */
 export function messageForCode(code: string): string | null {
@@ -89,6 +96,31 @@ export function replacedSwitchMessage(to: string | null | undefined): string | n
   return to === undefined
     ? "This replaces any other switch of plan you have set."
     : `This replaces your switch to ${to}.`;
+}
+
+/** What is said of a switch of plan that was made otherwise than the person was shown, because the plan renewed just as
+ *  it was being made: it starts on another day (`shownDay` is the day they were shown, null when it is that day), or from
+ *  another plan (`planNow`, null when it is the one they were on). The true day is said, and how to undo it. `inAccount`
+ *  is false while the account does not show the switch yet. */
+export function movedSwitchMessage({
+  to,
+  day,
+  shownDay,
+  planNow,
+  inAccount,
+}: {
+  to: string;
+  day: string | null;
+  shownDay: string | null;
+  planNow: string | null;
+  inAccount: boolean;
+}): string {
+  if (!inAccount)
+    return `Your switch to ${to} went through, for ${day} and not for ${shownDay} as you were shown. It can take a moment to show in your plan below; to undo it, choose "Keep my current plan" there.`;
+  const on = planNow === null ? "" : `You are on ${planNow} now. `;
+  const when = day === null ? "at your next renewal" : `on ${day}`;
+  const instead = shownDay === null ? "" : `, not on ${shownDay} as you were shown`;
+  return `${on}Your plan will switch to ${to} ${when}${instead}. You keep your current plan until then. To undo the switch, choose "Keep my current plan" below.`;
 }
 
 export const FREE_GRANT_REASONS = ["no_device", "device_claimed", "grants_paused", "unavailable"];

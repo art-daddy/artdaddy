@@ -6,9 +6,11 @@ import { BillingError, errorFromResponse } from "./errors";
 import {
   FREE_GRANT_REASONS,
   SUPPORT,
+  UNSAVED_REQUEST,
   billingMessage,
   freeGrantMessage,
   messageForCode,
+  movedSwitchMessage,
   replacedSwitchMessage,
 } from "./messages";
 
@@ -17,11 +19,12 @@ const samples = fixtures.samples as unknown as Record<string, Sample>;
 
 const dateOf = (seconds: number) => `D${seconds}`;
 
-/** What is said of a change of plan when an earlier try of it was never answered. */
+/** What is said of a change of plan when an earlier try of it was never answered, or what it did could not be seen. */
 const IN_DOUBT = [
   "billing_change_still_unsure",
   "billing_change_moved",
   "billing_change_not_shown",
+  "billing_change_unseen",
 ];
 
 describe("error messages", () => {
@@ -98,6 +101,11 @@ describe("error messages", () => {
     }
   });
 
+  it("promises no safe retry after a restart for a request this computer did not keep", () => {
+    expect(UNSAVED_REQUEST).toMatch(/check your plan before you close ArtDaddy/i);
+    expect(UNSAVED_REQUEST).toMatch(/after a restart, another try would be a new one/);
+  });
+
   it("falls back to what the status means for a code it has never seen", () => {
     expect(billingMessage("brand_new_code", 401)).toMatch(/sign in/i);
     expect(billingMessage("brand_new_code", 403)).toMatch(/access/i);
@@ -126,6 +134,26 @@ describe("the switch of plan a change takes the place of", () => {
     expect(replacedSwitchMessage("Starter")).toContain("your switch to Starter");
     expect(replacedSwitchMessage(null)).toBeNull();
     expect(replacedSwitchMessage(undefined)).toMatch(/any other switch of plan you have set/);
+  });
+});
+
+describe("a switch of plan that was made otherwise than it was shown", () => {
+  const moved = { to: "Pro", day: "24 January", shownDay: null, planNow: null, inAccount: true };
+  it("names the day it really starts, never as the one that was shown, and how to undo it", () => {
+    for (const inAccount of [true, false]) {
+      const said = movedSwitchMessage({ ...moved, shownDay: "24 December", inAccount });
+      expect(said).toMatch(/(on|for) 24 January\b/);
+      expect(said).toMatch(/not (on|for) 24 December as you were shown/);
+      expect(said).toContain('"Keep my current plan"');
+      expect(said.includes("can take a moment to show"), String(inAccount)).toBe(!inAccount);
+    }
+  });
+
+  it("names the plan it starts from when that is another one now, and no day it does not have", () => {
+    const said = movedSwitchMessage({ ...moved, day: null, planNow: "Starter" });
+    expect(said).toMatch(/^You are on Starter now\. Your plan will switch to Pro at your next/);
+    expect(said).not.toMatch(/null|as you were shown/);
+    expect(said).toContain('"Keep my current plan"');
   });
 });
 

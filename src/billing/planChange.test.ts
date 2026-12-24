@@ -21,6 +21,8 @@ import {
   planQuestion,
   questionStands,
   sameQuestion,
+  sameSwitch,
+  switchShown,
   type PlanQuestion,
 } from "./planChange";
 import type { BillingState, PlanChangeView, PlanPreviewView, PlansView, SeenChange } from "./types";
@@ -29,13 +31,15 @@ const KEYS = PLANS.plans.map((plan) => plan.key);
 const RENEWS_AT = STATE_SUBSCRIBED.subscription!.renews_at!;
 const MONTH = 30 * 24 * 3600;
 const FACTS = ["scheduled_plan", "current_renews_at"];
+/** Stands for the plan of a switch the service has no name for: it gives such a switch a day and no plan. */
+const NAMELESS = "nameless";
 
 /** An account, a plan list and a service, as far as a question about a change of plan could depend on them. */
 interface World {
   /** A plan the list has, or one it does not. */
   plan: string;
   status: string;
-  /** The plan it is set to switch to. */
+  /** The plan it is set to switch to, or `NAMELESS`. */
   scheduled: string | null;
   /** It is set to end. */
   ends: boolean;
@@ -63,7 +67,7 @@ const price = fc.constantFrom(1500, 2900, 3100);
 const FIELDS: { [Field in keyof World]: fc.Arbitrary<World[Field]> } = {
   plan: fc.constantFrom(...KEYS, "legacy"),
   status: fc.constantFrom("active", "past_due"),
-  scheduled: fc.constantFrom(null, ...KEYS),
+  scheduled: fc.constantFrom(null, NAMELESS, ...KEYS),
   ends: fc.boolean(),
   waiting: fc.constantFrom(null, ...KEYS),
   changeable: fc.constantFrom(true, true, true, false),
@@ -90,6 +94,10 @@ const thenAndLater = fc
   ]);
 const target = fc.constantFrom(...KEYS);
 
+const nameOf = (scheduled: string | null) => (scheduled === NAMELESS ? null : scheduled);
+/** The day of the switch that is set. A nameless one always has one: without it nothing would tell of that switch. */
+const switchDay = (w: World) =>
+  w.scheduled === null ? null : w.scheduled === NAMELESS ? RENEWS_AT : w.renews;
 const accountIn = (w: World): BillingState => ({
   ...STATE_SUBSCRIBED,
   can_change_plan: w.changeable,
@@ -104,8 +112,8 @@ const accountIn = (w: World): BillingState => ({
     status: w.status,
     renews_at: w.renews,
     cancels_at: w.ends ? RENEWS_AT : null,
-    scheduled_plan: w.scheduled,
-    scheduled_at: w.scheduled === null ? null : w.renews,
+    scheduled_plan: nameOf(w.scheduled),
+    scheduled_at: switchDay(w),
   },
   wallet: { ...STATE_SUBSCRIBED.wallet!, plan: w.credits, spendable: w.credits },
 });
@@ -136,7 +144,8 @@ const previewIn = (w: World, to: string): PlanPreviewView => ({
     : { ...PREVIEW_DOWNGRADE, effective_at: w.renews, new_price_cents: w.prices[to] }),
   from_plan: w.plan,
   to_plan: to,
-  ...(w.told ? { scheduled_plan: w.scheduled, current_renews_at: w.renews } : {}),
+  ...(w.told && w.scheduled !== NAMELESS ? { scheduled_plan: w.scheduled } : {}),
+  ...(w.told ? { current_renews_at: w.renews } : {}),
 });
 const questionIn = (w: World, to: string): PlanQuestion | null =>
   w.plan === to ? null : planQuestion(previewIn(w, to), accountIn(w), listIn(w));
@@ -153,9 +162,12 @@ const RESTS_ON = [
 ] as const;
 const unmoved = (a: World, b: World) => RESTS_ON.every((field) => a[field] === b[field]);
 const second = (at: number | null) => at && Math.floor(at);
-/** Whether a change is held to the switch and the renewal by a service with this list and these previews. */
+/** Whether a change is held to the switch and the renewal by a service with this list and these previews. A preview that
+ *  cannot name the switch does not say what it is. */
 const holds = (list: World, preview: World) =>
-  FACTS.every((fact) => list.held?.includes(fact)) && preview.told;
+  FACTS.every((fact) => list.held?.includes(fact)) &&
+  preview.told &&
+  preview.scheduled !== NAMELESS;
 const RUNS = { numRuns: 3000 };
 
 describe("a question about a change of plan", () => {
@@ -297,6 +309,36 @@ describe("the question of the downgrade dialog, made before the service is asked
   });
 });
 
+it("the switch a person undoes is the one the account shows, and another once its plans or its day are", () => {
+  const seen = { none: 0, same: 0, other: 0 };
+  fc.assert(
+    fc.property(thenAndLater, ([then, later]) => {
+      const [shown, now] = [switchShown(accountIn(then)), switchShown(accountIn(later))];
+      if (then.scheduled === null) {
+        expect(shown).toBeNull();
+        return void (seen.none += 1);
+      }
+      expect(shown).toEqual({
+        plan: then.plan,
+        scheduled_plan: nameOf(then.scheduled),
+        scheduled_at: switchDay(then),
+      });
+      expect(now === null).toBe(later.scheduled === null);
+      if (now === null) return;
+      const same =
+        then.plan === later.plan &&
+        then.scheduled === later.scheduled &&
+        second(switchDay(then)) === second(switchDay(later));
+      expect(sameSwitch(shown!, now)).toBe(same);
+      seen[same ? "same" : "other"] += 1;
+    }),
+    RUNS,
+  );
+  expect(Math.min(...Object.values(seen)), JSON.stringify(seen)).toBeGreaterThan(300);
+  expect(switchShown(null)).toBeNull();
+  expect(switchShown(stateOf("state_returning"))).toBeNull();
+});
+
 it("an answer is about the change agreed to when it starts, ends and goes the same way", () => {
   const change: fc.Arbitrary<SeenChange> = fc.record({
     from_plan: target,
@@ -374,6 +416,8 @@ describe("what the account shows of a change the service says it made", () => {
     ["an upgrade while another page waits", toPay, { waiting: [HIGH, `${link}-2`] }, "gone"],
     ["an upgrade while one to another plan waits", toPay, { waiting: [LOW, link] }, "gone"],
     ["an upgrade, on another plan by now", toPay, { plan: LOW }, "gone"],
+    ["its page, on another plan by now", toPay, { plan: LOW, waiting: [HIGH, link] }, "gone"],
+    ["a switch it has no name for", switched, { scheduled_at: RENEWS_AT }, "gone"],
     ["an upgrade charged at once", paid, { plan: HIGH }, "made"],
     ["an upgrade charged at once it does not show", paid, {}, "behind"],
     ["an upgrade charged at once, only set for later", paid, { scheduled_plan: HIGH }, "gone"],

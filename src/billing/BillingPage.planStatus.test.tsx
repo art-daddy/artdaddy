@@ -210,7 +210,7 @@ describe("what the screen said when the person moved down a plan stays only whil
   /** What it says when the server has made the move and the account does not show it yet. */
   const TOLD_EARLY = `Your switch to ${LOWEST.label} went through. It can take a moment to show in your plan below.`;
   /** Any of those words. A question that is asked again says that the plan is kept until then by the plan's name. */
-  const TOLD = /keep your current plan until then|went through/;
+  const TOLD = /keep your current plan until then|switch to \w+ went through/;
   const NOT_SHOWN = messageForCode("billing_change_not_shown")!;
 
   /** The question the downgrade dialog asks about the lowest plan, as the screen puts it. */
@@ -371,7 +371,7 @@ describe("what the screen said when the person moved down a plan stays only whil
     ["the payment failed", PAST_DUE, () => expect(rowValue("Payment")).toBe("Overdue")],
     ["this switch on another day", LATER_SWITCH, showsLaterSwitch],
   ])(
-    "does not say it when the account cannot be read after the server's answer, only that the change is not confirmed, beside a read that shows %s",
+    "does not say it when the account cannot be read after the server's answer, only that it could not be checked, and looks again when asked to, beside a read that shows %s",
     async (_, read, ownLine) => {
       const { h } = await open(STATE_SUBSCRIBED);
       await settle(h);
@@ -395,14 +395,19 @@ describe("what the screen said when the person moved down a plan stays only whil
         answer.resolve(changeOf(seen, id));
         await moving;
       });
-      // The window's read, the one after the move, which failed, and one more as what the move did is not known.
-      expect(h.api.refresh).toHaveBeenCalledTimes(3);
+      // The window's read, and the one after the move, which failed.
+      expect(h.api.refresh).toHaveBeenCalledTimes(2);
       expect(h.s().state).toBe(read);
       ownLine();
       expect(pageText()).not.toMatch(TOLD);
-      expect(screen.getByRole("alert")).toHaveTextContent(
-        messageForCode("billing_change_unresolved")!,
-      );
+      const alert = screen.getByRole("alert");
+      expect(alert).toHaveTextContent(messageForCode("billing_change_unseen")!);
+
+      fireEvent.click(within(alert).getByRole("button", { name: "Check again" }));
+      await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+      await waitFor(() => expect(h.api.refresh).toHaveBeenCalledTimes(3));
+      ownLine();
+      expect(h.api.changePlan).toHaveBeenCalledTimes(1);
     },
   );
 

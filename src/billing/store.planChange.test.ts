@@ -17,6 +17,7 @@ import {
   EVERY_HAPPENING,
   FakePlanServer,
   HAPPENINGS,
+  KEEP,
   LOSSES,
   PLAN_KEYS,
   PLAN_LIST,
@@ -25,21 +26,25 @@ import {
   REFRESH,
   STATE,
   storeOn,
+  UNNAMED,
   type Happening,
   type Knows,
 } from "../test/planServer";
 import { formatDate } from "./format";
 import { __resetIntents } from "./intents";
-import { messageForCode } from "./messages";
-import type { SeenChange } from "./types";
+import { messageForCode, UNSAVED_REQUEST } from "./messages";
+import type { SeenChange, SeenSwitch } from "./types";
 
 const STALE = messageForCode("billing_change_stale");
 const MOVED = messageForCode("billing_change_moved");
 const NOT_SHOWN = messageForCode("billing_change_not_shown");
 const UNCHECKED = messageForCode("billing_change_unchecked");
+const UNSEEN = messageForCode("billing_change_unseen");
 const UNRESOLVED = messageForCode("billing_change_unresolved");
 const STILL_UNSURE = messageForCode("billing_change_still_unsure");
 const PENDING = messageForCode("billing_change_pending");
+const NO_SWITCH = messageForCode("billing_no_scheduled_change");
+const PROVIDER = messageForCode("billing_provider_unavailable");
 const SERVICES: Knows[] = ["the change", "the account"];
 const PAIRS = PLAN_KEYS.flatMap((from) =>
   PLAN_KEYS.filter((to) => to !== from).map((to) => ({ from, to })),
@@ -90,18 +95,38 @@ async function open(plan: string, knows: Knows = "the account") {
     if (!agrees) contradictions.push([preview, sub, to?.price_cents]);
   });
 
-  /** The plan the last yes was about, and how many changes had been made before it. */
-  let agreed = { to: "", after: 0 };
+  /** The switch that is on screen, as the person sees it. */
+  const switchOnScreen = (): SeenSwitch | null => {
+    const sub = s().state?.subscription;
+    if (!sub || (sub.scheduled_plan === null && sub.scheduled_at === null)) return null;
+    return { plan: sub.plan, scheduled_plan: sub.scheduled_plan, scheduled_at: sub.scheduled_at };
+  };
+
+  /** The move the last yes was about, and how many changes had been made before it. */
+  let agreed = { from: "", to: "", after: 0 };
   /** The change that yes made, if it made one. */
   const madeNow = () => (server.made.length > agreed.after ? server.made.at(-1) : undefined);
   /** Whether what the person is told of their change is so, by the account as the service knows it at that moment. A
    *  change that this very yes made may be told of before the account shows it, in words that say no more than that. */
   const isSo = (notice: string): boolean => {
     const { plan, scheduled, renewsAt } = server.known;
-    const label = PLANS.plans.find((p) => p.key === agreed.to)?.label;
+    const labelOf = (key: string | null) => PLANS.plans.find((p) => p.key === key)?.label;
+    const label = labelOf(agreed.to);
+    const day = formatDate(renewsAt);
+    // A switch that became another one as it was made: its true day, or the plan it starts from now, and how to undo it.
+    if (notice.includes('"Keep my current plan"')) {
+      const really = formatDate(server.account.renewsAt); // the service answers with this, however late its record is
+      if (notice.startsWith(`Your switch to ${label} went through, for ${really} and not for `))
+        return madeNow()?.to_plan === agreed.to;
+      const from = plan === agreed.from ? "" : `You are on ${labelOf(plan)} now. `;
+      return (
+        scheduled === agreed.to &&
+        notice.startsWith(`${from}Your plan will switch to ${label} on ${day}`)
+      );
+    }
     switch (notice) {
-      case `Your plan will switch to ${label} on ${formatDate(renewsAt)}. You keep your current plan until then.`:
-        return scheduled === agreed.to;
+      case `Your plan will switch to ${label} on ${day}. You keep your current plan until then.`:
+        return scheduled === agreed.to && plan === agreed.from;
       case `Your switch to ${label} went through. It can take a moment to show in your plan below.`:
       case "Your upgrade is being processed. Your new credits arrive when the payment lands.":
         return madeNow()?.to_plan === agreed.to;
@@ -120,14 +145,19 @@ async function open(plan: string, knows: Knows = "the account") {
     if (!waitIsOver && !isSo(now.notice)) untrue.push([now.notice, server.known]);
   });
   openLink.mockImplementation(async (url) => {
-    if (url !== server.known.waiting?.link && url !== madeNow()?.link)
-      untrue.push([url, server.known]);
+    const { waiting, plan } = server.known;
+    const theirs = url === waiting?.link || url === madeNow()?.link;
+    if (!theirs || plan !== agreed.from) untrue.push([url, server.known]);
     return true;
   });
 
   const yes = async () => {
     const asked = s().preview;
-    agreed = { to: asked?.to_plan ?? "", after: server.made.length };
+    agreed = {
+      from: asked?.from_plan ?? "",
+      to: asked?.to_plan ?? "",
+      after: server.made.length,
+    };
     openLink.mockClear();
     await s().confirmChange();
     // Nobody says yes and hears nothing, but for a switch the account will not keep (its plan is set to end, or its
@@ -144,7 +174,7 @@ async function open(plan: string, knows: Knows = "the account") {
   };
   await s().load();
   await quiet();
-  return { server, s, shown, yes, look, openLink, contradictions, untrue };
+  return { server, s, shown, switchOnScreen, yes, look, openLink, contradictions, untrue };
 }
 
 const idsOf = (server: FakePlanServer) => server.asked().map((body) => body.request_id);
@@ -219,6 +249,8 @@ describe("whatever happens, and in whatever order", () => {
     whileOpen: fc.array(happening, { maxLength: 2 }),
     looks: fc.boolean(),
     onTheWay: maybe(fc.record({ at: route, what: happening })),
+    /** After the service compared the account with what the person saw, and before the change is made. */
+    asItIsMade: maybe(happening),
     lost: maybe(fc.record({ at: route, what: fc.constantFrom(...LOSSES) })),
     /** How often in a row the person says yes, to what is on screen by then or, when that went away, to what is asked
      *  again. */
@@ -247,6 +279,8 @@ describe("whatever happens, and in whatever order", () => {
             if (onTheWay !== null)
               server.before(onTheWay.at, () => HAPPENINGS[onTheWay.what](server));
             if (lost !== null) server.lose(lost.at, lost.what);
+            const { asItIsMade } = r;
+            if (asItIsMade !== null) server.asItIsMade(() => HAPPENINGS[asItIsMade](server));
 
             for (let n = 0; n < r.yeses; n += 1) {
               if (n > 0 && shown() === null) await s().previewChange(r.to);
@@ -256,8 +290,12 @@ describe("whatever happens, and in whatever order", () => {
               await yes();
               if (r.waits) await quiet();
 
+              // What moves as the change is made is past the service's comparison: then the change is still to that plan,
+              // that way, and what is told of it is what it became.
               const now = server.made.slice(made);
-              expect(now).toMatchObject(now.length === 0 ? [] : [asked]);
+              const theirs =
+                asItIsMade === null ? asked : { to_plan: asked?.to_plan, kind: asked?.kind };
+              expect(now).toMatchObject(now.length === 0 ? [] : [theirs]);
               const changes = server.requests.slice(sent).filter((c) => c.call.endsWith(CHANGE));
               expect(changes.length).toBeLessThanOrEqual(asked === null ? 0 : 1);
               if (asked === null) continue;
@@ -286,6 +324,45 @@ describe("whatever happens, and in whatever order", () => {
     // The walks went every way often enough to mean something.
     expect(Math.min(...Object.values(seen)), JSON.stringify(seen)).toBeGreaterThan(10);
   }, 120_000);
+
+  it("keeping the plan withdraws the switch on screen or nothing, and says which", async () => {
+    const seen = { withdrawn: 0, notSent: 0, refused: 0, inDoubt: 0 };
+    const oftenNot = <T>(value: fc.Arbitrary<T>) => fc.option(value, { nil: null, freq: 2 });
+    await fc.assert(
+      fc.asyncProperty(
+        fc.constantFrom("a switch to Starter was set" as const, "a switch to Pro was set" as const),
+        fc.oneof(fc.constant([]), fc.array(happening, { maxLength: 3 })),
+        oftenNot(fc.record({ at: fc.constantFrom(REFRESH, KEEP, KEEP), what: happening })),
+        oftenNot(
+          fc.record({ at: fc.constantFrom(REFRESH, KEEP), what: fc.constantFrom(...LOSSES) }),
+        ),
+        async (set, sinceTheLastLook, onTheWay, lost) => {
+          const { server, s, switchOnScreen, look } = await open("max");
+          HAPPENINGS[set](server);
+          await look();
+          const onScreen = switchOnScreen();
+          expect(onScreen).not.toBeNull();
+          for (const what of sinceTheLastLook) HAPPENINGS[what](server);
+          if (onTheWay !== null)
+            server.before(onTheWay.at, () => HAPPENINGS[onTheWay.what](server));
+          if (lost !== null) server.lose(lost.at, lost.what);
+          await s().keepPlan();
+
+          const { withdrawn } = server;
+          expect(withdrawn).toEqual(withdrawn.length === 0 ? [] : [onScreen]);
+          const answer = server.requests.find((r) => r.call === `DELETE ${KEEP}`)?.got;
+          expect(s().notice === "Your plan will stay as it is.").toBe(answer === 200);
+          expect(s().error === null).toBe(answer === 200);
+          if (withdrawn.length > 0) expect(s().error ?? "").not.toMatch(/nothing was changed/);
+          if (answer === undefined) seen.notSent += 1;
+          else if (answer === null) seen.inDoubt += 1;
+          else seen[answer === 200 ? "withdrawn" : "refused"] += 1;
+        },
+      ),
+      { numRuns: 600 },
+    );
+    expect(Math.min(...Object.values(seen)), JSON.stringify(seen)).toBeGreaterThan(10);
+  });
 });
 
 describe("a question left open", () => {
@@ -403,6 +480,155 @@ describe("the switch that is set, and the day of the renewal", () => {
   });
 });
 
+// The service compares the account with what the person saw right before it has the change made, and its payment provider
+// takes no condition: a plan that renews in between is changed all the same. What is said of it is then what it became.
+describe("a renewal just as the change is made", () => {
+  const renews = (server: FakePlanServer) => HAPPENINGS["the plan renewed"](server);
+  const KEEPS = `To undo the switch, choose "Keep my current plan" below.`;
+
+  it("has the switch told of by its true day, and that switch can be undone", async () => {
+    const { server, s, yes, untrue } = await open("max");
+    const shownDay = formatDate(server.account.renewsAt);
+    await s().previewChange("pro");
+    server.asItIsMade(() => renews(server));
+    await yes();
+    const day = formatDate(server.account.renewsAt);
+    expect(day).not.toBe(shownDay);
+    expect(s().notice).toBe(
+      `Your plan will switch to Pro on ${day}, not on ${shownDay} as you were shown. You keep your current plan until then. ${KEEPS}`,
+    );
+    expect(untrue).toEqual([]);
+    await s().keepPlan();
+    expect(server.withdrawn).toHaveLength(1);
+    expect(server.account).toMatchObject({ plan: "max", scheduled: null });
+  });
+
+  it("says the true day as well while the account does not show the switch yet", async () => {
+    const { server, s, yes, untrue } = await open("max");
+    const shownDay = formatDate(server.account.renewsAt);
+    await s().previewChange("pro");
+    server.before(CHANGE, () => server.lag());
+    server.asItIsMade(() => renews(server));
+    await yes();
+    const day = formatDate(server.account.renewsAt);
+    expect(s().state?.subscription?.scheduled_plan).toBeNull();
+    expect(s().notice).toContain(
+      `Your switch to Pro went through, for ${day} and not for ${shownDay} as you were shown.`,
+    );
+    expect(untrue).toEqual([]);
+  });
+
+  it("says which plan it starts from now when the switch that was set has happened", async () => {
+    const { server, s, yes, untrue } = await open("max");
+    HAPPENINGS["a switch to Starter was set"](server);
+    await s().previewChange("pro");
+    server.asItIsMade(() => renews(server));
+    await yes();
+    const day = formatDate(server.account.renewsAt);
+    expect(server.account).toMatchObject({ plan: "starter", scheduled: "pro" });
+    expect(s().notice).toContain(`You are on Starter now. Your plan will switch to Pro on ${day},`);
+    expect(s().notice).toContain(KEEPS);
+    expect(untrue).toEqual([]);
+  });
+
+  it("opens no payment page for an upgrade that starts from another plan by then", async () => {
+    const { server, s, yes, openLink } = await open("pro");
+    HAPPENINGS["a switch to Starter was set"](server);
+    await s().previewChange("max");
+    server.asItIsMade(() => renews(server));
+    await yes();
+    expect(server.made).toHaveLength(1);
+    expect(server.account.plan).toBe("starter");
+    expect(openLink).not.toHaveBeenCalled();
+    expect(s().error).toBe(PENDING); // it is there with the account, to be paid or left
+    expect(s().state?.pending_change?.payment_link).toBe(server.made[0].link);
+  });
+
+  it("does not put it in the place of a switch that was set in that moment", async () => {
+    const { server, s, yes } = await open("max");
+    await s().previewChange("pro");
+    server.asItIsMade(() => HAPPENINGS["a switch to Starter was set"](server));
+    await yes();
+    await quiet();
+    expect(server.made).toEqual([]);
+    expect(s().error).toBe(PROVIDER);
+    expect(s().state?.subscription?.scheduled_plan).toBe("starter");
+  });
+});
+
+describe.each(SERVICES)("keeping the plan, at a service that compares %s", (knows) => {
+  /** Max with a switch to Pro on screen, and then whatever happens to it after that look. */
+  async function withSwitch(...happens: ((server: FakePlanServer) => void)[]) {
+    const all = await open("max", knows);
+    HAPPENINGS["a switch to Pro was set"](all.server);
+    await all.look();
+    const onScreen = all.switchOnScreen();
+    for (const happen of happens) happen(all.server);
+    return { ...all, onScreen };
+  }
+  const sentToKeep = (server: FakePlanServer) =>
+    server.requests.filter((r) => r.call === `DELETE ${KEEP}`).map((r) => r.body);
+
+  it("withdraws the switch on screen, and names it to the service", async () => {
+    const { server, s, onScreen } = await withSwitch();
+    await s().keepPlan();
+    expect(server.withdrawn).toEqual([onScreen]);
+    expect(sentToKeep(server)).toEqual([{ seen: onScreen }]);
+    expect(s().notice).toBe("Your plan will stay as it is.");
+    expect(s().state?.subscription).toMatchObject({ plan: "max", scheduled_plan: null });
+  });
+
+  it("leaves a switch the person never saw, and shows it: the next press is about that one", async () => {
+    const { server, s, switchOnScreen } = await withSwitch(
+      HAPPENINGS["the plan renewed"], // the switch to Pro has happened
+      HAPPENINGS["a switch to Starter was set"],
+    );
+    await s().keepPlan();
+    expect(server.withdrawn).toEqual([]);
+    expect(server.account.scheduled).toBe("starter");
+    expect(s().error).toBe(STALE);
+    const now = switchOnScreen();
+    expect(now).toMatchObject({ plan: "pro", scheduled_plan: "starter" });
+    await s().keepPlan();
+    expect(server.withdrawn).toEqual([now]);
+  });
+
+  it("leaves a switch the service has no name for, and does not take it for none", async () => {
+    const { server, s, switchOnScreen } = await withSwitch((service) => {
+      service.account = { ...service.account, scheduled: UNNAMED };
+    });
+    await s().keepPlan();
+    expect(server.withdrawn).toEqual([]);
+    expect(s().error).toBe(STALE);
+    expect(switchOnScreen()).toMatchObject({ plan: "max", scheduled_plan: null });
+  });
+
+  it("sends nothing when no switch is set any more, or when the account cannot be read", async () => {
+    const undone = await withSwitch(HAPPENINGS["the switch was undone"]);
+    await undone.s().keepPlan();
+    expect(undone.s().error).toBe(NO_SWITCH);
+    expect(undone.s().state?.subscription?.scheduled_plan).toBeNull();
+    const unread = await withSwitch((service) => service.lose(REFRESH, "the request"));
+    await unread.s().keepPlan();
+    expect(unread.s().error).toBe(UNCHECKED);
+    for (const { server } of [undone, unread]) expect(sentToKeep(server)).toEqual([]);
+  });
+});
+
+it("keeping the plan leaves a switch that took the place of the one on screen as the request came in", async () => {
+  const { server, s, look, switchOnScreen } = await open("max");
+  HAPPENINGS["a switch to Pro was set"](server);
+  await look();
+  server.before(KEEP, () => {
+    server.fallBehind();
+    HAPPENINGS["a switch to Starter was set"](server);
+  });
+  await s().keepPlan();
+  expect(server.withdrawn).toEqual([]);
+  expect(s().error).toBe(STALE);
+  expect(switchOnScreen()).toMatchObject({ plan: "max", scheduled_plan: "starter" });
+});
+
 describe("a change that cannot be compared with what was shown is not made", () => {
   it("is not sent when the last look before it fails, and the question stays to be answered again", async () => {
     for (const path of [STATE, PLAN_LIST, PREVIEW]) {
@@ -501,19 +727,29 @@ describe("while the service's own record of the account is behind", () => {
     expect(s().error).toBeNull();
   });
 
-  it("the question is asked again as it is now when the change was refused", async () => {
-    const { server, s, shown, yes } = await open("starter");
-    await s().previewChange("pro");
-    server.before(CHANGE, () => {
-      server.fallBehind();
-      HAPPENINGS["the plan became Max"](server);
-    });
-    await yes();
-    expect(server.made).toEqual([]);
-    expect(s().error).toBe(STALE);
-    expect(shown()).toEqual(server.offer("pro"));
-    expect(shown()).toMatchObject({ from_plan: "max", kind: "downgrade" });
-  });
+  it.each([
+    ["a while ago, so a refresh brings it at once", 10_000],
+    ["only just now, so it takes until the service looks again", 0],
+  ])(
+    "the question is asked again as it is now when the change was refused, and the service had looked %s",
+    async (_, before) => {
+      const { server, s, shown, yes } = await open("starter");
+      await s().previewChange("pro");
+      server.clock += before;
+      const asked = server.clock;
+      server.before(CHANGE, () => {
+        server.fallBehind();
+        HAPPENINGS["the plan became Max"](server);
+      });
+      await yes();
+      expect(server.made).toEqual([]);
+      expect(s().error).toBe(STALE);
+      expect(shown()).toEqual(server.offer("pro"));
+      expect(shown()).toMatchObject({ from_plan: "max", kind: "downgrade" });
+      expect(server.asked(), "the change is not sent again by itself").toHaveLength(1);
+      expect(server.clock > asked, "the person waits only when it takes that").toBe(before === 0);
+    },
+  );
 
   it("a switch that was made is told of in words that say no more than that it went through", async () => {
     const { server, s, yes } = await open("max");
@@ -570,7 +806,7 @@ describe("a change that was made, and that the account does not bear out", () =>
     await quiet();
     expect(server.made).toHaveLength(1);
     expect(s().notice).toBeNull();
-    expect(s().error).toBe(UNRESOLVED);
+    expect(s().error).toBe(UNSEEN);
     expect(s().preview).toBeNull();
 
     await s().previewChange("pro");
@@ -586,9 +822,14 @@ describe("a change that was made, and that the account does not bear out", () =>
     server.lose(REFRESH, "the request");
     await yes();
     expect(openLink).not.toHaveBeenCalled();
-    expect(s().error).toBe(UNRESOLVED);
-    await quiet();
+    expect(s()).toMatchObject({ error: UNSEEN, unseen: true });
+    server.lose(REFRESH, "the request");
+    await s().checkAgain();
+    expect(s()).toMatchObject({ error: UNSEEN, unseen: true });
+    await s().checkAgain();
+    expect(s()).toMatchObject({ error: null, unseen: false });
     expect(s().state?.pending_change?.payment_link).toBe(server.made[0].link);
+    expect(server.made).toHaveLength(1);
   });
 });
 
@@ -673,6 +914,59 @@ describe.each(SERVICES)("a yes whose answer was lost, at a service that compares
     },
   );
 
+  it("is not told of when it is undone just as the next yes goes out, however late that is noticed", async () => {
+    const { server, s, shown, yes } = await open("max", knows);
+    await s().previewChange("pro");
+    server.lose(CHANGE, "the answer");
+    await yes();
+    await quiet();
+    await s().previewChange("pro");
+    // The service looked at the account a moment ago, and answers from that look for a while.
+    server.before(CHANGE, () => {
+      server.fallBehind();
+      HAPPENINGS["the switch was undone"](server);
+    });
+    await yes();
+    expect(server.made).toHaveLength(1);
+    expect(s().notice).toBeNull();
+    expect(s().error).toBe(NOT_SHOWN);
+    expect(shown()).toEqual(server.offer("pro"));
+  });
+
+  it("can be made anew once the service took its payment page back for a later change", async () => {
+    const { server, s, shown, yes, openLink } = await open("starter", knows);
+    const runsOut = () => HAPPENINGS["the upgrade's payment page ran out"](server);
+    await s().previewChange("pro");
+    const asked = shown();
+    server.lose(CHANGE, "the answer");
+    await yes();
+    await quiet();
+    runsOut();
+    await s().previewChange("max");
+    await yes();
+    expect(server.made).toHaveLength(2);
+    runsOut();
+
+    await s().previewChange("pro");
+    await yes(); // under the id of the first try, whose page can never be paid any more
+    expect(server.made).toHaveLength(2);
+    expect(openLink).not.toHaveBeenCalled();
+    if (knows === "the change") {
+      // This service does not say what became of it, so it stays the same request.
+      expect(s().error).toBe(UNRESOLVED);
+      await s().previewChange("pro");
+      await yes();
+      const toPro = server.asked().filter((body) => body.plan === "pro");
+      expect(new Set(toPro.map((body) => body.request_id)).size).toBe(1);
+      return;
+    }
+    expect(s().error).toBe(NOT_SHOWN);
+    expect(shown()).toEqual(asked);
+    await yes();
+    expect(server.made).toHaveLength(3);
+    expect(openLink.mock.calls).toEqual([[server.made[2].link, expect.anything()]]);
+  });
+
   it("has no payment page opened once that page has run out", async () => {
     const { server, s, shown, yes, openLink } = await open("starter", knows);
     await s().previewChange("pro");
@@ -754,6 +1048,24 @@ describe.each(SERVICES)("a yes whose answer was lost, at a service that compares
     expect(server.account.scheduled).toBe("starter");
   });
 
+  it("does not keep the person from a change charged at once when its answer is about another one", async () => {
+    const { server, s, shown, yes } = await open("max", knows);
+    server.collect = "saved_method";
+    await s().previewChange("pro");
+    server.lose(CHANGE, "the answer");
+    await yes();
+    await quiet();
+    HAPPENINGS["the plan became Starter"](server);
+    await s().previewChange("pro");
+    await yes(); // the answer of the switch from Max comes back
+    expect(server.made).toHaveLength(1);
+    expect(s().error).toBe(NOT_SHOWN);
+    const up = { from_plan: "starter", to_plan: "pro", kind: "upgrade" };
+    expect(shown()).toMatchObject(up);
+    await yes();
+    expect(server.made).toMatchObject([{ from_plan: "max" }, up]);
+  });
+
   it("stays in doubt when a look after it fails: nobody is told that nothing was changed", async () => {
     for (const path of [STATE, PLAN_LIST, PREVIEW])
       for (const how of LOSSES) {
@@ -777,6 +1089,33 @@ describe.each(SERVICES)("a yes whose answer was lost, at a service that compares
         expect(s().error, where).toBe(STILL_UNSURE);
         expect(shown(), where).toEqual(asked);
       }
+  });
+
+  it("says so when this computer did not keep the request: a try after a restart would be a new one", async () => {
+    const { server, s, yes } = await open("max", knows);
+    vi.stubGlobal("localStorage", {
+      getItem: () => null,
+      setItem: () => {
+        throw new DOMException("no room", "QuotaExceededError");
+      },
+      removeItem: () => {},
+    });
+    await s().previewChange("pro");
+    server.lose(CHANGE, "the answer");
+    await yes();
+    expect(s().error).toBe(`${UNRESOLVED} ${UNSAVED_REQUEST}`);
+    await quiet();
+
+    await s().previewChange("pro");
+    await yes(); // before a restart it is the same request all the same
+    expect(server.made).toHaveLength(1);
+    expect(new Set(idsOf(server)).size).toBe(1);
+    expect(s().error).toBeNull();
+
+    server.lose(KEEP, "the answer"); // no request is kept for this one, saved or not
+    await s().keepPlan();
+    expect(s().error).not.toBeNull();
+    expect(s().error).not.toContain(UNSAVED_REQUEST);
   });
 
   it("stays in doubt when the next yes is not sent, or refused, because something moved", async () => {

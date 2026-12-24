@@ -577,9 +577,10 @@ describe("reading the account", () => {
     const h = await loaded(stateOf("state_scheduled_downgrade"));
     const keeping = deferred<BillingState>();
     h.api.cancelScheduledChange.mockReturnValueOnce(keeping.promise);
-    const older = deferred<BillingState>();
-    h.api.refresh.mockReturnValueOnce(older.promise);
     const keep = h.s().keepPlan();
+    await vi.waitFor(() => expect(h.api.cancelScheduledChange).toHaveBeenCalled());
+    const older = deferred<BillingState>();
+    h.api.refresh.mockClear().mockReturnValueOnce(older.promise);
     const reading = h.s().refresh({ force: true });
     expect(h.api.refresh).toHaveBeenCalledTimes(1); // asked for while the keep is out
     keeping.resolve(stateOf("state_after_cancelling_the_change"));
@@ -790,7 +791,11 @@ describe("changing plan", () => {
   it("keeping the current plan cancels the scheduled switch and shows the account as it now is", async () => {
     const h = await loaded(stateOf("state_scheduled_downgrade"));
     await h.s().keepPlan();
-    expect(h.api.cancelScheduledChange).toHaveBeenCalledTimes(1);
+    const { plan, scheduled_plan, scheduled_at } = stateOf(
+      "state_scheduled_downgrade",
+    ).subscription!;
+    const seen = { plan, scheduled_plan, scheduled_at };
+    expect(h.api.cancelScheduledChange.mock.calls).toEqual([[h.grant, seen]]);
     expect(h.s().state).toEqual(stateOf("state_after_cancelling_the_change"));
     expect(h.s().notice).toMatch(/stay as it is/);
   });
@@ -860,7 +865,7 @@ describe("a move to a lower plan, once the person has confirmed it", () => {
       expect(h.openLink).not.toHaveBeenCalled();
       expect(h.s().preview).toBeNull();
       expect(h.s().error).toMatch(/so nothing was changed/);
-      expect(h.api.refresh, "the account is read again").toHaveBeenCalledTimes(1);
+      expect(h.api.refresh, "the account is read again, and once later").toHaveBeenCalledTimes(2);
     }
   });
 
