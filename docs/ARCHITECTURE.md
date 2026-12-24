@@ -304,6 +304,11 @@ only when all concurrent checks finish without a refusal. A crash with a check/r
 flight or unavailable writable app storage can require an online recheck; this fails closed.
 Checks have a 15-second deadline, and stale/superseded service replies cannot unlock a new owner.
 
+After a sign-in the question leaves while the session is still being checked, so a person does not
+wait for one answer and then for the other. That early answer is only kept: the check still runs once
+the session has settled, takes it once, and asks for itself when the sign-in, the server or the
+verdict has changed since, or when no usable answer came.
+
 Already-shipped binaries cannot gain the local/offline blocking screen remotely. The server can
 refuse their paid calls; users must install the migration build for local enforcement. Publishing
 a required update must coordinate the signed installer/manifest and compatible backend artifacts;

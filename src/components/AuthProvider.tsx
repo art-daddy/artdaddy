@@ -24,6 +24,7 @@ import { platform } from "../platform";
 import { hostInfo } from "../platform/host";
 import { useAuth, isSignedOutGate, authBypassed } from "../store/auth";
 import { useSignInNotice } from "../store/signInNotice";
+import { askBesideSignIn } from "../update/compatibility";
 import SignInScreen from "./SignInScreen";
 import { UpdateBanner } from "./UpdateBanner";
 import { useNow } from "./useNow";
@@ -141,9 +142,12 @@ export default function AuthProvider({ children }: { children: React.ReactNode }
           handled.add(url);
           const result = await handleDeepLinkCallback(url);
           if (result.ok) {
+            // The build is checked when the app opens. One that is already open stays as it is.
+            const opening = useAuth.getState().status !== "unlocked";
             useSignInNotice.getState().clear();
             useAuth.getState().setStoredSession(true);
             void useAuth.getState().verify();
+            if (opening) askBesideSignIn();
             identifyUser(getDesktopUserId(), getDesktopUserEmail());
             if (getDesktopUserId()) reportLaunchOnce();
           } else {
