@@ -22,6 +22,7 @@ mod awake;
 mod budget;
 mod fingerprints;
 mod finished;
+mod decoded;
 mod workspace;
 mod resources;
 mod adapters;
@@ -376,6 +377,7 @@ pub struct Supervisor {
   verify_beat: std::time::Duration,
   /// What this launch has hashed: each export's sources once before the encode, the bundled worker once (fingerprints.rs).
   fingerprints: Arc<fingerprints::Fingerprints>,
+  players: Arc<decoded::Players>,
   #[cfg(test)]
   initial_entry_hook: Option<InitialEntryHook>,
   /// Runs while the record of a finished move is written, under the lock of the exports; an error is a failed write.
@@ -883,6 +885,9 @@ pub struct ExportDelivery {
   /// Absent in a journal written before 2 Dec 2026, which makes every publication of it a recovery.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub admitted_launch: Option<String>,
+  /// The sha256 of the film that was played through in this launch (decoded.rs). Never written down: another launch plays it again.
+  #[serde(skip)]
+  decoded: Option<String>,
 }
 
 impl ExportDelivery {
@@ -924,6 +929,16 @@ impl ExportDelivery {
         Ok(())
       }
       Err(error) => Err(error.to_string()),
+    }
+  }
+
+  /// Whether the finished file may still be checked and saved: the export has not ended, and its file was not moved. "publishing" with
+  /// the partial still there is what an app leaves that stopped right before its move.
+  fn can_be_verified(&self) -> Result<bool, String> {
+    match self.state.as_str() {
+      "prepared" | "verified" => Ok(true),
+      "publishing" => entry_at(Path::new(&self.stage_path)),
+      _ => Ok(false),
     }
   }
 
@@ -1016,6 +1031,9 @@ fn rendered_mp4(delivery: &ExportDelivery) -> bool {
   let last = spec.steps.last().unwrap_or(&spec.args);
   last.iter().rposition(|arg| arg == "-f").and_then(|at| last.get(at + 1)).is_some_and(|format| format == "mp4")
 }
+
+/// The end of a check whose export was stopped, or ended in another way, meanwhile.
+const ENDED_DURING_CHECK: &str = "export intent was cancelled or superseded during verification";
 
 /// Whether an entry of any kind is at `path`. Only its folder can say that there is none: one that is away says nothing.
 fn entry_at(path: &Path) -> Result<bool, String> {
@@ -1821,6 +1839,7 @@ impl Supervisor {
       awake: None,
       verify_beat: VERIFY_BEAT,
       fingerprints: Arc::default(),
+      players: Arc::default(),
       #[cfg(test)]
       initial_entry_hook: None,
       #[cfg(test)]
@@ -2337,7 +2356,7 @@ impl Supervisor {
       state: "failed".into(), identity: None, created_at: admitted_at, render_job: None, sources, recovery_attempts: 0, source, followups_done: false,
       command_sha256: None, worker_identity: None, producer_complete: false, execution_queued_at_ms, execution_queued_ms: 0,
       render_scratch: None, copy_scratch: None, stage_ownership: Some(InitialEntryOwnership::Planned),
-      admitted_launch: Some(self.launch_id.to_string()) };
+      admitted_launch: Some(self.launch_id.to_string()), decoded: None };
     self.require_unleased_path(Path::new(&delivery.dest_path), deliveries.values().chain(std::iter::once(&delivery)), PathLeaseOperation::Mutation)?;
     let delivery = self.create_initial_entry(&mut deliveries, delivery, InitialEntryKind::Stage)?;
     let queued = if matches!(delivery.source, DeliverySource::Copy { .. }) { Some(self.retain_copy_job(&delivery, JobState::Queued)?) } else { None };
@@ -2384,35 +2403,66 @@ impl Supervisor {
     let _busy = self.busy();
     let root = self.journal()?;
     let delivery = self.deliveries.lock().map_err(|error| error.to_string())?.get(id).cloned().ok_or("unknown export intent")?;
-    if delivery.state != "prepared" && delivery.state != "verified" { return Err("export intent cannot be verified".into()); }
+    if !delivery.can_be_verified()? { return Err("export intent cannot be verified".into()); }
     if delivery.execution_queued_at_ms.is_some() { return Err("queued export cannot be verified".into()); }
     let check = || delivery.check_execution_clock(now_ms());
     check()?;
     self.require_completed_producer(&delivery)?;
+    // What an earlier launch verified and could not save. Its sources were compared then, and the person may have changed them since.
+    let kept = delivery.identity.as_ref().filter(|_| delivery.state != "prepared" && !self.admitted_now(&delivery));
     // The last check before the file is published compares every source's content with admission's and never trusts a stamp
     // (fingerprints.rs): a write that leaves a file's size and dates as they were (on Windows, any write through a memory-mapped
     // view) is caught here, so a file that mixes old and new pictures is never published. Nothing read here is remembered.
-    for (path, expected) in &delivery.sources {
+    for (path, expected) in delivery.sources.iter().filter(|_| kept.is_none()) {
       let actual = self.spawner.dependency_identity(Path::new(path), &check)?;
       if actual.sha256 != expected.sha256 || actual.size != expected.size { return Err("export dependency changed during rendering".into()); }
     }
     let mut next = delivery.clone();
     // An encoder that ended with 0 does not say that its bytes arrived (art-daddy/backlog#545): its MP4 is held against its own list.
     next.identity = Some(finished_identity(Path::new(&delivery.stage_path), rendered_mp4(&delivery), &check)?);
+    if kept.is_some() && next.identity.as_ref() != kept { return Err("export artifact identity differs from the verified one".into()); }
     if matches!(delivery.source, DeliverySource::Copy { .. }) {
       let expected = delivery.sources.first().ok_or("copy export has no source identity")?;
       let actual = next.identity.as_ref().ok_or("copy stage has no identity")?;
       if actual.sha256 != expected.1.sha256 || actual.size != expected.1.size { return Err("copied artifact differs from the admitted library source".into()); }
     }
+    if self.must_play(&next) {
+      self.play_through(&next)?;
+      next.decoded = next.identity.as_ref().map(|film| film.sha256.clone());
+    }
     next.state = "verified".into();
     let mut deliveries = self.deliveries.lock().map_err(|error| error.to_string())?;
     let current = deliveries.get_mut(id).ok_or("export intent vanished")?;
-    if current.state != "prepared" && current.state != "verified" { return Err("export intent was cancelled or superseded during verification".into()); }
+    if !current.can_be_verified()? { return Err(ENDED_DURING_CHECK.into()); }
     current.check_execution_clock(now_ms())?;
     self.require_completed_producer(current)?;
     persist_delivery(root, &next)?;
     *current = next;
     Ok(current.clone())
+  }
+
+  /// Whether this launch of the app admitted the export. What another one left is a recovery.
+  fn admitted_now(&self, delivery: &ExportDelivery) -> bool { delivery.admitted_launch.as_deref() == Some(&*self.launch_id) }
+
+  /// Whether a film has to be played through before it may be saved (decoded.rs): every one of an earlier launch, once in this launch.
+  fn must_play(&self, delivery: &ExportDelivery) -> bool {
+    rendered_mp4(delivery) && !self.admitted_now(delivery) &&
+      !delivery.identity.as_ref().is_some_and(|film| delivery.decoded.as_ref() == Some(&film.sha256))
+  }
+
+  /// Plays an export's staged film through. A stop of the export ends it at once.
+  fn play_through(&self, delivery: &ExportDelivery) -> Result<(), String> {
+    let ffmpeg = self.spawner.worker_file("ffmpeg").ok_or("could not start ffmpeg: it is not among the app's files")?;
+    let film = Path::new(&delivery.stage_path);
+    let plan = delivery.render_job.as_ref().map(|job| job.meta.clone()).unwrap_or_default();
+    let played = decoded::plays(&ffmpeg, film, &plan, &self.players, &|| {
+      let entries = self.deliveries.lock().map_err(|error| error.to_string())?;
+      let wanted = entries.get(&delivery.id).is_some_and(|now| matches!(now.state.as_str(), "prepared" | "verified" | "publishing"));
+      if wanted { Ok(()) } else { Err(ENDED_DURING_CHECK.into()) }
+    });
+    // A drive that went away in the meantime says nothing about the film on it.
+    if played.is_err() { entry_at(film)?; }
+    played
   }
 
   /// Where an export may be published, when it is published in a later launch of the app than the one that admitted it (a
@@ -2423,7 +2473,7 @@ impl Supervisor {
   /// always was.
   fn recovered_publication_target<'a>(&self, owner: &ExportDelivery, deliveries: impl Iterator<Item = &'a ExportDelivery>)
     -> Result<Option<String>, String> {
-    if owner.admitted_launch.as_deref() == Some(&*self.launch_id) || nothing_at(Path::new(&owner.dest_path)) { return Ok(None); }
+    if self.admitted_now(owner) || nothing_at(Path::new(&owner.dest_path)) { return Ok(None); }
     let taken = deliveries
       .filter(|other| other.id != owner.id && !matches!(other.state.as_str(), "published" | "cancelled" | "failed"))
       .flat_map(|other| [other.dest_path.as_str(), other.stage_path.as_str()])
@@ -2442,6 +2492,7 @@ impl Supervisor {
     let expected = captured.identity.as_ref().ok_or("export has no verified identity")?;
     let saved = captured.state == "published";
     let checked_stage = !saved && entry_at(Path::new(&captured.stage_path))?;
+    if checked_stage && self.must_play(&captured) { return Err("export artifact was not played through since the app was opened".into()); }
     if checked_stage || saved {
       let checked_path = if checked_stage { &captured.stage_path } else { &captured.dest_path };
       // Held against its list here too: an older version may have verified it without that.
@@ -2744,7 +2795,11 @@ impl Supervisor {
         continue;
       }
       if delivery.state == "verified" || delivery.state == "publishing" {
-        if let Err(error) = self.publish_delivery(&delivery.id) { failures.push((delivery.id, error)); }
+        // A film that still waits for its move is played through first, which takes a while: the page asks for that, says so to the
+        // person, and saves it then.
+        let waits = rendered_mp4(&delivery) && matches!(entry_at(Path::new(&delivery.stage_path)), Ok(true));
+        if waits { self.restore_delivery_view(&delivery); }
+        else if let Err(error) = self.publish_delivery(&delivery.id) { failures.push((delivery.id, error)); }
         else { self.restore_delivery_view(&delivery); }
         continue;
       }
@@ -3509,6 +3564,8 @@ impl Supervisor {
 
   /// The app is exiting: nothing may keep running without it.
   pub fn kill_all(&self) {
+    // Nothing is written down about a film whose decoder ends here: the next launch plays it again.
+    self.players.close();
     let ids: Vec<String> = {
       let st = self.lock();
       st.order
@@ -3816,6 +3873,7 @@ pub async fn jobs_copy_export(jobs: tauri::State<'_, Supervisor>, id: String) ->
 mod export_delivery_tests {
   mod finished_file;
   mod landed;
+  mod recovered_film;
   #[cfg(windows)]
   mod windows_crash;
 
@@ -8451,6 +8509,7 @@ mod export_delivery_tests {
   struct NativeDeliverySpawner(PathBuf, stream::Registry);
   impl Spawner for NativeDeliverySpawner {
     fn identity(&self, _: &str) -> Result<ArtifactIdentity, String> { artifact_identity(&self.0) }
+    fn worker_file(&self, _: &str) -> Option<PathBuf> { Some(self.0.clone()) }
     fn spawn(&self, spec: &JobSpec, notify: Arc<dyn Fn(ProcEvent) + Send + Sync>, workspace: Arc<Workspace>) -> Result<u32, String> {
       stream::spawn_single(&self.0, spec, notify, self.1.clone(), workspace)
     }
@@ -8628,6 +8687,7 @@ mod export_delivery_tests {
     struct RealSpawner(PathBuf);
     impl Spawner for RealSpawner {
       fn identity(&self, _: &str) -> Result<ArtifactIdentity, String> { artifact_identity(&self.0) }
+      fn worker_file(&self, _: &str) -> Option<PathBuf> { Some(self.0.clone()) }
       fn spawn(&self, spec: &JobSpec, notify: Arc<dyn Fn(ProcEvent) + Send + Sync>, _: Arc<Workspace>) -> Result<u32, String> {
         let output = std::process::Command::new(&self.0).args(&spec.args).output().map_err(|error| error.to_string())?;
         notify(ProcEvent::Stderr(String::from_utf8_lossy(&output.stderr).into_owned()));

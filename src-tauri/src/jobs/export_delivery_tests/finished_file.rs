@@ -5,13 +5,13 @@ use super::*;
 use std::process::{Command, Output};
 
 /// How the refusal of a damaged film starts.
-const REFUSED: &str = "finished-file verification failed";
-const BEFORE: &[u8] = b"the file that was there before";
+pub(super) const REFUSED: &str = "finished-file verification failed";
+pub(super) const BEFORE: &[u8] = b"the file that was there before";
 /// A second of noise, so that every picture is large, and a second of sound.
-const PICTURES: &[&str] = &["-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=1,noise=alls=30:allf=t+u"];
-const SOUND: &[&str] = &["-f", "lavfi", "-i", "sine=frequency=523:sample_rate=48000:duration=1"];
-const H264: &[&str] = &["-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p"];
-const AAC: &[&str] = &["-c:a", "aac", "-ac", "2"];
+pub(super) const PICTURES: &[&str] = &["-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=1,noise=alls=30:allf=t+u"];
+pub(super) const SOUND: &[&str] = &["-f", "lavfi", "-i", "sine=frequency=523:sample_rate=48000:duration=1"];
+pub(super) const H264: &[&str] = &["-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p"];
+pub(super) const AAC: &[&str] = &["-c:a", "aac", "-ac", "2"];
 const LIST_FIRST: &[&str] = &["-movflags", "+faststart"];
 /// What the app encodes with on a graphics chip, with its own arguments (src/timeline/exportEncoder.ts). A PC has at most those of
 /// its own chip; every Mac has Apple's, if only in software.
@@ -24,15 +24,19 @@ const CHIPS: &[&[&str]] = if cfg!(target_os = "macos") {
     &["-c:v", "h264_qsv", "-global_quality", "21", "-pix_fmt", "nv12"]]
 };
 
-fn ffmpeg(dir: &Path, args: &[&str]) -> Output {
+/// The app's own ffmpeg.
+pub(super) fn bundled() -> PathBuf {
   let target = if cfg!(windows) { "x86_64-pc-windows-msvc.exe" } else if cfg!(target_os = "macos") { "aarch64-apple-darwin" }
     else { "x86_64-unknown-linux-gnu" };
-  Command::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("binaries").join(format!("artdaddy-ffmpeg-{target}")))
-    .current_dir(dir).args(["-y", "-nostdin", "-v", "error"]).args(args).output().expect("the app's own ffmpeg starts")
+  Path::new(env!("CARGO_MANIFEST_DIR")).join("binaries").join(format!("artdaddy-ffmpeg-{target}"))
+}
+
+fn ffmpeg(dir: &Path, args: &[&str]) -> Output {
+  Command::new(bundled()).current_dir(dir).args(["-y", "-nostdin", "-v", "error"]).args(args).output().expect("the app's own ffmpeg starts")
 }
 
 /// The file these arguments make, in the format the last one before its name says.
-fn made(dir: &Path, args: &[&[&str]]) -> Vec<u8> {
+pub(super) fn made(dir: &Path, args: &[&[&str]]) -> Vec<u8> {
   let args = args.concat();
   let made = ffmpeg(dir, &args);
   assert!(made.status.success(), "{args:?}: {}", String::from_utf8_lossy(&made.stderr));
@@ -40,14 +44,17 @@ fn made(dir: &Path, args: &[&[&str]]) -> Vec<u8> {
 }
 
 /// Every picture and piece of sound ffmpeg decodes from a film, or `None` when it stumbles anywhere in it.
-fn played(dir: &Path, film: &[u8]) -> Option<Vec<u8>> {
+pub(super) fn played(dir: &Path, film: &[u8]) -> Option<Vec<u8>> {
   std::fs::write(dir.join("played.mp4"), film).unwrap();
   let played = ffmpeg(dir, &["-xerror", "-err_detect", "explode", "-i", "played.mp4", "-map", "0:v", "-map", "0:a?", "-f", "framemd5", "-"]);
   (played.status.success() && played.stderr.is_empty()).then_some(played.stdout)
 }
 
 /// An export whose encoder ended with 0 and left exactly `film` behind. A file is already at its destination.
-fn rendered(dir: &Path, film: &[u8]) -> (Supervisor, ExportDelivery) {
+fn rendered(dir: &Path, film: &[u8]) -> (Supervisor, ExportDelivery) { rendered_as(dir, film, serde_json::json!({ "kind": "export" })) }
+
+/// The same, with what the page wrote into its job.
+pub(super) fn rendered_as(dir: &Path, film: &[u8], meta: serde_json::Value) -> (Supervisor, ExportDelivery) {
   struct Leaves(Vec<u8>);
   impl Spawner for Leaves {
     fn identity(&self, program: &str) -> Result<ArtifactIdentity, String> { NoSpawn.identity(program) }
@@ -62,14 +69,13 @@ fn rendered(dir: &Path, film: &[u8]) -> (Supervisor, ExportDelivery) {
   let delivery = intent(&jobs, dir, "film");
   let encoder = Supervisor { spawner: Arc::new(Leaves(film.to_vec())), ..jobs.clone() };
   encoder.submit(JobSpec { id: delivery.id.clone(), lane: "export".into(), program: "ffmpeg".into(),
-    args: vec!["-f".into(), "mp4".into(), delivery.stage_path.clone()], steps: Vec::new(), cwd: None,
-    meta: serde_json::json!({ "kind": "export" }) }).unwrap();
+    args: vec!["-f".into(), "mp4".into(), delivery.stage_path.clone()], steps: Vec::new(), cwd: None, meta }).unwrap();
   std::fs::write(&delivery.dest_path, BEFORE).unwrap();
   (jobs, delivery)
 }
 
 /// Where a box of the film starts, and how long it is.
-fn part(film: &[u8], kind: &[u8; 4]) -> (usize, usize) {
+pub(super) fn part(film: &[u8], kind: &[u8; 4]) -> (usize, usize) {
   let mut at = 0;
   loop {
     let size = u32::from_be_bytes(film[at..at + 4].try_into().unwrap()) as usize;
@@ -187,8 +193,7 @@ fn a_whole_film_is_saved_however_it_was_made() {
   }
 }
 
-/// An older version of the app verified a file by reading it, not by looking into it, and the next launch publishes a verified file
-/// without the page.
+/// An older version of the app verified a file by reading it, not by looking into it.
 #[test]
 fn a_damaged_film_an_older_version_passed_is_refused_at_the_next_launch_and_can_be_ended() {
   let work = tempfile::tempdir().unwrap();
@@ -207,8 +212,10 @@ fn a_damaged_film_an_older_version_passed_is_refused_at_the_next_launch_and_can_
     }
     drop(jobs);
     let reopened = owner(&dir.path().join("journal"));
-    let failures = reopened.recover_exports();
-    assert!(matches!(&failures[..], [(id, said)] if *id == delivery.id && said.starts_with(REFUSED)), "{state}: {failures:?}");
+    assert!(reopened.recover_exports().is_empty(), "{state}");
+    assert!(reopened.publish_delivery(&delivery.id).is_err(), "{state}");
+    let said = reopened.verify_delivery(&delivery.id).err().unwrap_or_default();
+    assert!(said.starts_with(REFUSED), "{state}: {said:?}");
     let films = std::fs::read_dir(dir.path()).unwrap().map(|entry| entry.unwrap().file_name())
       .filter(|name| name.to_string_lossy().ends_with(".mp4")).collect::<Vec<_>>();
     assert_eq!(films, ["film.mp4"], "{state}");
