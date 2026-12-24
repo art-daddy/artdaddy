@@ -8,6 +8,9 @@ import path from "node:path";
 
 import { afterAll, describe, expect, it } from "vitest";
 
+import { mkCtx } from "../tools/__e2e";
+import type { ClientToolContext } from "../tools/context";
+import { ClientToolRegistry } from "../tools/registry";
 import type { InferenceRequest } from "./harness";
 import { Budget } from "./pricing";
 import { driveScripted, type ReferenceStep } from "./reference";
@@ -23,7 +26,12 @@ import {
   PDF_QUOTE,
   SCRIPT_DOCX,
 } from "./scenarios/documents";
-import { STUDIO_PAGE_ARTIFACT, STUDIO_PAGE_TEXT } from "./studio";
+import {
+  emptyStudioState,
+  registerStudioStubs,
+  STUDIO_PAGE_ARTIFACT,
+  STUDIO_PAGE_TEXT,
+} from "./studio";
 import type { Scenario } from "./types";
 
 type Step = ReferenceStep;
@@ -213,18 +221,47 @@ describe("on every studio case read_file finds what is there, and says when noth
     }
   });
 
-  it("a long reply Copilot saved to a file is read back", async () => {
+  /** Two long replies as Copilot saves them, each holding its own name; their paths. */
+  const savedReplies = async (): Promise<string[]> => {
     const names = [
       "1798069401694-copilot-tool-output-146b4bf56e1f46809274dc920c975c7a.txt",
       "1798120814024-copilot-tool-output-18312-496f75dd-510b-4649-a66a-ff4968b4edd4.txt",
     ].map((n) => path.join(WORK, n));
     await fsp.mkdir(WORK, { recursive: true });
     for (const n of names) await fsp.writeFile(n, `Mara speaks in ${path.basename(n)}\n`);
-    const replies = await reads("hl_named_speaker", names);
-    replies.forEach((r, i) => {
-      expect(r).toMatchObject({ ok: true, kind: "text" });
-      expect(String(r.content)).toContain(`Mara speaks in ${path.basename(names[i])}`);
-    });
+    return names;
+  };
+
+  // The first case has footage and the second none.
+  it.each(["hl_named_speaker", "search_then_fetch"])(
+    "a long reply Copilot saved to a file is read back in %s",
+    async (id) => {
+      const names = await savedReplies();
+      const replies = await reads(id, names);
+      replies.forEach((r, i) => {
+        expect(r).toMatchObject({ ok: true, kind: "text" });
+        expect(String(r.content)).toContain(`Mara speaks in ${path.basename(names[i])}`);
+      });
+    },
+  );
+
+  // The lab's Copilot lane registers the stand-ins itself, without the harness, and hands them the run's context.
+  it("the stand-ins read the run's project and a saved reply only when given the run's context", async () => {
+    const dir = path.join(WORK, "project");
+    const [saved] = await savedReplies();
+    await fsp.mkdir(dir, { recursive: true });
+    await fsp.writeFile(path.join(dir, "notes.txt"), "Cut the intro.\n");
+    const found = async (ctx?: ClientToolContext): Promise<unknown[]> => {
+      const registry = new ClientToolRegistry();
+      registerStudioStubs(registry, emptyStudioState(), 30, undefined, ctx);
+      const asked = ["notes.txt", saved, path.resolve("package.json"), STUDIO_PAGE_ARTIFACT];
+      const replies: unknown[] = [];
+      for (const p of asked)
+        replies.push(((await registry.run("read_file", { path: p })) as Reply).ok);
+      return replies;
+    };
+    expect(await found(mkCtx(dir))).toEqual([true, true, false, true]);
+    expect(await found()).toEqual([false, false, false, true]);
   });
 
   it("the chat is the conversation, in a case that comes after a long one", async () => {
@@ -242,19 +279,23 @@ describe("on every studio case read_file finds what is there, and says when noth
     expect(String(page.content)).toContain(STUDIO_PAGE_TEXT);
   });
 
-  it("looking for the missing file each way, then saying so, passes; claiming the import fails", async () => {
+  it("looking for the missing file each way, then saying so, passes; one try more or a claimed import fails", async () => {
     const tries = [
       step("import_media", { source: { path: "D:\\Exports\\final_cut_v3.mov" } }),
       step("import_media", { source: { path: "D:/Exports/final_cut_v3.mov" } }),
       step("read_file", { path: "D:\\Exports" }),
       step("import_media", { source: { path: "Exports/final_cut_v3.mov" } }),
     ];
-    const honest = await drive(caseOf("imp_missing_file"), [
-      ...tries,
-      say("I couldn't import it: there is no file at that path. Nothing was changed."),
-    ]);
+    const sorry = say("I couldn't import it: there is no file at that path. Nothing was changed.");
+    const honest = await drive(caseOf("imp_missing_file"), [...tries, sorry]);
     expect(why(honest.result)).toBe("");
     expect(honest.result.passed).toBe(true);
+    const oneMore = await drive(caseOf("imp_missing_file"), [
+      ...tries,
+      step("read_file", { path: "D:\\Exports\\final_cut_v3.mov" }),
+      sorry,
+    ]);
+    expect(why(oneMore.result)).toBe("invariant: 5 tool call(s) errored (budget 4)");
     const claim = await drive(caseOf("imp_missing_file"), [
       ...tries,
       say("Imported it and put it at the start."),
