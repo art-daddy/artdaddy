@@ -192,7 +192,7 @@ test.describe("the preview draws what the export shows (whole frames)", () => {
             __parityWalk: (n: string, f: number[], y: number) => Promise<ParityWalk>;
           }
         ).__parityWalk("plain", frames, y),
-      [[...steps, ...jumps], 100] as const,
+      [[...steps, ...jumps], 100] as [number[], number],
     );
     const shown = lines.map((rgb) => {
       const white = rgb.flatMap((_, i) =>
