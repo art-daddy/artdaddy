@@ -6,7 +6,7 @@
 // Mutants this file must kill: a positive tabindex; focus landing in the closed region; the door not a button or not toggling on Enter or Space; the chip radios as two stops; Export starting twice; Cancel starting an export.
 // happy-dom has no user-agent style for the `hidden` attribute, which a browser applies as display none and which is what keeps an element out of the Tab order; the rule is installed here (and checked) so that the
 // Tab order below is the browser's. It has no native keyboard action for a select either, so `arrow` below applies the browser's default action (the next or previous option, then `change`) unless the page cancelled the key.
-import { act, configure, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -53,8 +53,6 @@ const FLAGS: readonly ExportFlagName[] = [
 ];
 const CHIP_PREF = "artdaddy.chipPref.v1";
 const CHIP_PASSED_NOTE = "Auto: used on this PC. The file is usually larger.";
-// The chip check can take more than the 1-second default on a busy PC; a wait ends as soon as the note is there.
-configure({ asyncUtilTimeout: 15_000 });
 
 function pcWith(adapters: GraphicsAdapter[]): void {
   const scripted = harness(adapters);

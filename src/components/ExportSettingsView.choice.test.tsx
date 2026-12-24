@@ -992,10 +992,7 @@ describe("(h) the Graphics chip row stays mounted behind the closed door, in bot
       pcWith([amd]);
       const view = mount(VERTICAL);
       if (choice === "fast") await view.user.click(radio("Fast"));
-      // the chip check can take more than the 1-second default on a busy PC
-      await waitFor(() => expect(screen.getByTestId("chip-row-note")).toBeInTheDocument(), {
-        timeout: 15_000,
-      });
+      await waitFor(() => expect(screen.getByTestId("chip-row-note")).toBeInTheDocument());
       expect(door()).toHaveAttribute("aria-expanded", "false");
       expect(region()).toHaveAttribute("hidden");
       expect(within(region()).getByTestId("chip-row")).toBeInTheDocument();
