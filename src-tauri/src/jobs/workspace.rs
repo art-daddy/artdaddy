@@ -322,6 +322,24 @@ impl Workspace {
     else { state.roots.remove(root); }
   }
 
+  /// Charges an ended export's root for what is left in it: every other account only raises a root (`account_usage`), so a part
+  /// removed after its export ended would stay counted. Never below what its staging reserved.
+  pub(super) fn settle_root(&self, root: &str, inventory: Inventory, reserved_bytes: u64, reserved_entries: u64) -> Result<(), String> {
+    let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+    let Some(previous) = state.roots.get(root).copied() else { return Ok(()) };
+    let observed = inventory.entries.checked_mul(inventory.volume.bytes())
+      .and_then(|rounding| inventory.bytes.checked_add(rounding)).ok_or("export observed allocation size overflow")?;
+    let settled = RootUsage { bytes: inventory.bytes.max(reserved_bytes), entries: inventory.entries.max(reserved_entries),
+      allocation_unit: previous.allocation_unit.max(inventory.volume.bytes()),
+      allocated_excess: inventory.allocated.saturating_sub(observed), ..previous };
+    let (before, after) = (previous.allocated()?, settled.allocated()?);
+    state.used = state.used.saturating_sub(previous.bytes).saturating_add(settled.bytes);
+    state.allocated = state.allocated.saturating_sub(before).saturating_add(after);
+    state.entries = state.entries.saturating_sub(previous.entries).saturating_add(settled.entries);
+    state.roots.insert(root.to_string(), settled);
+    Ok(())
+  }
+
   pub fn release_root(&self, root: &str) {
     let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
     if let Some(usage) = state.roots.remove(root) {
@@ -1035,6 +1053,22 @@ mod tests {
     let (limit, _charge) = owner.reserve_output("active").unwrap();
     assert_eq!(limit, 64);
     assert_eq!(owner.available_bytes(), 0);
+  }
+
+  #[test]
+  fn an_ended_export_is_charged_for_what_is_left_and_never_below_its_reservation() {
+    let owner = Workspace::allocation_fixture(10_000, 10_000);
+    let left = |bytes: u64, entries: u64| Inventory { bytes, entries, allocated: bytes, volume: AllocationUnit::logical_fixture() };
+    owner.account_existing("running", 500, 2).unwrap();
+    owner.account_existing("ended", 4_000, 6).unwrap();
+    owner.settle_root("ended", left(900, 3), 300, 2).unwrap();
+    assert_eq!(owner.available_bytes(), 10_000 - 502 - 903);
+    owner.settle_root("ended", left(100, 1), 300, 2).unwrap();
+    assert_eq!(owner.available_bytes(), 10_000 - 502 - 302);
+    owner.release_root("ended");
+    owner.release_root("running");
+    assert_eq!(owner.available_bytes(), 10_000);
+    assert_eq!(owner.available_entries(), 16_384);
   }
 }
 

@@ -1990,6 +1990,38 @@ impl Supervisor {
     }
   }
 
+  /// An ended export's render left its parts in the scratch: they go now. The next export's final file gets its limit once, when
+  /// it starts (`Workspace::reserve_output`), and would be held to what these parts take though nothing reads them again. What
+  /// admission found there stays (the staged inputs): the last check of the sources reads it (`verify_delivery`), and so does a
+  /// run after a restart (`recover_exports`). The folder goes with the export's follow-ups (`complete_delivery`) and takes what
+  /// could not be removed here; that stays counted until then.
+  fn release_render_parts(&self, delivery: &ExportDelivery) {
+    let Some(scratch) = delivery.render_scratch.as_ref().filter(|scratch| scratch.ready) else { return };
+    let given = format!("{}/", export_path_key(Path::new(&scratch.path)));
+    let admitted = scratch.files.iter().map(|(name, _)| export_path_key(Path::new(name)))
+      .chain(delivery.sources.iter().filter_map(|(path, _)| export_path_key(Path::new(path)).strip_prefix(&given).map(str::to_string)))
+      .filter_map(|path| path.split('/').next().map(str::to_string)).collect::<HashSet<_>>();
+    let mut left = Vec::new();
+    let settled = (|| -> Result<(), String> {
+      delivery.validate_initial_ownership()?;
+      let folder = self.infrastructure.owned_scratch(delivery)?;
+      for entry in std::fs::read_dir(&folder).map_err(|error| error.to_string())? {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let (name, path) = (entry.file_name(), entry.path());
+        if admitted.contains(&export_path_key(Path::new(&name))) { continue; }
+        let removed = std::fs::symlink_metadata(&path)
+          .and_then(|metadata| if metadata.is_dir() { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) });
+        if let Err(error) = removed { left.push(format!("{}: {error}", name.to_string_lossy())); }
+      }
+      self.workspace.settle_root(&Self::workspace_key(&folder), measured_scratch_usage(&folder, Path::new(""))?,
+        scratch.reserved_bytes, scratch.reserved_entries)
+    })();
+    if let Err(error) = settled { left.push(error); }
+    if !left.is_empty() {
+      log::warn!("export {}: what its render left could not all be removed, and stays counted: {}", delivery.id, left.join("; "));
+    }
+  }
+
   fn create_initial_entry(&self, entries: &mut HashMap<String, ExportDelivery>, planned: ExportDelivery,
     kind: InitialEntryKind) -> Result<ExportDelivery, String> {
     if planned.version != 3 { return Err("new export entries require versioned ownership evidence".into()); }
@@ -2666,6 +2698,10 @@ impl Supervisor {
   }
 
   pub fn recover_exports(&self) -> Vec<(String, String)> {
+    // First, before any export runs again: what a dead launch's exports left is still in their folders, and counted.
+    for delivery in self.deliveries.lock().unwrap_or_else(|error| error.into_inner()).values() {
+      if !self.lock().jobs.get(&delivery.id).is_some_and(|job| job.state != JobState::Exited) { self.release_render_parts(delivery); }
+    }
     let mut failures = Vec::new();
     let recoverable = self.delivery_list();
     for delivery in recoverable {
@@ -3163,14 +3199,17 @@ impl Supervisor {
       return;
     }
     let mut output_claim = None;
-    if let Err(error) = self.admit_step(&mut spec, &dependency_spec, step, &mut output_claim) {
+    let admitted = self.admit_step(&mut spec, &dependency_spec, step, &mut output_claim);
+    // The job holds its output claim from here, not this frame: `finish` lets it go and may start the lane's next export,
+    // which waits for it, before it returns here.
+    if let Some(output_claim) = output_claim { output_claim.retain(); }
+    if let Err(error) = admitted {
       self.finish(&spec.id, step, Some(-1), Some(error));
       return;
     }
     let me = self.clone();
     let id = spec.id.clone();
     let on_event: Arc<dyn Fn(ProcEvent) + Send + Sync> = Arc::new(move |ev| me.on_event(&id, step, ev));
-    if let Some(output_claim) = output_claim { output_claim.retain(); }
     let started = if is_streamed(&spec) {
       let owner = self.clone();
       let retained = dependency_spec;
@@ -3342,6 +3381,9 @@ impl Supervisor {
           l.running = None;
         }
       }
+      // Before the claim goes and the lane moves on: the next export's limit is fixed once, by what is counted at that moment.
+      drop(st);
+      if let Some(delivery) = deliveries.get(id) { self.release_render_parts(delivery); }
       (lane, view)
     };
     self.finish_output_claim(id);
@@ -9601,5 +9643,201 @@ mod tests {
     backdate_tree(&held, 48);
     start_exports(dir.path(), Arc::new(Fake::default())).unwrap();
     assert!(!held.exists());
+  }
+
+  // art-daddy/backlog#604: what all exports hold together is limited, and an export's final file gets its share once, when it
+  // starts. Each test runs two exports on the real filesystem, the second waiting in the line, and reads the second's share.
+
+  /// How long a test waits for what must come: only a hang reaches it.
+  const HANG: std::time::Duration = std::time::Duration::from_secs(120);
+  const PART: usize = 1_000_000;
+  const FILM: &[u8] = b"the whole film";
+
+  /// What was logged while the tests ran: a test looks for a name only it uses.
+  struct Log(Mutex<Vec<String>>);
+  static LOG: Log = Log(Mutex::new(Vec::new()));
+  impl log::Log for Log {
+    fn enabled(&self, _: &log::Metadata) -> bool { true }
+    fn log(&self, record: &log::Record) { self.0.lock().unwrap().push(record.args().to_string()); }
+    fn flush(&self) {}
+  }
+
+  /// A final file being written: what its writer holds of the exports' common space (stream.rs `FinalOutput`).
+  struct Film { stage: PathBuf, key: String, limit: u64, charge: workspace::Charge, space: Arc<Workspace> }
+
+  /// Takes space as the app's own workers do, a part through its capture and a final file through its one reservation, and ends
+  /// each step when the test says so.
+  #[derive(Default)]
+  struct Worker {
+    events: Mutex<HashMap<String, Arc<dyn Fn(ProcEvent) + Send + Sync>>>,
+    parts: Mutex<HashMap<String, ScratchOutput>>,
+    films: Mutex<HashMap<String, Film>>,
+    limits: Mutex<HashMap<String, u64>>,
+    /// Exports whose final step cannot be started.
+    refused: Mutex<Vec<String>>,
+  }
+
+  impl Spawner for Worker {
+    fn identity(&self, program: &str) -> Result<ArtifactIdentity, String> { super::export_delivery_tests::NoSpawn.identity(program) }
+    fn spawn(&self, spec: &JobSpec, on_event: Arc<dyn Fn(ProcEvent) + Send + Sync>, space: Arc<Workspace>) -> Result<u32, String> {
+      let id = spec.id.clone();
+      if let Some((part, _)) = ScratchOutput::capture(spec, space.clone())? {
+        self.parts.lock().unwrap().insert(id.clone(), part);
+      } else {
+        if self.refused.lock().unwrap().contains(&id) { return Err("no such file".into()); }
+        let stage = PathBuf::from(spec.meta["_native_final_stage"].as_str().ok_or("no final file")?);
+        let key = Supervisor::workspace_key(&stage);
+        space.account_allocated(&key, allocation::Inventory::for_file(&stage)?)?;
+        let (limit, charge) = space.reserve_output(&key)?;
+        self.limits.lock().unwrap().insert(id.clone(), limit);
+        self.films.lock().unwrap().insert(id.clone(), Film { stage, key, limit, charge, space });
+      }
+      self.events.lock().unwrap().insert(id, on_event);
+      Ok(1)
+    }
+    fn kill(&self, _: &str, _: u32) {}
+  }
+
+  impl Worker {
+    fn exit(&self, id: &str, code: i32) {
+      let event = self.events.lock().unwrap().remove(id).expect("a running step");
+      event(ProcEvent::Exit(Some(code)));
+    }
+    fn end_part(&self, id: &str) {
+      let mut part = self.parts.lock().unwrap().remove(id).expect("a running part");
+      part.write(&vec![7; PART]).unwrap();
+      part.finish(Some(0)).unwrap();
+      self.exit(id, 0);
+    }
+    /// A film that ends badly leaves nothing, as the app's writer does.
+    fn end_film(&self, id: &str, well: bool) {
+      let Film { stage, key, limit, charge, space } = self.films.lock().unwrap().remove(id).expect("a running final step");
+      if well { std::fs::write(&stage, FILM).unwrap(); } else { std::fs::remove_file(&stage).unwrap(); }
+      charge.retain();
+      space.release(&key, limit - if well { FILM.len() as u64 } else { 0 }, u64::from(!well));
+      space.settle_output_writer(&key);
+      self.exit(id, if well { 0 } else { 1 });
+    }
+    fn limit(&self, id: &str) -> u64 { self.limits.lock().unwrap().get(id).copied().expect("the export did not reach its final step") }
+  }
+
+  /// Two exports, the second behind the first in the line, each made from one part or, with `false`, in one command.
+  struct Line { dir: tempfile::TempDir, jobs: Supervisor, worker: Arc<Worker>, folders: [PathBuf; 2], admitted: Vec<(PathBuf, Option<Vec<u8>>)> }
+
+  impl Line {
+    fn start(parts: [bool; 2], refused: bool) -> Self {
+      let dir = tempfile::tempdir().unwrap();
+      let worker = Arc::new(Worker::default());
+      if refused { worker.refused.lock().unwrap().push("first".into()); }
+      let jobs = start_exports(dir.path(), worker.clone()).unwrap();
+      let exports = [("first", parts[0]), ("second", parts[1])].map(|(id, part)| {
+        let media = dir.path().join(format!("{id}.bin"));
+        std::fs::write(&media, "the picture").unwrap();
+        let delivery = jobs.prepare_delivery(id.into(), "project".into(), dir.path().join(format!("{id}.partial")).to_string_lossy().into(),
+          dir.path().join(format!("{id}.mp4")).to_string_lossy().into(), DeliverySource::Render { paths: vec![media.to_string_lossy().into()] }).unwrap();
+        let folder = jobs.stage_render_scratch(id, vec![RenderScratchFile { name: "filter.ffgraph".into(), content: "null".into() }], vec![]).unwrap();
+        // Not staged, but there at admission, which fingerprints it like the rest: the export's last check reads it again.
+        std::fs::write(Path::new(&folder).join("beside.txt"), "beside").unwrap();
+        let mut commands = vec![vec!["-f".to_string(), "mp4".into(), delivery.stage_path]];
+        if part { commands.insert(0, vec!["-f".into(), "nut".into(), "part-0.nut".into()]); }
+        JobSpec { id: id.into(), lane: EXPORT_LANE.into(), program: "ffmpeg".into(), args: commands.remove(0), steps: commands,
+          cwd: Some(folder), meta: serde_json::json!({ "kind": "export" }) }
+      });
+      let folders = exports.each_ref().map(|spec| PathBuf::from(spec.cwd.as_ref().unwrap()));
+      let admitted = tree(&folders[0]);
+      for spec in exports { jobs.submit(spec).unwrap(); }
+      Self { dir, jobs, worker, folders, admitted }
+    }
+  }
+
+  /// The line after its first export ran to its `end`.
+  fn after(end: &str, part: bool) -> Line {
+    let line = Line::start([part, false], end == "not started");
+    if part { line.worker.end_part("first"); }
+    if end == "cancelled" { assert!(line.jobs.kill("first")); }
+    if end != "not started" { line.worker.end_film("first", end == "well"); }
+    assert_eq!(state(&line.jobs, "first").state, JobState::Exited, "{end}");
+    line
+  }
+
+  #[test]
+  fn the_next_export_is_not_held_to_what_an_ended_export_left() {
+    for end in ["well", "failed", "cancelled", "not started"] {
+      let line = after(end, true);
+      assert_eq!(line.worker.limit("second"), after(end, false).worker.limit("second"), "after an export that ended: {end}");
+      assert_eq!(tree(&line.folders[0]), line.admitted, "{end}");
+      if end == "well" {
+        line.jobs.verify_delivery("first").unwrap();
+        line.jobs.publish_delivery("first").unwrap();
+        assert_eq!(std::fs::read(line.dir.path().join("first.mp4")).unwrap(), FILM);
+      }
+    }
+  }
+
+  #[test]
+  fn what_cannot_be_removed_of_an_ended_export_stays_counted_and_the_line_goes_on() {
+    let _ = log::set_logger(&LOG);
+    log::set_max_level(log::LevelFilter::Warn);
+    let line = Line::start([true, false], false);
+    line.worker.end_part("first");
+    // What a streamed render leaves when its folder cannot be removed, with a file in it that something still holds open.
+    let held = line.folders[0].join("native-stream-held");
+    std::fs::create_dir(&held).unwrap();
+    std::fs::write(held.join("audio.nut"), vec![7; 100_000]).unwrap();
+    let blocker = super::export_delivery_tests::CleanupBlocker::open(&held.join("audio.nut"));
+    line.worker.end_film("first", true);
+    let counted = after("well", false).worker.limit("second") - line.worker.limit("second");
+    assert!((100_000..PART as u64).contains(&counted), "{counted} bytes are counted for the 100000 that are left");
+    assert!(LOG.0.lock().unwrap().iter().any(|line| line.contains("native-stream-held")));
+    drop(blocker);
+    line.jobs.verify_delivery("first").unwrap();
+    line.jobs.publish_delivery("first").unwrap();
+    let before = line.jobs.workspace.available_bytes();
+    assert!(line.jobs.complete_delivery("first").unwrap());
+    assert!(!line.folders[0].exists());
+    assert!(line.jobs.workspace.available_bytes() - before >= 100_000);
+  }
+
+  #[test]
+  fn an_ended_export_is_cleared_at_the_next_launch_when_the_app_died_around_its_end() {
+    // The app died with the first export's end on record: its part just removed, or still there (put back). The second's own
+    // part was half written.
+    let second_limit = |part: bool, put_back: bool| {
+      let line = Line::start([part, true], false);
+      if part { line.worker.end_part("first"); }
+      line.worker.end_film("first", true);
+      line.worker.events.lock().unwrap().clear();
+      line.worker.parts.lock().unwrap().clear();
+      if part { std::fs::write(line.folders[1].join(".tmpdead"), vec![7; PART]).unwrap(); }
+      if put_back { std::fs::write(line.folders[0].join("part-0.nut"), vec![7; PART]).unwrap(); }
+      let worker = Arc::new(Worker::default());
+      let jobs = start_exports(line.dir.path(), worker.clone()).unwrap();
+      let failures = jobs.recover_exports();
+      assert!(failures.is_empty(), "{failures:?}");
+      worker.end_part("second");
+      jobs.verify_delivery("first").unwrap();
+      jobs.publish_delivery("first").unwrap();
+      assert_eq!(std::fs::read(line.dir.path().join("first.mp4")).unwrap(), FILM);
+      worker.limit("second")
+    };
+    for put_back in [false, true] {
+      assert_eq!(second_limit(true, put_back), second_limit(false, false), "the ended export's part put back: {put_back}");
+    }
+  }
+
+  #[test]
+  fn the_next_export_starts_after_an_ended_export_whose_step_was_refused_with_its_space_claimed() {
+    let line = Line::start([true, false], false);
+    // The first export's source changes while its part is made: its final step is refused, after it claimed the final file's space.
+    std::fs::write(line.dir.path().join("first.bin"), "another picture").unwrap();
+    let (sender, ended) = std::sync::mpsc::channel();
+    let worker = line.worker.clone();
+    let ending = std::thread::spawn(move || { worker.end_part("first"); sender.send(()).unwrap(); });
+    let in_time = ended.recv_timeout(HANG).is_ok();
+    if !in_time { line.jobs.kill("second"); } // ends the wait, so that the thread can be joined
+    ending.join().unwrap();
+    assert!(in_time, "the next export waited for the space of an export that had ended");
+    assert_eq!(state(&line.jobs, "first").code, Some(-1));
+    assert_eq!(line.worker.limit("second"), after("not started", false).worker.limit("second"));
   }
 }
