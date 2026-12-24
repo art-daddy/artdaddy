@@ -477,12 +477,19 @@ const filterAlone = (args: readonly string[]): boolean =>
 const toldOf = (args: readonly string[]): string | undefined => args[args.indexOf("-l") + 1];
 
 describe("music with no voice, with the voice filter (art-daddy/backlog#278)", () => {
+  /** The `-dl` capture over speech, naming its file as the engine names the one it is handed (its `-f`, by which that
+   *  launch is read): the stand-in path the capture was saved with is replaced by the launch's own. */
+  const speechHeardBy = (args: readonly string[]): string =>
+    SPEECH_HEARD_STDERR.replace(
+      /^main: processing '[^'\r\n]*'/m,
+      () => `main: processing '${args[args.indexOf("-f") + 1]}'`,
+    );
   const engine =
     (speech: boolean) =>
     (_: number, args: string[]): Say =>
       args.includes("-dl")
         ? speech
-          ? { language: "", text: "", json: SPEECH_HEARD, stderr: SPEECH_HEARD_STDERR }
+          ? { language: "", text: "", json: SPEECH_HEARD, stderr: speechHeardBy(args) }
           : { language: "", text: "", json: MUSIC_HEARD, stderr: MUSIC_HEARD_STDERR }
         : filterAlone(args)
           ? speech

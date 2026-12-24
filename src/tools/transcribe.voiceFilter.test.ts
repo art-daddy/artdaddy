@@ -144,11 +144,17 @@ const plain = (language: string, text: string) => ({
 });
 
 /** What the engine prints about a run over one file, as whisper-cli v1.9.2 does: `voiced` is the samples its filter
- *  left (absent: it printed no such line). */
-const stderrOf = (opts: { language?: string; p?: number; voiced?: number; seconds?: number }) =>
+ *  left (absent: it printed no such line); `file` the path it was handed with `-f`, as it names it. */
+const stderrOf = (opts: {
+  language?: string;
+  p?: number;
+  voiced?: number;
+  seconds?: number;
+  file?: string;
+}) =>
   [
     "whisper_backend_init_gpu: no GPU found",
-    `main: processing 'C:\\w\\a.wav' (${Math.round((opts.seconds ?? 64.6) * 16000)} samples, ${(opts.seconds ?? 64.6).toFixed(1)} sec), 6 threads, 1 processors, 1 beams + best of 1, lang = auto, task = transcribe, timestamps = 1 ...`,
+    `main: processing '${opts.file ?? "C:\\w\\a.wav"}' (${Math.round((opts.seconds ?? 64.6) * 16000)} samples, ${(opts.seconds ?? 64.6).toFixed(1)} sec), 6 threads, 1 processors, 1 beams + best of 1, lang = auto, task = transcribe, timestamps = 1 ...`,
     ...(opts.voiced === undefined
       ? []
       : [
@@ -1203,7 +1209,7 @@ describe("round 2 of the review (art-daddy/artdaddy#84): the filter's own launch
     const r = rig((launch, args) => ({
       ...patched(SPOKEN, DECODED)(launch, args),
       stderr: args.includes("-dl")
-        ? stderrOf({ language: "en", p: 0.97 })
+        ? stderrOf({ language: "en", p: 0.97, file: args[args.indexOf("-f") + 1] })
         : stderrOf({ language: args[args.indexOf("-l") + 1] === "auto" ? "en" : undefined }),
     }));
     const jobs = new FakeJobs();
@@ -1805,6 +1811,39 @@ describe("an unsure or unattributable language heard in the voice never decides 
     expect(argOf(r.launches[1], "-l")).toBe("auto");
     expect(lastSpeechLanguage()).toBe("en");
   });
+
+  it.each(["another file", "a file of the same name in another folder"] as const)(
+    "a sure guess printed for %s, by a launch over one file, leaves the language to the decode (review round 2, F1)",
+    async (printedFor) => {
+      const { speech } = fixture("spans-speech.json");
+      const ordinary = fixture("plain-speech.json");
+      const r = rig((_, a) => {
+        const wav = argOf(a, "-f");
+        if (a.includes("-dl")) {
+          const other =
+            printedFor === "another file"
+              ? String.raw`C:\w\a.wav`
+              : wav.replace(/[^/\\]+(?=[/\\][^/\\]+$)/, "elsewhere");
+          expect(other).not.toBe(wav);
+          return {
+            outputs: [{ speech, result: { language: "hi" }, transcription: [] }],
+            stderr: printedOf(other, "hi", 0.95),
+          };
+        }
+        if (a.includes("--vad-spans-only")) return { outputs: [{ speech }] };
+        return argOf(a, "-l") === "auto"
+          ? { outputs: [ordinary], stderr: printedOf(wav, "en", 0.996725) }
+          : { outputs: [atTwoSeconds("hi", "namaste")] };
+      });
+      const result = await runWhisper(r.ctx, freshSrc());
+      expect(r.launches.map(kindOf)).toEqual(["language", "decode"]);
+      expect(argOf(r.launches[1], "-l")).toBe("auto");
+      expect({ language: result.language, vegetable: words(result).includes("vegetable") }).toEqual(
+        { language: "en", vegetable: true },
+      );
+      expect(lastSpeechLanguage()).toBe("en");
+    },
+  );
 
   it.each([
     ["slash-only", 0.31, 0.29],

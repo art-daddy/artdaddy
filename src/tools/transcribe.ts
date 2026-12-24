@@ -2834,9 +2834,7 @@ async function engineFor(
           heard.map((h) => ({ record: h?.record ?? null, language: h?.language ?? null })),
         );
         const voiced = items.filter((_, i) => heard[i]?.record.found === true);
-        const sure =
-          language !== null &&
-          sureInVoice(run.stderr, voiced, language, meta.kind === "transcripts");
+        const sure = language !== null && sureInVoice(run.stderr, voiced, language);
         return settleFirst(run, items, heard, sure ? { language, stderr: run.stderr } : null);
       }
       languageFromVoiceOff = true;
@@ -2903,7 +2901,7 @@ async function engineFor(
       decoding = withLanguage(decoding, known.language);
       for (const [i, m] of items.entries()) {
         if (silent.has(i)) continue;
-        const call = languageCallOf(known.stderr, m, known.language, meta.kind === "transcripts");
+        const call = languageCallOf(known.stderr, m, known.language, true);
         m.voiceLanguage = { language: known.language, p: call?.p ?? null };
       }
     } else {
@@ -3261,18 +3259,21 @@ function detectedLanguage(data: WhisperCppJson, requested: string | undefined): 
   return said || (requested && requested !== "auto" ? whisperCode(requested) : "");
 }
 
-/** What the engine said, on stderr, about the language it detected for this run's file: the file's own detection, found by
- *  the `-f` it was given (one run reads one file; a run over several names each), or null when it said nothing that can be
- *  told to be this file's. One for another language than the output's is not this file's either. */
+/** What the engine said, on stderr, about the language it detected for this run's file: the file's own detection, or null
+ *  when it said nothing that can be told to be this file's. `byPath`: only a detection printed for a path the file was
+ *  handed as (`meta.wavs`, {@link samePath}) is its own, as a run over several files names each, and as the filter's own
+ *  launch is read for one file as for many, since what it says decides the decode's language (art-daddy/backlog#325).
+ *  Otherwise a run over one file that printed one detection is taken as that file's, whatever path it printed. One for
+ *  another language than the output's is not this file's either. */
 function languageCallOf(
   stderr: string,
   meta: TranscriptJobMeta,
   detected: string,
-  batch: boolean,
+  byPath: boolean,
 ): LanguageCall | null {
   const calls = whisperLanguageCalls(stderr);
   const mine =
-    !batch && calls.length === 1
+    !byPath && calls.length === 1
       ? calls[0]
       : calls.find((c) => meta.wavs.some((w) => samePath(w, c.file)));
   return mine && whisperCode(mine.language) === detected ? mine : null;
@@ -3294,19 +3295,19 @@ function knownSure(call: { readonly p: number } | null): boolean {
 }
 
 /** Whether a run may be decoded in the `language` its filter's own launch heard in the voice of every file with voice
- *  (art-daddy/backlog#325): only when that launch printed, for each of those files, a detection of its own (its `-f`, in
- *  that language, {@link languageCallOf}) that the engine was sure of ({@link knownSure}). One that is missing (the engine
- *  said nothing of the file, or the middle of what it printed was dropped), another file's, in another language than the
- *  file's output, or unsure leaves the language to the decode, as before that launch existed: a guess made on the first
- *  seconds of voice would decide every word of the file, and a slower right answer beats a fast wrong one. */
+ *  (art-daddy/backlog#325): only when that launch printed, for each of those files, a detection of its own (printed for a
+ *  path the file was handed as, in that language, {@link languageCallOf}), one file or many, that the engine was sure of
+ *  ({@link knownSure}). One that is missing (the engine said nothing of the file, or the middle of what it printed was
+ *  dropped), printed for another path, in another language than the file's output, or unsure leaves the language to the
+ *  decode, as before that launch existed: a guess made on the first seconds of voice would decide every word of the file,
+ *  and a slower right answer beats a fast wrong one. */
 function sureInVoice(
   stderr: string,
   voiced: readonly TranscriptJobMeta[],
   language: string,
-  batch: boolean,
 ): boolean {
   return (
-    voiced.length > 0 && voiced.every((m) => knownSure(languageCallOf(stderr, m, language, batch)))
+    voiced.length > 0 && voiced.every((m) => knownSure(languageCallOf(stderr, m, language, true)))
   );
 }
 

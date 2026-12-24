@@ -9,6 +9,7 @@ import path from "node:path";
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 
+import { jobStderr } from "./jobSupervisor";
 import {
   GPU_MAKERS,
   backendFamily,
@@ -769,6 +770,40 @@ describe("what the engine said about the language it detected, for each file", (
       `main: processing '${named}' (16000 samples, 1.0 sec), 8 threads, 1 processors\n` +
       `read_audio_data: reading audio data from '${named}' ...\n`;
     expect(whisperLanguageCalls(stderr)).toEqual([]);
+  });
+
+  it("does not attribute a detection across a native stderr gap", () => {
+    const truncated = [
+      "main: processing 'C:/first/voice.wav' (16000 samples, 1.0 sec)",
+      "\u2026[90000 bytes elided]\u2026",
+      "whisper_full_with_state: auto-detected language: hi (p = 0.950000)",
+    ].join("\n");
+    expect(whisperLanguageCalls(truncated)).toEqual([]);
+  });
+
+  it("across the gap the job supervisor leaves, reads a detection only for a file read after it", () => {
+    const reading = (file: string): string =>
+      `main: processing '${file}' (16000 samples, 1.0 sec), 8 threads, 1 processors`;
+    const detected = "whisper_full_with_state: auto-detected language: hi (p = 0.950000)";
+    // The supervisor keeps a head and a tail of the output and cuts them where their sizes end, not where a line does.
+    const kept = (head: string, tail: string): string =>
+      jobStderr({ stderr_head: head, stderr_elided: 90000, stderr_tail: tail });
+    for (const eol of ["\n", "\r\n"]) {
+      const lines = (...l: string[]): string => l.join(eol) + eol;
+      const first = reading("C:/first/voice.wav");
+      const second = reading("C:/second/voice.wav");
+      // A file whose line the gap cut in two: what was read before the gap may not be what the detection was for.
+      expect(
+        whisperLanguageCalls(
+          kept(lines(first) + second.slice(0, 30), second.slice(30) + eol + lines(detected)),
+        ),
+        "cut",
+      ).toEqual([]);
+      // A file read after the gap, its detection after that: its own.
+      expect(whisperLanguageCalls(kept(lines(first), lines(second, detected))), "after").toEqual([
+        { file: "C:/second/voice.wav", language: "hi", p: 0.95 },
+      ]);
+    }
   });
 
   it("property: every detection read is one the engine printed, for the file read just before it", () => {

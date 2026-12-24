@@ -20,6 +20,8 @@ const SAMPLE_RATE = 16000;
 const PROCESSING = /main: processing '[^\n]*' \((\d+) samples, [\d.]+ sec\), (\d+) threads/g;
 /** What the job supervisor leaves where it dropped the middle of a long output (jobStderr). */
 const ELIDED = /…\[\d+ bytes elided\]…/;
+/** The same mark as both ends of the supervisor write it (jobStderr, jobs.rs `kept_text`): alone on its line. */
+const ELIDED_LINE = new RegExp(`^${ELIDED.source}$`);
 
 /** What the run said about itself. A batch (one run over several files) prints a line for each file it
  *  read and one total for them all, so its audio is the sum of those lines; pass `{ batch: true }` to
@@ -85,12 +87,18 @@ const DETECTED = /^whisper_full_with_state: auto-detected language: (\S+) \(p = 
 
 /** Every language the engine detected, one for each file it read with `-l auto`, in the order it read them. A detection
  *  belongs to the file of the `main: processing` line before it; one with no such line before it, or a second one for the
- *  same file, is not read. A line is read only from its first character, so a file name that spells one is not one. */
+ *  same file, is not read. Where the job supervisor dropped the middle of a long output, a detection after the mark
+ *  belongs to no file until the next `main: processing` line: the dropped part may have held the line of the file it was
+ *  for. A line is read only from its first character, so a file name that spells one is not one. */
 export function whisperLanguageCalls(stderr: string): LanguageCall[] {
   const calls: LanguageCall[] = [];
   let file: string | null = null;
   for (const raw of stderr.split("\n")) {
     const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+    if (ELIDED_LINE.test(line)) {
+      file = null;
+      continue;
+    }
     const reading = READING.exec(line);
     if (reading) {
       file = reading[1];
