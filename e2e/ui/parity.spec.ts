@@ -180,11 +180,12 @@ test.describe("the preview draws what the export shows (whole frames)", () => {
   // art-daddy/backlog#119. A decoder gives pictures out in the order they are shown and keeps some back until later
   // ones are in, so paused on some frames the preview waited for ever. Which frames depends on the file and on the
   // web view's decoder: hence every frame of a file whose pictures are stored out of order, stepped through in one
-  // client (the decoder goes on from where it was), then jumped about in. Its white bar stands 8 px further at every
-  // frame, so the picture says which frame it is.
+  // client (the decoder goes on from where it was), then jumped about in. Frame 37 comes after three B-frames and is
+  // jumped to from the group before its own: Chromium's own decoder never gave it out. The file's white bar stands
+  // 8 px further at every frame, so the picture says which frame it is.
   test("every frame a playhead rests on is the one shown, in a file with B-frames", async () => {
     const steps = Array.from({ length: 60 }, (_, i) => i);
-    const jumps = [41, 7, 58, 23, 59, 0, 36, 20, 13];
+    const jumps = [41, 7, 37, 58, 23, 59, 0, 36, 20, 13];
     const { lines, errors } = await page.evaluate(
       ([frames, y]) =>
         (
