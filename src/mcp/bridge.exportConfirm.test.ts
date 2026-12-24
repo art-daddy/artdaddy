@@ -697,7 +697,7 @@ describe("what does not change", () => {
     const stop = new AbortController();
     let result: Any = null;
     const run = openToolHost("proj")
-      .run("export", {}, { surface: "app", signal: stop.signal, origin: AGENT })
+      .run("export", {}, { surface: "app", signal: stop.signal, origin: AGENT, work: undefined })
       .then((value) => (result = value));
     await until(() => question() !== null, "the person was asked");
     for (let i = 0; i < 50; i++) await tick();

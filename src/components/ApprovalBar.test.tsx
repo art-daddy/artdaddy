@@ -32,7 +32,7 @@ function pending(name: string, args: Record<string, unknown> = {}): PendingAppro
 }
 
 function bar(p: PendingApproval, onApprove = vi.fn(), onDeny = vi.fn()) {
-  return <ApprovalBar pending={p} onApprove={onApprove} onDeny={onDeny} />;
+  return <ApprovalBar pending={p} work={undefined} onApprove={onApprove} onDeny={onDeny} />;
 }
 
 const settle = () => act(async () => {});

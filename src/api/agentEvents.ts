@@ -13,6 +13,7 @@
 // Carries NO identity: the server takes that from the authenticated request.
 import { apiBase } from "./config";
 import { reportExport } from "./exportEvents";
+import { exportOwnerOf } from "./exportOwner";
 import type { ExportLimit, ExportStarter, TraceEvent } from "./exportVocabulary";
 import { authedFetch, hasSession } from "./auth";
 import { accountFetch, isSomeoneElses, owned, workNow, type Work } from "./sessionGate";
@@ -362,12 +363,20 @@ export interface ExportRefusalFacts {
 }
 
 /** What an export that was refused before it began is reported as: the same whether a tool call or the chat
- *  card's Try again asked for it, so the two can never describe a refusal differently. */
+ *  card's Try again asked for it, so the two can never describe a refusal differently. `work` is the call that
+ *  asked: the refusal is its account's, also when another has signed in by the time it is refused. */
 export function refusalReport(
   facts: ExportRefusalFacts | undefined,
-  base: { elapsed_ms: number; operation: "render" | "copy" | "unknown"; error: string },
+  base: {
+    elapsed_ms: number;
+    operation: "render" | "copy" | "unknown";
+    error: string;
+    work: Work | undefined;
+  },
 ): Parameters<typeof reportExport>[0] {
+  const owner = exportOwnerOf(base.work);
   return {
+    ...(owner ? { owner } : {}),
     status: facts?.status ?? "blocked",
     elapsed_ms: base.elapsed_ms,
     operation: base.operation,
@@ -445,6 +454,7 @@ export function createToolTrace(
               elapsed_ms: Date.now() - started,
               operation: operations[index],
               error: String(object?.error ?? ""),
+              work: captured.work,
             }),
           ).catch(() => undefined);
         } catch {}

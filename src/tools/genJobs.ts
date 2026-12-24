@@ -16,6 +16,7 @@ import { reportAppError } from "../api/appEvents";
 import { apiBase, sameServer } from "../api/config";
 import { signedInUser } from "../api/exportOwner";
 import {
+  accountOfWork,
   isSomeoneElses,
   whenOwnerConfirmed,
   whenSessionVerified,
@@ -311,9 +312,11 @@ async function refuseIfOutOfCredit(): Promise<void> {
 /** Publish placeholders, record the job, fire the paid call, and return immediately. */
 export async function submitGeneration(spec: SubmitSpec): Promise<SubmitResult> {
   const { store, work } = spec;
-  // The record says whose order it is, and only they are ever asked about it: so not before the server has confirmed them.
+  // The record says whose order it is, and only they are ever asked about it: so not before the server has confirmed them, and
+  // read from the call that asked for it, not from who is signed in by the time it is written.
   await whenSessionVerified(spec.signal, work);
-  const sentAs = { ...(signedInUser() ? { owner: signedInUser() } : {}), api: apiBase() };
+  const owner = accountOfWork(work) || signedInUser();
+  const sentAs = { ...(owner ? { owner } : {}), api: work?.server ?? apiBase() };
   await refuseIfOutOfCredit();
   const ledger = await openProjectJobs(store);
   const ids = Array.from({ length: Math.max(1, spec.count) }, () => newPendingMediaId());

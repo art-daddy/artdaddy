@@ -29,7 +29,7 @@ afterEach(() => vi.unstubAllGlobals());
 describe("what the quote asks", () => {
   it("posts the inputs to the quote route of the proxy the tool would call", async () => {
     const f = serve(() => json({ priced: true, credits: 96 }));
-    expect(await quoteHold(INPUTS)).toEqual({ credits: 96 });
+    expect(await quoteHold(INPUTS, undefined)).toEqual({ credits: 96 });
     const [url, init] = f.mock.calls[0];
     expect(url).toMatch(/\/ai\/generate_video\/quote$/);
     expect(init.method).toBe("POST");
@@ -40,7 +40,7 @@ describe("what the quote asks", () => {
     const off = setClerkTokenProvider(async () => "tok-1");
     try {
       const f = serve(() => json({ priced: true, credits: 3 }));
-      await quoteHold(INPUTS);
+      await quoteHold(INPUTS, undefined);
       expect((f.mock.calls[0][1].headers as Record<string, string>).Authorization).toBe(
         "Bearer tok-1",
       );
@@ -54,7 +54,7 @@ describe("what the quote believes", () => {
   it("takes a positive finite number the server says is a price", async () => {
     for (const credits of [0.01, 1, 96, 384.5]) {
       serve(() => json({ priced: true, credits }));
-      expect(await quoteHold(INPUTS), String(credits)).toEqual({ credits });
+      expect(await quoteHold(INPUTS, undefined), String(credits)).toEqual({ credits });
     }
   });
 
@@ -72,14 +72,14 @@ describe("what the quote believes", () => {
     ["null", null],
   ])("shows nothing for %s", async (_name, body) => {
     serve(() => json(body));
-    expect(await quoteHold(INPUTS)).toBeNull();
+    expect(await quoteHold(INPUTS, undefined)).toBeNull();
   });
 
   it("holds for any body at all: nothing, or a positive finite price", async () => {
     await fc.assert(
       fc.asyncProperty(fc.jsonValue(), async (body) => {
         serve(() => json(body));
-        const quote = await quoteHold(INPUTS);
+        const quote = await quoteHold(INPUTS, undefined);
         return quote === null || (Number.isFinite(quote.credits) && quote.credits > 0);
       }),
       { numRuns: 150 },
@@ -92,14 +92,14 @@ describe("what the quote must never do", () => {
     "shows nothing, and does not throw, on a %i",
     async (status) => {
       serve(() => json({ detail: "nope" }, status));
-      expect(await quoteHold(INPUTS)).toBeNull();
+      expect(await quoteHold(INPUTS, undefined)).toBeNull();
     },
   );
 
   it("does not believe a price-shaped body on an error status", async () => {
     for (const status of [401, 404, 500, 503]) {
       serve(() => json({ priced: true, credits: 96 }, status));
-      expect(await quoteHold(INPUTS), String(status)).toBeNull();
+      expect(await quoteHold(INPUTS, undefined), String(status)).toBeNull();
     }
   });
 
@@ -107,18 +107,18 @@ describe("what the quote must never do", () => {
     serve(() => {
       throw new TypeError("Failed to fetch");
     });
-    expect(await quoteHold(INPUTS)).toBeNull();
+    expect(await quoteHold(INPUTS, undefined)).toBeNull();
     serve(() => new Response("<html>gateway</html>", { status: 200 }));
-    expect(await quoteHold(INPUTS)).toBeNull();
+    expect(await quoteHold(INPUTS, undefined)).toBeNull();
   });
 
   it("is not a paid call, so a failed quote never lands in a problem report", async () => {
     serve(() => json({ detail: "boom" }, 500));
-    await quoteHold(INPUTS);
+    await quoteHold(INPUTS, undefined);
     serve(() => {
       throw new TypeError("Failed to fetch");
     });
-    await quoteHold(INPUTS);
+    await quoteHold(INPUTS, undefined);
     expect(recentFailures()).toEqual([]);
   });
 
@@ -133,7 +133,7 @@ describe("what the quote must never do", () => {
   it("gives up quietly when the bar goes away before the request goes out", async () => {
     const controller = new AbortController();
     serve(hangUntilAborted);
-    const pending = quoteHold(INPUTS, controller.signal);
+    const pending = quoteHold(INPUTS, undefined, controller.signal);
     controller.abort();
     expect(await pending).toBeNull();
     expect(recentFailures()).toEqual([]);
@@ -142,7 +142,7 @@ describe("what the quote must never do", () => {
   it("gives up quietly when the bar goes away while the request is in flight", async () => {
     const controller = new AbortController();
     const f = serve(hangUntilAborted);
-    const pending = quoteHold(INPUTS, controller.signal);
+    const pending = quoteHold(INPUTS, undefined, controller.signal);
     await vi.waitFor(() => expect(f).toHaveBeenCalled());
     controller.abort();
     expect(await pending).toBeNull();

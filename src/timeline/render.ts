@@ -25,7 +25,8 @@ import { undecodableImageReason } from "../tools/imageDims";
 import { runProjectMutation } from "../tools/coordinator";
 import { useExportJob } from "../store/exportJob";
 import { fetchExportPolicy } from "../api/auth";
-import { resumedWork, type Work } from "../api/sessionGate";
+import { exportOwnerOf } from "../api/exportOwner";
+import { resumedWork, workNow, type Work } from "../api/sessionGate";
 import { isSignedOutGate, useAuth, whenAccountKnown } from "../store/auth";
 import { compileAnim, sampleAnim } from "./anim";
 import { brandRatio, endcardFile, watermarkFile, type Branding } from "./branding";
@@ -6674,7 +6675,8 @@ export async function exportTimelineTool(
  *  after it stays plain, as the folder does. `staysUnsegmented` says the same of an export started again without segments
  *  (exportQueue.ts `startsUnsegmented`): its own plan is not segmented, so its record cannot say so, and no later attempt is drawn in them.
  *  `clip` says the export is one clip of a call that delivered several files (exportItems.ts): that clip alone is started again, to
- *  the file it was to be, never the call's other files. */
+ *  the file it was to be, never the call's other files. A person's press is a request of its own, asked for by whoever is signed in
+ *  then; the app's own restart goes on for the account whose export failed. */
 export function retryOf(
   args: Args,
   ctx: ClientToolContext,
@@ -6700,8 +6702,12 @@ export function retryOf(
     // An export the app starts by itself stops with the signal it is given: a Cancel in the gap before it is admitted
     // reaches every await of its start, as it does for any request.
     const bound: ClientToolContext = options.signal ? { ...alive, signal: options.signal } : alive;
-    const where: ClientToolContext =
-      route && bound.exportRoute === undefined ? { ...bound, exportRoute: route } : bound;
+    const work = options.restart?.kind === "auto" ? ctx.work : workNow();
+    const where: ClientToolContext = {
+      ...bound,
+      work,
+      ...(route && bound.exportRoute === undefined ? { exportRoute: route } : {}),
+    };
     const { exportTool } = await import("./exportItems");
     const folder = options.saveTo ?? placed?.dir;
     const result = await exportTool(
@@ -6731,6 +6737,7 @@ export function retryOf(
               elapsed_ms: Date.now() - started,
               operation: "render",
               error: String(result.error ?? ""),
+              work,
             }),
           ),
         )
@@ -7178,6 +7185,8 @@ export async function prepareRenderSubmission(
     filename: request.filename,
     // Present only when the AGENT called this tool; the Export menu runs it with no origin.
     origin: ctx.origin,
+    // Whoever asked for it: planning it took a while, and another account can have signed in since.
+    owner: exportOwnerOf(ctx.work),
     via: exportVia(ctx),
     ...(request.retry
       ? { retry: { ...request.retry, ...(carry?.moved ? { moved: true as const } : {}) } }

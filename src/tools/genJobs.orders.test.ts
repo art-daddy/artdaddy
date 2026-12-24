@@ -201,6 +201,7 @@ const imageRun = (ctx: GenerationRunContext) =>
 const submitImage = (extra: Partial<Parameters<typeof submitGeneration>[0]> = {}) =>
   submitGeneration({
     store,
+    work: undefined,
     tool: "generate_image",
     label: "an image",
     mediaKind: "image",

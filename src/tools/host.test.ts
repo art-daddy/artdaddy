@@ -101,6 +101,7 @@ describe("openToolHost", () => {
           surface: "app",
           signal: new AbortController().signal,
           exportMode,
+          work: undefined,
         },
       );
       expect(toolCtx.exportMode).toBe(exportMode);
@@ -118,14 +119,14 @@ describe("openToolHost", () => {
     toolGate = new Promise((resolve) => {
       release = resolve;
     });
-    const mcp = host.run("library_op", {}, { surface: "mcp" });
+    const mcp = host.run("library_op", {}, { surface: "mcp", work: undefined });
     await vi.waitFor(() => expect(toolCtx).not.toBeNull());
     const mcpContext = toolCtx;
     toolCtx = null;
     const app = host.run(
       "library_op",
       {},
-      { surface: "app", signal: new AbortController().signal },
+      { surface: "app", signal: new AbortController().signal, work: undefined },
     );
     await vi.waitFor(() => expect(toolCtx).not.toBeNull());
     const appContext = toolCtx;
@@ -155,7 +156,7 @@ describe("openToolHost", () => {
     const app = host.run(
       "add_clips",
       {},
-      { surface: "app", signal: new AbortController().signal, trace: appTrace },
+      { surface: "app", signal: new AbortController().signal, trace: appTrace, work: undefined },
     );
     await vi.waitFor(() => expect(toolCtx).not.toBeNull());
     const appContext = toolCtx;
@@ -166,7 +167,7 @@ describe("openToolHost", () => {
       { ...agentEventContext(), surface: "mcp", mcp_client: "claude_code" },
       "41",
     );
-    const mcp = host.run("library_op", {}, { surface: "mcp", trace: mcpTrace });
+    const mcp = host.run("library_op", {}, { surface: "mcp", trace: mcpTrace, work: undefined });
     await vi.waitFor(() => expect(toolCtx).not.toBeNull());
     const mcpContext = toolCtx;
     release({ ok: true });
@@ -196,6 +197,7 @@ describe("openToolHost", () => {
         surface: "app",
         signal: controller.signal,
         exportMode: "fast",
+        work: undefined,
       },
     );
     await vi.waitFor(() => expect(toolCtx).not.toBeNull());
@@ -208,6 +210,7 @@ describe("openToolHost", () => {
         surface: "app",
         signal: new AbortController().signal,
         exportMode: "quality",
+        work: undefined,
       },
     );
     await vi.waitFor(() => expect(toolCtx).not.toBeNull());
@@ -222,7 +225,7 @@ describe("openToolHost", () => {
     expect(qualityContext.exportMode).toBe("quality");
     expect(qualityContext.detach().exportMode).toBe("quality");
     toolGate = Promise.resolve({ ok: true });
-    await host.run("export", {}, { surface: "mcp" });
+    await host.run("export", {}, { surface: "mcp", work: undefined });
     expect(toolCtx.exportMode).toBeUndefined();
   });
 
@@ -241,6 +244,7 @@ describe("openToolHost", () => {
         surface: "app",
         signal: new AbortController().signal,
         exportMode: "fast",
+        work: undefined,
       },
     );
     await vi.waitFor(() => expect(toolCtx?.exportMode).toBe("fast"));
@@ -248,7 +252,7 @@ describe("openToolHost", () => {
     await expect(pending).resolves.toMatchObject({ ok: false });
     expect(base).not.toHaveProperty("exportMode");
     toolGate = Promise.resolve({ ok: true });
-    await host.run("export", {}, { surface: "mcp" });
+    await host.run("export", {}, { surface: "mcp", work: undefined });
     expect(toolCtx.exportMode).toBeUndefined();
   });
 
@@ -263,7 +267,7 @@ describe("openToolHost", () => {
     setOpenDocumentResolver(() => ({ jobs: scope }) as Any);
     const host = openToolHost("p1");
     expect(host.has(name)).toBe(false);
-    expect(await host.run(name, {}, { surface })).toEqual({
+    expect(await host.run(name, {}, { surface, work: undefined })).toEqual({
       ok: false,
       error: `unknown agent tool: ${name}`,
     });
@@ -279,7 +283,7 @@ describe("openToolHost", () => {
       transcript_id: "chat_1",
     });
     const host = openToolHost("p1");
-    await host.run("get_timeline", {}, { surface: "mcp" });
+    await host.run("get_timeline", {}, { surface: "mcp", work: undefined });
     await flushAgentEvents();
     const body = JSON.parse(vi.mocked(fetch).mock.calls[0][1]!.body as string);
     expect(body).toMatchObject({
@@ -332,7 +336,7 @@ describe("ProjectToolHost.run effect routing (Step 4)", () => {
     await host.ready;
     let release!: (v: Any) => void;
     toolGate = new Promise((r) => (release = r)); // hold the tool in flight
-    const runP = host.run("download_video", {}, { surface: "mcp" });
+    const runP = host.run("download_video", {}, { surface: "mcp", work: undefined });
     await Promise.resolve();
     expect(toolCtx.signal).toBeInstanceOf(AbortSignal); // ran with a (job) cancellation signal
     expect(toolCtx.signal.aborted).toBe(false);
@@ -349,7 +353,7 @@ describe("ProjectToolHost.run effect routing (Step 4)", () => {
     withScope(scope);
     const host = openToolHost("p1");
     await host.ready;
-    await host.run("get_timeline", {}, { surface: "app" });
+    await host.run("get_timeline", {}, { surface: "app", work: undefined });
     expect(runSpy).not.toHaveBeenCalled(); // a read is not wrapped in the job scope
   });
 
@@ -361,7 +365,11 @@ describe("ProjectToolHost.run effect routing (Step 4)", () => {
     const ac = new AbortController();
     let release!: (v: Any) => void;
     toolGate = new Promise((r) => (release = r));
-    const runP = host.run("download_video", {}, { surface: "app", signal: ac.signal });
+    const runP = host.run(
+      "download_video",
+      {},
+      { surface: "app", signal: ac.signal, work: undefined },
+    );
     await Promise.resolve();
     expect(toolCtx.signal.aborted).toBe(false);
     ac.abort(); // Stop the turn (not a close)
@@ -376,7 +384,7 @@ describe("ProjectToolHost.run effect routing (Step 4)", () => {
     withScope(scope);
     const host = openToolHost("p1");
     await host.ready;
-    const r = (await host.run("download_video", {}, { surface: "mcp" })) as Any;
+    const r = (await host.run("download_video", {}, { surface: "mcp", work: undefined })) as Any;
     expect(r.ok).toBe(false);
     expect(String(r.error)).toContain("closing");
   });
@@ -385,7 +393,9 @@ describe("ProjectToolHost.run effect routing (Step 4)", () => {
     // No resolver -> openDocumentById returns undefined -> no job scope -> the tool still runs.
     const host = openToolHost("p1");
     await host.ready;
-    expect(await host.run("download_video", {}, { surface: "mcp" })).toEqual({ ok: true });
+    expect(await host.run("download_video", {}, { surface: "mcp", work: undefined })).toEqual({
+      ok: true,
+    });
   });
 
   // The origin is how a timeline change is told apart from an outside one (UJ-028), and it lives
@@ -403,11 +413,11 @@ describe("ProjectToolHost.run effect routing (Step 4)", () => {
     const agent = host.run(
       "add_clips",
       {},
-      { surface: "app", signal: new AbortController().signal, origin },
+      { surface: "app", signal: new AbortController().signal, origin, work: undefined },
     );
     await ticks();
     const agentCtx = toolCtx;
-    const mcp = host.run("add_clips", {}, { surface: "mcp" }); // no signal or chat origin
+    const mcp = host.run("add_clips", {}, { surface: "mcp", work: undefined }); // no signal or chat origin
     await ticks();
     const mcpCtx = toolCtx;
     expect(agentCtx).not.toBe(mcpCtx);
@@ -437,10 +447,14 @@ describe("the store every agent tool call sees", () => {
     await host.ready;
     expect(await store.resolveRef(secret)).toBe(secret); // the trusted resolver would hand it over
 
-    await host.run("library_op", {}, { surface: "mcp" });
+    await host.run("library_op", {}, { surface: "mcp", work: undefined });
     expect(await toolCtx.store.resolveRef(secret)).toBeNull();
 
-    await host.run("library_op", {}, { surface: "app", signal: new AbortController().signal });
+    await host.run(
+      "library_op",
+      {},
+      { surface: "app", signal: new AbortController().signal, work: undefined },
+    );
     expect(await toolCtx.store.resolveRef(secret)).toBeNull();
     expect(toolCtx.store.projectDir).toBe("C:/root/p9");
   });
@@ -489,7 +503,7 @@ describe("a look's report is tied to the call that made it", () => {
       },
       "rpc-7",
     );
-    await host.run("get_timeline", {}, { surface: "mcp", trace });
+    await host.run("get_timeline", {}, { surface: "mcp", trace, work: undefined });
     toolCtx.look(report());
     expect(looks(await posted())).toMatchObject([
       {
@@ -514,7 +528,7 @@ describe("a look's report is tied to the call that made it", () => {
     await host.run(
       "get_timeline",
       {},
-      { surface: "app", signal: new AbortController().signal, trace },
+      { surface: "app", signal: new AbortController().signal, trace, work: undefined },
     );
     toolCtx.look(report());
     expect(looks(await posted())).toMatchObject([{ call_id: "call_abc", surface: "app" }]);
@@ -534,11 +548,19 @@ describe("a look's report is tied to the call that made it", () => {
         { ...agentEventContext(), surface: "app", project_id: "p1" },
         id,
       );
-    const first = host.run("get_timeline", {}, { surface: "app", trace: traceOf("first") });
+    const first = host.run(
+      "get_timeline",
+      {},
+      { surface: "app", trace: traceOf("first"), work: undefined },
+    );
     await vi.waitFor(() => expect(toolCtx).not.toBeNull());
     const firstCtx = toolCtx;
     toolCtx = null;
-    const second = host.run("get_timeline", {}, { surface: "app", trace: traceOf("second") });
+    const second = host.run(
+      "get_timeline",
+      {},
+      { surface: "app", trace: traceOf("second"), work: undefined },
+    );
     await vi.waitFor(() => expect(toolCtx).not.toBeNull());
     const secondCtx = toolCtx;
     release({ ok: true });
@@ -549,7 +571,11 @@ describe("a look's report is tied to the call that made it", () => {
     // A call that starts after both finished gets its own sink, not a leftover of either.
     toolGate = Promise.resolve({ ok: true });
     toolCtx = null;
-    await host.run("get_timeline", {}, { surface: "app", trace: traceOf("third") });
+    await host.run(
+      "get_timeline",
+      {},
+      { surface: "app", trace: traceOf("third"), work: undefined },
+    );
     toolCtx.look(report());
     expect(looks(await posted()).map((e) => e.call_id)).toEqual(["first", "second", "third"]);
   });
@@ -573,11 +599,19 @@ describe("a call's progress is tied to the call that made it", () => {
     });
     live().callStarted("first", "inspect_media", 1);
     live().callStarted("second", "inspect_media", 2);
-    const first = host.run("get_timeline", {}, { surface: "app", trace: traceOf("first") });
+    const first = host.run(
+      "get_timeline",
+      {},
+      { surface: "app", trace: traceOf("first"), work: undefined },
+    );
     await vi.waitFor(() => expect(toolCtx).not.toBeNull());
     const firstCtx = toolCtx;
     toolCtx = null;
-    const second = host.run("get_timeline", {}, { surface: "app", trace: traceOf("second") });
+    const second = host.run(
+      "get_timeline",
+      {},
+      { surface: "app", trace: traceOf("second"), work: undefined },
+    );
     await vi.waitFor(() => expect(toolCtx).not.toBeNull());
     const secondCtx = toolCtx;
     firstCtx.progress(frames(1, 4));
@@ -592,7 +626,11 @@ describe("a call's progress is tied to the call that made it", () => {
     const host = openToolHost("p1");
     await host.ready;
     live().callStarted("rpc-7", "inspect_media", 1); // even were an id to collide with a row
-    await host.run("get_timeline", {}, { surface: "mcp", trace: traceOf("rpc-7", "mcp") });
+    await host.run(
+      "get_timeline",
+      {},
+      { surface: "mcp", trace: traceOf("rpc-7", "mcp"), work: undefined },
+    );
     expect(toolCtx.progress).toBeUndefined();
     expect(progressOf("rpc-7")).toBeUndefined();
   });
@@ -606,7 +644,12 @@ describe("a call's progress is tied to the call that made it", () => {
     await host.run(
       "get_timeline",
       {},
-      { surface: "mcp", trace: traceOf("rpc-8", "mcp"), progress: (p) => told.push(p) },
+      {
+        surface: "mcp",
+        trace: traceOf("rpc-8", "mcp"),
+        progress: (p) => told.push(p),
+        work: undefined,
+      },
     );
     toolCtx.progress({ done: 3, total: 255, unit: "files" });
     expect(told).toEqual([{ done: 3, total: 255, unit: "files" }]);
@@ -616,7 +659,7 @@ describe("a call's progress is tied to the call that made it", () => {
     await host.run(
       "get_timeline",
       {},
-      { surface: "app", trace: traceOf("app-1"), progress: (p) => told.push(p) },
+      { surface: "app", trace: traceOf("app-1"), progress: (p) => told.push(p), work: undefined },
     );
     toolCtx.progress(frames(2, 5));
     expect(progressOf("app-1")).toEqual(frames(2, 5));
@@ -627,7 +670,7 @@ describe("a call's progress is tied to the call that made it", () => {
     const host = openToolHost("p1");
     await host.ready;
     live().callStarted("done", "inspect_media", 1);
-    await host.run("get_timeline", {}, { surface: "app", trace: traceOf("done") });
+    await host.run("get_timeline", {}, { surface: "app", trace: traceOf("done"), work: undefined });
     live().callEnded("done");
     toolCtx.progress(frames(4, 4)); // a lane that went on after the answer
     expect(live().calls).toEqual([]);

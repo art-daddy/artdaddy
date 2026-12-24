@@ -3153,7 +3153,6 @@ async function settle(x: Settle): Promise<void> {
     : `saved as ${x.filename}`;
   // The assistant knows the export by its first attempt's id and is told how it ended once: a restart in between is part of
   // the same export (exportAttempts.ts), and is said when it happened.
-  const owner = x.owner ?? x.meta?.owner;
   const settled: SettledJob | null = cancelled
     ? null
     : refused
@@ -3165,7 +3164,8 @@ async function settle(x: Settle): Promise<void> {
           label: `the export ${x.filename}`,
           status: error ? "failed" : "done",
           startedBy: x.startedBy,
-          ...(owner ? { work: workOfAccount(apiBase(), owner) } : {}),
+          // Told to whoever asked for it. One nobody can be named for is told to nobody.
+          work: workOfAccount(apiBase(), x.owner ?? x.meta?.owner ?? ""),
           ...(error
             ? { error, ...failureForAssistant(error, chipFailure !== null) }
             : {

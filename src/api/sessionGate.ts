@@ -116,16 +116,23 @@ export function isSomeoneElses(work: Work | undefined): boolean {
   return work.account !== undefined && now !== null && now.account !== work.account;
 }
 
-/** `work` that stood still until its person pressed something (an approval, "Continue", "Try again"), as it goes on
- *  now: as it was while its sign-in lasts, under the sign-in of now when the same account has signed in again, and null
- *  when another account has, or when nobody can say whose it was. A press never hands work to another account. While the
- *  new sign-in is still being checked it goes on for its own account, and is held at the send like any other. */
+/** The account `work` belongs to: the one it names, else the one its sign-in was. Null when neither says. */
+export function accountOfWork(work: Work | undefined): string | null {
+  if (!work) return null;
+  return work.account ?? (work.epoch === undefined ? null : (accounts.get(work.epoch) ?? null));
+}
+
+/** `work` that stood still for a while (until its person pressed something: an approval, "Continue", "Try again"; or
+ *  until a project was open), as it goes on now: as it was while its sign-in lasts, under the sign-in of now when the
+ *  same account has signed in again, and null when another account has, or when nobody can say whose it was. Waiting
+ *  never hands work to another account. While the new sign-in is still being checked it goes on for its own account, and
+ *  is held at the send like any other. */
 export function resumedWork(work: Work | undefined): Work | undefined | null {
   const now = workNow();
   if (!now) return work; // nothing is held here
   if (!work) return null;
   if (!isSomeoneElses(work)) return work;
-  const owner = work.account ?? (work.epoch === undefined ? null : accounts.get(work.epoch));
+  const owner = accountOfWork(work);
   if (!owner || !sameServer(work.server, now.server)) return null;
   const current = confirmation();
   return current && current.account !== owner ? null : { ...now, account: owner };

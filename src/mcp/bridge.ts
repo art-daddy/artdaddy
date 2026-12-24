@@ -17,7 +17,7 @@ import type { ToolTrace } from "../api/agentEvents";
 import type { CallProgress } from "../store/liveWait";
 import { isFailureKey, outsideTheApp, wordedNow } from "../api/usage";
 import { compatibilityAllowsWork } from "../update/compatibility";
-import { isSomeoneElses, workNow, type Work } from "../api/sessionGate";
+import { resumedWork, workNow, type Work } from "../api/sessionGate";
 
 // Wire identifiers shared with Rust, not brand text: renaming one without the other
 // silently drops every request.
@@ -269,18 +269,20 @@ async function callTool(
   if (!host.has(name)) return nothingRan(`unknown tool: ${name}`);
   // The program asked while one account was signed in, and its call waited for the project (above). Another account
   // that signed in meanwhile has not asked for it, and would be the one to pay.
-  if (isSomeoneElses(work)) {
+  const mine = resumedWork(work);
+  if (mine === null) {
     return nothingRan({
       tool: name,
       ran: false,
       reason: "another account signed in while this call waited, so it did not run",
-      remedy: "call this again if it is still needed: it then runs for the account that is signed in now",
+      remedy:
+        "call this again if it is still needed: it then runs for the account that is signed in now",
     });
   }
 
   // No `origin` is passed: an MCP call is not part of a chat execution, so the mutation gate's
   // supersede check does not apply to it. It still runs under the project lock like any edit.
-  const out = await host.run(name, args, { surface: "mcp", signal, trace, progress, work });
+  const out = await host.run(name, args, { surface: "mcp", signal, trace, progress, work: mine });
   const failed = !!out && typeof out === "object" && (out as { ok?: boolean }).ok === false;
   const images = await mcpImageBlocks(out);
   return textResult(sanitizeForMcp(out), failed, images);
