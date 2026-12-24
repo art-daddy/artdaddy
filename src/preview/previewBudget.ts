@@ -2,7 +2,7 @@
 //
 // One budget covers every layer, photo and caption together (art-daddy/backlog#500). Most of what the preview holds is out of its
 // sight: a decoder's pictures and the textures live in the browser's GPU process, and nothing there says how much they take.
-// So it is counted here, by the size of the pictures, before anything is started.
+// So it is counted here, by size and format, before anything is started. Where neither tells, the larger is taken.
 
 export interface Size {
   w: number;
@@ -11,7 +11,7 @@ export interface Size {
 
 const GIB = 1024 ** 3;
 
-/** What the preview may hold on a PC with `gib` of memory: a quarter of it, at least 1 GiB (sixteen layers in HD, or four in
+/** What the preview may hold on a PC with `gib` of memory: a quarter of it, at least 1 GiB (fourteen layers in HD, or three in
  *  4K) and at most 4 GiB. The web view says how much there is, rounded, and many never more than 8. One that does not say
  *  (a Mac's) counts as 8. */
 export function previewBudget(
@@ -20,52 +20,74 @@ export function previewBudget(
   return Math.min(4, Math.max(1, gib / 4)) * GIB;
 }
 
-/** A decoded picture: a byte for each pixel's brightness and half of one for its colour. */
-export const pictureBytes = ({ w, h }: Size): number => Math.ceil(w * h * 1.5);
+/** Bytes for a pixel of a picture with eight bits a value and one colour for every four pixels. All H.264 and HEVC that reaches
+ *  a decoder is that. */
+const PLAIN_PIXEL = 1.5;
 
-/** A texture: four bytes for each pixel. */
+/** Bytes for a pixel as a decoder of `codec` holds it. VP9 and AV1 say in their name how much colour there is and how many bits
+ *  a value has (vp09.profile.level.bits, av01.profile.level.bits); a value of more than eight bits takes two bytes. One that
+ *  does not say counts as more than eight. */
+export function pixelBytes(codec: string): number {
+  const [family, profile, , bits] = codec.toLowerCase().split(".");
+  if (family !== "vp09" && family !== "av01") return PLAIN_PIXEL;
+  const kind = Number(profile);
+  let values = PLAIN_PIXEL;
+  if (kind % 2 === 1) values = 3;
+  else if (family === "av01" && kind === 2) values = bits === "12" ? 3 : 2;
+  return values * (bits === "08" ? 1 : 2);
+}
+
+/** Pictures a running decoder holds for itself: the eight it may refer to and the one it writes. */
+const OWN_PICTURES = 9;
+/** The most pictures taken from one decoder and not given back yet. videoSource.ts keeps to it. */
+export const OPEN_PICTURES = 8;
+/** The same for a decoder that keeps pictures back and then hands them over in one burst (art-daddy/backlog#119). */
+export const OPEN_IN_BURSTS = 29;
+
+/** Graphics chips store a picture in blocks, so its sides count rounded up. */
+const BLOCK = 128;
+const inBlocks = (side: number): number => Math.ceil(side / BLOCK) * BLOCK;
+
+/** What a running decoder holds, with the `open` pictures taken from it. */
+export const decoderBytes = (
+  { w, h }: Size,
+  perPixel = PLAIN_PIXEL,
+  open = OPEN_PICTURES,
+): number => (OWN_PICTURES + open) * inBlocks(w) * inBlocks(h) * perPixel;
+
+/** A texture, or a picture in memory that is about to become one: four bytes for each pixel. */
 export const textureBytes = ({ w, h }: Size): number => w * h * 4;
 
-/** Pictures a running decoder keeps in memory: about twelve of its own (those it refers to, those it decodes into) and the
- *  few the preview has taken from it and not given back. */
-const DECODER_PICTURES = 17;
-export const decoderBytes = (size: Size): number => DECODER_PICTURES * pictureBytes(size);
+/** The canvas: four samples of four bytes for each pixel while it is drawn, and three finished pictures on their way to the
+ *  window. */
+export const canvasBytes = ({ w, h }: Size): number => w * h * 28;
+
+export const smaller = ({ w, h }: Size, times: number): Size => ({
+  w: Math.max(1, Math.ceil(w / times)),
+  h: Math.max(1, Math.ceil(h / times)),
+});
+
+/** What a picture counts as when its file does not say how large it is. */
+export const UNKNOWN_PICTURE: Size = { w: 8192, h: 8192 };
+
+/** How many times smaller (1, 2, 4 ...) a picture can be held and still have a pixel for each one that is drawn of it. */
+export function timesSmaller(full: Size, drawn: Size): number {
+  const [w, h] = [Math.max(1, drawn.w), Math.max(1, drawn.h)];
+  let times = 1;
+  while (full.w / (times * 2) >= w && full.h / (times * 2) >= h) times *= 2;
+  return times;
+}
+
+/** The largest that the whole picture of these layers is drawn: each shows the part `src` of it, 1 for all, on `dst`. */
+export function drawnSize(layers: ReadonlyArray<{ src: Size; dst: Size }>): Size {
+  const out = { w: 0, h: 0 };
+  for (const { src, dst } of layers) {
+    out.w = Math.max(out.w, dst.w / Math.abs(src.w));
+    out.h = Math.max(out.h, dst.h / Math.abs(src.h));
+  }
+  return out;
+}
 
 /** Turns of the draw loop until the memory of a closed decoder counts as given back, about half a second. The browser frees it
  *  in its own time, in another process: closing one and starting the next at once holds both. */
 export const CLOSING_TURNS = 30;
-
-/** What all decoders of the preview hold now, by the count of `decoderBytes`: the running ones, and those closed a moment ago. */
-export class DecoderLedger {
-  private readonly running = new Map<object, number>();
-  private closing: Array<{ bytes: number; turns: number }> = [];
-
-  get bytes(): number {
-    let sum = 0;
-    for (const bytes of this.running.values()) sum += bytes;
-    for (const { bytes } of this.closing) sum += bytes;
-    return sum;
-  }
-
-  started(owner: object, bytes: number): void {
-    this.running.set(owner, bytes);
-  }
-
-  stopped(owner: object): void {
-    const bytes = this.running.get(owner);
-    if (bytes === undefined) return;
-    this.running.delete(owner);
-    this.closing.push({ bytes, turns: CLOSING_TURNS });
-  }
-
-  turn(): void {
-    this.closing = this.closing.filter((one) => --one.turns > 0);
-  }
-}
-
-/** Turns between two starts of one decoder, so that those closed while a playhead is dragged fit beside the running ones, which
- *  hold `running` of `room`: every turn when there is plenty, once in half a second when there is none to spare. */
-export function turnsBetweenStarts(running: number, room: number): number {
-  const closed = Math.max(1, Math.floor((room - running) / Math.max(1, running)));
-  return Math.ceil(CLOSING_TURNS / closed);
-}

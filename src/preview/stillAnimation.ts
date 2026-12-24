@@ -4,32 +4,37 @@
 // Its frames arrive as ONE file of PNGs written back to back (stillFramePack.ts). Each frame is
 // decoded when first needed, a few ahead of the playhead, and uploaded as its own texture, so two
 // clips of one GIF at different points of its loop each draw their own frame. A frame not decoded
-// yet never holds anything up: the frame last drawn stands in for it.
+// yet never holds anything up: the frame its clip drew last stands in for it. Room for a frame is
+// claimed before it is decoded; which ones stay is decided in previewMemory.ts alone.
 import { splitPngStream, stillFrameShown, type StillTiming } from "../media/stillFrames";
-import type { PreviewRenderer } from "./renderer";
+import { readImageSize } from "../tools/imageDims";
+import { textureBytes, UNKNOWN_PICTURE } from "./previewBudget";
+import type { PreviewMemory, Want } from "./previewMemory";
 
 /** Frames decoded ahead of the one on screen, so playback finds them ready. */
 const AHEAD = 3;
 /** Decodes in flight at once, per still. */
 const MAX_DECODES = 3;
-/** Texture memory one still may hold, in pixels; at least a few frames whatever their size. */
-const TEXTURE_PIXELS = 32e6;
-const MIN_TEXTURES = 6;
+/** Times one frame that does not decode is tried. */
+const MAX_TRIES = 3;
 
 export class AnimatedStill {
   private frames: Blob[] | null = null;
+  /** What one frame takes in memory, and again as a texture. */
+  private frameBytes = 0;
   private dead = false;
-  /** Uploaded frame textures, least recently used first. */
-  private readonly resident = new Map<number, string>();
   private readonly decoding = new Set<number>();
-  private cap = MIN_TEXTURES;
-  private lastKey: string | null = null;
+  private readonly failures = new Map<number, number>();
+  /** The frame each clip on the canvas needs on this turn. */
+  private readonly wanted = new Map<string, number>();
+  /** The texture each clip drew last. */
+  private readonly lastKeys = new Map<string, string>();
 
   constructor(
     readonly source: string,
     readonly url: string,
     private readonly timing: StillTiming,
-    private readonly renderer: () => Pick<PreviewRenderer, "setTexture" | "dropTextures"> | null,
+    private readonly memory: PreviewMemory,
     /** Something new can be drawn: a frame decoded, or the frames arrived. */
     private readonly onChange: () => void,
   ) {
@@ -49,6 +54,8 @@ export class AnimatedStill {
           `frames do not match their index (${ranges?.length ?? 0} of ${this.timing.pts.length})`,
         );
       if (this.dead) return;
+      const size = ranges.length ? readImageSize(bytes.subarray(...ranges[0])) : null;
+      this.frameBytes = textureBytes(size ? { w: size.width, h: size.height } : UNKNOWN_PICTURE);
       this.frames = ranges.map(([a, b]) => new Blob([bytes.subarray(a, b)], { type: "image/png" }));
       this.onChange();
     } catch (err) {
@@ -56,67 +63,82 @@ export class AnimatedStill {
     }
   }
 
-  /** The texture key to draw where the still is in its clip (`still` from the scene), or null while
-   *  no frame of this still is on the GPU yet (the original picture is drawn then). */
-  keyFor(fps: number, at: { k: number; len: number; speed: number }): string | null {
-    if (!this.frames || this.dead) return this.lastKey;
-    const n = this.frames.length;
-    const idx = stillFrameShown(this.timing, fps, at.k, at.len, at.speed);
-    for (let i = 1; i <= AHEAD; i++) this.decode((idx + i) % n);
-    const key = this.resident.get(idx);
-    if (key) {
-      this.resident.delete(idx); // most recently used goes last
-      this.resident.set(idx, key);
-      this.lastKey = key;
-      return key;
+  /** The texture to draw for `clip`, where the still is in it (`still` from the scene), or null while
+   *  no frame of its own is there (the original picture is drawn then). */
+  keyFor(fps: number, at: { k: number; len: number; speed: number }, clip = ""): string | null {
+    if (this.frames) {
+      const idx = stillFrameShown(this.timing, fps, at.k, at.len, at.speed);
+      this.wanted.set(clip, idx);
+      if (this.memory.has(this.keyOf(idx))) this.lastKeys.set(clip, this.keyOf(idx));
     }
-    this.decode(idx);
-    return this.lastKey;
+    const last = this.lastKeys.get(clip);
+    return last !== undefined && this.memory.has(last) ? last : null;
   }
 
-  private decode(idx: number): void {
-    if (!this.frames || this.resident.has(idx) || this.decoding.has(idx)) return;
-    if (this.decoding.size >= MAX_DECODES) return;
-    this.decoding.add(idx);
-    void createImageBitmap(this.frames[idx])
-      .then((bitmap) => {
-        this.decoding.delete(idx);
-        const r = this.renderer();
-        if (this.dead || !r) return bitmap.close();
-        this.cap = Math.max(
-          MIN_TEXTURES,
-          Math.floor(TEXTURE_PIXELS / (bitmap.width * bitmap.height)),
-        );
-        const key = `${this.source}\u0000frame\u0000${idx}`;
-        r.setTexture(key, bitmap);
-        bitmap.close(); // the texture holds the pixels now
-        this.resident.set(idx, key);
-        for (const [oldIdx, oldKey] of this.resident) {
-          if (this.resident.size <= this.cap) break;
-          if (oldKey === this.lastKey) continue; // never the frame standing in on screen
-          this.resident.delete(oldIdx);
-          r.dropTextures((k) => k === oldKey);
-        }
-        this.onChange();
-      })
-      .catch((err) => {
-        this.decoding.delete(idx);
-        console.warn(`[preview] frame ${idx} of ${this.source} did not decode`, err);
-      });
+  /** The texture `clip` needs on this turn, whether it is there or not. */
+  wantedKey(clip = ""): string | null {
+    const idx = this.wanted.get(clip);
+    return idx === undefined ? null : this.keyOf(idx);
   }
 
-  /** The frame under `key` was taken off the GPU for want of room: it is decoded again when it is needed. */
-  dropped(key: string): void {
-    for (const [idx, own] of this.resident) if (own === key) this.resident.delete(idx);
-    if (this.lastKey === key) this.lastKey = null;
+  /** The textures its clips need next, the nearest first. */
+  ahead(): string[] {
+    return this.nextFrames().map((idx) => this.keyOf(idx));
+  }
+
+  /** Decode what its clips need now and next, as far as there is room. Once a turn, after the account
+   *  has heard what is on the canvas. */
+  decode(): void {
+    for (const idx of new Set(this.wanted.values())) this.start(idx, "canvas");
+    for (const idx of this.nextFrames()) if (!this.memory.short) this.start(idx, "soon");
+    for (const clip of [...this.lastKeys.keys()])
+      if (!this.wanted.has(clip)) this.lastKeys.delete(clip);
+    this.wanted.clear();
   }
 
   close(): void {
     this.dead = true;
-    const r = this.renderer();
-    const keys = new Set(this.resident.values());
-    if (r && keys.size) r.dropTextures((k) => keys.has(k));
-    this.resident.clear();
     this.frames = null;
+    this.memory.drop((key) => key.startsWith(this.keyOf("")));
+  }
+
+  private keyOf(idx: number | ""): string {
+    return `${this.source}\u0000frame\u0000${idx}`;
+  }
+
+  private nextFrames(): number[] {
+    const count = this.frames?.length ?? 0;
+    const out = new Set<number>();
+    for (let i = 1; i <= AHEAD; i++)
+      for (const idx of this.wanted.values()) out.add((idx + i) % count);
+    return [...out];
+  }
+
+  private start(idx: number, want: Want): void {
+    const key = this.keyOf(idx);
+    if (!this.frames || this.memory.has(key) || this.decoding.has(idx)) return;
+    if (this.decoding.size >= MAX_DECODES || (this.failures.get(idx) ?? 0) >= MAX_TRIES) return;
+    const owner = {};
+    const weight = { bytes: this.frameBytes, key, texture: this.frameBytes };
+    if (this.memory.claim(owner, weight, want)) void this.read(this.frames[idx], idx, owner);
+  }
+
+  private async read(frame: Blob, idx: number, owner: object): Promise<void> {
+    this.decoding.add(idx);
+    try {
+      const bitmap = await createImageBitmap(frame);
+      try {
+        if (!this.dead && !this.memory.put(this.keyOf(idx), bitmap, "picture"))
+          throw new Error("no room for it");
+      } finally {
+        bitmap.close(); // the texture holds the pixels now
+      }
+    } catch (err) {
+      this.failures.set(idx, (this.failures.get(idx) ?? 0) + 1);
+      console.warn(`[preview] frame ${idx} of ${this.source} did not decode`, err);
+    }
+    this.decoding.delete(idx);
+    this.memory.release(owner);
+    if (!this.dead) this.onChange();
   }
 }

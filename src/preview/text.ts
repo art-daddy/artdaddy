@@ -2,6 +2,7 @@
 // word-wrap + vertical centering. Uses OffscreenCanvas 2D (works on the main
 // thread and inside the preview worker). Browser-only (OffscreenCanvas is absent
 // in the unit-test DOM) so it's excluded from coverage; textKey is pure.
+import type { Size } from "./previewBudget";
 import type { TextLayer } from "./scene";
 
 /** Stable cache key for a rasterized text layer (text + style + box size). */
@@ -10,6 +11,12 @@ export function textKey(t: TextLayer): string {
   const kara = t.karaoke ? `k${t.karaoke.sungChars}` : "";
   return `text:${t.text}|${t.fontPx}|${t.color}|${t.align}|${t.anchorV}|${t.font}|${marks}|${kara}|${t.letterSpacingPx}|${Math.round(t.box.w)}x${Math.round(t.box.h)}`;
 }
+
+/** How large the picture of a text layer is. The preview makes room for it before it is drawn. */
+export const textSize = ({ box }: TextLayer): Size => ({
+  w: Math.max(1, Math.round(box.w)),
+  h: Math.max(1, Math.round(box.h)),
+});
 
 /** Top of the text BLOCK inside its box, for a vertical anchor. Mirrors the ASS \an row the
  *  exporter emits: middle centres the block on the box centre, top starts it there and grows
@@ -31,8 +38,7 @@ export function lineDirection(text: string): "ltr" | "rtl" {
 }
 
 export function rasterizeText(t: TextLayer): ImageBitmap | null {
-  const w = Math.max(1, Math.round(t.box.w));
-  const h = Math.max(1, Math.round(t.box.h));
+  const { w, h } = textSize(t);
   const cv = new OffscreenCanvas(w, h);
   const ctx = cv.getContext("2d");
   if (!ctx) return null;

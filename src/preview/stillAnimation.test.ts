@@ -1,11 +1,14 @@
 // An animated still (a GIF or an animated WebP) in the preview: its frames arrive as one file of PNGs and are decoded a
 // few ahead of the playhead, each into its own texture. The browser parts (fetch, createImageBitmap, the WebGL renderer)
 // are faked; what is checked is what the person sees: the picture moves, a frame not decoded yet never blanks the
-// clip, texture memory stays bounded without ever dropping the frame on screen, a damaged pack stays still instead of
+// clip, what it holds stays bounded without ever dropping the frame on screen, a damaged pack stays still instead of
 // showing frames at the wrong times, and a closed still uploads nothing more.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { StillTiming } from "../media/stillFrames";
+import { frameIn, framePack } from "../test/previewStage";
+import { textureBytes, type Size } from "./previewBudget";
+import { PreviewMemory } from "./previewMemory";
 import type { PreviewRenderer } from "./renderer";
 import { AnimatedStill } from "./stillAnimation";
 
@@ -18,17 +21,7 @@ const TIMING: StillTiming = {
   passes: Infinity,
 };
 const CLIP = { len: 240, speed: 1 };
-
-/** One PNG of the pack: the signature, a private chunk carrying the frame's number, and IEND. */
-function png(index: number): number[] {
-  return [
-    ...[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a],
-    ...[0, 0, 0, 1, 0x66, 0x52, 0x41, 0x6d, index, 0, 0, 0, 0], // "fRAm", 1 byte of data
-    ...[0, 0, 0, 0, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82],
-  ];
-}
-const pack = (frames: number): Uint8Array<ArrayBuffer> =>
-  new Uint8Array(Array.from({ length: frames }, (_, i) => png(i)).flat());
+const SIZE: Size = { w: 320, h: 240 };
 
 interface Bitmap {
   frame: number;
@@ -37,39 +30,26 @@ interface Bitmap {
   close: () => void;
 }
 
-let size = { width: 320, height: 240 };
+/** The pictures decoded and not closed yet. */
+const bitmaps = new Set<Bitmap>();
 /** While set, every decode waits here until the test releases it. */
 let held: Array<() => void> | null = null;
+let decodes = 0;
 beforeEach(() => {
-  size = { width: 320, height: 240 };
+  bitmaps.clear();
   held = null;
+  decodes = 0;
   vi.stubGlobal("createImageBitmap", async (blob: Blob): Promise<Bitmap> => {
-    const bytes = new Uint8Array(await blob.arrayBuffer());
+    decodes += 1;
+    const { w, h, n } = await frameIn(blob);
     if (held) await new Promise<void>((resolve) => held!.push(resolve));
-    return { frame: bytes[16], ...size, close: () => undefined };
+    const bitmap = { frame: n, width: w, height: h, close: () => void bitmaps.delete(bitmap) };
+    bitmaps.add(bitmap);
+    return bitmap;
   });
   vi.spyOn(console, "warn").mockImplementation(() => undefined);
 });
 afterEach(() => vi.unstubAllGlobals());
-
-function serve(body: Uint8Array<ArrayBuffer>, status = 200): void {
-  vi.stubGlobal(
-    "fetch",
-    vi.fn(async () => new Response(body, { status })),
-  );
-}
-
-/** The textures on the GPU, by key: which frame each holds. */
-function gpu() {
-  const textures = new Map<string, number>();
-  const renderer = {
-    setTexture: (key: string, bitmap: Bitmap) => textures.set(key, bitmap.frame),
-    dropTextures: (drop: (key: string) => boolean) => {
-      for (const key of [...textures.keys()]) if (drop(key)) textures.delete(key);
-    },
-  } as unknown as PreviewRenderer;
-  return { textures, renderer };
-}
 
 /** Everything the still has started settles (the fetch, decodes, uploads). */
 const settle = async () => {
@@ -85,15 +65,37 @@ async function release(): Promise<number> {
   return waiting.length;
 }
 
-async function still(frames = TIMING.pts.length) {
-  serve(pack(frames));
-  const { textures, renderer } = gpu();
+/** A still of `frames` frames whose file answers with `status`, in a preview with room for `budget` frames. */
+async function still({ frames = TIMING.pts.length, status = 200, budget = Infinity } = {}) {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => new Response(framePack(frames, SIZE), { status })),
+  );
+  /** The textures on the GPU, by key: which frame each holds. */
+  const textures = new Map<string, number>();
+  const gpu = { broken: false, most: 0 };
+  const renderer = {
+    setTexture: (key: string, { frame }: Bitmap) => {
+      if (gpu.broken) throw new Error("the graphics driver is gone");
+      textures.set(key, frame);
+      gpu.most = Math.max(gpu.most, textures.size + bitmaps.size);
+    },
+    dropTextures: (drop: (key: string) => boolean) => {
+      for (const key of [...textures.keys()]) if (drop(key)) textures.delete(key);
+    },
+  } as unknown as PreviewRenderer;
+  const memory = new PreviewMemory(() => renderer, budget * textureBytes(SIZE), () => {});
   const changed = vi.fn();
-  const s = new AnimatedStill("gif.gif", "asset://frames.pack", TIMING, () => renderer, changed);
+  const s = new AnimatedStill("gif.gif", "asset://frames.pack", TIMING, memory, changed);
   await settle();
-  /** The frame the clip draws at its project frame `k`: null for the original picture, -1 for a texture that is gone. */
+  /** One turn of the draw loop with the clip at its project frame `k`. The frame it draws: null for the original picture, -1 for
+   *  a texture that is gone. */
   const drawn = (k: number): number | null => {
+    memory.turn();
     const key = s.keyFor(FPS, { k, ...CLIP });
+    const onCanvas = [key, s.wantedKey()].filter((one) => one !== null);
+    memory.look(new Map(onCanvas.map((one) => [one, SIZE])), new Set(s.ahead()));
+    s.decode();
     return key === null ? null : (textures.get(key) ?? -1);
   };
   /** Draw `k` until its own frame is up, as playback does frame after frame. */
@@ -104,7 +106,7 @@ async function still(frames = TIMING.pts.length) {
     }
     return drawn(k);
   };
-  return { s, textures, changed, drawn, warm };
+  return { s, memory, textures, gpu, changed, drawn, warm };
 }
 
 describe("an animated still in the preview", () => {
@@ -118,12 +120,9 @@ describe("an animated still in the preview", () => {
   });
 
   it("a frame taken off the GPU for want of room is decoded again, with the original picture in its place until then", async () => {
-    const { s, textures, drawn, warm } = await still();
+    const { memory, drawn, warm } = await still();
     expect(await warm(0)).toBe(0);
-    for (const key of [...textures.keys()]) {
-      textures.delete(key);
-      s.dropped(key);
-    }
+    memory.drop(() => true);
     expect(drawn(0)).toBeNull();
     expect(await warm(0)).toBe(0);
     expect(await warm(6)).toBe(2);
@@ -140,22 +139,34 @@ describe("an animated still in the preview", () => {
     expect(drawn(15)).toBe(5);
   });
 
-  it("keeps texture memory bounded while the clip plays, with what is drawn always on the GPU", async () => {
-    size = { width: 4000, height: 4000 }; // so big that only the minimum number of frames may stay
-    const { drawn, textures } = await still();
-    let most = 0;
-    for (let k = 0; k < 24; k++) {
+  it("holds no more than there is room for while the clip plays, with what is drawn always on the GPU", async () => {
+    const { drawn, gpu } = await still({ budget: 5 });
+    const seen = new Set<number | null>();
+    for (let k = 0; k < 48; k++) {
       const frame = drawn(k);
+      seen.add(frame);
       expect(frame, `at ${k}`).not.toBe(-1); // what is drawn is on the GPU
       await settle();
-      most = Math.max(most, textures.size);
     }
-    expect(most).toBeGreaterThan(1);
-    expect(most).toBeLessThanOrEqual(6);
+    expect(seen.size).toBeGreaterThanOrEqual(8); // it moved
+    expect(gpu.most).toBeGreaterThan(1);
+    expect(gpu.most).toBeLessThanOrEqual(5);
   }, 60_000);
 
+  it("a frame that cannot be uploaded is tried a few times, and leaves neither its picture nor its room behind", async () => {
+    const { memory, drawn, warm, gpu } = await still();
+    gpu.broken = true;
+    for (let n = 0; n < 4; n += 1) expect(await warm(0)).toBeNull();
+    expect(decodes).toBeLessThanOrEqual(4 * 3); // the one shown and three ahead of it
+    expect(bitmaps.size).toBe(0);
+    expect(memory.bytes).toBe(0);
+    gpu.broken = false;
+    expect(await warm(15)).toBe(5); // the others still show
+    expect(drawn(15)).toBe(5);
+  });
+
   it("stays unmoving, rather than show frames at the wrong times, when the pack does not match its index", async () => {
-    const { drawn, textures } = await still(TIMING.pts.length - 1);
+    const { drawn, textures } = await still({ frames: TIMING.pts.length - 1 });
     for (const k of [0, 6, 12]) expect(drawn(k)).toBeNull();
     await settle();
     expect(textures.size).toBe(0);
@@ -167,17 +178,14 @@ describe("an animated still in the preview", () => {
 
   // Even when the answer carries a whole pack: frames that came with an error are not trusted.
   it("stays unmoving when its frames cannot be fetched", async () => {
-    serve(pack(TIMING.pts.length), 404);
-    const { textures, renderer } = gpu();
-    const s = new AnimatedStill("gif.gif", "asset://frames.pack", TIMING, () => renderer, vi.fn());
-    await settle();
-    expect(s.keyFor(FPS, { k: 6, ...CLIP })).toBeNull();
+    const { drawn, textures } = await still({ status: 404 });
+    expect(drawn(6)).toBeNull();
     await settle();
     expect(textures.size).toBe(0);
   });
 
   it("frees its textures when closed, and uploads nothing from a decode that finishes after", async () => {
-    const { s, drawn, warm, textures } = await still();
+    const { s, memory, drawn, warm, textures } = await still();
     await warm(0);
     expect(textures.size).toBeGreaterThan(0);
     held = [];
@@ -187,5 +195,7 @@ describe("an animated still in the preview", () => {
     expect(textures.size).toBe(0);
     expect(await release()).toBeGreaterThan(0);
     expect(textures.size).toBe(0);
+    expect(bitmaps.size).toBe(0);
+    expect(memory.bytes).toBe(0);
   });
 });

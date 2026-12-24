@@ -1,18 +1,20 @@
-// When each photo of a project is read, and which are kept.
+// When each photo of a project is read, how large, and which are kept.
 //
 // All of them used to be read at once when a project opened, and kept: 300 photos of 12 megapixels asked for 13 GiB
 // (art-daddy/backlog#500). Each is still read once at the start, because the page draws its box around a photo from the size it
-// is told, but a few at a time and those on the canvas first. Only those there is room for are kept; another is read again
-// shortly before it comes up.
+// is told, but a few at a time and those on the canvas first. The picture a video shows until its own is there waits in the same
+// line. Room is claimed before a picture is decoded: one there is too little room for is held smaller, no coarser than it is
+// drawn if that is possible, and read again when there is more. One that is not on the canvas may not be kept at all; it is read
+// again shortly before it comes up.
 import { canvasFps } from "../timeline/frames";
 import { clipKind } from "../timeline/helpers";
 import type { Timeline } from "../timeline/model";
 import { visibleTracks } from "../timeline/visibility";
 import { loadImage } from "./loader";
-import { textureBytes, type Size } from "./previewBudget";
-import type { TextureShelf } from "./textureShelf";
+import { smaller, textureBytes, type Size } from "./previewBudget";
+import type { PreviewMemory, Want } from "./previewMemory";
 
-/** Photos being read at one time. Each is a whole picture in memory on its way to the GPU, which no budget has counted yet. */
+/** Pictures being read at one time. */
 const MAX_READS = 3;
 
 /** The files whose pictures come on the canvas within `seconds` of `time`. */
@@ -40,43 +42,61 @@ export function comingUp(
   return out;
 }
 
+/** One picture to read. It is also the owner of the room claimed for it, and what tells a read that is still wanted from one whose
+ *  file was removed or replaced meanwhile. */
+interface Picture {
+  readonly key: string;
+  readonly url: string;
+  /** The picture a video shows until its own is there. */
+  readonly poster: boolean;
+  /** How large it is in its file, once that is known. */
+  size: Size | null;
+  /** Not read yet since it was added. */
+  unread: boolean;
+  reading: boolean;
+}
+
 export class StillPictures {
-  private readonly urls = new Map<string, string>();
-  /** Not read yet since they were added, in the order of the timeline. */
-  private readonly unread = new Set<string>();
-  /** What the texture of each one read so far takes. */
-  private readonly weights = new Map<string, number>();
-  /** Being read: a photo, and the URL it is read from. */
-  private readonly reading = new Map<string, string>();
+  /** In the order of the timeline, but those there was no room for come last. */
+  private readonly pictures = new Map<string, Picture>();
   private reads = 0;
-  private needed: ReadonlySet<string> = new Set();
+  private needed: readonly string[] = [];
   private soon: ReadonlySet<string> = new Set();
   private closed = false;
 
   constructor(
-    private readonly shelf: TextureShelf,
+    private readonly memory: PreviewMemory,
     private readonly tell: {
-      /** A photo was read: its size, and whether it was for the first time. */
-      read(source: string, size: Size, first: boolean): void;
-      failed(source: string, error: unknown): void;
+      /** A picture was read: how large it is in its file, and whether it was for the first time. */
+      read(key: string, size: Size, first: boolean, poster: boolean): void;
+      failed(key: string, error: unknown, poster: boolean): void;
     },
   ) {}
 
-  /** A photo of the project and where to read it. It is read when `look` comes to it. */
-  add(source: string, url: string): void {
-    this.urls.set(source, url);
-    this.unread.add(source);
+  /** A picture of the project and where to read it. It is read when `look` comes to it. */
+  add(key: string, url: string, poster = false): void {
+    const old = this.pictures.get(key);
+    if (old?.url === url && old.poster === poster) return;
+    this.pictures.set(key, { key, url, poster, size: null, unread: true, reading: false });
   }
 
   /** What is still being read of it is dropped when it arrives. */
-  remove(source: string): void {
-    this.urls.delete(source);
-    this.unread.delete(source);
-    this.weights.delete(source);
+  remove(key: string): void {
+    this.pictures.delete(key);
   }
 
-  /** Which photos are drawn now, and which will be in a moment. */
-  look(needed: ReadonlySet<string>, soon: ReadonlySet<string>): void {
+  /** Forget every picture that is not `used` any more. */
+  keepOnly(used: ReadonlySet<string>): void {
+    for (const key of [...this.pictures.keys()]) if (!used.has(key)) this.remove(key);
+  }
+
+  /** The video under `key` shows its own picture: this one need not be read for it, unless it was. */
+  notNeeded(key: string): void {
+    if (this.pictures.get(key)?.unread) this.remove(key);
+  }
+
+  /** Which pictures are drawn now, the most wanted first, and which will be in a moment. */
+  look(needed: readonly string[], soon: ReadonlySet<string>): void {
     this.needed = needed;
     this.soon = soon;
     this.readOn();
@@ -84,58 +104,115 @@ export class StillPictures {
 
   close(): void {
     this.closed = true;
+    this.pictures.clear();
   }
 
-  private next(): string | undefined {
-    const waits = (source: string): boolean =>
-      this.urls.has(source) && this.reading.get(source) !== this.urls.get(source);
-    const gone = (source: string): boolean => this.unread.has(source) || !this.shelf.has(source);
-    for (const source of this.needed) if (waits(source) && gone(source)) return source;
-    // One that comes up is read again only when it can stay. Otherwise it would be dropped and read on every turn.
-    for (const source of this.soon)
-      if (waits(source) && gone(source) && this.fits(source)) return source;
-    for (const source of this.unread) if (waits(source)) return source;
-    return undefined;
+  private isCurrent(picture: Picture): boolean {
+    return this.pictures.get(picture.key) === picture;
+  }
+
+  private isThere({ key, unread }: Picture): boolean {
+    return !unread && this.memory.has(key);
+  }
+
+  /** Whether a finer one than is held would be seen. */
+  private isCoarse({ key, size }: Picture): boolean {
+    return size !== null && this.memory.timesOf(key) > this.memory.least(key, size);
+  }
+
+  /** What is still to be read, the most wanted first. Of those that are only read ahead, a few on each turn. */
+  private *waiting(): Generator<Picture> {
+    const open = (keys: Iterable<string>): Picture[] =>
+      [...keys].flatMap((key) => this.pictures.get(key) ?? []).filter((one) => !one.reading);
+    for (const one of open(this.needed)) if (!this.isThere(one)) yield one;
+    if (this.memory.short) return;
+    for (const one of open(this.needed)) if (this.isThere(one) && this.isCoarse(one)) yield one;
+    for (const one of open(this.soon)) if (!this.isThere(one)) yield one;
+    // Nobody waits for the size of a poster: one there was no room for is not tried again before it is needed.
+    const ahead = open(this.pictures.keys()).filter((one) => one.unread && !(one.poster && one.size));
+    yield* ahead.slice(0, MAX_READS);
   }
 
   private readOn(): void {
-    while (!this.closed && this.reads < MAX_READS) {
-      const source = this.next();
-      if (source === undefined) return;
-      void this.read(source, this.urls.get(source)!);
+    if (this.closed) return;
+    for (const picture of this.waiting()) {
+      if (this.reads >= MAX_READS) return;
+      if (picture.reading) continue;
+      // One whose size is known gets its room before its file is opened, or is not opened at all.
+      const times = picture.size && this.reserve(picture, picture.size);
+      if (picture.size && times === null) {
+        this.pictures.delete(picture.key);
+        this.pictures.set(picture.key, picture);
+        continue;
+      }
+      void this.read(picture, times);
     }
   }
 
-  private async read(source: string, url: string): Promise<void> {
-    const wanted = (): boolean => !this.closed && this.urls.get(source) === url;
+  /** Claim the room `picture` takes: decoded, made smaller, and as a texture. How many times smaller it is to be held, 1 for as it
+   *  is, or null when there is no room for it now. */
+  private reserve(picture: Picture, size: Size): number | null {
+    const { key, unread, poster } = picture;
+    const claim = (times: number, want: Want): boolean => {
+      const texture = textureBytes(smaller(size, times));
+      const bytes = textureBytes(size) + (times > 1 ? texture : 0);
+      return this.memory.claim(picture, { bytes, key, texture }, want);
+    };
+    const first = (times: number, below: number, want: Want): number | null => {
+      for (let n = times; n < below; n *= 2) if (claim(n, want)) return n;
+      return null;
+    };
+    if (this.needed.includes(key)) {
+      if (this.isThere(picture)) return first(1, this.memory.timesOf(key), "soon");
+      const least = this.memory.least(key, size);
+      return first(1, least, "soon") ?? first(least, least * 8, "canvas");
+    }
+    const times = this.soon.has(key) ? first(1, 8, "soon") : first(1, 2, "spare");
+    if (times !== null) return times;
+    // It cannot be kept, but its size is still to be told.
+    if (!unread || poster) return null;
+    return this.memory.claim(picture, { bytes: textureBytes(size) }, "spare") ? 1 : null;
+  }
+
+  private async read(picture: Picture, reserved: number | null): Promise<void> {
+    let times = reserved;
+    let refused = false;
+    const admit = (size: Size): number | null => {
+      const known = picture.size && picture.size.w * picture.size.h === size.w * size.h;
+      if (!known || times === null) {
+        picture.size = size;
+        times = this.isCurrent(picture) ? this.reserve(picture, size) : null;
+      }
+      refused = times === null;
+      return times;
+    };
     this.reads += 1;
-    this.reading.set(source, url);
+    picture.reading = true;
     try {
-      const { bitmap, dims } = await loadImage(url);
+      const { bitmap, dims } = await loadImage(picture.url, admit);
       try {
-        if (wanted()) this.keep(source, bitmap, dims);
+        if (this.isCurrent(picture)) this.keep(picture, bitmap, dims, times ?? 1);
       } finally {
         bitmap.close();
       }
     } catch (error) {
-      if (wanted()) {
-        this.remove(source);
-        this.tell.failed(source, error);
+      if (this.isCurrent(picture) && !refused) {
+        this.remove(picture.key);
+        this.tell.failed(picture.key, error, picture.poster);
       }
     }
+    this.memory.release(picture);
+    picture.reading = false;
     this.reads -= 1;
-    if (this.reading.get(source) === url) this.reading.delete(source);
     this.readOn();
   }
 
-  private keep(source: string, bitmap: ImageBitmap, size: Size): void {
-    this.weights.set(source, textureBytes(size));
-    if (this.needed.has(source) || this.fits(source)) this.shelf.put(source, bitmap, "picture");
-    this.tell.read(source, size, this.unread.delete(source));
-  }
-
-  /** Whether there is room for it before it is on the canvas. One never read has to be read to know. */
-  private fits(source: string): boolean {
-    return this.shelf.hasRoomFor(this.weights.get(source) ?? 0, this.soon.has(source));
+  private keep(picture: Picture, bitmap: ImageBitmap, size: Size, times: number): void {
+    const { key, unread, poster } = picture;
+    if (times > 1) this.memory.put(key, bitmap, "picture", undefined, times);
+    else this.memory.put(key, bitmap, "picture");
+    picture.size = size;
+    picture.unread = false;
+    this.tell.read(key, size, unread, poster);
   }
 }

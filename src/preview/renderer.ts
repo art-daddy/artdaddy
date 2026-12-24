@@ -6,6 +6,7 @@ import type { Scene } from "./scene";
 import { NEUTRAL_FX } from "./scene";
 import { KEY_GLSL } from "./chromaKey";
 import { ORIENT_GLSL, type Orientation, UPRIGHT } from "./orientation";
+import { smaller, timesSmaller, type Size } from "./previewBudget";
 import { assertNever } from "../timeline/transition";
 import type { BlendKind } from "../timeline/renderPlan";
 
@@ -52,6 +53,7 @@ uniform float u_time;    // seconds; animates grain
 uniform sampler2D u_curve; // 256x1 tone ramp: rgb = per-channel, a = master
 uniform int u_hasCurve;
 uniform vec4 u_orient;   // how u_tex is stored relative to the shown picture (orientation.ts)
+uniform float u_times;   // how many times smaller than its picture u_tex is held
 out vec4 frag;
 const vec3 LUMA = vec3(0.299, 0.587, 0.114);
 
@@ -63,8 +65,11 @@ ${ORIENT_GLSL}
 // frame can be stored turned (a phone's portrait clip), and a read that skipped the turn would
 // sample the frame on its side (UJ-015).
 vec4 src(vec2 uv) { return texture(u_tex, artdaddy_tex_uv(uv, u_orient)); }
-// The shown picture's size in texels: a quarter turn shows the stored height across.
-vec2 srcSize() { vec2 s = vec2(textureSize(u_tex, 0)); return u_orient.x == 0.0 ? s.yx : s; }
+// The shown picture's size in its own pixels, however small it is held: a quarter turn shows the stored height across.
+vec2 srcSize() {
+  vec2 s = vec2(textureSize(u_tex, 0)) * u_times;
+  return u_orient.x == 0.0 ? s.yx : s;
+}
 
 // Two 8-tap rings + centre: a cheap circular blur. The preview targets VISUAL
 // equivalence with ffmpeg's gblur, not identical kernels, so a single-pass
@@ -174,15 +179,39 @@ void main() {
   frag = vec4(rgb, a);
 }`;
 
+const REDUCE_VERT = `#version 300 es
+in vec2 a_pos;
+void main() { gl_Position = vec4(a_pos * 2.0 - 1.0, 0.0, 1.0); }`;
+
+// Each pixel is the average of the u_by x u_by it stands for. What is seen through counts by how much of it is seen, or a sticker
+// would get an edge in the colour its file has where nothing is drawn.
+const REDUCE_FRAG = `#version 300 es
+precision highp float;
+uniform sampler2D u_tex;
+uniform int u_by;
+out vec4 frag;
+void main() {
+  ivec2 last = textureSize(u_tex, 0) - 1;
+  ivec2 from = ivec2(gl_FragCoord.xy) * u_by;
+  vec4 sum = vec4(0.0);
+  for (int y = 0; y < u_by; y++) {
+    for (int x = 0; x < u_by; x++) {
+      vec4 c = texelFetch(u_tex, min(from + ivec2(x, y), last), 0);
+      sum += vec4(c.rgb * c.a, c.a);
+    }
+  }
+  frag = vec4(sum.rgb / max(sum.a, 1e-6), sum.a / float(u_by * u_by));
+}`;
+
 export class PreviewRenderer {
   private readonly gl: WebGL2RenderingContext;
   private readonly program: WebGLProgram;
   private readonly quad: WebGLBuffer;
   private readonly textures = new Map<string, WebGLTexture>();
-  /** How each texture's pixels are stored, set by the SAME upload that put them there: a poster
-   *  (already upright) and a decoded frame (maybe turned) share one source key, so the turn must
-   *  travel with the pixels, never be looked up from the source. */
-  private readonly orientations = new Map<string, Orientation>();
+  /** How each texture's pixels are stored, turned and how many times smaller than their picture,
+   *  set by the SAME upload that put them there: it must travel with the pixels, never be looked
+   *  up from the source. */
+  private readonly stored = new Map<string, { orientation: Orientation; times: number }>();
   private readonly loc: Record<string, WebGLUniformLocation | null>;
   private readonly aPos: number;
 
@@ -226,6 +255,7 @@ export class PreviewRenderer {
       curve: gl.getUniformLocation(this.program, "u_curve"),
       hasCurve: gl.getUniformLocation(this.program, "u_hasCurve"),
       orient: gl.getUniformLocation(this.program, "u_orient"),
+      times: gl.getUniformLocation(this.program, "u_times"),
     };
   }
 
@@ -263,8 +293,69 @@ export class PreviewRenderer {
       if (!match(key)) continue;
       gl.deleteTexture(tex);
       this.textures.delete(key);
-      this.orientations.delete(key);
+      this.stored.delete(key);
     }
+  }
+
+  /** Hold the texture `source` `by` times smaller, at `size`. False when this graphics chip cannot; it stays as it is then. */
+  shrinkTexture(source: string, size: Size, by: number): boolean {
+    const from = this.textures.get(source);
+    const kept = this.stored.get(source);
+    const made = from && this.reduced(from, size, by);
+    if (!made || !kept) return false;
+    this.gl.deleteTexture(from);
+    this.textures.set(source, made);
+    this.stored.set(source, { ...kept, times: kept.times * by });
+    return true;
+  }
+
+  /** Made when the first texture is held smaller: most projects never need it. */
+  private reducer: WebGLProgram | null = null;
+
+  /** `from`, `by` times smaller, as a new texture of `size`. `read` can take pixels from it before it is let go of. */
+  private reduced(
+    from: WebGLTexture,
+    { w, h }: Size,
+    by: number,
+    read?: () => void,
+  ): WebGLTexture | null {
+    const gl = this.gl;
+    this.reducer ??= this.link(REDUCE_VERT, REDUCE_FRAG);
+    const to = gl.createTexture() as WebGLTexture;
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, to);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    this.sampleSmoothly();
+    const frame = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, frame);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, to, 0);
+    const possible = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+    if (possible) {
+      gl.disable(gl.BLEND);
+      gl.disable(gl.SCISSOR_TEST);
+      gl.viewport(0, 0, w, h);
+      gl.useProgram(this.reducer);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.quad);
+      const at = gl.getAttribLocation(this.reducer, "a_pos");
+      gl.enableVertexAttribArray(at);
+      gl.vertexAttribPointer(at, 2, gl.FLOAT, false, 0, 0);
+      gl.bindTexture(gl.TEXTURE_2D, from);
+      gl.uniform1i(gl.getUniformLocation(this.reducer, "u_tex"), 0);
+      gl.uniform1i(gl.getUniformLocation(this.reducer, "u_by"), by);
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+      read?.();
+    } else gl.deleteTexture(to);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.deleteFramebuffer(frame);
+    return possible ? to : null;
+  }
+
+  private sampleSmoothly(): void {
+    const gl = this.gl;
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
   }
 
   /** One reusable 256x1 ramp for tone curves (re-uploaded per graded layer). */
@@ -274,44 +365,45 @@ export class PreviewRenderer {
     if (!this.curve) {
       this.curve = gl.createTexture() as WebGLTexture;
       gl.bindTexture(gl.TEXTURE_2D, this.curve);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      this.sampleSmoothly();
     }
     return this.curve;
   }
 
   /** Upload (or replace) a source's texture. Straight alpha, top-left origin. `orientation` is how
    *  THESE pixels are stored relative to the picture they show: a decoded video frame passes its
-   *  file's (VideoSource.orientation); anything already upright (images, posters, text) leaves it. */
-  setTexture(source: string, image: TexImageSource, orientation: Orientation = UPRIGHT): void {
+   *  file's (VideoSource.orientation); anything already upright (images, posters, text) leaves it.
+   *  `times` is how many times smaller than their picture they are. */
+  setTexture(
+    source: string,
+    image: TexImageSource,
+    orientation: Orientation = UPRIGHT,
+    times = 1,
+  ): void {
     const gl = this.gl;
     let tex = this.textures.get(source);
     if (!tex) {
       tex = gl.createTexture() as WebGLTexture;
       this.textures.set(source, tex);
     }
-    this.orientations.set(source, orientation);
+    this.stored.set(source, { orientation, times });
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, image);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    this.sampleSmoothly();
   }
 
-  /** Composite the scene: black canvas + each layer alpha-over by z. */
-  render(scene: Scene): void {
+  /** Composite the scene: black canvas + each layer alpha-over by z. The canvas has the scene's size, or is `times` smaller. */
+  render(scene: Scene, times = 1): void {
     const gl = this.gl;
     const canvas = gl.canvas as HTMLCanvasElement | OffscreenCanvas;
-    if (canvas.width !== scene.width || canvas.height !== scene.height) {
-      canvas.width = scene.width;
-      canvas.height = scene.height;
+    const { w: width, h: height } = smaller({ w: scene.width, h: scene.height }, times);
+    if (canvas.width !== width || canvas.height !== height) {
+      canvas.width = width;
+      canvas.height = height;
     }
-    gl.viewport(0, 0, scene.width, scene.height);
+    gl.viewport(0, 0, width, height);
     gl.clearColor(0, 0, 0, 1);
     gl.clear(gl.COLOR_BUFFER_BIT);
     gl.enable(gl.BLEND);
@@ -331,10 +423,10 @@ export class PreviewRenderer {
         // Clip the rotated quad to its axis-aligned box (ffmpeg ow=iw:oh=ih).
         gl.enable(gl.SCISSOR_TEST);
         gl.scissor(
-          Math.round(layer.clipBox.x),
-          Math.round(scene.height - layer.clipBox.y - layer.clipBox.h),
-          Math.round(layer.clipBox.w),
-          Math.round(layer.clipBox.h),
+          Math.round(layer.clipBox.x / times),
+          Math.round((scene.height - layer.clipBox.y - layer.clipBox.h) / times),
+          Math.round(layer.clipBox.w / times),
+          Math.round(layer.clipBox.h / times),
         );
       } else {
         gl.disable(gl.SCISSOR_TEST);
@@ -342,8 +434,10 @@ export class PreviewRenderer {
       if (tex) gl.bindTexture(gl.TEXTURE_2D, tex);
       gl.uniform4f(this.loc.dst, layer.dst.x, layer.dst.y, layer.dst.w, layer.dst.h);
       gl.uniform4f(this.loc.src, layer.src.x, layer.src.y, layer.src.w, layer.src.h);
-      const o = (!solid && this.orientations.get(layer.source)) || UPRIGHT;
-      gl.uniform4f(this.loc.orient, o.m[0], o.m[1], o.m[2], o.m[3]);
+      const held = solid ? undefined : this.stored.get(layer.source);
+      const { m } = held?.orientation ?? UPRIGHT;
+      gl.uniform4f(this.loc.orient, m[0], m[1], m[2], m[3]);
+      gl.uniform1f(this.loc.times, held?.times ?? 1);
       gl.uniform1f(this.loc.rotate, layer.rotate);
       const tr = layer.transition;
       let transMode = 0;
@@ -417,9 +511,10 @@ export class PreviewRenderer {
     const gl = this.gl;
     for (const t of this.textures.values()) gl.deleteTexture(t);
     this.textures.clear();
-    this.orientations.clear();
+    this.stored.clear();
     gl.deleteBuffer(this.quad);
     gl.deleteProgram(this.program);
+    if (this.reducer) gl.deleteProgram(this.reducer);
   }
 
   /** Read back the framebuffer (RGBA, bottom-up rows — GL origin is bottom-left). */
@@ -432,32 +527,49 @@ export class PreviewRenderer {
     return { data, width, height };
   }
 
-  /** Encode the CURRENT framebuffer to a JPEG (project thumbnail). readPixels is
-   *  bottom-up, so rows are flipped to top-down; the image is then downscaled so
-   *  its longest edge is <= `maxEdge` and encoded. Browser-only (OffscreenCanvas
-   *  2D). Call right after render() — the context is not preserveDrawingBuffer. */
+  /** Encode the CURRENT framebuffer to a JPEG (project thumbnail), its longest edge at most `maxEdge`.
+   *  The graphics chip makes it smaller before it is read back: all of an 8K canvas would be 134 MB in
+   *  each of its copies. Rows come back bottom-up and are flipped to top-down. Browser-only
+   *  (OffscreenCanvas 2D). Call right after render() — the context is not preserveDrawingBuffer. */
   async captureJpeg(maxEdge = 480, quality = 0.72): Promise<ArrayBuffer> {
-    const { data, width, height } = this.readPixels();
-    if (!width || !height) throw new Error("empty framebuffer");
-    const flipped = new Uint8ClampedArray(width * height * 4);
-    const rowBytes = width * 4;
-    for (let y = 0; y < height; y++) {
-      const from = (height - 1 - y) * rowBytes;
+    const gl = this.gl;
+    const full = { w: gl.drawingBufferWidth, h: gl.drawingBufferHeight };
+    if (!full.w || !full.h) throw new Error("empty framebuffer");
+    const scale = Math.min(1, maxEdge / Math.max(full.w, full.h));
+    const wanted = {
+      w: Math.max(1, Math.round(full.w * scale)),
+      h: Math.max(1, Math.round(full.h * scale)),
+    };
+    const by = timesSmaller(full, wanted);
+    const size = smaller(full, by);
+    const rowBytes = size.w * 4;
+    const data = new Uint8Array(rowBytes * size.h);
+    const copy = gl.createTexture() as WebGLTexture;
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, copy);
+    gl.copyTexImage2D(gl.TEXTURE_2D, 0, gl.RGB, 0, 0, full.w, full.h, 0);
+    this.sampleSmoothly();
+    const made = this.reduced(copy, size, by, () =>
+      gl.readPixels(0, 0, size.w, size.h, gl.RGBA, gl.UNSIGNED_BYTE, data),
+    );
+    gl.deleteTexture(copy);
+    if (!made) throw new Error("the canvas could not be read");
+    gl.deleteTexture(made);
+    const flipped = new Uint8ClampedArray(data.length);
+    for (let y = 0; y < size.h; y++) {
+      const from = (size.h - 1 - y) * rowBytes;
       flipped.set(data.subarray(from, from + rowBytes), y * rowBytes);
     }
-    const full = new OffscreenCanvas(width, height);
-    const fctx = full.getContext("2d");
-    if (!fctx) throw new Error("2d context unavailable");
-    fctx.putImageData(new ImageData(flipped, width, height), 0, 0);
-    const scale = Math.min(1, maxEdge / Math.max(width, height));
-    let out = full;
-    if (scale < 1) {
-      const w = Math.max(1, Math.round(width * scale));
-      const h = Math.max(1, Math.round(height * scale));
-      out = new OffscreenCanvas(w, h);
+    const read = new OffscreenCanvas(size.w, size.h);
+    const rctx = read.getContext("2d");
+    if (!rctx) throw new Error("2d context unavailable");
+    rctx.putImageData(new ImageData(flipped, size.w, size.h), 0, 0);
+    let out = read;
+    if (size.w !== wanted.w || size.h !== wanted.h) {
+      out = new OffscreenCanvas(wanted.w, wanted.h);
       const octx = out.getContext("2d");
       if (!octx) throw new Error("2d context unavailable");
-      octx.drawImage(full, 0, 0, w, h);
+      octx.drawImage(read, 0, 0, wanted.w, wanted.h);
     }
     const blob = await out.convertToBlob({ type: "image/jpeg", quality });
     return blob.arrayBuffer();

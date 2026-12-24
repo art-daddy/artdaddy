@@ -1,48 +1,68 @@
-// When the photos of a project are read. All at once is the 13 GiB of a slideshow; too late is a black slide.
+// When the photos of a project are read, and how large they are held. All at once and in full is the 13 GiB of a slideshow; too late
+// is a black slide.
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { emptyTimeline, type Clip, type Timeline } from "../timeline/model";
 import { loadImage } from "./loader";
+import { textureBytes, type Size } from "./previewBudget";
+import { PreviewMemory } from "./previewMemory";
+import type { PreviewRenderer } from "./renderer";
 import { comingUp, StillPictures } from "./stillPictures";
-import type { TextureShelf } from "./textureShelf";
 
 vi.mock("./loader", () => ({ loadImage: vi.fn() }));
 
 afterEach(() => vi.mocked(loadImage).mockReset());
 
-/** Photos whose reads end when the test says so. `room`: for any of them; `roomSoon`: for one that comes up. */
-function photos({ room = true, roomSoon = true } = {}) {
+const PHOTO: Size = { w: 40, h: 30 };
+const PHOTO_BYTES = textureBytes(PHOTO);
+
+/** Photos whose reads end when the test says so, and a preview with a budget for so many of them. */
+function photos(budget = Infinity) {
   const reads: Array<{ url: string; done(): void; fail(): void; closed: boolean }> = [];
   vi.mocked(loadImage).mockImplementation(
-    (url) =>
+    (url, admit = () => 1) =>
       new Promise((resolve, reject) => {
         const read = {
           url,
           closed: false,
-          done: () =>
-            resolve({
-              bitmap: { url, close: () => (read.closed = true) } as unknown as ImageBitmap,
-              dims: { w: 40, h: 30 },
-            }),
+          done: () => {
+            const times = admit(PHOTO);
+            if (times === null) return reject(new Error("no room"));
+            const close = () => (read.closed = true);
+            const bitmap = { url, width: PHOTO.w / times, height: Math.ceil(PHOTO.h / times), close };
+            resolve({ bitmap: bitmap as unknown as ImageBitmap, dims: PHOTO });
+          },
           fail: () => reject(new Error("broken")),
         };
         reads.push(read);
       }),
   );
-  const held = new Map<string, string>();
-  const shelf = {
-    has: (key: string) => held.has(key),
-    put: (key: string, image: { url: string }) => held.set(key, image.url),
-    hasRoomFor: (_bytes: number, comesUp?: boolean) => (comesUp ? roomSoon : room),
-  } as unknown as TextureShelf;
+  /** What the textures hold: the file, and how wide. */
+  const held = new Map<string, { url: string; w: number }>();
+  const renderer = {
+    setTexture: (key: string, { url, width }: { url: string; width: number }) =>
+      held.set(key, { url, w: width }),
+    dropTextures: (match: (key: string) => boolean) => {
+      for (const key of [...held.keys()]) if (match(key)) held.delete(key);
+    },
+  } as unknown as PreviewRenderer;
+  const memory = new PreviewMemory(() => renderer, budget * PHOTO_BYTES, () => {});
   const read = vi.fn();
   const failed = vi.fn();
+  const pictures = new StillPictures(memory, { read, failed });
   return {
-    pictures: new StillPictures(shelf, { read, failed }),
+    pictures,
+    memory,
     held,
     reads,
     read,
     failed,
     asked: () => reads.map(({ url }) => url),
+    /** The draw loop turns, with these on the canvas in full and those coming up. */
+    turn: (drawn: string[], soon: string[] = []) => {
+      memory.turn();
+      memory.look(new Map(drawn.map((key) => [key, PHOTO])), new Set(soon));
+      pictures.look(drawn, new Set(soon));
+    },
     settle: async (...which: number[]) => {
       for (const n of which) reads[n].done();
       await new Promise((resolve) => setTimeout(resolve, 0));
@@ -50,13 +70,11 @@ function photos({ room = true, roomSoon = true } = {}) {
   };
 }
 
-const none: ReadonlySet<string> = new Set();
-
 describe("the photos of a project", () => {
   it("are read a few at a time: what is on the canvas, what comes next, then the rest in their order", async () => {
-    const { pictures, asked, settle, read } = photos();
+    const { pictures, turn, asked, settle, read } = photos();
     for (const name of ["a", "b", "c", "d", "e"]) pictures.add(name, `${name}.jpg`);
-    pictures.look(new Set(["d"]), new Set(["d", "e"]));
+    turn(["d"], ["d", "e"]);
     expect(asked()).toEqual(["d.jpg", "e.jpg", "a.jpg"]);
     await settle(0, 1, 2);
     expect(asked().slice(3)).toEqual(["b.jpg", "c.jpg"]);
@@ -71,35 +89,73 @@ describe("the photos of a project", () => {
   });
 
   it("tell their size even when there is no room to keep them, and are read again when they come up", async () => {
-    const { pictures, held, asked, settle, read, reads } = photos({ room: false });
-    pictures.add("a", "a.jpg");
-    pictures.look(none, none);
+    // A photo takes two of these while it is read, one as a picture and one as a texture, and then one.
+    const { pictures, turn, held, asked, settle, read, reads } = photos(2.7);
+    for (const name of ["kept", "a"]) pictures.add(name, `${name}.jpg`);
+    turn([]);
     await settle(0);
-    expect(read).toHaveBeenLastCalledWith("a", { w: 40, h: 30 }, true);
-    expect(held.has("a")).toBe(false);
-    expect(reads[0].closed).toBe(true);
-    pictures.look(none, new Set(["a"]));
-    pictures.look(new Set(["a"]), new Set(["a"]));
-    expect(asked()).toEqual(["a.jpg", "a.jpg"]);
     await settle(1);
-    expect(held.has("a")).toBe(true);
-    expect(read).toHaveBeenLastCalledWith("a", { w: 40, h: 30 }, false);
-    pictures.look(new Set(["a"]), new Set(["a"]));
-    expect(reads).toHaveLength(2);
+    expect(read).toHaveBeenLastCalledWith("a", PHOTO, true, false);
+    expect([...held.keys()]).toEqual(["kept"]);
+    expect(reads[1].closed).toBe(true);
+    turn([]);
+    expect(asked()).toEqual(["kept.jpg", "a.jpg"]);
+    turn([], ["a"]);
+    await settle(2);
+    expect([...held.keys()]).toEqual(["a"]);
+    expect(read).toHaveBeenLastCalledWith("a", PHOTO, false, false);
+    turn(["a"], ["a"]);
+    expect(asked()).toEqual(["kept.jpg", "a.jpg", "a.jpg"]);
   });
 
   it("one that comes up without room for it is not read on every turn, and is when it is on the canvas", async () => {
-    const { pictures, held, asked, settle } = photos({ room: false, roomSoon: false });
+    const { pictures, memory, turn, held, asked, settle, read } = photos(3.3);
+    memory.claim({}, { bytes: 2 * PHOTO_BYTES }, "decoder");
     pictures.add("a", "a.jpg");
-    for (let turn = 0; turn < 5; turn += 1) {
-      pictures.look(none, new Set(["a"]));
-      await settle(0);
-    }
+    turn([], ["a"]);
+    await settle(0);
+    for (let n = 0; n < 5; n += 1) turn([], ["a"]);
     expect(asked()).toEqual(["a.jpg"]); // once, for its size
-    expect(held.has("a")).toBe(false);
-    pictures.look(new Set(["a"]), new Set(["a"]));
+    expect(read).toHaveBeenCalledExactlyOnceWith("a", PHOTO, true, false);
+    expect(held.size).toBe(0);
+    turn(["a"], ["a"]);
     await settle(1);
     expect(held.has("a")).toBe(true);
+  });
+
+  it("one there is too little room for is held smaller, and in full once there is more", async () => {
+    const { pictures, memory, turn, held, asked, settle, read } = photos(3.3);
+    const decoder = {};
+    memory.claim(decoder, { bytes: 2 * PHOTO_BYTES }, "decoder");
+    pictures.add("a", "a.jpg");
+    turn(["a"]);
+    await settle(0);
+    for (let n = 0; n < 5; n += 1) turn(["a"]);
+    expect(held.get("a")).toEqual({ url: "a.jpg", w: 10 });
+    expect(read).toHaveBeenCalledExactlyOnceWith("a", PHOTO, true, false); // its own size, as the page draws it
+    expect(asked()).toEqual(["a.jpg"]);
+    memory.release(decoder);
+    turn(["a"]);
+    await settle(1);
+    expect(held.get("a")).toEqual({ url: "a.jpg", w: 40 });
+    turn(["a"]);
+    expect(asked()).toEqual(["a.jpg", "a.jpg"]);
+  });
+
+  it("the poster of a video there was no room for waits until the video is on the canvas", async () => {
+    const { pictures, memory, turn, held, asked, settle, failed } = photos(3.3);
+    const decoder = {};
+    memory.claim(decoder, { bytes: 3 * PHOTO_BYTES }, "decoder");
+    pictures.add("video", "poster.jpg", true);
+    turn([]);
+    await settle(0);
+    memory.release(decoder);
+    for (let n = 0; n < 5; n += 1) turn([]);
+    expect(asked()).toEqual(["poster.jpg"]);
+    expect(failed).not.toHaveBeenCalled();
+    turn(["video"]);
+    await settle(1);
+    expect(held.has("video")).toBe(true);
   });
 
   it("a photo replaced while it is read shows the new one, whichever arrives first", async () => {
@@ -107,39 +163,41 @@ describe("the photos of a project", () => {
       [0, 1],
       [1, 0],
     ]) {
-      const { pictures, held, settle, read, reads } = photos();
+      const { pictures, turn, held, settle, read, reads } = photos();
       pictures.add("a", "old.jpg");
-      pictures.look(new Set(["a"]), none);
+      turn(["a"]);
       pictures.remove("a");
       pictures.add("a", "new.jpg");
-      pictures.look(new Set(["a"]), none);
+      turn(["a"]);
       for (const n of order) await settle(n);
-      expect(held.get("a")).toBe("new.jpg");
+      expect(held.get("a")?.url).toBe("new.jpg");
       expect(read).toHaveBeenCalledTimes(1);
-      expect(reads.map(({ closed }) => closed)).toEqual([true, true]);
+      expect(reads[1].closed).toBe(true);
     }
   });
 
   it("one that cannot be read says so once, and does not hold up the others", async () => {
-    const { pictures, asked, reads, failed, settle } = photos();
+    const { pictures, turn, asked, reads, failed, settle } = photos();
     for (const name of ["a", "b", "c", "d"]) pictures.add(name, `${name}.jpg`);
-    pictures.look(new Set(["a"]), none);
+    turn(["a"]);
     reads[0].fail();
     await settle();
-    pictures.look(new Set(["a"]), none);
-    expect(failed).toHaveBeenCalledExactlyOnceWith("a", expect.any(Error));
+    turn(["a"]);
+    expect(failed).toHaveBeenCalledExactlyOnceWith("a", expect.any(Error), false);
     expect(asked()).toEqual(["a.jpg", "b.jpg", "c.jpg", "d.jpg"]);
   });
 
-  it("nothing is read, kept or told once the preview is gone", async () => {
-    const { pictures, held, reads, read, settle } = photos();
+  it("nothing is decoded, kept or told once the preview is gone, and no room stays taken", async () => {
+    const { pictures, memory, turn, held, asked, read, failed, settle } = photos();
     for (const name of ["a", "b", "c", "d"]) pictures.add(name, `${name}.jpg`);
-    pictures.look(none, none);
+    turn([]);
     pictures.close();
     await settle(0, 1, 2);
-    expect(reads.map(({ closed }) => closed)).toEqual([true, true, true]);
+    expect(asked()).toHaveLength(3);
     expect(held.size).toBe(0);
     expect(read).not.toHaveBeenCalled();
+    expect(failed).not.toHaveBeenCalled();
+    expect(memory.bytes).toBe(0);
   });
 });
 

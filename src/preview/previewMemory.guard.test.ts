@@ -33,9 +33,9 @@ describe("what takes memory in the preview is made where it is counted", () => {
     ]);
   });
 
-  it("textures: through the shelf alone", () => {
+  it("textures: through the account alone", () => {
     const calls = /(renderer\??|renderer\(\)\??)\.setTexture\(/;
-    expect(uses(calls)).toEqual(["preview/textureShelf.ts"]);
+    expect(uses(calls)).toEqual(["preview/previewMemory.ts"]);
     expect(uses(/new PreviewRenderer\(/)).toEqual(["preview/previewRuntime.ts"]);
   }, 30_000);
 });

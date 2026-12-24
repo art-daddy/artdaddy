@@ -1,14 +1,26 @@
-import { loadImage } from "./loader";
-import type { PreviewEndpoint, PreviewInbound, PreviewOutbound, StillAnimation } from "./protocol";
+import {
+  timelineSources,
+  type PreviewEndpoint,
+  type PreviewInbound,
+  type PreviewOutbound,
+  type StillAnimation,
+} from "./protocol";
 import { previewFailureOf } from "./previewFailure";
 import type { PreviewFailure } from "../api/editorEvents";
 import { PreviewRenderer } from "./renderer";
-import { previewBudget, textureBytes } from "./previewBudget";
+import {
+  canvasBytes,
+  drawnSize,
+  previewBudget,
+  smaller,
+  textureBytes,
+  type Size,
+} from "./previewBudget";
+import { PreviewMemory } from "./previewMemory";
 import { type AssetDims, buildScene, type Layer, textLayerToImageLayer } from "./scene";
 import { AnimatedStill } from "./stillAnimation";
 import { comingUp, StillPictures } from "./stillPictures";
-import { textKey } from "./text";
-import { TextureShelf } from "./textureShelf";
+import { textKey, textSize } from "./text";
 import { VideoPlaces } from "./videoPlaces";
 import { VideoSource } from "./videoSource";
 import { canvasFps } from "../timeline/frames";
@@ -22,6 +34,13 @@ export interface PreviewScope {
 
 /** How long before it comes on the canvas a photo is read, and a poster read again, in seconds of the timeline. */
 const SOON_S = 2;
+
+/** The part of the budget the canvas may take. A larger one is drawn smaller, and the window stretches it. */
+const CANVAS_SHARE = 1 / 4;
+
+/** What a thumbnail holds while it is made: a copy of the canvas, and a few of a picture at most twice its own size. */
+const thumbnailBytes = (canvas: Size, edge: number): number =>
+  textureBytes(canvas) + 5 * textureBytes({ w: edge * 2, h: edge * 2 });
 
 export function createMainThreadPreview(): PreviewEndpoint {
   let disposed = false;
@@ -54,21 +73,23 @@ export function createMainThreadPreview(): PreviewEndpoint {
 
 export function startPreviewRuntime(
   scope: PreviewScope,
-  /** What all layers, photos and captions may hold together (previewBudget.ts). */
+  /** What the canvas and all layers, photos and captions may hold together (previewBudget.ts). */
   budget = previewBudget(),
 ): () => void {
   let renderer: PreviewRenderer | null = null;
   const dims = new Map<string, AssetDims>();
   const prepared = new Map<string, string>();
-  /** Which poster was last stood in for a source, so one poster is loaded once however many render messages repeat it. */
-  const posterShown = new Map<string, string>();
-  /** Posters dropped for want of room, read again when their video comes up. */
-  const postersLost = new Set<string>();
-  /** The shape (pixels) of the poster standing in for a source, used as the source's shape until the decoder gives the real one. */
-  const posterSize = new Map<string, { w: number; h: number }>();
+  /** The videos whose size in `dims` is their own, and not their poster's. */
+  const measured = new Set<string>();
+  /** Posters that could not be read. The next render message tries them again. */
+  const posterFailed = new Set<string>();
   const failed = new Set<string>();
   const stills = new Map<string, AnimatedStill>();
-  const textPending = new Set<string>();
+  /** The captions asked of the page, and who holds the room for each. */
+  const textPending = new Map<string, object>();
+  /** The canvas: the project's size, and how many times smaller it is drawn. None while there is no room for it. */
+  let canvas: { size: Size; times: number } | null = null;
+  const canvasRoom = {};
   let timeline: Timeline | null = null;
   let urls: Record<string, string> = {};
   let posters: Record<string, string> = {};
@@ -94,37 +115,41 @@ export function startPreviewRuntime(
   };
   const current = (source: string, url: string): boolean =>
     !disposed && prepared.get(source) === url;
-  const shelf: TextureShelf = new TextureShelf(
+  const memory: PreviewMemory = new PreviewMemory(
     () => renderer,
     budget,
-    () => places.heldBytes,
-    (key) => {
-      places.dropped(key);
-      for (const still of stills.values()) still.dropped(key);
-      if (posterShown.delete(key)) postersLost.add(key);
-    },
+    (key) => places.dropped(key),
   );
-  const places = new VideoPlaces(shelf, budget, {
-    firstFrame: (source) => post({ type: "firstFrame", source }),
+  const places = new VideoPlaces(memory, {
+    firstFrame(source) {
+      pictures.notNeeded(source);
+      post({ type: "firstFrame", source });
+    },
     failed: (source) => failed.has(source),
   });
-  const pictures = new StillPictures(shelf, {
-    read(source, size, first) {
-      dims.set(source, size);
-      if (first) post({ type: "dims", source, w: size.w, h: size.h });
+  const pictures = new StillPictures(memory, {
+    read(source, size, first, poster) {
+      // A poster's shape stands for its video's until the file itself has been read, and the page is not told of it. Without any,
+      // the scene stretches the poster over the whole clip box, whatever its aspect.
+      if (!poster || !measured.has(source)) dims.set(source, size);
+      if (first && !poster) post({ type: "dims", source, w: size.w, h: size.h });
       dirty = true;
     },
-    failed(source, error) {
+    failed(source, error, poster) {
+      if (poster) {
+        posterFailed.add(source);
+        return;
+      }
       console.warn(`[preview] image load failed: ${source}`, error);
       reportFailure(source, "image_failed");
       prepared.delete(source);
     },
   });
-  /** Where an animated still puts its frames. */
-  const frames = {
-    setTexture: (key: string, image: TexImageSource) => shelf.put(key, image, "picture"),
-    dropTextures: (match: (key: string) => boolean) => shelf.drop(match),
-  };
+  /** The pictures to have at hand for those clips: photos, and the posters of videos that have no picture of their own yet. */
+  const atHand = ({ photos, videos }: ReturnType<typeof comingUp>): string[] => [
+    ...photos,
+    ...[...videos].filter((source) => !places.hasPicture(source)),
+  ];
 
   scope.onmessage = (event) => {
     const message = event.data;
@@ -163,49 +188,61 @@ export function startPreviewRuntime(
     } else if (message.type === "capture") {
       void captureThumbnail(message.requestId, message.maxEdge);
     } else if (message.type === "textBitmap") {
+      const room = textPending.get(message.key);
       textPending.delete(message.key);
-      if (message.bitmap) {
-        try {
-          shelf.put(message.key, message.bitmap, "caption");
-          dirty = true;
-        } finally {
-          message.bitmap.close();
-        }
+      try {
+        if (message.bitmap && memory.put(message.key, message.bitmap, "caption")) dirty = true;
+      } finally {
+        message.bitmap?.close();
+        if (room) memory.release(room);
       }
     }
   };
 
-  async function captureThumbnail(requestId: number, maxEdge?: number): Promise<void> {
+  async function captureThumbnail(requestId: number, maxEdge = 480): Promise<void> {
+    const room = {};
     try {
       if (!renderer || !timeline?.canvas) throw new Error("nothing to render yet");
       dirty = true;
       render();
-      const bytes = await renderer.captureJpeg(maxEdge ?? 480);
+      const held = canvas && thumbnailBytes(smaller(canvas.size, canvas.times), maxEdge);
+      if (held === null || !memory.claim(room, { bytes: held }, "canvas"))
+        throw new Error("no room for a thumbnail now");
+      const bytes = await renderer.captureJpeg(maxEdge);
       post({ type: "captured", requestId, bytes }, [bytes]);
     } catch (error) {
       post({ type: "captured", requestId, error: String(error) });
+    } finally {
+      memory.release(room);
+    }
+  }
+
+  /** Let go of what no clip uses any more. */
+  function keepOnly(used: ReadonlySet<string>): void {
+    pictures.keepOnly(used);
+    for (const source of new Set([...prepared.keys(), ...dims.keys()])) {
+      if (used.has(source)) continue;
+      places.remove(source);
+      memory.drop((key) => key === source);
+      for (const known of [prepared, dims, measured, failed]) known.delete(source);
     }
   }
 
   function prepare(): void {
+    const used = new Set(timelineSources(timeline));
+    keepOnly(used);
     for (const [source, still] of stills) {
-      if (animations[source]?.url === still.url) continue;
+      if (used.has(source) && animations[source]?.url === still.url) continue;
       still.close();
       stills.delete(source);
     }
     for (const [source, animation] of Object.entries(animations)) {
-      if (stills.has(source)) continue;
+      if (stills.has(source) || !used.has(source)) continue;
       stills.set(
         source,
-        new AnimatedStill(
-          source,
-          animation.url,
-          animation.timing,
-          () => (disposed || !renderer ? null : frames),
-          () => {
-            if (!disposed) dirty = true;
-          },
-        ),
+        new AnimatedStill(source, animation.url, animation.timing, memory, () => {
+          if (!disposed) dirty = true;
+        }),
       );
     }
     for (const track of timeline?.tracks ?? []) {
@@ -215,14 +252,10 @@ export function startPreviewRuntime(
         const source = clip.media_ref;
         const url = urls[source];
         if (!url || prepared.get(source) === url) continue;
-        const reloaded = prepared.has(source);
         prepared.set(source, url);
-        if (reloaded) {
-          places.remove(source);
-          pictures.remove(source);
-          dims.delete(source);
-          failed.delete(source);
-        }
+        // Its old picture stays on the canvas, in its own shape, until the new one is there.
+        measured.delete(source);
+        failed.delete(source);
         const kind = clipKind(clip);
         if (kind === "image") pictures.add(source, url);
         else if (kind === "video") {
@@ -240,6 +273,7 @@ export function startPreviewRuntime(
             .then(() => {
               if (!current(source, url) || places.reader(source) !== video) return;
               dims.set(source, { ...video.dims, end: video.end });
+              measured.add(source);
               post({ type: "dims", source, w: video.dims.w, h: video.dims.h });
               dirty = true;
             })
@@ -255,58 +289,53 @@ export function startPreviewRuntime(
         }
       }
     }
-    if (timeline)
-      pictures.look(comingUp(timeline, time, 0).photos, comingUp(timeline, time, SOON_S).photos);
+    posterFailed.clear();
     standInPosters();
+    if (timeline)
+      pictures.look(
+        atHand(comingUp(timeline, time, 0)),
+        new Set(atHand(comingUp(timeline, time, SOON_S))),
+      );
   }
 
   /** A video's poster stands in for its picture until its first real frame is uploaded. It is tried on EVERY render message, not only when the source is first prepared:
    *  the poster of a long clip is made in seconds but its preview copy takes minutes, so the poster arrives AFTER the source was prepared, or for a source that has no URL
    *  at all yet because its codec cannot be decoded here. Both used to be ignored, which left the stage black for the whole wait (UJ-091). A real frame is never replaced
-   *  by a poster, however late the poster finishes loading, and one poster is loaded once. */
+   *  by a poster, however late the poster finishes loading, and one poster is loaded once, unless it had to make room. */
   function standInPosters(): void {
     for (const track of timeline?.tracks ?? []) {
       for (const clip of track.clips ?? []) {
         if (clip.kind === "audio" || clip.kind === "text" || typeof clip.media_ref !== "string")
           continue;
-        if (clipKind(clip) === "video") standIn(clip.media_ref);
+        if (clipKind(clip) === "video" && !places.hasPicture(clip.media_ref))
+          standIn(clip.media_ref);
       }
     }
   }
 
   function standIn(source: string): void {
     const poster = posters[source];
-    if (!poster || places.hasPicture(source)) return;
-    // A reload of the source's URL forgot the shape the poster was drawn with, and it is still what is on screen.
-    const shape = posterSize.get(source);
-    if (shape && !dims.has(source)) dims.set(source, shape);
-    if (posterShown.get(source) === poster) return;
-    posterShown.set(source, poster);
-    void loadImage(poster)
-      .then(({ bitmap, dims: size }) => {
-        try {
-          if (disposed || places.hasPicture(source) || posters[source] !== poster) return;
-          if (!renderer) {
-            if (posterShown.get(source) === poster) posterShown.delete(source); // nothing to draw on yet: a later render tries again
-            return;
-          }
-          shelf.put(source, bitmap, "picture");
-          // The picture's own shape stands for the source's until the decoder's index gives the real one (never posted to the page): without any,
-          // the scene stretches the poster over the whole clip box, whatever its aspect.
-          posterSize.set(source, { w: size.w, h: size.h });
-          if (!dims.has(source)) dims.set(source, { w: size.w, h: size.h });
-          dirty = true;
-        } finally {
-          bitmap.close();
-        }
-      })
-      .catch(() => {
-        if (posterShown.get(source) === poster) posterShown.delete(source); // a later render may try again
-      });
+    if (poster && !posterFailed.has(source)) pictures.add(source, poster, true);
+  }
+
+  /** Claim the room for a canvas of `size`: as large as it may be, or smaller while there is not that much. Whether it changed. */
+  function fitCanvas(size: Size): boolean {
+    let finest = 1;
+    while (canvasBytes(smaller(size, finest)) > budget * CANVAS_SHARE) finest *= 2;
+    if (canvas?.size.w !== size.w || canvas.size.h !== size.h) canvas = null;
+    const coarser = canvas?.times ?? finest * 16;
+    for (let times = finest; times < coarser; times *= 2) {
+      const bytes = canvasBytes(smaller(size, times));
+      if (!memory.claim(canvasRoom, { bytes }, "canvas")) continue;
+      canvas = { size, times };
+      return true;
+    }
+    return false;
   }
 
   function loop(): void {
     if (disposed) return;
+    memory.turn();
     places.turn();
     try {
       render();
@@ -328,51 +357,70 @@ export function startPreviewRuntime(
     lastTimeline = drawn;
     const scene = buildScene(drawn, at, dims);
     const fps = canvasFps(drawn);
-    /** The key of every texture this turn draws, whether it is there yet or not. */
-    const onCanvas = new Set<string>();
-    const photos = new Set<string>();
+    const resized = fitCanvas({ w: scene.width, h: scene.height });
+    /** Every texture this turn draws, whether it is there yet or not, and the layers it is drawn on. */
+    const uses = new Map<string, Layer[]>();
+    const use = (key: string, layer: Layer): void => {
+      uses.set(key, [...(uses.get(key) ?? []), layer]);
+    };
     const videoLayers: Layer[] = [];
     for (const layer of scene.layers) {
+      if (layer.solid) continue;
       if (layer.kind === "video") {
         videoLayers.push(layer);
         continue;
       }
-      const key = layer.still ? stills.get(layer.source)?.keyFor(fps, layer.still) : undefined;
-      if (key) layer.source = key;
-      else photos.add(layer.source);
-      onCanvas.add(layer.source);
+      const still = stills.get(layer.source);
+      if (still && layer.still) {
+        // In a transition one picture can be on one track twice, each time at another point of its loop.
+        const before = scene.layers.slice(0, scene.layers.indexOf(layer));
+        const clip = `${layer.z}:${before.filter(({ still: at, z }) => at && z === layer.z).length}`;
+        const key = still.keyFor(fps, layer.still, clip);
+        const wanted = still.wantedKey(clip);
+        if (wanted !== null && wanted !== key) use(wanted, layer);
+        layer.source = key ?? layer.source;
+      }
+      use(layer.source, layer);
     }
-    const textLayers: Layer[] = [];
+    const textLayers = scene.textLayers.map((text) => textLayerToImageLayer(text, textKey(text)));
+    for (const layer of textLayers) use(layer.source, layer);
+
+    const sizes = places.arrange(videoLayers, at);
+    for (const [key, layers] of uses) sizes.set(key, drawnSize(layers));
+    const times = canvas?.times ?? 1;
+    for (const [key, { w, h }] of sizes) sizes.set(key, { w: w / times, h: h / times });
+    const soon = atHand(comingUp(drawn, at, SOON_S));
+    memory.look(sizes, new Set([...[...stills.values()].flatMap((one) => one.ahead()), ...soon]));
+
     for (const text of scene.textLayers) {
       const key = textKey(text);
-      onCanvas.add(key);
-      if (!renderer.hasTexture(key) && !textPending.has(key)) {
-        textPending.add(key);
-        post({ type: "needText", key, layer: text });
-      }
-      if (renderer.hasTexture(key)) textLayers.push(textLayerToImageLayer(text, key));
+      if (memory.has(key) || textPending.has(key)) continue;
+      const texture = textureBytes(textSize(text));
+      const room = {};
+      if (!memory.claim(room, { bytes: texture, key, texture }, "canvas")) continue;
+      textPending.set(key, room);
+      post({ type: "needText", key, layer: text });
     }
-    const filmed = new Set(videoLayers.map(({ source }) => source));
-    for (const key of places.arrange(videoLayers, at)) onCanvas.add(key);
-    const soon = comingUp(drawn, at, SOON_S);
-    shelf.look(onCanvas, new Set([...soon.photos, ...soon.videos]));
-    pictures.look(photos, soon.photos);
-    for (const source of postersLost) {
-      if (shelf.has(source) || places.hasPicture(source)) continue;
-      const bytes = textureBytes(posterSize.get(source) ?? { w: 0, h: 0 });
-      if (!filmed.has(source) && !(soon.videos.has(source) && shelf.hasRoomFor(bytes, true)))
-        continue;
-      postersLost.delete(source);
-      standIn(source);
-    }
+    for (const { source } of videoLayers) if (sizes.has(source)) standIn(source);
+    const inFront = [...scene.layers].sort((left, right) => right.z - left.z);
+    pictures.look(
+      [...new Set(inFront.map(({ source }) => source))].filter((key) => sizes.has(key)),
+      new Set(soon),
+    );
+    for (const still of stills.values()) still.decode();
     const { changed: moved, starving } = places.show({ w: scene.width, h: scene.height });
     if (starving !== stalled) {
       stalled = starving;
       post({ type: "stalled", stalled });
     }
-    if (!changed && !moved) return;
-    const layers = [...scene.layers, ...textLayers].sort((left, right) => left.z - right.z);
-    renderer.render({ ...scene, layers });
+    if (!canvas) {
+      dirty = true;
+      return;
+    }
+    if (!changed && !moved && !resized) return;
+    const captions = textLayers.filter(({ source }) => memory.has(source));
+    const layers = [...scene.layers, ...captions].sort((left, right) => left.z - right.z);
+    renderer.render({ ...scene, layers }, canvas.times);
     post({ type: "rendered", time: at });
   }
 
@@ -384,11 +432,13 @@ export function startPreviewRuntime(
     places.closeAll();
     pictures.close();
     for (const still of stills.values()) still.close();
+    memory.clear();
     renderer?.dispose();
     renderer = null;
     stills.clear();
     prepared.clear();
     dims.clear();
+    measured.clear();
     failed.clear();
     textPending.clear();
     timeline = null;

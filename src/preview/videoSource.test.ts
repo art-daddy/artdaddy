@@ -84,6 +84,9 @@ it("a paused seek reaches later frames without exhausting a small native frame p
         drain();
         return Promise.resolve();
       }
+      reset() {
+        queue = [];
+      }
       close() {
         this.state = "closed";
         queue = [];
@@ -180,6 +183,9 @@ it.each([2, 4, 8])(
         flush() {
           this.drain();
           return Promise.resolve();
+        }
+        reset() {
+          this.queue = [];
         }
         close() {
           this.state = "closed";
@@ -710,6 +716,7 @@ describe("many readers at once", () => {
           };
         }
         configure() {}
+        reset() {}
         decode({ timestamp }: { timestamp: number }) {
           this.to.output({ timestamp, close() {} });
         }
@@ -757,13 +764,14 @@ describe("many readers at once", () => {
     }
   });
 
-  it("no decoder is made while there is no room for one, and every one made is given back", async () => {
+  it("no decoder is made while there is no room for one, one that runs goes on after a seek, and each is given back", async () => {
     const { live, fail } = decoding();
     let room = false;
     let held = 0;
+    let starts = 0;
     const source = new VideoSource("talk.mp4", undefined, {
-      mayStart: () => room && held === 0,
-      started: () => (held += 1),
+      mayStart: () => room && (held += 1) > 0,
+      started: () => (starts += 1),
       stopped: () => (held -= 1),
     });
     await source.whenReady();
@@ -774,8 +782,13 @@ describe("many readers at once", () => {
     const early = await shows(source, 0.4);
     expect([held, live.size]).toEqual([1, 1]);
     expect(await shows(source, 2)).toBeGreaterThan(early);
-    expect(await shows(source, 0.4)).toBe(early); // a restart: the old one was given back before the new one was asked for
-    expect([held, live.size]).toEqual([1, 1]);
+    const [first] = live;
+    const before = starts;
+    room = false; // another layer took what was left
+    expect(await shows(source, 0.4)).toBe(early);
+    expect(starts).toBe(before + 1);
+    expect([held, ...live]).toEqual([1, first]);
+    room = true;
     for (const end of [fail, () => source.idle(), () => source.close()]) {
       if (!live.size) await shows(source, 0.4);
       end();
@@ -784,8 +797,7 @@ describe("many readers at once", () => {
   });
 
   it("finds the picture of a moment, and the keyframe before it, as a look at every picture of the file does", async () => {
-    const reads: number[] = [];
-    decoding();
+    const { reads } = decoding();
     await fc.assert(
       fc.asyncProperty(
         // Any order of times: pictures decoded before others that are shown first, two at one time, pictures that lead a keyframe.
@@ -804,24 +816,19 @@ describe("many readers at once", () => {
           while (key > 0 && !(pictures[key].isSync && pictures[key].cts <= best)) key -= 1;
 
           reads.length = 0;
-          const source = Object.create(VideoSource.prototype) as VideoSource;
-          Object.assign(source, {
+          const index = {
             samples: pictures.map((one, n) => ({ ...one, duration: 1, offset: n, size: 1 })),
             timescale: 1,
             startCts: from,
             config: { codec: "avc1.42001e" },
-            buffer: new Map(),
-            decoder: null,
-            feeding: Promise.resolve(),
-            readRange: async (start: number, end: number) => {
-              reads.push(start);
-              return { bytes: new Uint8Array(end - start + 1), start, total: pictures.length };
-            },
-          });
+            ready: Promise.resolve(),
+          } as unknown as VideoSource;
+          const source = new VideoSource("talk.mp4", undefined, undefined, index);
           expect(source.pictureAt(at)).toBe(best * 1e6);
           source.pump(at);
           await new Promise((resolve) => setImmediate(resolve));
           expect(reads[0]).toBe(key);
+          source.close();
         },
       ),
     );
