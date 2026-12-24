@@ -52,6 +52,8 @@ const BY_CODE: Record<string, string> = {
   // The app's own: no server sends these.
   billing_account_unknown: "We couldn't confirm your account yet. Please try again in a moment.",
   billing_payment_failed: "That payment didn't go through. You can start a new one.",
+  billing_change_unchecked:
+    "We couldn't check this change with the server, so nothing was changed. Please try again in a moment.",
 };
 
 /** The sentence for a server error code, or null when the code has none (a test fails on that). */

@@ -11,7 +11,6 @@ import {
   PAID,
   PLANS,
   PREVIEW_DOWNGRADE,
-  PREVIEW_UPGRADE,
   READY,
   STATE_NEW,
   STATE_SUBSCRIBED,
@@ -22,12 +21,14 @@ import {
   grantBilling,
   harness,
   loaded,
+  previewOf,
   samples,
   stateOf,
 } from "../test/billingKit";
 import { BillingError } from "./errors";
 import { __resetIntents } from "./intents";
 import { BillingParseError } from "./parse";
+import { downgradeQuestion } from "./planChange";
 import { checkoutEnded, signatureOf } from "./store";
 import type { BillingState, CheckoutView } from "./types";
 
@@ -693,7 +694,7 @@ describe("changing plan", () => {
     const h = await loaded(STATE_SUBSCRIBED);
     await h.s().previewChange("max");
     expect(h.api.previewChange).toHaveBeenCalledWith(h.grant, "max");
-    expect(h.s().preview).toEqual(PREVIEW_UPGRADE);
+    expect(h.s().preview).toMatchObject(previewOf("pro", "max"));
     expect(h.api.changePlan).not.toHaveBeenCalled();
     h.s().dismissPreview();
     expect(h.s().preview).toBeNull();
@@ -706,7 +707,12 @@ describe("changing plan", () => {
     await h.s().previewChange("max");
     await h.s().confirmChange();
     expect(h.api.changePlan).toHaveBeenCalledTimes(1);
-    expect(h.api.changePlan.mock.calls[0][2]).toBe(PREVIEW_UPGRADE.to_plan);
+    expect(h.api.changePlan.mock.calls[0][2]).toEqual({
+      from_plan: "pro",
+      to_plan: "max",
+      kind: "upgrade",
+      new_price_cents: 7900,
+    });
     expect(h.openLink).toHaveBeenCalledWith(UPGRADE.payment_link, h.grant);
     expect(h.s().waiting).not.toBeNull();
     expect(h.s().preview).toBeNull();
@@ -805,14 +811,23 @@ describe("changing plan", () => {
 });
 
 describe("a move to a lower plan, once the person has confirmed it", () => {
+  /** The dialog's question about a move down to Starter, as the screen puts it. */
+  const toStarter = (h: Awaited<ReturnType<typeof loaded>>) =>
+    downgradeQuestion(h.s().state!, h.s().plans!, "starter")!;
+
   it("asks the server what the move is and, as it is a downgrade, makes it, once", async () => {
     const h = await loaded(STATE_SUBSCRIBED);
     h.api.previewChange.mockResolvedValue(PREVIEW_DOWNGRADE);
     h.api.changePlan.mockResolvedValue(DOWNGRADE);
-    await h.s().downgrade("starter");
+    await h.s().downgrade(toStarter(h));
     expect(h.api.previewChange).toHaveBeenCalledWith(h.grant, "starter");
     expect(h.api.changePlan).toHaveBeenCalledTimes(1);
-    expect(h.api.changePlan.mock.calls[0][2]).toBe("starter");
+    expect(h.api.changePlan.mock.calls[0][2]).toEqual({
+      from_plan: "pro",
+      to_plan: "starter",
+      kind: "downgrade",
+      new_price_cents: 1500,
+    });
     expect(h.api.previewChange.mock.invocationCallOrder[0]).toBeLessThan(
       h.api.changePlan.mock.invocationCallOrder[0],
     );
@@ -822,9 +837,9 @@ describe("a move to a lower plan, once the person has confirmed it", () => {
     expect(h.s().busy).toBeNull();
   });
 
-  it("makes no change unless the server calls the move a downgrade to that plan with nothing to pay: it shows that preview instead", async () => {
+  it("makes no change unless the server calls the move a downgrade to that plan with nothing to pay: it says so, and asks nothing it cannot stand by", async () => {
     const answers = [
-      { ...PREVIEW_UPGRADE, from_plan: "pro", to_plan: "starter" },
+      { ...previewOf("starter", "pro"), from_plan: "pro", to_plan: "starter" },
       {
         ...PREVIEW_DOWNGRADE,
         collect: "saved_method" as const,
@@ -832,21 +847,25 @@ describe("a move to a lower plan, once the person has confirmed it", () => {
         currency: "USD",
       },
       { ...PREVIEW_DOWNGRADE, to_plan: "max" },
+      { ...PREVIEW_DOWNGRADE, from_plan: "max" },
+      { ...PREVIEW_DOWNGRADE, new_price_cents: 1600 },
     ];
     for (const answer of answers) {
       const h = await loaded(STATE_SUBSCRIBED);
       h.api.previewChange.mockResolvedValue(answer);
-      await h.s().downgrade("starter");
+      await h.s().downgrade(toStarter(h));
       expect(h.api.changePlan, JSON.stringify(answer)).not.toHaveBeenCalled();
       expect(h.openLink).not.toHaveBeenCalled();
-      expect(h.s().preview).toEqual(answer);
+      expect(h.s().preview).toBeNull();
+      expect(h.s().error).toMatch(/so nothing was changed/);
+      expect(h.api.refresh, "the account is read again").toHaveBeenCalledTimes(1);
     }
   });
 
   it("makes no change when the preview fails, and says why", async () => {
     const h = await loaded(STATE_SUBSCRIBED);
     h.api.previewChange.mockRejectedValueOnce(new BillingError(0, "network", "down"));
-    await h.s().downgrade("starter");
+    await h.s().downgrade(toStarter(h));
     expect(h.api.changePlan).not.toHaveBeenCalled();
     expect(h.s().error).toMatch(/couldn't reach the server/);
   });
@@ -855,7 +874,7 @@ describe("a move to a lower plan, once the person has confirmed it", () => {
     const h = await loaded(STATE_SUBSCRIBED);
     const answer = deferred<typeof PREVIEW_DOWNGRADE>();
     h.api.previewChange.mockReturnValueOnce(answer.promise);
-    const going = h.s().downgrade("starter");
+    const going = h.s().downgrade(toStarter(h));
     endBilling();
     answer.resolve(PREVIEW_DOWNGRADE);
     await going;
@@ -868,8 +887,8 @@ describe("a move to a lower plan, once the person has confirmed it", () => {
     const answer = deferred<typeof PREVIEW_DOWNGRADE>();
     h.api.previewChange.mockReturnValueOnce(answer.promise);
     h.api.changePlan.mockResolvedValue(DOWNGRADE);
-    const first = h.s().downgrade("starter");
-    await h.s().downgrade("starter");
+    const first = h.s().downgrade(toStarter(h));
+    await h.s().downgrade(toStarter(h));
     answer.resolve(PREVIEW_DOWNGRADE);
     await first;
     expect(h.api.previewChange).toHaveBeenCalledTimes(1);
@@ -882,11 +901,11 @@ describe("a move to a lower plan, once the person has confirmed it", () => {
     h.api.changePlan
       .mockRejectedValueOnce(new BillingError(409, "billing_change_unresolved", "unknown"))
       .mockResolvedValue(DOWNGRADE);
-    await h.s().downgrade("starter");
+    await h.s().downgrade(toStarter(h));
     expect(h.s().error).toMatch(/check your plan again later/);
     await h.s().previewChange("starter");
     await h.s().confirmChange();
-    await h.s().downgrade("starter");
+    await h.s().downgrade(toStarter(h));
     const ids = h.api.changePlan.mock.calls.map((c) => c[1]);
     // the same id can never make a second change: it is only given up once the server made the change
     expect(ids[1]).toBe(ids[0]);

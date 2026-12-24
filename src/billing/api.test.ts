@@ -17,6 +17,7 @@ import { BillingError } from "./errors";
 import fixtures from "./fixtures/server.json";
 import { BillingParseError } from "./parse";
 import { BillingClosed, type BillingGrant } from "./session";
+import type { SeenChange } from "./types";
 
 type Sample = Record<string, unknown>;
 const samples = fixtures.samples as unknown as Record<string, Sample>;
@@ -32,6 +33,14 @@ afterEach(() => {
   mocks.notifyAuthFailure.mockReset();
   endBilling();
 });
+
+/** What a person saw of a change of plan and agreed to. */
+const SEEN: SeenChange = {
+  from_plan: "pro",
+  to_plan: "max",
+  kind: "upgrade",
+  new_price_cents: 7900,
+};
 
 const lastCall = () => {
   const [url, init] = mocks.authedFetch.mock.calls.at(-1)! as [string, RequestInit];
@@ -110,10 +119,16 @@ describe("what each call sends, and what it makes of the answer", () => {
     expect(preview).toEqual(samples.preview_upgrade);
   });
 
-  it("changes plan with its request id and the plan", async () => {
+  it("changes plan with its request id, the plan, and what the person saw of the change", async () => {
     mocks.authedFetch.mockResolvedValue(json(samples.change_upgrade));
-    const view = await billingApi.changePlan(grant, "r-3", "max");
-    expect(lastCall().body).toEqual({ request_id: "r-3", plan: "max" });
+    const view = await billingApi.changePlan(grant, "r-3", SEEN);
+    expect(lastCall().url).toBe(`${apiBase()}/billing/plan-change`);
+    expect(lastCall().init.method).toBe("POST");
+    expect(lastCall().body).toEqual({
+      request_id: "r-3",
+      plan: "max",
+      seen: { from_plan: "pro", to_plan: "max", kind: "upgrade", new_price_cents: 7900 },
+    });
     expect(view).toEqual(samples.change_upgrade);
   });
 });
@@ -129,7 +144,7 @@ const CALLS: [string, () => Promise<unknown>][] = [
   ],
   ["checkout", () => billingApi.checkout(grant, "r")],
   ["previewChange", () => billingApi.previewChange(grant, "pro")],
-  ["changePlan", () => billingApi.changePlan(grant, "r", "pro")],
+  ["changePlan", () => billingApi.changePlan(grant, "r", SEEN)],
   ["cancelScheduledChange", () => billingApi.cancelScheduledChange(grant)],
   ["portal", () => billingApi.portal(grant)],
 ];
@@ -232,7 +247,7 @@ describe("the grant, checked at the last moment", () => {
       () => billingApi.createCheckout(grant, { request_id: "r", kind: "plan", plan: "pro" }),
       () => billingApi.checkout(grant, "r"),
       () => billingApi.previewChange(grant, "pro"),
-      () => billingApi.changePlan(grant, "r", "pro"),
+      () => billingApi.changePlan(grant, "r", SEEN),
       () => billingApi.cancelScheduledChange(grant),
       () => billingApi.portal(grant),
     ])
@@ -286,7 +301,7 @@ describe("a call that fails", () => {
   it("is never retried by this layer: one attempt, whatever went wrong (a retried charge is a second charge)", async () => {
     const attempts: (() => Promise<unknown>)[] = [
       () => billingApi.createCheckout(grant, { request_id: "r", kind: "plan", plan: "pro" }),
-      () => billingApi.changePlan(grant, "r", "pro"),
+      () => billingApi.changePlan(grant, "r", SEEN),
       () => billingApi.cancelScheduledChange(grant),
       () => billingApi.portal(grant),
     ];

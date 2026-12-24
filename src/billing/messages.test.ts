@@ -64,11 +64,21 @@ describe("error messages", () => {
   });
 
   it("has sentences for the app's own codes too, in the same plain words, promising nothing about money", () => {
-    for (const code of ["billing_account_unknown", "billing_payment_failed"]) {
+    for (const code of [
+      "billing_account_unknown",
+      "billing_payment_failed",
+      "billing_change_unchecked",
+    ]) {
       const text = messageForCode(code);
       expect(text, code).not.toBeNull();
       expect(text!, code).not.toMatch(/billing_|Dodo|ledger|exception|undefined|null/i);
       expect(text!, code).not.toMatch(/not (been )?charged|no charge|refund/i);
+    }
+  });
+
+  it("says that nothing was changed when a change of plan was refused as no longer the one shown, or never sent", () => {
+    for (const code of ["billing_change_stale", "billing_change_unchecked"]) {
+      expect(messageForCode(code), code).toMatch(/so nothing was changed\./);
     }
   });
 

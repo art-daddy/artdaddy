@@ -100,6 +100,15 @@ export default function DowngradeDialog({
         "Your top-up credits stay as they are.",
         "Downgrade opens Manage billing in your browser, where you cancel your plan.",
       ];
+  // Everything the question says, so that a word of it that changes while it is open (the day of the renewal, say) makes
+  // Downgrade wait again.
+  const question = JSON.stringify([
+    fromLabel,
+    toLabel,
+    from?.monthly_credits ?? null,
+    lost.map((line) => line.text),
+    sentences,
+  ]);
 
   return (
     <div
@@ -155,7 +164,7 @@ export default function DowngradeDialog({
           <ConfirmButton
             variant="quiet"
             disabled={busy}
-            question={`${fromLabel} to ${toLabel}`}
+            question={question}
             onConfirm={onDowngrade}
           >
             Downgrade

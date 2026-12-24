@@ -16,7 +16,14 @@ import {
 } from "../billing/parse";
 import { setBillingGrant, type BillingGrant } from "../billing/session";
 import { createBillingStore } from "../billing/store";
-import type { BillingMode, BillingState, CheckoutView, PlanChangeView } from "../billing/types";
+import type {
+  BillingMode,
+  BillingState,
+  CheckoutView,
+  PlanChangeView,
+  PlanPreviewView,
+  SeenChange,
+} from "../billing/types";
 
 export type Sample = Record<string, unknown>;
 export const samples = fixtures.samples as unknown as Record<string, Sample>;
@@ -33,6 +40,28 @@ export const UPGRADE = parsePlanChange(samples.change_upgrade);
 export const DOWNGRADE = parsePlanChange(samples.change_downgrade);
 export const PREVIEW_UPGRADE = parsePlanPreview(samples.preview_upgrade);
 export const PREVIEW_DOWNGRADE = parsePlanPreview(samples.preview_downgrade);
+
+const planInList = (key: string) => PLANS.plans.find((plan) => plan.key === key);
+
+/** What the service says of a move between two plans of the list, made of the previews it produced: a move up is paid
+ *  on a payment page, a move down costs nothing and happens at the next renewal, at the lower plan's price. */
+export function previewOf(from: string, to: string): PlanPreviewView {
+  const up = (planInList(to)?.rank ?? 0) > (planInList(from)?.rank ?? 0);
+  return up
+    ? { ...PREVIEW_UPGRADE, from_plan: from, to_plan: to }
+    : {
+        ...PREVIEW_DOWNGRADE,
+        from_plan: from,
+        to_plan: to,
+        new_price_cents: planInList(to)?.price_cents ?? null,
+      };
+}
+
+/** What the service answers once it has made the change the person agreed to. */
+export function changeOf(seen: SeenChange): PlanChangeView {
+  const made = seen.kind === "upgrade" ? UPGRADE : DOWNGRADE;
+  return { ...made, from_plan: seen.from_plan, to_plan: seen.to_plan };
+}
 
 /** Billing opened for the account signed in now on the server in use, as a /usage reply that says so opens it
  *  (src/api/usage.ts is the only caller outside tests). A new grant every time. */
@@ -69,9 +98,14 @@ export function harness(options: { account?: string | null } = {}) {
       async (_grant: BillingGrant, _request: unknown): Promise<CheckoutView> => READY,
     ),
     checkout: vi.fn(async (_grant: BillingGrant, _id: string): Promise<CheckoutView> => READY),
-    previewChange: vi.fn(async (_grant: BillingGrant, _plan: string) => PREVIEW_UPGRADE),
+    // The account it answers for is the one on screen; a test in which the two differ says so itself.
+    previewChange: vi.fn(
+      async (_grant: BillingGrant, plan: string): Promise<PlanPreviewView> =>
+        previewOf(store.getState().state?.subscription?.plan ?? "", plan),
+    ),
     changePlan: vi.fn(
-      async (_grant: BillingGrant, _id: string, _plan: string): Promise<PlanChangeView> => UPGRADE,
+      async (_grant: BillingGrant, _id: string, seen: SeenChange): Promise<PlanChangeView> =>
+        changeOf(seen),
     ),
     cancelScheduledChange: vi.fn(async (_grant: BillingGrant) =>
       stateOf("state_after_cancelling_the_change"),

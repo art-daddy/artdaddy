@@ -43,6 +43,7 @@ import {
   UPGRADE,
   deferred,
   harness,
+  previewOf,
   samples,
   stateOf,
 } from "../test/billingKit";
@@ -627,11 +628,7 @@ describe("the plans, side by side", () => {
 
     it("moves to a lower paid plan only after the confirm: it asks the server what the move is, then makes it once", async () => {
       const { h } = await open(onPlan(keyOf("Max")));
-      h.api.previewChange.mockResolvedValue({
-        ...PREVIEW_DOWNGRADE,
-        from_plan: keyOf("Max"),
-        to_plan: keyOf("Pro"),
-      });
+      h.api.previewChange.mockResolvedValue(previewOf(keyOf("Max"), keyOf("Pro")));
       h.api.changePlan.mockResolvedValue({
         ...DOWNGRADE,
         from_plan: keyOf("Max"),
@@ -648,7 +645,12 @@ describe("the plans, side by side", () => {
       ).toBeInTheDocument();
       expect(h.api.previewChange).toHaveBeenCalledWith(h.grant, keyOf("Pro"));
       expect(h.api.changePlan).toHaveBeenCalledTimes(1);
-      expect(h.api.changePlan.mock.calls[0][2]).toBe(keyOf("Pro"));
+      expect(h.api.changePlan.mock.calls[0][2], "the change the dialog showed").toEqual({
+        from_plan: keyOf("Max"),
+        to_plan: keyOf("Pro"),
+        kind: "downgrade",
+        new_price_cents: PLANS.plans.find((plan) => plan.label === "Pro")!.price_cents,
+      });
       expect(h.api.previewChange.mock.invocationCallOrder[0]).toBeLessThan(
         h.api.changePlan.mock.invocationCallOrder[0],
       );
@@ -657,12 +659,11 @@ describe("the plans, side by side", () => {
       expect(h.api.createCheckout).not.toHaveBeenCalled();
     });
 
-    it("changes nothing when the server says the move costs money: it shows the server's price to confirm instead", async () => {
+    it("changes nothing when the move costs money by now, as the account has moved: it says so, and shows the server's price to confirm instead", async () => {
       const { h } = await open(onPlan(keyOf("Max")));
+      h.api.state.mockResolvedValue(onPlan(keyOf("Starter")));
       h.api.previewChange.mockResolvedValue({
-        ...PREVIEW_UPGRADE,
-        from_plan: keyOf("Max"),
-        to_plan: keyOf("Pro"),
+        ...previewOf(keyOf("Starter"), keyOf("Pro")),
         total_amount: 1200,
       });
       fireEvent.click(screen.getByRole("button", { name: "Downgrade to Pro" }));
@@ -670,6 +671,8 @@ describe("the plans, side by side", () => {
       fireEvent.click(within(dialogTo("Pro")).getByRole("button", { name: "Downgrade" }));
       const panel = await screen.findByRole("group", { name: "Confirm plan change" });
       expect(panel).toHaveTextContent(/12\.00/);
+      expect(panel).toHaveTextContent(/to move from Starter to Pro\./);
+      expect(screen.getByRole("alert")).toHaveTextContent(/so nothing was changed/);
       expect(h.api.changePlan).not.toHaveBeenCalled();
       expect(h.openLink).not.toHaveBeenCalled();
     });
@@ -1152,11 +1155,7 @@ describe("a billing question is answered only on purpose", () => {
       state: onPlan(keyOf("Max")),
       asker: "Downgrade to Pro",
       replies: (h) => {
-        h.api.previewChange.mockResolvedValue({
-          ...PREVIEW_DOWNGRADE,
-          from_plan: keyOf("Max"),
-          to_plan: keyOf("Pro"),
-        });
+        h.api.previewChange.mockResolvedValue(previewOf(keyOf("Max"), keyOf("Pro")));
         h.api.changePlan.mockResolvedValue({
           ...DOWNGRADE,
           from_plan: keyOf("Max"),
@@ -1309,11 +1308,11 @@ describe("a billing question is answered only on purpose", () => {
       from_plan: keyOf("Starter"),
       to_plan: plan,
     }));
-    h.api.changePlan.mockImplementation(async (_grant, _id, plan) => ({
+    h.api.changePlan.mockImplementation(async (_grant, _id, seen) => ({
       ...UPGRADE,
       payment_link: null,
-      from_plan: keyOf("Starter"),
-      to_plan: plan,
+      from_plan: seen.from_plan,
+      to_plan: seen.to_plan,
     }));
     press(screen.getByRole("button", { name: "Upgrade to Pro" }));
     await screen.findByText(/to move from Starter to Pro\./);
@@ -1327,7 +1326,10 @@ describe("a billing question is answered only on purpose", () => {
     await pastTheWait();
     press(buy);
     await waitFor(() => expect(h.api.changePlan).toHaveBeenCalledTimes(1));
-    expect(h.api.changePlan.mock.calls[0][2]).toBe(keyOf("Max"));
+    expect(h.api.changePlan.mock.calls[0][2]).toMatchObject({
+      from_plan: keyOf("Starter"),
+      to_plan: keyOf("Max"),
+    });
   });
 });
 

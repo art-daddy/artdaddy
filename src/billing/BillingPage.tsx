@@ -39,10 +39,18 @@ import {
 } from "./messages";
 import { maxNudge, renewalProcessing } from "./nudges";
 import { openBillingLink, RULE_PAGES } from "./openLink";
+import {
+  downgradeQuestion,
+  planDirection,
+  planShape,
+  questionStands,
+  type PlanDirection,
+  type PlanQuestion,
+} from "./planChange";
 import { isUnpaid, planFact, scheduledSwitchSentence, UNPAID_NO_CHANGE } from "./planStatus";
 import { billingGrant } from "./session";
 import { useBilling } from "./store";
-import type { BillingState, PlanInfo, PlanPreviewView, PlansView } from "./types";
+import type { BillingState, PlanInfo, PlansView } from "./types";
 
 type BillingHook = typeof useBilling;
 
@@ -199,6 +207,12 @@ type Offer = {
   working: boolean;
   onPress: () => void;
 } | null;
+
+const DIRECTION_WORDS: Record<PlanDirection, "Upgrade" | "Downgrade" | "Change"> = {
+  upgrade: "Upgrade",
+  downgrade: "Downgrade",
+  change: "Change",
+};
 
 const BEST_VALUE_WHY = "Most credits per dollar";
 
@@ -369,7 +383,7 @@ function PreviewPanel({
   onConfirm,
   onCancel,
 }: {
-  preview: PlanPreviewView;
+  preview: PlanQuestion;
   plans: PlanInfo[];
   busy: boolean;
   working: boolean;
@@ -457,9 +471,11 @@ export default function BillingPage({
   // nothing and listens for nothing, and the app leaves it (src/App.tsx).
   const grant = useSyncExternalStore(subscribeUsage, billingGrant);
   const s = store();
-  // The move down the person is being asked about: a lower plan's key, or null for Free. Nothing is sent while it is
-  // asked; it belongs to the grant it was asked under.
-  const [asking, setAsking] = useState<{ to: string | null } | null>(null);
+  // The move down the person is being asked about: the question of a lower plan, or null for Free, and what the account
+  // was like when it was asked. Nothing is sent while it is asked; it belongs to the grant it was asked under.
+  const [asking, setAsking] = useState<{ question: PlanQuestion | null; shape: string } | null>(
+    null,
+  );
 
   // Opening the page is the moment the balance needs to be current.
   useEffect(() => {
@@ -554,15 +570,7 @@ export default function BillingPage({
   const sub = state.subscription;
   const fact = sub && planFact(sub);
   const current = plans.plans.find((p) => p.key === sub?.plan) ?? null;
-  const currentRank = current?.rank;
   const ordered = [...plans.plans].sort((a, b) => a.rank - b.rank);
-  // Where another plan stands from the account's: a plan the list cannot place against it is a plain Change.
-  const direction = (plan: PlanInfo): "Upgrade" | "Downgrade" | "Change" =>
-    currentRank === undefined || plan.rank === currentRank
-      ? "Change"
-      : plan.rank > currentRank
-        ? "Upgrade"
-        : "Downgrade";
 
   // The plans side by side, like the website's pricing page: Free first and always there, then the server's plans by
   // rank. An account without a plan is on Free, and buys a plan. A subscriber previews a change up (or one the screen
@@ -580,12 +588,13 @@ export default function BillingPage({
         };
       }
       if (plan.key === sub?.plan) return null;
-      const word = direction(plan);
-      if (word === "Downgrade") {
+      const word = DIRECTION_WORDS[planDirection(sub?.plan, plan, plans.plans)];
+      const question = downgradeQuestion(state, plans, plan.key);
+      if (question !== null) {
         return {
           word,
           working: working(`change:${plan.key}`),
-          onPress: () => setAsking({ to: plan.key }),
+          onPress: () => setAsking({ question, shape: question.shape }),
         };
       }
       return {
@@ -608,7 +617,7 @@ export default function BillingPage({
                 : {
                     word: "Downgrade",
                     working: working("portal"),
-                    onPress: () => setAsking({ to: null }),
+                    onPress: () => setAsking({ question: null, shape: planShape(state) }),
                   }
             }
             busy={busy}
@@ -630,19 +639,17 @@ export default function BillingPage({
     );
   };
 
-  // The question about a move down, while it still stands: the account still has a plan it can change, and a lower
-  // plan is still lower than it. When it no longer stands it is dropped, not shown.
-  const asked =
-    asking === null
-      ? undefined
-      : asking.to === null
-        ? null
-        : plans.plans.find((p) => p.key === asking.to);
+  // The question about a move down, while it still stands: the account is as it was when it was asked, and a lower plan
+  // is still lower than it, at the same price. When it no longer stands it is dropped, not shown. `asked` is the same
+  // question as the dialog puts it now (its day follows the account), and so what a press on Downgrade answers.
+  const asked = asking?.question
+    ? downgradeQuestion(state, plans, asking.question.to_plan)
+    : null;
   const askingStands =
     asking !== null &&
-    sub !== null &&
-    state.can_change_plan &&
-    (asked === null || (asked !== undefined && direction(asked) === "Downgrade"));
+    (asking.question === null
+      ? state.can_change_plan && planShape(state) === asking.shape
+      : asked !== null && questionStands(asking.question, state, plans));
   if (asking !== null && !askingStands) setAsking(null);
 
   return frame(
@@ -822,14 +829,14 @@ export default function BillingPage({
         <DowngradeDialog
           from={current}
           fromLabel={planLabel(sub.plan, plans.plans)}
-          to={asked ?? null}
+          to={plans.plans.find((p) => p.key === asked?.to_plan) ?? null}
           free={{ label: plans.free?.label ?? "Free", includes: plans.free?.includes ?? [] }}
           renewsAt={sub.renews_at}
           busy={busy}
           onKeep={() => setAsking(null)}
           onDowngrade={() => {
             setAsking(null);
-            if (asked) void store.getState().downgrade(asked.key);
+            if (asked) void store.getState().downgrade(asked);
             else void store.getState().openPortal();
           }}
         />

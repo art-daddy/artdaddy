@@ -20,8 +20,19 @@ const samples = (
   }
 ).samples;
 
-/** A Max subscriber whose server answers a move down as the real one does (nothing to pay, at the next renewal), makes
- *  it when asked and from then on reports it as scheduled. */
+/** The monthly price of a plan on the server's list. */
+const priceOf = (key: unknown) =>
+  (samples.plans.plans as Sample[]).find((plan) => plan.key === key)?.price_cents;
+
+/** The change the question about a move from Max to Pro names. The app sends it with the request, and the server makes
+ *  that change or none (art-daddy/backlog#1085). */
+const MAX_TO_PRO = {
+  plan: "pro",
+  seen: { from_plan: "max", to_plan: "pro", kind: "downgrade", new_price_cents: priceOf("pro") },
+};
+
+/** A Max subscriber whose server answers a move down as the real one does (nothing to pay, at the next renewal, at the
+ *  lower plan's price), makes it when asked and from then on reports it as scheduled. */
 function maxSubscriber(qa: AgentRig): void {
   const sub = samples.state_subscribed;
   let scheduled: unknown = null;
@@ -40,7 +51,12 @@ function maxSubscriber(qa: AgentRig): void {
     if (method === "GET" && p === "/billing/plans") return { status: 200, body: samples.plans };
     if (p === "/billing/state" || p === "/billing/refresh") return { status: 200, body: state() };
     if (method === "POST" && p === "/billing/plan-change/preview") {
-      const preview = { ...samples.preview_downgrade, from_plan: "max", to_plan: asked.plan };
+      const preview = {
+        ...samples.preview_downgrade,
+        from_plan: "max",
+        to_plan: asked.plan,
+        new_price_cents: priceOf(asked.plan),
+      };
       return { status: 200, body: preview };
     }
     if (method === "POST" && p === "/billing/plan-change") {
@@ -57,11 +73,14 @@ function maxSubscriber(qa: AgentRig): void {
   };
 }
 
-/** The plans every change of plan sent to the server asked for, in order. */
+/** Every change of plan sent to the server, in order: the plan asked for, and what the person had seen of the change. */
 const planChanges = (qa: AgentRig) =>
   qa.server.seen
     .filter((s) => s.method === "POST" && s.path === "/billing/plan-change")
-    .map((s) => (s.body as { plan?: unknown } | null)?.plan);
+    .map((s) => {
+      const { plan, seen } = (s.body ?? {}) as { plan?: unknown; seen?: unknown };
+      return { plan, seen };
+    });
 
 /** Whether a pointer at this point lands on the element. */
 const under = (el: Locator, x: number, y: number) =>
@@ -135,7 +154,7 @@ test.describe("a billing question is answered only on purpose", () => {
     await expect(qa.page.getByText(/Your plan will switch to Pro on/)).toBeVisible({
       timeout: 15_000,
     });
-    expect(planChanges(qa)).toEqual(["pro"]);
+    expect(planChanges(qa)).toEqual([MAX_TO_PRO]);
   });
 
   test("a key held from asking lands on Keep; Enter on Downgrade, once the question is up, changes the plan once", async ({
@@ -171,6 +190,6 @@ test.describe("a billing question is answered only on purpose", () => {
     await expect(qa.page.getByText(/Your plan will switch to Pro on/)).toBeVisible({
       timeout: 15_000,
     });
-    expect(planChanges(qa)).toEqual(["pro"]);
+    expect(planChanges(qa)).toEqual([MAX_TO_PRO]);
   });
 });

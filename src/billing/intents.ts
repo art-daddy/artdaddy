@@ -108,6 +108,16 @@ export function intentId(
   return id;
 }
 
+/** The id held for this purchase, or null when there is none. It only looks: no id is made for it. */
+export function heldIntent(
+  grant: BillingGrant,
+  account: string,
+  key: string,
+  storage: IntentStorage = resilientStorage,
+): string | null {
+  return read(storage)[slot(grant.server, account, key)]?.id ?? null;
+}
+
 /** Forget an intent whose purchase the server has said is over (paid, refused outright, or failed without taking
  *  money): the next purchase of the same thing is a new one. Only that id: one issued since is left alone. */
 export function clearIntent(

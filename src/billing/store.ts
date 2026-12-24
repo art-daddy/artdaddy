@@ -16,6 +16,9 @@
 //  * The screen shows what the SERVER says (plans, prices, credits, what can be done). It never
 //    adds, converts or predicts a number of its own, except the plain product of a whole-dollar
 //    top-up and the rate the server published, which the server re-checks and grants itself.
+//  * A change of plan is exactly the one the person saw (./planChange.ts). A question about one stays on screen only while
+//    the account and the plan list shown agree with it; when it is answered all of it is read again, and what the person
+//    saw goes with the request, so the server makes that change or none. It is never sent without it.
 //  * "Waiting for payment" ends because the server's state CHANGED, never because a link was
 //    opened or came back: the return link and a window focus only ask for a fresh read.
 import { create } from "zustand";
@@ -27,8 +30,16 @@ import { verifiedAccount } from "../store/auth";
 import { billingApi, type BillingApi } from "./api";
 import { BillingError } from "./errors";
 import { formatDate, planLabel } from "./format";
-import { changeIntent, clearIntent, intentId, planIntent, topupIntent } from "./intents";
+import { changeIntent, clearIntent, heldIntent, intentId, planIntent, topupIntent } from "./intents";
+import { billingMessage, messageForCode } from "./messages";
 import { openBillingLink } from "./openLink";
+import {
+  isChangeSeen,
+  planQuestion,
+  questionStands,
+  sameQuestion,
+  type PlanQuestion,
+} from "./planChange";
 import { toldSwitchAfter, type ToldSwitch } from "./planStatus";
 import {
   BillingClosed,
@@ -38,13 +49,7 @@ import {
   type BillingGrant,
 } from "./session";
 import { subscriptionStanding } from "./subscription";
-import type {
-  BillingState,
-  CheckoutView,
-  PlanChangeView,
-  PlanPreviewView,
-  PlansView,
-} from "./types";
+import type { BillingState, CheckoutView, PlanChangeView, PlansView, SeenChange } from "./types";
 
 export interface BillingDeps {
   api: BillingApi;
@@ -74,8 +79,9 @@ export interface BillingStore {
   /** The action in flight (`plan:pro`, `topup`, `portal`, ...); null when idle. */
   busy: string | null;
   waiting: WaitingFor | null;
-  /** A plan change the person is looking at, not yet confirmed. */
-  preview: PlanPreviewView | null;
+  /** The question about a change of plan the person is looking at, not yet answered. It closes by itself when the
+   *  account or the plan list shown no longer agrees with it. */
+  preview: PlanQuestion | null;
   load: () => Promise<void>;
   /** Ask the server (which asks Dodo) what the account is. `quiet` keeps a failure off the screen;
    *  `force` skips this side's pause between reads (the server keeps its own). */
@@ -88,11 +94,11 @@ export interface BillingStore {
   buyTopup: (usd: number) => Promise<void>;
   previewChange: (plan: string) => Promise<void>;
   dismissPreview: () => void;
+  /** Yes to the question on screen. */
   confirmChange: () => Promise<void>;
-  /** A move to a lower plan the person has already confirmed (the downgrade dialog). The server's preview decides: the
-   *  change is made only when it says this is a downgrade with nothing to pay; anything else is shown as that preview,
-   *  with its price, to be confirmed there. */
-  downgrade: (plan: string) => Promise<void>;
+  /** Yes to the downgrade dialog's question, as the dialog asked it. Like the one above, it is made only when the server,
+   *  asked again, still puts it that way; otherwise the question as it is now is shown, to be answered there. */
+  downgrade: (question: PlanQuestion) => Promise<void>;
   keepPlan: () => Promise<void>;
   openPortal: () => Promise<void>;
   continueUpgrade: () => Promise<void>;
@@ -138,6 +144,15 @@ function outcomeUnsure(e: unknown): boolean {
   );
 }
 
+/** A read that failed before a change was sent. Nothing is in doubt then: unlike a lost answer it closes no question, and
+ *  nobody is told that the change may have gone through or that they may have been charged. */
+function beforeSending(e: unknown): unknown {
+  if (!(e instanceof BillingError) || !e.outcomeUnknown) return e;
+  const doubts = e.code === "timeout" || e.code === "billing_provider_unavailable";
+  const code = doubts || messageForCode(e.code) === null ? "billing_change_unchecked" : e.code;
+  return new BillingError(409, code, e.reason);
+}
+
 /** A reply that arrived after the store was reset, or after its grant ended: dropped without a trace. */
 class StaleReply extends Error {}
 
@@ -159,7 +174,14 @@ interface Awaiting {
 }
 
 export function createBillingStore(deps: BillingDeps) {
-  return create<BillingStore>()((set, get) => {
+  return create<BillingStore>()((write, get) => {
+    /** Every change of what is shown goes through here, so a question about a change of plan is never on screen beside
+     *  an account or a plan list it no longer agrees with, whichever read or action brought them. */
+    const set = (next: Partial<BillingStore>): void => {
+      const { preview, state, plans } = { ...get(), ...next };
+      const stands = preview === null || questionStands(preview, state, plans);
+      write(stands ? next : { ...next, preview: null });
+    };
     let lastRefreshAt = -Infinity;
     let refreshing: Promise<void> | null = null;
     let readingState: Promise<void> | null = null;
@@ -173,6 +195,10 @@ export function createBillingStore(deps: BillingDeps) {
      *  than it never replaces it. */
     let asked = 0;
     let shown = 0;
+    /** The plan list's reads are numbered the same way, on their own. */
+    let plansAsked = 0;
+    let plansShown = 0;
+    let lastPlansAt = -Infinity;
     /** The switch of plan the notice on screen tells of (a downgrade the server made), and the last read asked for
      *  before the change was sent (`since`). */
     let announced: (ToldSwitch & { notice: string; since: number }) | null = null;
@@ -225,6 +251,28 @@ export function createBillingStore(deps: BillingDeps) {
       }
     };
 
+    /** A change of plan whose answer was lost was made once the account shows it: it is on that plan, set to switch to
+     *  it, or an upgrade to it waits for payment. Its request id may go then, as it does after an answer. Kept, it would
+     *  bring this old answer back for the next change to the same plan, which would then be announced and not made. */
+    const settleChanges = (w: Work, state: BillingState): void => {
+      const who = deps.account(w.grant);
+      if (!who) return;
+      const sub = state.subscription;
+      for (const plan of [sub?.plan, sub?.scheduled_plan, state.pending_change?.to_plan]) {
+        if (!plan) continue;
+        const key = changeIntent(plan);
+        const id = heldIntent(w.grant, who, key);
+        if (id !== null) clearIntent(w.grant, who, key, id);
+      }
+    };
+
+    /** The plan list as read by the read numbered `ticket`; nothing when a newer one is already on screen. */
+    const withPlans = (plans: PlansView, ticket: number): { plans?: PlansView } => {
+      if (ticket < plansShown) return {};
+      plansShown = ticket;
+      return { plans };
+    };
+
     /** The account as read by the read numbered `ticket`, for every place that shows a read; null when a newer read is
      *  already on screen. A notice about a switch of plan goes with the first read that does not agree with it
      *  (./planStatus.ts), so it never names a switch or a date the account as last read does not have. */
@@ -247,6 +295,7 @@ export function createBillingStore(deps: BillingDeps) {
       const { waiting, state: previous } = get();
       const read = withState(state, ticket);
       if (read === null) return;
+      settleChanges(w, state);
       const signature = signatureOf(state);
       const changed = previous === null || signatureOf(previous) !== signature;
       const landed =
@@ -276,6 +325,19 @@ export function createBillingStore(deps: BillingDeps) {
         apply(w, await fresh(w, deps.api.refresh(w.grant)), ticket);
       } catch {
         /* quiet: the screen shows what it has */
+      }
+    };
+
+    /** The plan list again, beside a read of the account, while it is on screen: its prices are part of what a question
+     *  about a change of plan rests on. Quiet, and no more often than the account. */
+    const rereadPlans = async (w: Work): Promise<void> => {
+      if (get().plans === null || deps.now() - lastPlansAt < MIN_REFRESH_GAP_MS) return;
+      lastPlansAt = deps.now();
+      const ticket = ++plansAsked;
+      try {
+        set(withPlans(await fresh(w, deps.api.plans(w.grant)), ticket));
+      } catch (e) {
+        if (!(e instanceof StaleReply)) report(e, "plans");
       }
     };
 
@@ -380,18 +442,71 @@ export function createBillingStore(deps: BillingDeps) {
       return "Your upgrade is being processed. Your new credits arrive when the payment lands.";
     };
 
-    /** Make a change of plan the person has confirmed, under the work's grant. */
-    const change = async (w: Work, plan: string): Promise<void> => {
-      const a: Awaiting = { key: changeIntent(plan), account: account(w), id: "" };
+    /** The question about a change to `plan` as the server puts it now: the account and the plan list are read again beside
+     *  its preview, and shown, so what is asked and what is compared with an answer is never older than this. Null when
+     *  the three do not agree (./planChange.ts). It only reads. */
+    const askFresh = async (w: Work, plan: string): Promise<PlanQuestion | null> => {
+      const ticket = ++asked;
+      const list = ++plansAsked;
+      lastPlansAt = deps.now();
+      try {
+        const asking = deps.api.previewChange(w.grant, plan);
+        asking.catch(() => undefined); // its failure is taken below, once the account it is about is on screen
+        const [state, plans] = await fresh(
+          w,
+          Promise.all([deps.api.state(w.grant), deps.api.plans(w.grant)]),
+        );
+        set(withPlans(plans, list));
+        apply(w, state, ticket);
+        const preview = await fresh(w, asking);
+        // Beside what is on screen rather than what was read here: a newer read may have come back in between.
+        const question = planQuestion(preview, get().state, get().plans);
+        return question?.to_plan === plan ? question : null;
+      } catch (e) {
+        throw beforeSending(e);
+      }
+    };
+
+    /** The change the person asked about or agreed to is not the one on offer, and nothing was changed. They are told so,
+     *  and the question as it is now takes its place; when there is none, the account is read once more. */
+    const moved = async (w: Work, now: PlanQuestion | null): Promise<void> => {
+      if (!live(w)) return;
+      set({ preview: now, error: billingMessage("billing_change_stale", 409) });
+      if (now === null) await reread(w);
+    };
+
+    /** Make a change of plan the person has confirmed, under the work's grant, exactly as they saw it (`seen`). */
+    const change = async (w: Work, seen: SeenChange): Promise<void> => {
+      const a: Awaiting = { key: changeIntent(seen.to_plan), account: account(w), id: "" };
       a.id = intentId(w.grant, a.account, a.key);
       // A failure keeps the id: the server says to read the billing status and never to use a new one. There is no way
-      // to ask the server about one change by its id, so an unconfirmed change keeps its id for good and the person is
-      // asked to check again later; the same id can never make a second change.
+      // to ask the server about one change by its id, so an unconfirmed change keeps its id until the account shows it
+      // (`settleChanges`) and the person is asked to check again later; the same id can never make a second change.
       const since = asked;
-      const view = await fresh(w, deps.api.changePlan(w.grant, a.id, plan));
+      let view: PlanChangeView;
+      try {
+        view = await fresh(w, deps.api.changePlan(w.grant, a.id, seen));
+      } catch (e) {
+        if (e instanceof BillingError && e.code === "billing_change_stale") {
+          // It moved after the last look, so the server changed nothing and holds nothing under this id: the question as
+          // it is now may use it.
+          return moved(w, await askFresh(w, seen.to_plan).catch(() => null));
+        }
+        if (e instanceof BillingError && e.code === "invalid_request") {
+          // A server from before `seen` refuses the whole request, so nothing was changed. It is not sent again without
+          // `seen`: that would make whatever move the plan's name means by now.
+          throw new BillingError(409, "billing_change_unchecked", e.reason);
+        }
+        throw e;
+      }
       if (view.state !== "ready")
         throw new BillingError(409, "billing_change_unresolved", `change is ${view.state}`);
       ended(w, a); // the server made this change: the next change to this plan is a new decision
+      if (!isChangeSeen(view, seen)) {
+        // The id was still held from an answer that was lost, and this is the change made under it then. The one the
+        // person agreed to now was not made.
+        return moved(w, await askFresh(w, seen.to_plan).catch(() => null));
+      }
       set({ preview: null });
       if (view.payment_link) await openAndWait(w, view.payment_link);
       else if (view.kind !== "downgrade") {
@@ -401,7 +516,7 @@ export function createBillingStore(deps: BillingDeps) {
         // Said only if the account as last read agrees: a read that came back while the change was out may already say
         // otherwise (the payment failed, or another switch is set), and then the plan's own lines speak.
         const told = toldSwitchAfter(
-          { plan: view.to_plan ?? plan, at: view.effective_at, seen: false },
+          { plan: view.to_plan ?? seen.to_plan, at: view.effective_at, seen: false },
           get().state?.subscription ?? null,
           shown > since,
         );
@@ -410,6 +525,14 @@ export function createBillingStore(deps: BillingDeps) {
         if (told !== null) set({ notice });
       }
       await reread(w);
+    };
+
+    /** The person said yes to a question. Everything it rests on is read again first, and the change is sent only when
+     *  the question would be put to them in the same way now. */
+    const confirmed = async (w: Work, question: PlanQuestion): Promise<void> => {
+      const now = await askFresh(w, question.to_plan);
+      if (now === null || !sameQuestion(question, now)) await moved(w, now);
+      else await change(w, question.seen);
     };
 
     // A grant that ends (sign-out, a change of server, billing closing) takes everything shown with it, at once.
@@ -430,12 +553,14 @@ export function createBillingStore(deps: BillingDeps) {
         if (w === null) return;
         set({ loading: true, error: null });
         const ticket = ++asked;
+        const list = ++plansAsked;
+        lastPlansAt = deps.now();
         try {
           const [plans, state] = await fresh(
             w,
             Promise.all([deps.api.plans(w.grant), deps.api.state(w.grant)]),
           );
-          set({ plans, ...withState(state, ticket), loading: false });
+          set({ ...withPlans(plans, list), ...withState(state, ticket), loading: false });
         } catch (e) {
           if (e instanceof StaleReply) return;
           report(e, "load");
@@ -453,6 +578,7 @@ export function createBillingStore(deps: BillingDeps) {
         if (refreshing) return refreshing;
         if (!options?.force && deps.now() - lastRefreshAt < MIN_REFRESH_GAP_MS) return;
         lastRefreshAt = deps.now();
+        const list = rereadPlans(w);
         const ticket = ++asked;
         const reading = (async () => {
           try {
@@ -466,7 +592,7 @@ export function createBillingStore(deps: BillingDeps) {
           }
         })();
         refreshing = reading;
-        return reading;
+        await Promise.all([reading, list]);
       },
 
       readState: async () => {
@@ -506,32 +632,20 @@ export function createBillingStore(deps: BillingDeps) {
 
       previewChange: (plan) =>
         run(`preview:${plan}`, async (w) => {
-          set({ preview: await fresh(w, deps.api.previewChange(w.grant, plan)) });
+          const question = await askFresh(w, plan);
+          if (question === null) await moved(w, null);
+          else set({ preview: question });
         }),
 
       dismissPreview: () => set({ preview: null }),
 
       confirmChange: async () => {
-        const preview = get().preview;
-        if (!preview) return;
-        await run(`change:${preview.to_plan}`, (w) => change(w, preview.to_plan));
+        const question = get().preview;
+        if (question === null) return;
+        await run(`change:${question.to_plan}`, (w) => confirmed(w, question));
       },
 
-      downgrade: (plan) =>
-        run(`change:${plan}`, async (w) => {
-          // The screen's ranks say "lower", but only the server knows what the move costs: whatever it does not call a
-          // downgrade with nothing to pay is shown with its price, never made from here.
-          const preview = await fresh(w, deps.api.previewChange(w.grant, plan));
-          if (
-            preview.kind !== "downgrade" ||
-            preview.to_plan !== plan ||
-            preview.collect !== "none"
-          ) {
-            set({ preview });
-            return;
-          }
-          await change(w, plan);
-        }),
+      downgrade: (question) => run(`change:${question.to_plan}`, (w) => confirmed(w, question)),
 
       keepPlan: () =>
         run("keep", async (w) => {
@@ -561,6 +675,7 @@ export function createBillingStore(deps: BillingDeps) {
         refreshing = null;
         readingState = null;
         lastRefreshAt = -Infinity;
+        lastPlansAt = -Infinity;
         session = null;
         awaiting = null;
         announced = null;

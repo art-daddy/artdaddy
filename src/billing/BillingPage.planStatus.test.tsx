@@ -44,6 +44,7 @@ import BillingPage from "./BillingPage";
 import { formatDate } from "./format";
 import { __resetIntents } from "./intents";
 import { SUPPORT } from "./messages";
+import { downgradeQuestion } from "./planChange";
 import type { BillingState, PlanChangeView, SubscriptionView } from "./types";
 
 const PAST_DUE = stateOf("state_past_due");
@@ -208,6 +209,10 @@ describe("what the screen said when the person moved down a plan stays only whil
   /** Any of those words. */
   const TOLD = /will switch to|until then/;
 
+  /** The question the downgrade dialog asks about the lowest plan, as the screen puts it. */
+  const downToLowest = (h: Harness) =>
+    downgradeQuestion(h.s().state!, h.s().plans!, LOWEST.key)!;
+
   /** The downgrade dialog's confirm, from the plan `from`: the server makes the switch for `effective`, and the account
    *  then reads `after`. */
   async function confirmMove(
@@ -224,7 +229,7 @@ describe("what the screen said when the person moved down a plan stays only whil
     h.api.changePlan.mockResolvedValue({ ...DOWNGRADE, from_plan: from, effective_at: effective });
     h.api.refresh.mockResolvedValue(after);
     await act(async () => {
-      await h.s().downgrade(LOWEST.key);
+      await h.s().downgrade(downToLowest(h));
     });
     expect(h.api.changePlan).toHaveBeenCalledTimes(1);
     expect(h.s().state).toBe(after);
@@ -365,7 +370,7 @@ describe("what the screen said when the person moved down a plan stays only whil
       h.api.refresh.mockResolvedValueOnce(read).mockRejectedValueOnce(new Error("offline"));
       let moving!: Promise<void>;
       await act(async () => {
-        moving = h.s().downgrade(LOWEST.key);
+        moving = h.s().downgrade(downToLowest(h));
       });
       await waitFor(() => expect(h.api.changePlan).toHaveBeenCalledTimes(1));
       h.advance(10_000);

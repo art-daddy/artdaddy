@@ -127,6 +127,16 @@ export interface PlanPreviewView {
   new_price_cents: number | null;
 }
 
+/** What the person was shown of a change of plan when they agreed to it. It goes with the request, and the server makes
+ *  the change only while all of it still holds. */
+export interface SeenChange {
+  from_plan: string;
+  to_plan: string;
+  kind: "upgrade" | "downgrade";
+  /** The new plan's regular monthly price, in US cents. */
+  new_price_cents: number;
+}
+
 export interface PlanChangeView {
   kind: "upgrade" | "downgrade";
   request_id: string;

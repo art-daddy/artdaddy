@@ -11,6 +11,7 @@ import {
   __resetIntents,
   changeIntent,
   clearIntent,
+  heldIntent,
   intentId,
   newRequestId,
   planIntent,
@@ -117,6 +118,24 @@ describe("the id of a purchase", () => {
     setApiBase(null);
     const back = grantBilling();
     expect(intentId(back, ME, "plan:pro", store)).toBe(onFirst);
+  });
+
+  it("can be looked for without making one: this account's, on this server, for this purchase, while it is held", () => {
+    const store = memory();
+    const key = changeIntent("pro");
+    expect(heldIntent(grant, ME, key, store)).toBeNull();
+    expect(store.items.size, "looking writes nothing").toBe(0);
+    const id = intentId(grant, ME, key, store);
+    expect(heldIntent(grant, ME, key, store)).toBe(id);
+    expect(heldIntent(grant, ME, planIntent("pro"), store)).toBeNull();
+    expect(heldIntent(grant, ME, changeIntent("max"), store)).toBeNull();
+    expect(heldIntent(grant, "user_other", key, store)).toBeNull();
+    setApiBase("https://other.billing.test");
+    expect(heldIntent(grantBilling(), ME, key, store)).toBeNull();
+    setApiBase(null);
+    const back = grantBilling();
+    clearIntent(back, ME, key, id, store);
+    expect(heldIntent(back, ME, key, store)).toBeNull();
   });
 
   it("is written only under the billing grant: once it ends, nothing new is written or cleared", () => {
