@@ -1,8 +1,10 @@
 // The export's time estimate replayed on exports that really ran (art-daddy/backlog#366): the first six finished exports of each of seven of
 // our own test computers, a committed slice (its rule in the file's `source`). Each export is estimated from its PC's earlier exports only,
 // learned as the app learns them, so as the Export dialog would have said it before the export ran, and counts when the estimate is within
-// a factor of 2 of the time it took. The rule before (estimateRule.ts off) and the correction are replayed on the same exports. The file's
-// hash is pinned: if it fails, do NOT regenerate the slice or move the pins to make it pass; find out which export moved which estimate.
+// a factor of 2 of the time it took. The rule before (estimateRule.ts off) and the shown estimate, the correction a person reads, are
+// replayed on the same exports; the decision estimate, what the app decides with by itself, is the rule before on every one of them
+// (review of art-daddy/artdaddy#303, F1 and F2). The file's hash is pinned: if it fails, do NOT regenerate the slice or move the pins to
+// make it pass; find out which export moved which estimate.
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
@@ -11,6 +13,7 @@ import type { ExportEncoder } from "./exportEncoder";
 import {
   EXPORT_SPEED_REVISION,
   estimateExport,
+  shownEstimate,
   withLearned,
   type CalibrationEngine,
   type ExportCalibration,
@@ -21,8 +24,8 @@ const SLICE = "src/timeline/__fixtures__/estimateReceipts.json";
 const SLICE_SHA256 = "04abd3f020fc4d0f13f35e32c2e3120382519cea6f6e6d2f3e7da6ba1ed88c12";
 
 // What the replay measured when the correction was written: of the 35 exports that had an earlier one on their PC to read, the rule before
-// was within 2x for BEFORE_WITHIN and the correction for AFTER_WITHIN. The correction may lose up to three points of that share (one export
-// of 35) to a later change, and must stay ahead of the rule before.
+// was within 2x for BEFORE_WITHIN and the shown estimate for AFTER_WITHIN. The shown estimate may lose up to three points of that share (one
+// export of 35) to a later change, and must stay ahead of the rule before.
 const SCORED = 35;
 const BEFORE_WITHIN = 21;
 const AFTER_WITHIN = 26;
@@ -77,14 +80,14 @@ const learned = (r: Receipt): ExportCalibration => ({
   timing: "watched",
 });
 
-type Rule = typeof estimateExport;
+type Rule = typeof shownEstimate;
 
-/** The rule before, as the switch off builds it (estimateRule.ts): a second copy of the module, the switch read as off. */
+/** The rule before, as the switch off builds it (estimateRule.ts): the shown estimate of a second copy of the module, the switch read as off. */
 async function ruleBefore(): Promise<Rule> {
   vi.resetModules();
   vi.doMock("./estimateRule", () => ({ PC_CORRECTED_ESTIMATE: false }));
   try {
-    return (await import("./exportOptions")).estimateExport;
+    return (await import("./exportOptions")).shownEstimate;
   } finally {
     vi.doUnmock("./estimateRule");
     vi.resetModules();
@@ -129,7 +132,7 @@ describe("the export time estimate replayed on the exports our test computers fi
 
   it("is within 2x of the time taken for more of the exports a PC had run one before, and says the guess for its first", async () => {
     const before = replay(await ruleBefore());
-    const after = replay(estimateExport);
+    const after = replay(shownEstimate);
     const scored = (rows: Replayed[]) => rows.filter((row) => row.earlier > 0);
     const withinBefore = scored(before).filter(within2).length;
     const withinAfter = scored(after).filter(within2).length;
@@ -150,5 +153,14 @@ describe("the export time estimate replayed on the exports our test computers fi
     expect(withinBefore, table).toBe(BEFORE_WITHIN);
     expect(withinAfter / SCORED, table).toBeGreaterThanOrEqual(AFTER_WITHIN / SCORED - 0.03);
     expect(withinAfter, table).toBeGreaterThan(withinBefore);
+  });
+
+  it("leaves what the app decides with as the rule before said it, on every one of them (review of art-daddy/artdaddy#303, F1 and F2)", async () => {
+    const before = replay(await ruleBefore());
+    const decided = replay(estimateExport);
+    const shown = replay(shownEstimate);
+    expect(decided.map((row) => row.seconds)).toEqual(before.map((row) => row.seconds));
+    // While the shown estimate moved: the two are not one by accident.
+    expect(shown.some((row, at) => row.seconds !== decided[at].seconds)).toBe(true);
   });
 });

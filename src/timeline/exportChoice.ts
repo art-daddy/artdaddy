@@ -23,6 +23,7 @@ import {
   type ModeRequest,
 } from "./exportEncoder";
 import {
+  decisionForDialog,
   deliveredPicture,
   estimateForDialog,
   extraThreadsSwitchedOn,
@@ -194,11 +195,17 @@ export async function decideExportEncoder(
   const real = input.preview ? [] : takeChipTestEvents();
   const tests = real.length > 0 ? real : found.events;
 
-  const full = estimateForDialog(input.workload, { ...settings, mode: "quality" }, input.history);
+  // The choice reads the decision estimate, staging's rule exactly (exportOptions.ts estimateExport); what a person reads in the Mode row
+  // and what the facts record is the shown one of the same exports (shownEstimate), so the correction never changes the export by itself.
+  const fullAsked = { ...settings, mode: "quality" as const };
+  const fastAsked = { ...settings, mode: "fast" as const };
+  const full = decisionForDialog(input.workload, fullAsked, input.history);
   const fast = chip
-    ? estimateForDialog(input.workload, { ...settings, mode: "fast" }, input.history, {
-        chip: chip.maker,
-      })
+    ? decisionForDialog(input.workload, fastAsked, input.history, { chip: chip.maker })
+    : null;
+  const fullShown = estimateForDialog(input.workload, fullAsked, input.history);
+  const fastShown = chip
+    ? estimateForDialog(input.workload, fastAsked, input.history, { chip: chip.maker })
     : null;
   const choose = (estimate: DialogEstimate) =>
     chooseEncoder({
@@ -215,23 +222,22 @@ export async function decideExportEncoder(
   const choice = choose(full);
   const onChip = (CHIP_MAKERS as readonly string[]).includes(choice.encoder);
   const used = onChip && chip ? chip : null;
-  const factsOf = (picked: EncoderChoice, estimate: DialogEstimate): ChoiceFacts => ({
+  const factsOf = (picked: EncoderChoice, shown: DialogEstimate): ChoiceFacts => ({
     encoder: picked.encoder,
     ...(chip ? { chip: chip.maker } : {}),
     reason: picked.reason,
-    ...(estimate.seconds !== null ? { fullSeconds: estimate.seconds } : {}),
-    ...(fast?.seconds != null ? { fastSeconds: fast.seconds } : {}),
+    ...(shown.seconds !== null ? { fullSeconds: shown.seconds } : {}),
+    ...(fastShown?.seconds != null ? { fastSeconds: fastShown.seconds } : {}),
     tests,
     ...(used ? { adapter: used.adapter } : {}),
   });
-  const facts = factsOf(choice, full);
+  const facts = factsOf(choice, fullShown);
   // The same rule on the threads before art-daddy/backlog#596, for an export the switches turn back to them after this choice. Whether the chip
   // is used never reads the processor's estimate (`chooseEncoder`), so the two choices differ only on the processor: its preset and its facts.
+  const beforeRoute = { threadsBefore: true };
   const fullBefore =
     !onChip && extraThreadsSwitchedOn()
-      ? estimateForDialog(input.workload, { ...settings, mode: "quality" }, input.history, {
-          threadsBefore: true,
-        })
+      ? decisionForDialog(input.workload, fullAsked, input.history, beforeRoute)
       : null;
   const choiceBefore = fullBefore ? choose(fullBefore) : null;
   const before =
@@ -245,7 +251,10 @@ export async function decideExportEncoder(
       ? {
           ...(choiceBefore.preset === "veryfast" ? { faster: true as const } : {}),
           reason: choiceBefore.reason,
-          facts: factsOf(choiceBefore, fullBefore),
+          facts: factsOf(
+            choiceBefore,
+            estimateForDialog(input.workload, fullAsked, input.history, beforeRoute),
+          ),
         }
       : null;
   return {
@@ -255,9 +264,9 @@ export async function decideExportEncoder(
     reason: choice.reason,
     showRow: choice.showRow,
     defaultMode: choice.defaultMode,
-    fullSeconds: full.seconds,
-    fastSeconds: fast?.seconds ?? null,
-    fullGuessed: full.guessed,
+    fullSeconds: fullShown.seconds,
+    fastSeconds: fastShown?.seconds ?? null,
+    fullGuessed: fullShown.guessed,
     tests,
     facts,
     ...(before ? { before } : {}),

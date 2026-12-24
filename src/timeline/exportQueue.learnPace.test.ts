@@ -1,15 +1,16 @@
 // What the estimate learns from an export that ended, played through the app's own queue on a fake clock (src/test/exportRunKit.ts).
-// Before an export runs, the app says what it will take from the earlier exports on this PC (exportOptions.ts: the slowest of the same
-// kind until art-daddy/backlog#366's pace, now the upper middle of what they say, which is still the slower of two), so one export
-// whose time was not the PC working makes every later estimate of that kind too long: on
+// Before an export runs, the app works out what it will take from the earlier exports on this PC: what it decides with (the pre-start
+// check and its questions) from the slowest earlier export of the same kind (exportOptions.ts estimateExport, the maximum of the
+// matches), and what a person reads (the card, the assistant) from the upper middle of what they say (shownEstimate, the pace of
+// art-daddy/backlog#366). So one export whose time was not the PC working makes every later estimate of that kind too long: on
 // the QA build of 3 Dec a project read "about 66 h 34 min (from earlier exports on this PC)" (art-daddy/backlog#366). Since #98 an
 // export that stands still asks the person and, when it moves again, finishes, so its minutes of standing still were learned as the
 // PC's pace. A run teaches the estimate only when a watch saw it working from its start to its end: not one that stood still long
 // enough for the no-progress rule (asked or not), not one past the four-hour question, not one the PC slept through (its file's check
 // and saving included). And the time of a measurement an older build saved stops counting once a later one of the same kind outruns
 // it many times over (what else it measured stays, for the plan), so one bad sample cannot hold every later estimate. Every test
-// reads what the next export of the same project is told it will take (the card, the assistant and the pre-start check all read that
-// one figure) and the questions put before it starts.
+// reads what the next export of the same project is told it will take (the card and the assistant read that figure) and the
+// questions put before it starts.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { __setExportFlag, __setHeldOffByBuild } from "../api/exportFlags";

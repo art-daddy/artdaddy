@@ -481,6 +481,41 @@ describe("what the decision does to the command that runs", () => {
     expect(faster.args).toContain("veryfast");
     expect(faster.encoder).toBe("x264-fast");
   });
+
+  it("is staging's when this PC's other exports make the time a person reads longer (review of art-daddy/artdaddy#303, F1)", async () => {
+    // 30 s of 1080p30, guessed at 40 s: under a minute, so staging keeps x264's own preset. This PC made 30 s of 720p30, whose own guess is
+    // 23.3 s, in about two minutes: at its pace the export takes 206 s, past twice the promise line (2 x 30 s x 2), where the faster setting
+    // is chosen on a guess. The choice reads the decision estimate, 40 s; the Mode row and the facts say this PC's time. One export of another
+    // kind says three times 40 s at most, which is not past that line, so it is the three that catch a choice that read the time shown.
+    const w = workload({ width: 1920, height: 1080, durationSeconds: 30 });
+    const hd = workload({ width: 1280, height: 720, durationSeconds: 30 });
+    const today = buildRenderCommand(oneClip, "/o.mp4", { quality: "medium" });
+    const rows: [number[], number][] = [
+      [[120], 120],
+      [[120, 118, 125], 206],
+    ];
+    for (const [taken, shown] of rows) {
+      const said = `${taken.length} earlier exports`;
+      const { decision, args } = await argsFor(
+        { workload: w, history: taken.map((seconds) => sample("x264-crf", seconds, hd)) },
+        null,
+      );
+      expect(decision, said).toMatchObject({
+        mode: "quality",
+        reason: "none",
+        fullSeconds: shown,
+        fullGuessed: true,
+      });
+      expect(decision.faster, said).toBeUndefined();
+      expect(decision.facts, said).toMatchObject({
+        encoder: "x264",
+        reason: "none",
+        fullSeconds: shown,
+      });
+      expect(args, said).toEqual(today.args);
+      expect(args, said).not.toContain("veryfast");
+    }
+  });
 });
 
 describe("the rules, over every shape of PC, project and request", () => {

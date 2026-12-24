@@ -88,6 +88,7 @@ import {
   estimateExport,
   expectationOf,
   peakSamples,
+  shownEstimate,
   type ExportAssessment,
   type ExportCalibration,
   type ExportEstimates,
@@ -486,11 +487,15 @@ export interface ExportRecord {
   cancelling?: boolean;
   /** The setting the export runs at when it is below the normal one (exportPlan.ts), so the card can say so. */
   rung?: 1 | 2;
-  /** What the export is expected to take, worked out once as it was admitted ({@link estimateOf}): what the card says
+  /** What the export is expected to take, worked out once as it was admitted ({@link estimateRead}'s shown estimate): what the card says
    *  under the status line for the whole run. Absent for an export nothing describes (a copy, one adopted after a
-   *  restart), which is then said nothing about. A guess is kept (the slow watch and the automatic restart read it); the card
+   *  restart), which is then said nothing about. A guess is kept (the help banner's slow watch reads it); the card
    *  leaves it out, and so does an assistant's list and answer (`expectationForAssistant`, exportWords.ts). */
   expected?: Expectation;
+  /** The decision estimate's time when the export was admitted (exportOptions.ts `estimateExport`, or the held honest time; staging's
+   *  `expected.seconds`, exactly): what the app's own restart judges a route's length on. `expected` is what a person reads, and the
+   *  correction it carries never moves the restart (art-daddy/backlog#366). Absent where `expected` would have had no time. */
+  decisionSeconds?: number;
   /** The honest estimate the export was admitted with: its range and where the number came from. `expected` carries its central value for the
    *  readers that only need a number. Absent when the new estimate is off or could not be made. */
   estimate?: HonestEstimate;
@@ -1883,36 +1888,52 @@ function workloadOf(spec: ExportSpec): RenderWorkload {
  *  not. The ONE reading of the estimate: the pre-start check and the expectation the export is admitted with both come
  *  from here, so what a person was told before it started and what the card says while it runs cannot disagree. Nothing
  *  for an export no plan describes (a copy). With the new estimate on, the time is the honest one (see estimateAdmission.ts):
- *  the sizes and the memory are still 0.27.0's. `legacy` is 0.27.0's figures alone (see {@link estimateOf}). */
+ *  the sizes and the memory are still 0.27.0's. `legacy` is 0.27.0's figures alone (see {@link estimateOf}). `estimates` and `legacy`
+ *  are decision estimates (exportOptions.ts `estimateExport`): the check, its questions and the restart read them. `shown` is what a
+ *  person reads of the same export (the card, the assistant, the help banner): this PC's corrected time (`shownEstimate`), or the
+ *  honest one where the new estimate is on, which is already both. */
 function estimateRead(spec: ExportSpec): {
   estimates: ExportEstimates;
   read: Admission3c;
   legacy: ExportEstimates;
+  shown: ExportEstimates;
 } {
   const descriptor = spec.meta?.calibration;
   if (!descriptor) {
     const none = { memoryBytes: null, temporaryBytes: null, finalBytes: null, seconds: null };
-    return { estimates: none, read: NOT_ADMITTED_3C, legacy: none };
+    return { estimates: none, read: NOT_ADMITTED_3C, legacy: none, shown: none };
   }
   const workload = workloadOf(spec);
+  const history = useExportJob.getState().calibrations;
   const legacy = estimateExport(
     workload,
     descriptor.output,
     descriptor.quality,
     descriptor.engine,
-    useExportJob.getState().calibrations,
+    history,
     descriptor.encoder,
   );
+  const honest = withHonestTime(legacy, {
+    workload,
+    output: descriptor.output,
+    quality: descriptor.quality,
+    engine: descriptor.engine,
+    encoder: descriptor.encoder,
+    rung: descriptor.rung,
+  });
   return {
-    ...withHonestTime(legacy, {
-      workload,
-      output: descriptor.output,
-      quality: descriptor.quality,
-      engine: descriptor.engine,
-      encoder: descriptor.encoder,
-      rung: descriptor.rung,
-    }),
+    ...honest,
     legacy,
+    shown: honest.read.v2
+      ? honest.estimates
+      : shownEstimate(
+          workload,
+          descriptor.output,
+          descriptor.quality,
+          descriptor.engine,
+          history,
+          descriptor.encoder,
+        ),
   };
 }
 
@@ -2564,13 +2585,16 @@ async function admitExport(
   // It is information, so working it out can fail without stopping an export that has already been checked and
   // admitted.
   let expected: Expectation | undefined;
+  let decisionSeconds: number | undefined;
   let admission: Admission3c = NOT_ADMITTED_3C;
   try {
     const read = estimateRead(spec);
-    expected = expectationOf(read.estimates) ?? undefined;
+    expected = expectationOf(read.shown) ?? undefined;
+    decisionSeconds = expectationOf(read.estimates)?.seconds;
     admission = read.read;
   } catch {
     expected = undefined;
+    decisionSeconds = undefined;
     admission = NOT_ADMITTED_3C;
   }
   records.push({
@@ -2592,6 +2616,7 @@ async function admitExport(
       ? { encoder: spec.meta.choice.encoder, reason: spec.meta.choice.reason }
       : {}),
     ...(expected ? { expected } : {}),
+    ...(decisionSeconds !== undefined ? { decisionSeconds } : {}),
     ...(expected && admission.honest
       ? { estimate: admission.honest.estimate, estimateClass: admission.honest.pcClass }
       : {}),
@@ -3300,7 +3325,7 @@ function startRestart(
       producedFraction: live ? producedFraction(live) : Number.NaN,
       elapsedSeconds: Math.max(0, Math.round((now - x.startedAt) / 1000)),
       activeSeconds: Math.max(0, Math.round((now - (record?.ranAt ?? x.startedAt)) / 1000)),
-      expectedSeconds: record?.expected?.seconds ?? null,
+      expectedSeconds: record?.decisionSeconds ?? null,
     },
     machine: {
       freeBytes: run.freeBytes,

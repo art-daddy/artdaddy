@@ -75,16 +75,19 @@
 // exports where `alphamerge` failed the whole export on two sizes. Only the plans of section A whose zooming clip takes the mask move (the Ken Burns
 // photos built with the answers about their picture), and with the mask merged as before each is the threads fixture's, byte for byte.
 // `exportFullGuard.maskfit.sha256.json` was printed from the tree after that change, derived from the threads fixture (MASKFIT_COMBINED), also kept
-// untouched. Last (23 Dec 2026, art-daddy/backlog#366 and #521), the time an export is expected to take is read from this PC's own exports, where it
-// was read from the one export most like it: the guess from the export's size times this PC's pace, the upper middle of what its finished exports
-// say (each one's time times how many times its work the export's is), read from its exports of the same kind, else of the same encoder family and
-// engine shape, else all of them, and a PC with none gets the guess as before; and the Export dialog reads the even picture the render composites on
-// an odd canvas (and an export records), where it read the authored one. No plan (A) moves: the command builder reads no estimate. The answers of
-// the encoder choice (B, D) and the export calls (C) of a PC with exports of its own move with the times they carry, and an encoder setting moves
-// with them only between the processor's faster one and its normal one, at the promise line; some answers of the encoder choice on an odd canvas
-// move too, because this guard's measurements name the authored picture. The switch `PC_CORRECTED_ESTIMATE` (estimateRule.ts) keeps the time
-// before for one release: with it off, every key is the mask-fit fixture's but those answers on an odd canvas, and the describes that build the
-// answers and the export calls of the largepass and threads fixtures again do so with it off (`underRuleBefore`) until the switch is removed.
+// untouched. Last (24 Dec 2026, art-daddy/backlog#366 and #521), the time a person reads of an export (the Export dialog's, the card's, the
+// assistant's, and the one an export's record and its report carry) is read from this PC's own exports, where it was read from the one
+// export most like it: the guess from the export's size times this PC's pace, the upper middle of what its finished exports say (each one's time
+// times how many times its work the export's is), read from its exports of the same kind, else of the same encoder family and engine shape, else
+// all of them, kept within three times the time before while it rests on one or two exports of another kind, and a PC with none gets the guess as
+// before; and the Export dialog reads the even picture the render composites on an odd canvas (and an export records), where it read the authored
+// one. What the app does by itself (the encoder, its setting, the questions before a start, the queue's admission and its restarts) reads the time
+// before, unchanged. No plan (A) moves: the command builder reads no estimate. The answers of the encoder choice (B, D) and the export calls (C) of
+// a PC with exports of its own move by the times they carry, and nothing else: no encoder, reason, setting or submitted command moves; some
+// answers of the encoder choice on an odd canvas move too, because this guard's measurements name the authored picture. The switch
+// `PC_CORRECTED_ESTIMATE` (estimateRule.ts) keeps the time before for one release: with it off, every key is the mask-fit fixture's but those
+// answers on an odd canvas, and the describes that build the answers and the export calls of the largepass and threads fixtures again do so with
+// it off (`underRuleBefore`) until the switch is removed.
 // `exportFullGuard.pace.sha256.json` was printed from the tree after those two changes, on top of the mask fit, derived from the mask-fit fixture: it
 // is the one the four sections below compare with.
 // Fifteen describes after the guard read the files from disk and check that what differs between neighbours is what that change can reach and
@@ -220,7 +223,7 @@ const ALWAYS_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.always.sha256.
 const OLD_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.sha256.json";
 const PRINT_TO = process.env.EXPORT_GUARD_PRINT;
 const NOTES_TO = process.env.EXPORT_GUARD_NOTES;
-/** The combined hash of the fixture printed after the time an export is expected to take began to be read from this PC's own exports and the
+/** The combined hash of the fixture printed after the time a person reads of an export began to be read from this PC's own exports and the
  *  Export dialog began to read the picture the render composites (art-daddy/backlog#366 and #521; set once, when the fixture was printed on top
  *  of the mask-fit fixture; see the header). */
 const PINNED_COMBINED = "47e8d03817457a75912a4e1da560ba908726982bc23686aa58fa7eed0fc84058";
@@ -315,7 +318,7 @@ vi.mock("../api/exportEvents", async (importOriginal) => ({
 }));
 // No branding asset is fetched: the exports here are the unbranded ones an app without its bundle makes.
 vi.mock("./brandRecovery", () => ({ recoverBrandAsset: async () => null }));
-// The time an export is expected to take is read from this PC's own exports (art-daddy/backlog#366; estimateRule.ts, on in this build as it
+// The time a person reads of an export is read from this PC's own exports (art-daddy/backlog#366; estimateRule.ts, on in this build as it
 // ships). The fixtures before the pace fixture were printed under the rule before it: a describe that builds their exports again turns it off
 // (`underRuleBefore`).
 const estimateRule = vi.hoisted(() => ({ PC_CORRECTED_ESTIMATE: true }));
@@ -3726,14 +3729,15 @@ describe("what fitting the lean mask to the picture moved: the threads fixture a
 });
 
 // ---------------------------------------------------------------------------------------------------------------------
-// What the time from this PC's own exports moved (art-daddy/backlog#366 and #521, 23 Dec 2026): the mask-fit fixture against the one printed after
+// What the time from this PC's own exports moved (art-daddy/backlog#366 and #521, 24 Dec 2026): the mask-fit fixture against the one printed after
 // it (both read from disk), and every answer that moved built again with that time switched off
 // ---------------------------------------------------------------------------------------------------------------------
 
 /** How many keys of each section differ between the two fixtures. No plan (A) moves: the command builder reads no estimate. The answers of the
- *  encoder choice (B, D) and the export calls (C) of a PC with exports of its own move with the times they carry (every call of section C whose PC
- *  has a measurement: its choice carries the time); and some answers of the encoder choice on an odd canvas, whose dialog reads the even picture the
- *  render composites (art-daddy/backlog#521), of a PC with exports or without. A later change of the rule shows up as a change of these numbers. */
+ *  encoder choice (B, D) and the export calls (C) of a PC with exports of its own move by the times they carry, the ones a person reads (a call
+ *  of section C whose PC has a measurement and that is admitted: its record and its choice carry the time; a refused one asks with the decision
+ *  estimate's time, as before); and some answers of the encoder choice on an odd canvas, whose dialog reads the even picture the render
+ *  composites (art-daddy/backlog#521), of a PC with exports or without. A later change of the rule shows up as a change of these numbers. */
 const MOVED_BY_THE_PACE: Record<SectionName, number> = { A: 0, B: 2981, C: 1050, D: 955 };
 
 /** Of those, the keys that move with the time from this PC's own exports switched off (estimateRule.ts): answers of the encoder choice on an odd
@@ -3741,15 +3745,6 @@ const MOVED_BY_THE_PACE: Record<SectionName, number> = { A: 0, B: 2981, C: 1050,
  *  delivered (render.ts, its plan's output, which is the composited one) and this guard's measurements name the authored picture (`sampleOf`), so
  *  those answers stop reading them; and the guess of a PC with none is made for the even picture. */
 const MOVED_BY_THE_PICTURE: Record<SectionName, number> = { A: 0, B: 188, C: 0, D: 30 };
-
-/** The answers whose encoder setting moved with the time, by direction: from the processor's faster setting, which is taken where the time is past
- *  the promise line, to its normal one (`toNormal`), and the other way (`toFaster`). Every other answer that moved keeps its encoder, its reason
- *  and its setting. */
-const FLIPPED_BY_THE_PACE = {
-  B: { toNormal: 62, toFaster: 11 },
-  C: { toNormal: 144, toFaster: 0 },
-  D: { toNormal: 0, toFaster: 0 },
-};
 
 /** What a key's tags say of its encoder (which one, why, and the processor's faster setting), and everything they say besides. */
 function settingOf(tags: string[]): { setting: string; besides: string[] } {
@@ -3760,31 +3755,15 @@ function settingOf(tags: string[]): { setting: string; besides: string[] } {
     besides: tags.filter((tag) => !ofSetting(tag)),
   };
 }
-const FASTER_SETTING = /^encoder:x264_fast (faster )?reason:promise_line$/;
-const NORMAL_SETTING = "encoder:x264 reason:none";
-/** How a key's encoder setting moved: not at all (null), from the processor's faster setting to its normal one, or the other way; any other move
- *  is named, for the failure to show it. */
-function flipOf(was: string, is: string): string | null {
-  if (was === is) return null;
-  if (FASTER_SETTING.test(was) && is === NORMAL_SETTING) return "toNormal";
-  if (was === NORMAL_SETTING && FASTER_SETTING.test(is)) return "toFaster";
-  return `${was} -> ${is}`;
-}
 
-/** A value without the times it carries (`fullSeconds`, `fastSeconds`), and, where `setting` moved, without its encoder, its reason and its
- *  faster setting: what an answer whose time alone moved keeps. */
-function besidesTheTime(value: unknown, setting: boolean): unknown {
-  const dropped = [
-    "fullSeconds",
-    "fastSeconds",
-    ...(setting ? ["encoder", "reason", "faster"] : []),
-  ];
-  if (Array.isArray(value)) return value.map((item) => besidesTheTime(item, setting));
+/** A value without the times it carries (`fullSeconds`, `fastSeconds`): what an answer whose time alone moved keeps. */
+function besidesTheTime(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map((item) => besidesTheTime(item));
   if (value !== null && typeof value === "object")
     return Object.fromEntries(
       Object.entries(value as Record<string, unknown>)
-        .filter(([key]) => !dropped.includes(key))
-        .map(([key, item]) => [key, besidesTheTime(item, setting)]),
+        .filter(([key]) => key !== "fullSeconds" && key !== "fastSeconds")
+        .map(([key, item]) => [key, besidesTheTime(item)]),
     );
   return value;
 }
@@ -3829,12 +3808,10 @@ describe("what the time from this PC's own exports moved: the mask-fit fixture a
     );
     expect(moved).toEqual([...(now.reachedKeys ?? [])].sort());
     expect(new Set(now.reachedKeys).size, "a key is listed once").toBe(now.reachedKeys!.length);
-    // Every export call whose PC has a measurement moved (its choice carries the time), and no other.
-    expect(movedIn(moved, "C")).toEqual(
-      Object.keys(now.hashes)
-        .filter((key) => key.startsWith("C|") && field(key, "hist") === "slow")
-        .sort(),
-    );
+    // Only an export call whose PC has a measurement moved: its record and its choice carry the time a person reads. One of those that did not
+    // move is a refused call, whose question says the decision estimate's time as before (the test of the export calls runs each of them).
+    for (const key of movedIn(moved, "C"))
+      expect(field(key, "hist"), `${key}: a PC with no exports of its own`).toBe("slow");
     // A PC with no exports of its own gets the guess as before: only the even picture of an odd canvas moved its answers.
     const canvases = new Map(CANVASES.map((canvas) => [canvasId(canvas), canvas]));
     for (const key of moved.filter((one) => field(one, "hist") === "none"))
@@ -3863,60 +3840,55 @@ describe("what the time from this PC's own exports moved: the mask-fit fixture a
       expect(reached.has(key), `${key}: listed in the new fixture`).toBe(true);
   }, 1_500_000);
 
-  it("moved the export calls (C) by the times they carry and nothing else, the processor's setting only from its faster one to its normal one at the promise line, and the command with it; with the time switched off, every call that moved is the mask-fit fixture's, byte for byte", async () => {
+  it("moved the export calls (C) by the times they carry and nothing else: no encoder, reason, setting, chip lookup or submitted command; with the time switched off, every call that moved is the mask-fit fixture's, byte for byte; and a call of a PC with a measurement that did not move is refused", async () => {
     const { before, now, moved } = both();
     const rows = new Map(cRows().map((row) => [row.key, row]));
-    const flipped = { toNormal: 0, toFaster: 0 };
+    // The calls of a PC with a measurement that kept their hash: each is refused (its question reads the decision estimate, the rule before),
+    // so no admitted call of such a PC records the time before by mistake.
+    const kept = Object.keys(now.hashes).filter(
+      (key) =>
+        key.startsWith("C|") &&
+        field(key, "hist") === "slow" &&
+        now.hashes[key] === before.hashes[key],
+    );
+    for (const key of kept) {
+      const on = await runC(rows.get(key)!);
+      expect(on.hash, `${key}: today`).toBe(now.hashes[key]);
+      expect(on.tags, `${key}: kept its hash, so it is refused`).toContain("refused");
+    }
     for (const key of movedIn(moved, "C")) {
       const off = await withTheTimeOff(() => runC(rows.get(key)!));
       const on = await runC(rows.get(key)!);
       expect(off.hash, `${key}: with the time off`).toBe(before.hashes[key]);
       expect(on.hash, `${key}: today`).toBe(now.hashes[key]);
-      const was = settingOf(off.tags);
-      const is = settingOf(on.tags);
-      expect(is.besides, `${key}: what its tags say besides the encoder`).toEqual(was.besides);
-      const flip = flipOf(was.setting, is.setting);
+      // The encoder, its reason and the processor's setting, and everything else its tags say (refused, submitted, the backend).
+      expect(settingOf(on.tags), `${key}: what its tags say`).toEqual(settingOf(off.tags));
       const [then, today] = [JSON.parse(off.text), JSON.parse(on.text)] as Any[];
       expect(today.lookups, `${key}: the chip lookups`).toEqual(then.lookups);
-      if (flip === null) {
-        // The command the call submits, but for its record of the choice.
-        const command = (record: Any) => ({ ...record.submitted, telemetry: undefined });
-        expect(command(today), `${key}: the submitted command`).toEqual(command(then));
-        continue;
-      }
-      expect(flip === "toNormal" || flip === "toFaster", `${key}: ${flip}`).toBe(true);
-      flipped[flip as "toNormal" | "toFaster"]++;
-      // The command runs the setting the choice names.
-      expect(off.text.includes(`"-preset","veryfast"`), `${key}: before`).toBe(flip === "toNormal");
-      expect(on.text.includes(`"-preset","veryfast"`), `${key}: today`).toBe(flip === "toFaster");
+      // The command the call submits, but for its record of the choice, and that record but for the times it carries.
+      const command = (record: Any) => ({ ...record.submitted, telemetry: undefined });
+      expect(command(today), `${key}: the submitted command`).toEqual(command(then));
+      expect(
+        besidesTheTime(today.submitted?.telemetry),
+        `${key}: the record of the choice besides the times`,
+      ).toEqual(besidesTheTime(then.submitted?.telemetry));
     }
-    expect(flipped).toEqual(FLIPPED_BY_THE_PACE.C);
   }, 1_500_000);
 
-  it("moved the answers of the encoder choice (B, D) by the times they carry and nothing else, the processor's setting only between its faster one and its normal one at the promise line", async () => {
+  it("moved the answers of the encoder choice (B, D) by the times they carry and nothing else: no encoder, reason, setting or chip lookup", async () => {
     const { now, moved } = both();
     const rows = new Map([...bRows("B"), ...bRows("D")].map((row) => [row.key, row]));
-    const flipped = { B: { toNormal: 0, toFaster: 0 }, D: { toNormal: 0, toFaster: 0 } };
     for (const name of ["B", "D"] as const)
       for (const key of movedIn(moved, name)) {
         const off = await withTheTimeOff(() => runB(rows.get(key)!));
         const on = await runB(rows.get(key)!);
         expect(on.hash, `${key}: today`).toBe(now.hashes[key]);
-        const was = settingOf(off.tags);
-        const is = settingOf(on.tags);
-        expect(is.besides, `${key}: what its tags say besides the encoder`).toEqual(was.besides);
-        const flip = flipOf(was.setting, is.setting);
-        if (flip !== null) {
-          expect(flip === "toNormal" || flip === "toFaster", `${key}: ${flip}`).toBe(true);
-          flipped[name][flip as "toNormal" | "toFaster"]++;
-        }
-        // The answer and the chip lookups made for it, but for the times (and the setting, where it moved).
-        expect(
-          besidesTheTime(JSON.parse(on.text), flip !== null),
-          `${key}: besides the time`,
-        ).toEqual(besidesTheTime(JSON.parse(off.text), flip !== null));
+        expect(settingOf(on.tags), `${key}: what its tags say`).toEqual(settingOf(off.tags));
+        // The answer and the chip lookups made for it, but for the times.
+        expect(besidesTheTime(JSON.parse(on.text)), `${key}: besides the time`).toEqual(
+          besidesTheTime(JSON.parse(off.text)),
+        );
       }
-    expect(flipped).toEqual({ B: FLIPPED_BY_THE_PACE.B, D: FLIPPED_BY_THE_PACE.D });
   }, 1_500_000);
 });
 

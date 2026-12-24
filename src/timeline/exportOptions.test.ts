@@ -11,6 +11,7 @@ import {
   CHIP_ONE_PASS_MAX_CLIPS,
   crfFor,
   DECODER_FRAME_THREAD_BUDGET,
+  decisionForDialog,
   decoderThreads,
   describeExportSize,
   describeExportTime,
@@ -34,6 +35,7 @@ import {
   promiseMultipleOf,
   resolutionChoices,
   runsExtraThreads,
+  shownEstimate,
   STREAMED_PART_SECONDS,
   totalExpectation,
   usableCanvas,
@@ -790,34 +792,54 @@ describe("the estimate an export gets: measured when there is history, a guess w
 
   it("trusts a comparable measurement over the guess, and does not call it a guess", () => {
     const measured = estimate([sample]);
-    // 20 s for 100 s of video, scaled to 7200 s by the work the guess gives each, ten seconds to start and then the length: 20 x 7210 / 110
-    // (art-daddy/backlog#366; the rule before scaled it by the length alone, 1440). Its sizes and memory are the measurement's, as before.
+    expect(measured.seconds).toBe(1440); // 20 s for 100 s of video, scaled to 7200 s
     expect(measured.secondsGuessed).toBeUndefined();
-    expect(measured).toEqual({
-      ...estimateExportFromHistory(workload, output, "medium", "partition-pipes-v1", [sample]),
-      seconds: 1311,
-      basis: "same-kind",
-    });
+    expect(measured).toEqual(
+      estimateExportFromHistory(workload, output, "medium", "partition-pipes-v1", [sample]),
+    );
   });
 
   it("guesses the time, and only the time, when nothing comparable was measured", () => {
-    const histories = [[], [{ ...sample, revision: EXPORT_SPEED_REVISION - 1 }]];
+    const histories = [
+      [],
+      [{ ...sample, revision: EXPORT_SPEED_REVISION - 1 }],
+      [{ ...sample, quality: "high" }],
+    ];
     for (const history of histories) {
       const guessed = estimate(history);
       expect(guessed.seconds).toBe(guessExportSeconds(workload, output));
       expect(guessed.secondsGuessed).toBe(true);
-      expect(guessed.basis).toBe("guess");
       expect([guessed.memoryBytes, guessed.temporaryBytes, guessed.finalBytes]).toEqual([
         null,
         null,
         null,
       ]);
     }
-    // An export of another kind on this PC (another quality) is no measurement of this one: the time is still a guess, the guess from the
-    // size at the pace that export kept (art-daddy/backlog#366), and nothing else it measured is claimed.
-    const other = estimate([{ ...sample, quality: "high" }]);
-    expect(other).toMatchObject({ seconds: 1311, secondsGuessed: true, basis: "pc-scaled" });
-    expect([other.memoryBytes, other.temporaryBytes, other.finalBytes]).toEqual([null, null, null]);
+  });
+
+  // The time a person reads for the same exports (art-daddy/backlog#366): the estimate above, its time corrected by this PC's own exports. What
+  // the app decides with stays the estimate above, number for number (review of art-daddy/artdaddy#303, F1 and F2).
+  describe("the time a person reads", () => {
+    const shown = (history: readonly ExportCalibration[], encoder?: ExportEncoder) =>
+      shownEstimate(workload, output, "medium", "partition-pipes-v1", history, encoder);
+
+    it("scales a measurement of the same kind by the work the guess gives each, and keeps its sizes and memory", () => {
+      // Ten seconds to start, then the length: 20 x 7210 / 110, where the decision scales by the length alone (1440).
+      expect(shown([sample])).toEqual({ ...estimate([sample]), seconds: 1311, basis: "same-kind" });
+    });
+
+    it("is the guess at the pace of this PC's other exports, claims nothing else they measured, and the guess alone with none", () => {
+      // Three exports at another quality, each 20 s for 100 s: none of them a measurement of this one, so the time is still a guess.
+      const other = shown([1, 2, 3].map(() => ({ ...sample, quality: "high" })));
+      expect(other).toMatchObject({ seconds: 1311, secondsGuessed: true, basis: "pc-scaled" });
+      expect([other.memoryBytes, other.temporaryBytes, other.finalBytes]).toEqual([
+        null,
+        null,
+        null,
+      ]);
+      for (const history of [[], [{ ...sample, revision: EXPORT_SPEED_REVISION - 1 }]])
+        expect(shown(history)).toEqual({ ...estimate(history), basis: "guess" });
+    });
   });
 
   it("stays unknown where it cannot guess", () => {
@@ -917,11 +939,30 @@ describe("the estimate an export gets: measured when there is history, a guess w
         seconds: Math.ceil(500 / FASTER_X264_GAIN),
         secondsGuessed: true,
       });
-      // The normal setting on four threads is faster than on one: what its run says is carried by the most one thread took longer in a measured
-      // pair, 1.65 (500 x 1.65 / 2.1; art-daddy/backlog#366), so it never promises the faster setting what a run on its own threads would.
-      const fromFour = faster([run("x264-crf-threads4")]);
+      // The normal setting on four threads is faster than on one: its time would promise the faster setting more than it gives.
+      expect(faster([run("x264-crf-threads4")]).seconds).toBe(
+        guessExportSeconds(workload, output, encoder),
+      );
+    });
+
+    it("lets the time a person reads take a four-thread run's pace for the faster setting only carried by 1.65, the most one thread took longer in a measured pair (art-daddy/backlog#366)", () => {
+      const { encoder } = finalEncoderPolicy(output, "partition-pipes-v1", "quality", {
+        faster: true,
+      });
+      // Three runs, so the time is this PC's pace and not held near the decision estimate (FEW_EXPORTS).
+      const runs = (processor: ExportEncoder): ExportCalibration[] =>
+        [1, 2, 3].map(() => ({
+          ...measured,
+          engine: "partition-pipes-v1" as const,
+          encoder: processor,
+          elapsedSeconds: 500,
+        }));
+      const shown = (history: readonly ExportCalibration[]) =>
+        shownEstimate(workload, output, "medium", "partition-pipes-v1", history, encoder);
+      // 500 x 1.65 / 2.1, so it never promises the faster setting what a run on its own threads would (500 / 2.1).
+      const fromFour = shown(runs("x264-crf-threads4"));
       expect(fromFour).toMatchObject({ seconds: 393, secondsGuessed: true, basis: "pc-scaled" });
-      expect(fromFour.seconds!).toBeGreaterThanOrEqual(1.6 * faster([run("x264-crf")]).seconds!);
+      expect(fromFour.seconds!).toBeGreaterThanOrEqual(1.6 * shown(runs("x264-crf")).seconds!);
     });
 
     it("is the processor's guess divided by the gain, as before, when the processor has no measurement either", () => {
@@ -963,7 +1004,7 @@ describe("the estimate an export gets: measured when there is history, a guess w
       expect([fourThreads(output), before(output)]).toEqual(["x264-crf-threads4", "x264-crf"]);
       const history = [run(before(output))];
       const then = estimate(history, before(output));
-      expect(then.seconds).toBe(1311); // 20 s for 100 s, scaled by the guess's work: 20 x 7210 / 110 (art-daddy/backlog#366)
+      expect(then.seconds).toBe(1440);
       expect(then.secondsGuessed).toBeUndefined();
       // Four threads hold more frames than one: a peak measured on fewer is not claimed for them.
       expect(estimate(history, fourThreads(output))).toEqual({ ...then, memoryBytes: null });
@@ -985,8 +1026,7 @@ describe("the estimate an export gets: measured when there is history, a guess w
           elapsedSeconds: 45,
         }),
       ];
-      // 45 s for 100 s, scaled to 7200 s by the guess's work at four times 1080p30's pixels: 45 x 28810 / 410 (art-daddy/backlog#366)
-      expect(at4k(history, fourThreads(bigOut)).seconds).toBe(3163);
+      expect(at4k(history, fourThreads(bigOut)).seconds).toBe(3240); // 45 s for 100 s, scaled to 7200 s
       expect(at4k(history, fourThreads(bigOut))).toEqual({
         ...at4k(history, before(bigOut)),
         memoryBytes: null,
@@ -998,25 +1038,71 @@ describe("the estimate an export gets: measured when there is history, a guess w
       const history = [run(before(output)), own];
       expect(estimate(history, fourThreads(output))).toEqual(estimate([own], fourThreads(output)));
       expect(estimate(history, fourThreads(output))).toMatchObject({
-        seconds: 787, // 12 x 7210 / 110
+        seconds: 864,
         memoryBytes: 1_400_000_000,
       });
       const disproved = estimate(
         [run(before(output)), { ...own, timing: "disproved" }],
         fourThreads(output),
       );
-      expect(disproved).toMatchObject({ seconds: 1311, memoryBytes: 1_400_000_000 });
+      expect(disproved).toMatchObject({ seconds: 1440, memoryBytes: 1_400_000_000 });
       expect(disproved.secondsGuessed).toBeUndefined();
     });
 
-    it("never the other way: an export built frugal is not promised a four-thread run's speed", () => {
-      const four = run(fourThreads(output), { elapsedSeconds: 12 });
-      const frugal = estimate([four], before(output));
-      // No measurement of its own: a guess, at the pace of the four-thread run carried by the most one thread took longer in a measured pair
-      // (12 x 1.65 x 7210 / 110; art-daddy/backlog#366), so never less than 1.6 times what the same run on its own threads would say.
+    it("never the other way: an export built frugal is not estimated from a four-thread run, which was faster", () => {
+      const frugal = estimate([run(fourThreads(output), { elapsedSeconds: 12 })], before(output));
+      expect(frugal.seconds).toBe(guessExportSeconds(workload, output));
+      expect(frugal.secondsGuessed).toBe(true);
+    });
+
+    it("gives the time a person reads from the same runs, each scaled by the guess's work and never its memory (art-daddy/backlog#366)", () => {
+      const shown = (history: readonly ExportCalibration[], encoder: ExportEncoder) =>
+        shownEstimate(workload, output, "medium", "partition-pipes-v1", history, encoder);
+      // 20 s for 100 s, scaled by the guess's work, ten seconds to start and then the length: 20 x 7210 / 110.
+      const then = shown([run(before(output))], before(output));
+      expect(then).toMatchObject({ seconds: 1311, basis: "same-kind" });
+      expect(then.secondsGuessed).toBeUndefined();
+      expect(shown([run(before(output))], fourThreads(output))).toEqual({
+        ...then,
+        memoryBytes: null,
+      });
+      // At 4K, the guess's work is four times 1080p30's pixels: 45 x 28810 / 410.
+      const big = { ...workload, width: 3840, height: 2160 };
+      const bigOut = { width: 3840, height: 2160, fps: 30 };
+      const at4k = [
+        run("x264-crf-threads2", {
+          workload: { ...big, durationSeconds: 100 },
+          output: bigOut,
+          elapsedSeconds: 45,
+        }),
+      ];
+      expect(
+        shownEstimate(big, bigOut, "medium", "partition-pipes-v1", at4k, fourThreads(bigOut))
+          .seconds,
+      ).toBe(3163);
+      // Its own run once it has one (12 x 7210 / 110), and the run before only where a later export disproved it.
+      const own = run(fourThreads(output), { elapsedSeconds: 12, memoryBytes: 1_400_000_000 });
+      expect(shown([run(before(output)), own], fourThreads(output))).toMatchObject({
+        seconds: 787,
+        memoryBytes: 1_400_000_000,
+        basis: "same-kind",
+      });
+      expect(
+        shown([run(before(output)), { ...own, timing: "disproved" }], fourThreads(output)),
+      ).toMatchObject({ seconds: 1311, memoryBytes: 1_400_000_000, basis: "same-kind" });
+    });
+
+    it("never the other way for the time a person reads: a four-thread run's pace is carried by 1.65 to an export built frugal (art-daddy/backlog#366)", () => {
+      // Three runs, so the time is this PC's pace and not held near the decision estimate (FEW_EXPORTS).
+      const runs = (encoder: ExportEncoder) =>
+        [1, 2, 3].map(() => run(encoder, { elapsedSeconds: 12 }));
+      const shown = (history: readonly ExportCalibration[]) =>
+        shownEstimate(workload, output, "medium", "partition-pipes-v1", history, before(output));
+      // No measurement of its own: a guess at the four-thread runs' pace times the most one thread took longer in a measured pair,
+      // 12 x 1.65 x 7210 / 110, so never less than 1.6 times what the same runs on its own threads say.
+      const frugal = shown(runs(fourThreads(output)));
       expect(frugal).toMatchObject({ seconds: 1298, secondsGuessed: true, basis: "pc-scaled" });
-      const lean = estimate([{ ...four, encoder: before(output) }], before(output));
-      expect(frugal.seconds!).toBeGreaterThanOrEqual(1.6 * lean.seconds!);
+      expect(frugal.seconds!).toBeGreaterThanOrEqual(1.6 * shown(runs(before(output))).seconds!);
     });
   });
 });
@@ -1663,20 +1749,20 @@ describe("what an export is expected to take, as a fact", () => {
       memoryBytes: null,
       temporaryBytes: null,
     };
+    // What the card and the assistant expect is the shown estimate, the dialog's line; what the app decides with is the decision estimate,
+    // the encoder choice's (art-daddy/backlog#366; review of art-daddy/artdaddy#303, F1 and F2).
     for (const history of [[measured], [], [{ ...measured, quality: "high" }]]) {
+      const read = (by: typeof estimateExport) =>
+        by(project, output, "medium", "file-sequence-v1", history, "x264-crf");
       const { basis, ...dialog } = estimateForDialog(project, settings, history);
-      const estimate = estimateExport(
-        project,
-        output,
-        "medium",
-        "file-sequence-v1",
-        history,
-        "x264-crf",
-      );
-      expect(expectationOf(estimate)).toEqual(dialog);
-      // And what the dialog says its time was made from is what the export's estimate was made from (art-daddy/backlog#366).
-      expect(basis).toBe(estimate.basis);
+      expect(expectationOf(read(shownEstimate))).toEqual(dialog);
+      // And what the dialog says its time was made from is what the export's estimate was made from.
+      expect(basis).toBe(read(shownEstimate).basis);
       expect(basis === "same-kind").toBe(!dialog.guessed);
+      expect(expectationOf(read(estimateExport))).toEqual({
+        ...decisionForDialog(project, settings, history),
+        basis: undefined,
+      });
     }
   });
 

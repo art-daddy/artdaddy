@@ -1,21 +1,27 @@
 // The export's time from this PC's own exports (art-daddy/backlog#366). Under the rule before, the estimate kept the SLOWEST matching export,
 // so one run that was not the PC at its pace held every later estimate of its kind, and an export of any other kind was the guess from its
 // size, whatever this PC had shown. Now each finished export says what this one takes (its time, scaled by the guess's measure of the work
-// and by the encoders), and the estimate is the upper middle of what they say, read from the narrowest set that has any: the same kind,
-// then the same encoder family and engine shape, then all of them. These tests hold that rule to what it promises, against the rule
-// before where the promise is a comparison (estimateRule.ts keeps that rule for one release). And the Export dialog reads the picture the
-// render composites, an odd canvas made even, so it and the planner choose the same engine (art-daddy/backlog#521).
+// and by the encoders), and the estimate a person reads (`shownEstimate`) is the upper middle of what they say, read from the narrowest set
+// that has any: the same kind, then the same encoder family and engine shape, then all of them; while fewer than three exports of another
+// kind speak, what they say stays within three times the decision estimate either way. What the app decides with by itself (`estimateExport`,
+// the decision estimate) is the rule before, number for number (review of art-daddy/artdaddy#303, F1, F2 and F5). These tests hold the shown
+// estimate to what it promises, against the rule before where the promise is a comparison (estimateRule.ts keeps that rule for one release).
+// And the Export dialog reads the picture the render composites, an odd canvas made even, so it and the planner choose the same engine
+// (art-daddy/backlog#521).
 import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   EXPORT_SPEED_REVISION,
+  FEW_EXPORTS,
+  FEW_EXPORTS_REACH,
   deliveredPicture,
   dialogCalibrationEngine,
   estimateExport,
   estimateForDialog,
   guessExportSeconds,
   learnedHistory,
+  shownEstimate,
   type CalibrationEngine,
   type ExportCalibration,
   type ExportEstimates,
@@ -76,7 +82,7 @@ interface Export {
   encoder?: ExportEncoder;
 }
 
-type Rule = typeof estimateExport;
+type Rule = typeof shownEstimate;
 
 const readWith = (rule: Rule, e: Export, history: readonly ExportCalibration[]): ExportEstimates =>
   rule(
@@ -87,19 +93,23 @@ const readWith = (rule: Rule, e: Export, history: readonly ExportCalibration[]):
     history,
     e.encoder ?? "x264-crf",
   );
+/** The shown estimate: what a person reads. */
 const read = (e: Export, history: readonly ExportCalibration[]) =>
+  readWith(shownEstimate, e, history);
+/** The decision estimate: what the app decides with by itself. */
+const decide = (e: Export, history: readonly ExportCalibration[]) =>
   readWith(estimateExport, e, history);
 const guessOf = (e: Export) =>
   guessExportSeconds(e.workload, sourceOf(e.workload), e.encoder ?? "x264-crf");
 const within2 = (estimate: number | null, taken: number) =>
   estimate !== null && estimate / taken >= 0.5 && estimate / taken <= 2;
 
-/** The rule before, as the switch off builds it (estimateRule.ts): a second copy of the module, the switch read as off. */
+/** The rule before, as the switch off builds it (estimateRule.ts): the shown estimate of a second copy of the module, the switch read as off. */
 async function ruleBefore(): Promise<Rule> {
   vi.resetModules();
   vi.doMock("./estimateRule", () => ({ PC_CORRECTED_ESTIMATE: false }));
   try {
-    return (await import("./exportOptions")).estimateExport;
+    return (await import("./exportOptions")).shownEstimate;
   } finally {
     vi.doUnmock("./estimateRule");
     vi.resetModules();
@@ -114,6 +124,9 @@ describe("the time an export takes on this PC (art-daddy/backlog#366)", () => {
     expect(history.every((sample) => sample.timing === "watched")).toBe(true);
     const next = read({ workload: project() }, history).seconds;
     expect(within2(next, 42)).toBe(true);
+    // What the app decides with by itself still reads the rule before's slowest run (review of art-daddy/artdaddy#303, F1): only what a
+    // person reads moved.
+    expect(decide({ workload: project() }, history).seconds).toBe(1979);
   });
 
   it("doubles the processor's guess for another project when this PC's only export, a Fast one on the chip, took twice its own guess", () => {
@@ -140,7 +153,7 @@ describe("the time an export takes on this PC (art-daddy/backlog#366)", () => {
   it("reads the same kind first, then the same encoder family and engine shape, then every export, and the guess with none", () => {
     const e: Export = { workload: project({ durationSeconds: 120 }) };
     const sameKind = finished(90, { durationSeconds: 120 });
-    const otherCanvas = finished(400, { width: 1080, height: 1920, durationSeconds: 120 });
+    const otherCanvas = finished(250, { width: 1080, height: 1920, durationSeconds: 120 });
     const onChip = finished(30, { durationSeconds: 120 }, { encoder: "chip-amd" });
     expect(read(e, [sameKind, otherCanvas, onChip])).toMatchObject({
       seconds: 90,
@@ -148,7 +161,7 @@ describe("the time an export takes on this PC (art-daddy/backlog#366)", () => {
     });
     expect(read(e, [sameKind, otherCanvas, onChip]).secondsGuessed).toBeUndefined();
     expect(read(e, [otherCanvas, onChip])).toMatchObject({
-      seconds: 400,
+      seconds: 250,
       basis: "pc-scaled",
       secondsGuessed: true,
     });
@@ -224,7 +237,7 @@ describe("the time an export takes on this PC (art-daddy/backlog#366)", () => {
     }
   });
 
-  it("keeps the rule before's sizes and memory, says how its time was made, and gives the rule before's lower time as the low end (property)", async () => {
+  it("keeps the rule before's sizes and memory, says how its time was made, and leaves what the app decides with to the rule before, number for number (property)", async () => {
     const before = await ruleBefore();
     let sameKind = 0;
     fc.assert(
@@ -237,14 +250,51 @@ describe("the time an export takes on this PC (art-daddy/backlog#366)", () => {
         expect(now.temporaryBytes).toBe(then.temporaryBytes);
         expect(Number.isInteger(now.seconds) && now.seconds! >= 1).toBe(true);
         expect(now.secondsGuessed === true).toBe(now.basis !== "same-kind");
-        if (then.seconds !== null && then.seconds < now.seconds!)
-          expect(now.secondsLow).toBe(then.seconds);
-        else expect(now.secondsLow).toBeUndefined();
+        // The decision estimate is the rule before whatever the shown one says: the encoder's setting, the questions that hold an export and
+        // the queue's admission read it (review of art-daddy/artdaddy#303, F1 and F2).
+        expect(decide(e, history)).toEqual(then);
       }),
       { numRuns: 300 },
     );
     // The same kind spoke in a good share of the runs, not only the levels below it.
     expect(sameKind).toBeGreaterThan(60);
+  });
+
+  it("is held within FEW_EXPORTS_REACH times the decision estimate either way while this PC has fewer than FEW_EXPORTS exports, none of the export's kind (property)", () => {
+    let held = 0;
+    fc.assert(
+      fc.property(histories(undefined, FEW_EXPORTS - 1), exports(), (history, e) => {
+        const now = read(e, history);
+        const decision = decide(e, history).seconds;
+        if (now.basis !== "pc-scaled" || decision === null || !(decision > 0)) return;
+        held++;
+        expect(now.seconds!).toBeGreaterThanOrEqual(Math.ceil(decision / FEW_EXPORTS_REACH));
+        expect(now.seconds!).toBeLessThanOrEqual(Math.ceil(decision * FEW_EXPORTS_REACH));
+      }),
+      { numRuns: 300 },
+    );
+    expect(held).toBeGreaterThan(60);
+  });
+
+  it("is moved by one or two exports of another kind at most FEW_EXPORTS_REACH times the decision estimate either way, and follows FEW_EXPORTS that agree (review of art-daddy/artdaddy#303, F5)", () => {
+    // The review's case: a one-second 720p export that took two minutes said a 30-minute 1080p export takes 20,796 s, nearly six hours.
+    const long: Export = { workload: project({ durationSeconds: 1800 }) };
+    const stuck = finished(120, { width: 1280, height: 720, durationSeconds: 1 });
+    expect(decide(long, [stuck]).seconds).toBe(1810);
+    for (const history of [[stuck], [stuck, stuck]])
+      expect(read(long, history)).toMatchObject({ seconds: 1810 * FEW_EXPORTS_REACH, basis: "pc-scaled" });
+    // And the other way: ten minutes of 720p in half a minute says it takes 197 s; it reads a third of the decision estimate.
+    const quick = finished(30, { width: 1280, height: 720, durationSeconds: 600 });
+    expect(read(long, [quick])).toMatchObject({
+      seconds: Math.ceil(1810 / FEW_EXPORTS_REACH),
+      basis: "pc-scaled",
+    });
+    // Three exports of another kind that agree this PC takes four times the guess (130 s): they speak.
+    const e: Export = { workload: project({ durationSeconds: 120 }) };
+    const slow = finished(4 * 130, { width: 1080, height: 1920, durationSeconds: 120 });
+    expect(decide(e, [slow, slow, slow]).seconds).toBe(130);
+    expect(read(e, [slow, slow])).toMatchObject({ seconds: 130 * FEW_EXPORTS_REACH });
+    expect(read(e, [slow, slow, slow])).toMatchObject({ seconds: 4 * 130, basis: "pc-scaled" });
   });
 
   it("grows with the export's length, whatever this PC has measured (property)", () => {
@@ -342,10 +392,10 @@ describe("the time an export takes on this PC (art-daddy/backlog#366)", () => {
   });
 });
 
-describe("the exports 0.31.0 and 0.32.1 saved (art-daddy/backlog#366)", () => {
-  // The lab's L10 project: ten minutes of vertical video in 180 cuts with music, the end card after it, on the AMD chip. Each record is in
-  // the shape its version saved (exportQueue.ts, the measurement and the plan's calibration), with the lab's own numbers: 0.31.0 streamed it
-  // in parts, 0.32.x drew it in segments. No 0.32.1 run of it was recorded; 0.32.1 saves what 0.32.0 saved, so its run is 0.32.0's.
+describe("the exports 0.31.0 and 0.32.0 saved (art-daddy/backlog#366)", () => {
+  // A test PC's L10 project: ten minutes of vertical video in 180 cuts with music, the end card after it, on the AMD chip. Each record is in
+  // the shape its version saved (exportQueue.ts, the measurement and the plan's calibration), with that PC's own numbers: 0.31.0 streamed it
+  // in parts, 0.32.0 drew it in segments. No 0.32.1 run of it was recorded: a record 0.32.1 saved is still missing here.
   const L10 = {
     width: 1080,
     height: 1920,
@@ -370,7 +420,7 @@ describe("the exports 0.31.0 and 0.32.1 saved (art-daddy/backlog#366)", () => {
     temporaryBytes: 87150,
     timing: "watched",
   };
-  const saved0321 = {
+  const saved0320 = {
     ...saved031,
     engine: "segments-v1",
     elapsedSeconds: 108.133,
@@ -395,18 +445,18 @@ describe("the exports 0.31.0 and 0.32.1 saved (art-daddy/backlog#366)", () => {
     const old = await loaded([saved031]);
     expect(old).toHaveLength(1);
     expect(read(l10, old)).toMatchObject({ seconds: 343, basis: "same-kind" });
-    const newer = await loaded([saved0321]);
+    const newer = await loaded([saved0320]);
     expect(newer).toHaveLength(1);
     expect(read(l10, newer)).toMatchObject({ seconds: 109, basis: "same-kind" });
     // Both: the segmented run is of the export's own kind, so the streamed one no longer speaks for it.
-    const both = await loaded([saved031, saved0321]);
+    const both = await loaded([saved031, saved0320]);
     expect(both).toHaveLength(2);
     expect(read(l10, both)).toMatchObject({ seconds: 109, basis: "same-kind" });
   });
 
   it("set this PC's pace for another project: a minute of 1080p on the processor in one pass, which the rule before guessed from its size", async () => {
     const minute: Export = { workload: project() };
-    const history = await loaded([saved031, saved0321]);
+    const history = await loaded([saved031, saved0320]);
     const guess = guessOf(minute)!;
     const said = read(minute, history);
     expect(said.basis).toBe("pc-scaled");
@@ -478,8 +528,8 @@ describe("the picture the Export dialog reads (art-daddy/backlog#521)", () => {
   });
 });
 
-/** Histories of up to 12 exports of a few kinds, every one valid, at the given quality (any, when none is given). */
-function histories(quality?: string): fc.Arbitrary<ExportCalibration[]> {
+/** Histories of up to `most` exports (12 when none is given) of a few kinds, every one valid, at the given quality (any, when none is given). */
+function histories(quality?: string, most = 12): fc.Arbitrary<ExportCalibration[]> {
   const record = fc
     .record({
       shape: shapes(),
@@ -495,7 +545,7 @@ function histories(quality?: string): fc.Arbitrary<ExportCalibration[]> {
     .map(({ shape, seconds, encoder, engine, quality }) =>
       finished(seconds, shape, { encoder, engine, quality }),
     );
-  return fc.array(record, { maxLength: 12 });
+  return fc.array(record, { maxLength: most });
 }
 
 /** An export of one of the same few kinds, at the normal quality. */

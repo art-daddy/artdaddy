@@ -234,7 +234,8 @@ export interface ExportEstimates {
   readonly secondsLow?: number | null;
   /** `seconds` is a guess from the size of the export, not a measurement made on this device. */
   readonly secondsGuessed?: boolean;
-  /** How `seconds` was made ({@link TimeBasis}). Absent under the rule before art-daddy/backlog#366 (estimateRule.ts). */
+  /** How `seconds` was made ({@link TimeBasis}). Absent from the decision estimate ({@link estimateExport}), and from the shown one under the
+   *  rule before art-daddy/backlog#366 (estimateRule.ts). */
   readonly basis?: TimeBasis;
 }
 
@@ -643,6 +644,16 @@ const PARTS_PACE = 2;
  *  no other encoder is promised four's speed (art-daddy/backlog#596: a run on fewer threads may speak for more, never the other way round). */
 const FOUR_THREADS_CARRY = 1.65;
 
+/** While fewer than this many of this PC's exports speak for an export of another kind, what they say is held near the decision estimate
+ *  ({@link FEW_EXPORTS_REACH}). From this many, the upper middle already moves at most to a neighbour's time for one odd export. */
+export const FEW_EXPORTS = 3;
+
+/** How many times the decision estimate, or what fraction of it, one or two of this PC's exports of another kind may make an export's
+ *  shown time: a one-second export that took two minutes would otherwise make a 30-minute export read nearly six hours (review of
+ *  art-daddy/artdaddy#303, F5). The receipts of art-daddy/backlog#366 put a PC's pace between about a seventh of the guess (a quiet
+ *  PC on its chip) and about three times it. */
+export const FEW_EXPORTS_REACH = 3;
+
 const inParts = (engine: CalibrationEngine): boolean => engine !== "file-sequence-v1";
 const onChip = (encoder: ExportEncoder | undefined): boolean =>
   (encoder ?? "x264-crf").startsWith("chip-");
@@ -697,7 +708,8 @@ function ownKind(
 /** The time an export takes on this PC (art-daddy/backlog#366): the upper middle of what its finished exports say ({@link saidBy}), so the
  *  guess from its size times this PC's pace. Read from the first of: its exports of the same kind ({@link ownKind}); its other exports on
  *  the same encoder family (the chip or the processor) and the same engine shape (one pass or parts); all of its exports, what one in one
- *  pass says carried to parts by {@link PARTS_PACE} and back. Null when it has none or the export's size gives no guess. */
+ *  pass says carried to parts by {@link PARTS_PACE} and back. Fewer than {@link FEW_EXPORTS} exports of another kind say a time within
+ *  {@link FEW_EXPORTS_REACH} times `decisionSeconds` either way. Null when it has none or the export's size gives no guess. */
 function pcCorrectedSeconds(
   workload: RenderWorkload,
   output: ExportCalibration["output"],
@@ -705,6 +717,8 @@ function pcCorrectedSeconds(
   engine: CalibrationEngine,
   history: readonly ExportCalibration[],
   encoder: ExportEncoder,
+  /** The decision estimate's time for the same export ({@link estimateExport}). */
+  decisionSeconds: number | null,
 ): { seconds: number; basis: Exclude<TimeBasis, "guess"> } | null {
   const work = guessWork(workload, output);
   if (work === null) return null;
@@ -732,14 +746,27 @@ function pcCorrectedSeconds(
   ];
   const found = levels.find(([, values]) => values.length > 0);
   if (!found) return null;
-  const seconds = Math.max(1, Math.ceil(upperMiddle(found[1])));
-  return Number.isFinite(seconds) ? { seconds, basis: found[0] } : null;
+  const [basis, values] = found;
+  let middle = upperMiddle(values);
+  if (
+    basis === "pc-scaled" &&
+    values.length < FEW_EXPORTS &&
+    decisionSeconds !== null &&
+    Number.isFinite(decisionSeconds) &&
+    decisionSeconds > 0
+  )
+    middle = Math.min(
+      Math.max(middle, decisionSeconds / FEW_EXPORTS_REACH),
+      decisionSeconds * FEW_EXPORTS_REACH,
+    );
+  const seconds = Math.max(1, Math.ceil(middle));
+  return Number.isFinite(seconds) ? { seconds, basis } : null;
 }
 
-/** What the export is expected to need: its sizes and memory as {@link slowestEstimate} reads them, and its time corrected by this PC's own
- *  exports ({@link pcCorrectedSeconds}), or, with none, the guess from its size. Its time is a guess unless exports of its kind measured
- *  it. The warning that it cannot finish inside the PC's execution limit reads the lower of that time and the rule before's
- *  (`secondsLow`), so the correction never holds an export that rule let through. Under the rule before (estimateRule.ts off): that rule. */
+/** The decision estimate: what the app decides with by itself (the encoder's setting, the questions that hold an export, its execution
+ *  limit, the queue's admission, a restart's route). The rule before art-daddy/backlog#366, exactly ({@link slowestEstimate}): the
+ *  correction a person reads ({@link shownEstimate}) never changes or holds an export by itself. Which reader gets which of the two is
+ *  listed in estimateReaders.conformance.test.ts. */
 export function estimateExport(
   workload: RenderWorkload,
   output: ExportCalibration["output"],
@@ -748,23 +775,42 @@ export function estimateExport(
   history: readonly ExportCalibration[],
   encoder: ExportEncoder = "x264-crf",
 ): ExportEstimates {
-  const slowest = slowestEstimate(workload, output, quality, engine, history, encoder);
-  if (!PC_CORRECTED_ESTIMATE) return slowest;
-  const corrected = pcCorrectedSeconds(workload, output, quality, engine, history, encoder);
+  return slowestEstimate(workload, output, quality, engine, history, encoder);
+}
+
+/** The shown estimate: what a person reads (the dialog, the Mode row, the card, the assistant, the help banner). Its sizes and memory as
+ *  {@link estimateExport} reads them, and its time corrected by this PC's own exports ({@link pcCorrectedSeconds}), or, with none, the
+ *  guess from its size. Its time is a guess unless exports of its kind measured it. Under the rule before (estimateRule.ts off): the
+ *  decision estimate, so the two are one. */
+export function shownEstimate(
+  workload: RenderWorkload,
+  output: ExportCalibration["output"],
+  quality: string,
+  engine: CalibrationEngine,
+  history: readonly ExportCalibration[],
+  encoder: ExportEncoder = "x264-crf",
+): ExportEstimates {
+  const decision = estimateExport(workload, output, quality, engine, history, encoder);
+  if (!PC_CORRECTED_ESTIMATE) return decision;
+  const corrected = pcCorrectedSeconds(
+    workload,
+    output,
+    quality,
+    engine,
+    history,
+    encoder,
+    decision.seconds,
+  );
   if (corrected === null)
-    return slowest.seconds === null
-      ? slowest
-      : { ...slowest, basis: slowest.secondsGuessed === true ? "guess" : "same-kind" };
+    return decision.seconds === null
+      ? decision
+      : { ...decision, basis: decision.secondsGuessed === true ? "guess" : "same-kind" };
   const { seconds, basis } = corrected;
-  const before = slowest.seconds;
   return {
-    memoryBytes: slowest.memoryBytes,
-    temporaryBytes: slowest.temporaryBytes,
-    finalBytes: slowest.finalBytes,
+    memoryBytes: decision.memoryBytes,
+    temporaryBytes: decision.temporaryBytes,
+    finalBytes: decision.finalBytes,
     seconds,
-    ...(before !== null && Number.isFinite(before) && before >= 0 && before < seconds
-      ? { secondsLow: before }
-      : {}),
     ...(basis === "same-kind" ? {} : { secondsGuessed: true }),
     basis,
   };
@@ -991,8 +1037,8 @@ export function dialogCalibrationEngine(
 
 /** What the export dialog tells the person before they click Export: roughly how long it will take and
  *  how big the file will be, for the settings they have chosen. Read-only information: it starts and
- *  decides nothing. It is built from the same history and the same `estimateExport` the pre-start check
- *  uses, with the engine and encoder the planner would choose for these settings, so the line and the
+ *  decides nothing. It is the shown estimate ({@link shownEstimate}) of the same history the pre-start check
+ *  reads, with the engine and encoder the planner would choose for these settings, so the line and the
  *  later check cannot disagree about what a measurement matches. The engine is the Automatic policy's
  *  choice from the project's size and layers and the encoder that will make the file (`exceedsOnePass`); the
  *  two triggers only the built plan knows (more than 32 sources, a very long command) are not visible here and
@@ -1000,16 +1046,45 @@ export function dialogCalibrationEngine(
  *  ({@link dialogCalibrationEngine}). */
 export function estimateForDialog(
   workload: RenderWorkload,
-  settings: {
-    resolution: ExportResolution;
-    quality: ExportQuality;
-    fps: number | null;
-    mode: ExportMode;
-  },
+  settings: DialogSettings,
   history: readonly ExportCalibration[],
   /** The chip Fast would run on, and whether the faster processor setting is meant: which encoder is estimated. `threadsBefore`: the
    *  streamed final's x264 on the threads before art-daddy/backlog#596, as the switches of the four threads being off build it. */
-  route: { chip?: ChipMaker | null; faster?: boolean; threadsBefore?: boolean } = {},
+  route: DialogRoute = {},
+): DialogEstimate {
+  return dialogEstimateBy(shownEstimate, workload, settings, history, route);
+}
+
+/** The same export's decision estimate ({@link estimateExport}): what the encoder's choice reads (exportChoice.ts), never a line a person
+ *  reads. */
+export function decisionForDialog(
+  workload: RenderWorkload,
+  settings: DialogSettings,
+  history: readonly ExportCalibration[],
+  route: DialogRoute = {},
+): DialogEstimate {
+  return dialogEstimateBy(estimateExport, workload, settings, history, route);
+}
+
+interface DialogSettings {
+  resolution: ExportResolution;
+  quality: ExportQuality;
+  fps: number | null;
+  mode: ExportMode;
+}
+
+interface DialogRoute {
+  chip?: ChipMaker | null;
+  faster?: boolean;
+  threadsBefore?: boolean;
+}
+
+function dialogEstimateBy(
+  read: typeof estimateExport,
+  workload: RenderWorkload,
+  settings: DialogSettings,
+  history: readonly ExportCalibration[],
+  route: DialogRoute,
 ): DialogEstimate {
   const output = deliveredPicture(workload, settings);
   const population = dialogCalibrationEngine(workload, output, settings.mode, route);
@@ -1018,7 +1093,7 @@ export function estimateForDialog(
     faster: route.faster,
     frugal: route.threadsBefore,
   });
-  const estimate = estimateExport(workload, output, settings.quality, population, history, encoder);
+  const estimate = read(workload, output, settings.quality, population, history, encoder);
   const guessed = estimate.secondsGuessed === true;
   return {
     seconds: estimate.seconds,

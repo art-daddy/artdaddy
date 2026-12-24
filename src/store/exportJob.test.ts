@@ -5,10 +5,12 @@ import { liveFeedOf, saysCheckingChip, useExportJob } from "./exportJob";
 import { COST_FEATURES } from "../timeline/costShape";
 import { ENCODER_IDS } from "../timeline/exportEncoder";
 import {
+  CALIBRATION_ENGINES,
   EXPORT_SPEED_REVISION,
   estimateExportFromHistory,
   extraMemoryPeaks,
   peakSamples,
+  shownEstimate,
   type ExportCalibration,
 } from "../timeline/exportOptions";
 import { GIB } from "../timeline/exportPlan";
@@ -399,6 +401,36 @@ describe("the cost summary a history record may carry", () => {
     expect(estimateExportFromHistory(...shape, "segments-v1", read, "chip-amd").seconds).toBe(16);
     for (const engine of ["file-sequence-v1", "partition-pipes-v1"] as const)
       expect(estimateExportFromHistory(...shape, engine, read, "chip-amd").seconds).toBeNull();
+  });
+
+  // A list holding the word passed the check of its text and was kept as the list; the family level of the estimate then threw on it
+  // (`startsWith is not a function`), and with it the choice of the encoder.
+  it("drops a record whose quality, engine or encoder is not the word itself, when it is remembered and when it is read back, and every estimate still reads (review of art-daddy/artdaddy#303, F4)", async () => {
+    localStorage.clear();
+    const notWords = [
+      { ...sample, encoder: ["x264-crf"] },
+      { ...sample, encoder: ["chip-amd"] },
+      { ...sample, engine: ["partition-pipes-v1"] },
+      { ...sample, quality: ["medium"] },
+    ];
+    for (const row of notWords)
+      expect(() =>
+        useExportJob.getState().rememberCalibration(JSON.parse(JSON.stringify(row))),
+      ).not.toThrow();
+    expect(useExportJob.getState().calibrations).toEqual([]);
+    const kept = { ...sample, encoder: "chip-amd" as const, elapsedSeconds: 9 };
+    localStorage.setItem("artdaddy-export-calibration-v4", JSON.stringify([...notWords, kept]));
+    vi.resetModules();
+    const read = (await import("./exportJob")).useExportJob.getState().calibrations;
+    expect(read).toEqual([kept]);
+    // An export of another picture reads every level of the PC's history, the family one included.
+    const workload = { ...sample.workload, width: 1280, height: 720 };
+    const output = { width: 1280, height: 720, fps: 30 };
+    for (const encoder of ENCODER_IDS)
+      for (const engine of CALIBRATION_ENGINES)
+        expect(() =>
+          shownEstimate(workload, output, "medium", engine, read, encoder),
+        ).not.toThrow();
   });
 
   it.each(damaged)(
