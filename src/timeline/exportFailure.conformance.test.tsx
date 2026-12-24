@@ -139,6 +139,7 @@ const MEANS: Readonly<Partial<Record<ExportReasonCode, readonly string[]>>> = {
     "export source changed; recovery refused",
   ],
   storage_unavailable: [
+    "could not make the folder ",
     "export destination is already reserved",
     "file is leased by an active export through another path",
     "native output flush failed: {error}",
