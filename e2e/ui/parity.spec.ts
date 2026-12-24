@@ -10,8 +10,7 @@
 // The preview hub's known mismatches are cases too, and their tests are EXPECTED FAILURES
 // (test.fail): each says how the preview differs today, and goes red the day the preview draws it
 // like the export - then it becomes a plain test. A picture the preview could not draw at all is
-// never taken for that difference: such a test fails for real, unless drawing nothing is the
-// mismatch itself (a case marked `undrawn`).
+// never taken for that difference: such a test fails for real.
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
@@ -25,7 +24,7 @@ import {
   type ParityCase,
   referenceName,
 } from "../../src/preview/__parityCases";
-import type { ParityShot } from "../../src/preview/__probeParity";
+import type { ParityShot, ParityWalk } from "../../src/preview/__probeParity";
 import {
   type Difference,
   type Picture,
@@ -101,10 +100,10 @@ async function drawOn(target: Page, c: ParityCase, frame: number): Promise<Parit
 
 /** As {@link drawOn}, on the lane's page. A page whose video never arrives (seen on the first draw
  *  of a fresh page on a busy Windows PC, never on CI) is replaced and asked once more, as
- *  rotation.spec does; a second stall is the answer. `retry` false: a stall is the answer at once. */
-async function draw(c: ParityCase, frame: number, retry = true): Promise<ParityShot> {
+ *  rotation.spec does; a second stall is the answer. */
+async function draw(c: ParityCase, frame: number): Promise<ParityShot> {
   const shot = await drawOn(page, c, frame);
-  if (!retry || !shot.errors.some((e) => e.startsWith("did not settle"))) return shot;
+  if (!shot.errors.some((e) => e.startsWith("did not settle"))) return shot;
   console.log(`[parity] ${c.name}@${frame} stalled (${shot.errors.join("; ")}): on a fresh page`);
   await page.close();
   page = await opener();
@@ -177,6 +176,33 @@ test.describe("the preview draws what the export shows (whole frames)", () => {
       expect(d.max, `${c.name}@${first} against @${last}`).toBeGreaterThan(widest);
     }
   });
+
+  // art-daddy/backlog#119. A decoder gives pictures out in the order they are shown and keeps some back until later
+  // ones are in, so paused on some frames the preview waited for ever. Which frames depends on the file and on the
+  // web view's decoder: hence every frame of a file whose pictures are stored out of order, stepped through in one
+  // client (the decoder goes on from where it was), then jumped about in. Its white bar stands 8 px further at every
+  // frame, so the picture says which frame it is.
+  test("every frame a playhead rests on is the one shown, in a file with B-frames", async () => {
+    const steps = Array.from({ length: 60 }, (_, i) => i);
+    const jumps = [41, 7, 58, 23, 59, 0, 36, 20, 13];
+    const { lines, errors } = await page.evaluate(
+      ([frames, y]) =>
+        (
+          window as unknown as {
+            __parityWalk: (n: string, f: number[], y: number) => Promise<ParityWalk>;
+          }
+        ).__parityWalk("plain", frames, y),
+      [[...steps, ...jumps], 100] as const,
+    );
+    const shown = lines.map((rgb) => {
+      const white = rgb.flatMap((_, i) =>
+        i % 3 === 0 && Math.min(rgb[i], rgb[i + 1], rgb[i + 2]) > 200 ? [i / 3] : [],
+      );
+      // clip_a.mp4, scaled up twice: the bar of frame N covers the pixels 40 + 8N to 51 + 8N.
+      return Math.round((white.reduce((a, x) => a + x, 0) / white.length - 45.5) / 8);
+    });
+    expect({ shown, errors }).toEqual({ shown: [...steps, ...jumps], errors: [] });
+  });
 });
 
 test.describe("known mismatches (hub table): expected to fail until the preview matches", () => {
@@ -187,10 +213,9 @@ test.describe("known mismatches (hub table): expected to fail until the preview 
           !!c.platform && c.platform !== process.platform,
           `the reference is the ${c.platform} export: its fallback face is that platform's`,
         );
-        const shot = await draw(c, frame, !c.undrawn);
-        // Only a picture the preview did draw is expected to differ; one it could not draw fails,
-        // unless drawing nothing is the mismatch itself.
-        test.fail(!!c.undrawn || drawn(shot), c.known);
+        const shot = await draw(c, frame);
+        // Only a picture the preview did draw is expected to differ; one it could not draw fails.
+        test.fail(drawn(shot), c.known);
         expectDrawn(c, frame, shot);
         const { ok, told: how } = await compared(c, frame, shot, laneOf(browserName));
         expect(ok, how).toBe(true);

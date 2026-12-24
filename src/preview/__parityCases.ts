@@ -62,9 +62,6 @@ export interface ParityCase {
   /** A mismatch found in one browser engine only (the engine Playwright names): the preview test
    *  is an expected failure in that engine and a plain test in the others. */
   knownIn?: Partial<Record<"chromium" | "webkit", string>>;
-  /** The known mismatch is that the preview never draws this frame at all: its test expects the
-   *  draw itself to fail, where any other case's undrawn picture fails for real. */
-  undrawn?: boolean;
 }
 
 /** The reference file of one compared frame, relative to PARITY_DIR. */
@@ -296,6 +293,15 @@ export const PARITY_CASES: readonly ParityCase[] = [
         ]),
       ),
   },
+  // art-daddy/backlog#119: four samples past the playhead were too few to push this one out of the decoder.
+  lookCase(
+    "held-frame",
+    "a clip of a still scene, paused on a frame its decoder holds back (a P-frame after three B-frames)",
+    {},
+    undefined,
+    [20],
+    "detail",
+  ),
 ];
 
 /** The preview hub's "Known mismatches", each as the case that shows it. Their preview test is an
@@ -390,17 +396,6 @@ export const KNOWN_MISMATCH_CASES: readonly ParityCase[] = [
     [15],
     "detail",
   ),
-  {
-    ...lookCase(
-      "held-frame",
-      "a clip of a still scene, paused on a frame its decoder holds back (a P-frame after three B-frames)",
-      {},
-      `${FOUND}: paused there, the preview never gets the frame (it feeds the decoder 4 samples past the playhead, too few to push a frame held for reordering out); the export shows it`,
-      [20],
-      "detail",
-    ),
-    undrawn: true,
-  },
   lookCase(
     "glow",
     "glow",

@@ -19,6 +19,7 @@ import MP4Box, { type MP4ArrayBuffer, type MP4Info } from "mp4box";
 import type { PreviewFailure } from "../api/editorEvents";
 import { codecFamily, PreviewFailureError } from "./previewFailure";
 import { provenToReader } from "./decodeKinds";
+import { feedUntil, HeldBack, REORDER_WINDOW } from "./heldFrames";
 import { type Orientation, UPRIGHT, displaySize, mp4Orientation } from "./orientation";
 import { readRange } from "./rangeRead";
 
@@ -113,10 +114,10 @@ interface Pending {
   timer: ReturnType<typeof setTimeout> | undefined;
 }
 
-const BUFFER_CAP = 8; // max decoded frames held open at once — MUST stay under the
-// WebCodecs decoder's output-frame pool, else it stalls (preview freezes mid-clip)
 const PUMP_MARGIN = 12; // samples fed past the target to flush the reorder buffer
-const LOOKAHEAD = 4; // frames kept decoded ahead of the on-screen frame during playback
+// Pictures kept decoded past the one on screen, whatever the decoder keeps back (heldFrames.ts). What is fed bounds
+// what is open: five normally, and up to five and what the decoder kept when a keyframe or the end pushes it all out.
+const LOOKAHEAD = 4;
 export const INDEX_CHUNK = 1 << 20; // bytes per read while hunting the moov (Tauri caps a range at ~1 MB)
 export const INDEX_BUDGET = 64 << 20; // give up looking for an index after this much; a file whose
 // moov never appears is not decodable here anyway, and an unbounded hunt is the bug we are fixing
@@ -185,7 +186,8 @@ export class VideoSource {
   private runStart = -1; // keyframe index the current run began at
   private pending: Pending | null = null;
   private maxOutputTs = -1; // highest presentation timestamp output in this run
-  private keepTs = -1; // ts currently wanted on screen; protected from lookahead eviction
+  private keepTs = -1; // ts currently wanted on screen; everything before it is closed
+  private readonly held = new HeldBack(); // the pictures this file's decoder keeps back
 
   /** `onFailure` hears a decoder that stopped with an error (the decoder reports it on its own, long after any call that
    *  could have been given it). A failure to read the file is the rejection of `whenReady()`, with a typed reason.
@@ -395,7 +397,7 @@ export class VideoSource {
     const ti = this.targetIndex(tSec);
     this.keepTs = this.toMicros(this.samples[ti].cts);
     this.trimPast(); // free already-shown frames every tick so the decoder pool never fills
-    const end = Math.min(ti + LOOKAHEAD, this.samples.length - 1);
+    const end = feedUntil(this.samples, ti, this.heldBack() + LOOKAHEAD);
     if (this.buffer.has(this.keepTs) && this.fedIndex >= end) return; // target + lookahead ready
     const ki = this.keyframeBefore(ti);
     if (this.needsRestart(ti, this.keepTs, ki)) {
@@ -403,6 +405,26 @@ export class VideoSource {
     }
     this.feedRange(this.fedIndex + 1, end);
     if (end === this.samples.length - 1) this.drainAtEnd();
+  }
+
+  /** How many pictures this file's decoder keeps back, after one more look at it: what went in and has not come out,
+   *  once the decoder has taken everything it was handed. */
+  private heldBack(): number {
+    const { samples, decoder, fedIndex, runStart, held } = this;
+    const busy = !decoder || decoder.decodeQueueSize > 0 || this.requestedIndex > fedIndex;
+    if (busy || runStart < 0 || this.drainedRun === this.feedEpoch) return held.count;
+    let inside = 0;
+    let keyInside = false;
+    for (let i = fedIndex; i >= runStart; i--) {
+      const { cts, isSync } = samples[i];
+      if (i > runStart && cts < samples[runStart].cts) continue; // leads the run's keyframe: never went in (feedRange)
+      if (this.toMicros(cts) > this.maxOutputTs) {
+        inside++;
+        keyInside ||= isSync;
+      } else if (fedIndex - i > REORDER_WINDOW) break;
+    }
+    held.look(this.feedEpoch, inside, keyInside);
+    return held.count;
   }
 
   /** Once the stream's LAST sample is fed, drain the decoder. It holds the last frames back to put
@@ -590,35 +612,8 @@ export class VideoSource {
     }
     this.buffer.get(frame.timestamp)?.close();
     this.buffer.set(frame.timestamp, frame);
-    this.evict();
     if (this.pending && frame.timestamp === this.pending.ts)
       this.settle(this.pending, frame, false);
-  }
-
-  // Bound the buffer. Prefer dropping PAST frames (ts < keepTs, already scrolled
-  // past) so a forward look-ahead never evicts the frame that's on screen; never
-  // drop the awaited pending frame. Falls back to oldest-first.
-  private evict(): void {
-    while (this.buffer.size > BUFFER_CAP) {
-      let victim = -1;
-      for (const ts of this.buffer.keys()) {
-        if (ts !== this.pending?.ts && ts < this.keepTs) {
-          victim = ts;
-          break;
-        }
-      }
-      if (victim < 0) {
-        for (const ts of this.buffer.keys()) {
-          if (ts !== this.pending?.ts) {
-            victim = ts;
-            break;
-          }
-        }
-      }
-      if (victim < 0) break;
-      this.buffer.get(victim)?.close();
-      this.buffer.delete(victim);
-    }
   }
 
   // Close every buffered frame strictly before the on-screen target (keepTs).
