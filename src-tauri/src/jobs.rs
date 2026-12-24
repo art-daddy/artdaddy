@@ -378,6 +378,9 @@ pub struct Supervisor {
   fingerprints: Arc<fingerprints::Fingerprints>,
   #[cfg(test)]
   initial_entry_hook: Option<InitialEntryHook>,
+  /// Runs while the record of a finished move is written, under the lock of the exports; an error is a failed write.
+  #[cfg(test)]
+  published_hook: Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
 }
 
 fn canonical_export_path(path: &Path) -> Result<PathBuf, String> {
@@ -672,7 +675,7 @@ impl ExportJournal<'_> {
   }
 }
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ArtifactIdentity {
   pub sha256: String,
   pub size: u64,
@@ -1012,6 +1015,39 @@ fn rendered_mp4(delivery: &ExportDelivery) -> bool {
   let Some(spec) = delivery.render_job.as_ref().filter(|_| matches!(delivery.source, DeliverySource::Render { .. })) else { return false };
   let last = spec.steps.last().unwrap_or(&spec.args);
   last.iter().rposition(|arg| arg == "-f").and_then(|at| last.get(at + 1)).is_some_and(|format| format == "mp4")
+}
+
+/// Whether an entry of any kind is at `path`. Only its folder can say that there is none: one that is away says nothing.
+fn entry_at(path: &Path) -> Result<bool, String> {
+  match std::fs::symlink_metadata(path) {
+    Ok(_) => Ok(true),
+    Err(error) if error.kind() == std::io::ErrorKind::NotFound && path.parent().is_some_and(Path::is_dir) => Ok(false),
+    Err(_) => Err("the folder for the finished file could not be used: the destination is unavailable".into()),
+  }
+}
+
+/// What became of the one move of a verified export, from its partial to its destination.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Landed {
+  /// The partial is there: nothing was moved.
+  Staged,
+  /// The file at the destination is, byte for byte, the one the app verified.
+  Here,
+  /// The partial is gone and the verified file is not at the destination: it never got there, or the person moved or changed it.
+  Nowhere,
+}
+
+/// What really landed at an export's destination. Only the verified file itself proves a save; a partial that is gone proves nothing
+/// (art-daddy/backlog#545). An error when that cannot be seen now, which proves nothing either.
+fn landed(delivery: &ExportDelivery) -> Result<Landed, String> {
+  if entry_at(Path::new(&delivery.stage_path))? { return Ok(Landed::Staged); }
+  let destination = Path::new(&delivery.dest_path);
+  let Some(verified) = &delivery.identity else { return Ok(Landed::Nowhere) };
+  // A file of another size need not be read.
+  if !entry_at(destination)? || !std::fs::metadata(destination).is_ok_and(|found| found.is_file() && found.len() == verified.size) {
+    return Ok(Landed::Nowhere);
+  }
+  Ok(if artifact_identity(destination)? == *verified { Landed::Here } else { Landed::Nowhere })
 }
 
 const EXPORT_RECEIPT_LIMIT_BYTES: u64 = 8 * 1024 * 1024;
@@ -1787,6 +1823,8 @@ impl Supervisor {
       fingerprints: Arc::default(),
       #[cfg(test)]
       initial_entry_hook: None,
+      #[cfg(test)]
+      published_hook: None,
     }
   }
 
@@ -2398,15 +2436,23 @@ impl Supervisor {
     let root = self.journal()?;
     let captured = self.deliveries.lock().map_err(|error| error.to_string())?.get(id).cloned().ok_or("unknown export intent")?;
     self.require_completed_producer(&captured)?;
-    let checked_stage = Path::new(&captured.stage_path).exists() && captured.state != "published";
-    let checked_path = if checked_stage { &captured.stage_path } else { &captured.dest_path };
-    // Held against its list here too: an older version may have verified it without that.
-    let actual = finished_identity(Path::new(checked_path), checked_stage && rendered_mp4(&captured), &|| {
-      if checked_stage { captured.check_execution_clock(now_ms())?; }
-      Ok(())
-    })?;
+    if !matches!(captured.state.as_str(), "verified" | "publishing" | "published") {
+      return Err("export intent is not verified or was cancelled".into());
+    }
     let expected = captured.identity.as_ref().ok_or("export has no verified identity")?;
-    if actual.sha256 != expected.sha256 || actual.size != expected.size { return Err("export artifact identity differs at publication".into()); }
+    let saved = captured.state == "published";
+    let checked_stage = !saved && entry_at(Path::new(&captured.stage_path))?;
+    if checked_stage || saved {
+      let checked_path = if checked_stage { &captured.stage_path } else { &captured.dest_path };
+      // Held against its list here too: an older version may have verified it without that.
+      let actual = finished_identity(Path::new(checked_path), checked_stage && rendered_mp4(&captured), &|| {
+        if checked_stage { captured.check_execution_clock(now_ms())?; }
+        Ok(())
+      })?;
+      if actual != *expected { return Err("export artifact identity differs at publication".into()); }
+    } else if landed(&captured)? != Landed::Here {
+      return Err("export was interrupted and its finished file is not where it was to be saved; export again".into());
+    }
     let mut deliveries = self.deliveries.lock().map_err(|error| error.to_string())?;
     // Where the file goes: its destination, or, for a recovery that finds anything there, a free name beside it (decided
     // here, under the lock, before anything is moved).
@@ -2424,55 +2470,63 @@ impl Supervisor {
     }
     let delivery = deliveries.get_mut(id).ok_or("unknown export intent")?;
     self.require_completed_producer(delivery)?;
-    if delivery.state != "published" && Path::new(&delivery.stage_path).exists() != checked_stage {
-      return Err("export artifact path changed during publication verification".into());
-    }
-    if delivery.state == "published" {
-      let expected = delivery.identity.as_ref().ok_or("published export has no artifact identity")?;
-      if actual.sha256 != expected.sha256 || actual.size != expected.size { return Err("published destination identity changed".into()); }
-      return Ok(delivery.clone());
-    }
-    if delivery.state != "published" && delivery.state != "verified" && delivery.state != "publishing" { return Err("export intent is not verified or was cancelled".into()); }
-    let expected = delivery.identity.as_ref().ok_or("verified export has no artifact identity")?;
-    let stage_path = delivery.stage_path.clone();
-    let staged = Path::new(&stage_path);
-    if staged.exists() {
+    if delivery.identity.as_ref() != Some(expected) { return Err("export artifact identity differs at publication".into()); }
+    if delivery.state == "published" { return Ok(delivery.clone()); }
+    if !matches!(delivery.state.as_str(), "verified" | "publishing") { return Err("export intent is not verified or was cancelled".into()); }
+    let staged = entry_at(Path::new(&delivery.stage_path))?;
+    if staged != checked_stage { return Err("export artifact path changed during publication verification".into()); }
+    if checked_stage {
       delivery.check_execution_clock(now_ms())?;
-      if actual.sha256 != expected.sha256 || actual.size != expected.size { return Err("staged export changed after verification".into()); }
       let mut publishing = delivery.clone();
       publishing.state = "publishing".into();
       // Recorded before the move, so a crash between the two finishes at the same name, or beside it if that is taken by then.
       if let Some(path) = beside { publishing.dest_path = path; }
       persist_delivery(root, &publishing)?;
       *delivery = publishing;
-      if let Err(error) = std::fs::rename(staged, &delivery.dest_path) {
-        let mut retryable = delivery.clone();
-        retryable.state = "verified".into();
-        persist_delivery(root, &retryable)?;
-        *delivery = retryable;
-        return Err(error.to_string());
+      if let Err(error) = std::fs::rename(&delivery.stage_path, &delivery.dest_path) {
+        // A move on a network drive can be done and still be answered with an error.
+        if !matches!(landed(delivery), Ok(Landed::Here)) {
+          let mut retryable = delivery.clone();
+          retryable.state = "verified".into();
+          persist_delivery(root, &retryable)?;
+          *delivery = retryable;
+          return Err(error.to_string());
+        }
       }
-    } else {
-      if actual.sha256 != expected.sha256 || actual.size != expected.size { return Err("destination is not the verified export artifact".into()); }
     }
-    let mut published = delivery.clone();
-    published.state = "published".into();
-    persist_delivery(root, &published)?;
-    *delivery = published;
-    self.workspace.release_root(&Self::workspace_key(Path::new(&delivery.stage_path)));
+    self.record_published(root, delivery);
     Ok(delivery.clone())
   }
 
-  pub fn cancel_delivery(&self, id: &str) -> Result<bool, String> {
+  /// The film is at its destination, so the export is saved, also when that cannot be written down now: the record on the disk then
+  /// still says "publishing", `complete_delivery` writes it again, and a launch before that finds the film where it is (`landed`).
+  fn record_published(&self, root: ExportJournal<'_>, delivery: &mut ExportDelivery) {
+    delivery.state = "published".into();
+    let written = persist_delivery_after_sync(root, delivery, |_| {
+      #[cfg(test)]
+      if let Some(hook) = &self.published_hook { hook()?; }
+      Ok(())
+    });
+    if let Err(error) = written { log::warn!("an export was saved, but its record could not be written: {error}"); }
+    self.workspace.release_root(&Self::workspace_key(Path::new(&delivery.stage_path)));
+  }
+
+  /// Ends an export that was not saved, as "cancelled" or "failed". False when it has ended already, or when its film is at its
+  /// destination: a saved film stays saved.
+  fn end_delivery(&self, id: &str, state: &str) -> Result<bool, String> {
     let root = self.journal()?;
-    let pending_publication = self.deliveries.lock().map_err(|error| error.to_string())?.get(id)
-      .is_some_and(|entry| entry.state == "publishing" && !Path::new(&entry.stage_path).exists());
-    if pending_publication { self.publish_delivery(id)?; return Ok(false); }
+    // One lock from the look at the disk to the record of the end: a move at the same moment is either seen here, or finds the export
+    // ended. The destination is read under it only when the partial is gone, which no export that is still being saved shows.
     let mut deliveries = self.deliveries.lock().map_err(|error| error.to_string())?;
     let Some(delivery) = deliveries.get_mut(id) else { return Ok(false) };
     if delivery.state == "published" || delivery.state == "cancelled" { return Ok(false); }
+    root.validate_delivery(delivery)?;
+    if matches!(delivery.state.as_str(), "verified" | "publishing") && matches!(landed(delivery), Ok(Landed::Here)) {
+      self.record_published(root, delivery);
+      return Ok(false);
+    }
     let mut next = delivery.clone();
-    next.state = "cancelled".into();
+    next.state = state.into();
     persist_delivery(root, &next)?;
     *delivery = next;
     let queued_copy = matches!(delivery.source, DeliverySource::Copy { .. }) &&
@@ -2481,6 +2535,8 @@ impl Supervisor {
     if queued_copy { self.finish_copy_job(id); }
     Ok(true)
   }
+
+  pub fn cancel_delivery(&self, id: &str) -> Result<bool, String> { self.end_delivery(id, "cancelled") }
 
   pub fn delivery_list(&self) -> Vec<ExportDelivery> {
     self.deliveries.lock().unwrap_or_else(|error| error.into_inner()).values().cloned().collect()
@@ -2559,23 +2615,7 @@ impl Supervisor {
     Ok(())
   }
 
-  pub fn fail_delivery(&self, id: &str) -> Result<bool, String> {
-    let root = self.journal()?;
-    let mut deliveries = self.deliveries.lock().map_err(|error| error.to_string())?;
-    let Some(delivery) = deliveries.get_mut(id) else { return Ok(false) };
-    // One whose file has not moved yet can still fail: nothing of it is at the destination.
-    let moved = delivery.state == "publishing" && !Path::new(&delivery.stage_path).exists();
-    if moved || delivery.state == "published" || delivery.state == "cancelled" { return Ok(false); }
-    let mut next = delivery.clone();
-    next.state = "failed".into();
-    persist_delivery(root, &next)?;
-    *delivery = next;
-    let queued_copy = matches!(delivery.source, DeliverySource::Copy { .. }) &&
-      self.lock().jobs.get(id).is_some_and(|job| job.state == JobState::Queued);
-    drop(deliveries);
-    if queued_copy { self.finish_copy_job(id); }
-    Ok(true)
-  }
+  pub fn fail_delivery(&self, id: &str) -> Result<bool, String> { self.end_delivery(id, "failed") }
 
   /// The bundled worker's fingerprint: read and hashed once per launch, and again only when its file's stamp moved
   /// (fingerprints.rs). A spawner with no file of its own is asked every time.
@@ -3775,6 +3815,7 @@ pub async fn jobs_copy_export(jobs: tauri::State<'_, Supervisor>, id: String) ->
 #[cfg(test)]
 mod export_delivery_tests {
   mod finished_file;
+  mod landed;
   #[cfg(windows)]
   mod windows_crash;
 
