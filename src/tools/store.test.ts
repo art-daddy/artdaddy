@@ -830,6 +830,48 @@ describe("ProjectStoreAccess io", () => {
   });
 });
 
+describe("the folder a write makes first is the file's own, however its path is written (art-daddy/backlog#435)", () => {
+  // The folders are kept as they arrive: MockFs turns every `\` of a path into `/`.
+  class FolderFs extends MockFs {
+    made: string[] = [];
+    async mkdir(...args: string[]): Promise<void> {
+      this.made.push(args[0] ?? "");
+    }
+    async writeBytes(): Promise<void> {}
+    async appendBytes(): Promise<void> {}
+    async copyFile(): Promise<void> {}
+  }
+  const data = new Uint8Array([1]);
+  const writers: Record<string, (s: ProjectStoreAccess, path: string) => Promise<unknown>> = {
+    writeBytes: (s, path) => s.writeBytes(path, data),
+    writeBytesAtomic: (s, path) => s.writeBytesAtomic(path, data),
+    appendBytes: (s, path) => s.appendBytes(path, data),
+    copyFile: (s, path) => s.copyFile("C:/src/a.mp4", path),
+    writeProjectText: (s, path) => s.writeProjectText(path, "x"),
+  };
+
+  it.each<[string, string, string[]]>([
+    ["Windows", "C:\\Users\\me\\Desktop\\bundle.zip", ["C:\\Users\\me\\Desktop"]],
+    ["both slashes", "C:/Users\\me/out\\bundle.zip", ["C:/Users\\me/out"]],
+    ["a network share", "\\\\nas\\media\\out\\bundle.zip", ["\\\\nas\\media\\out"]],
+    ["Mac", "/Users/me/Desktop/bundle.zip", ["/Users/me/Desktop"]],
+    ["Linux", "/home/me/bundle.zip", ["/home/me"]],
+    ["a Linux name with a backslash in it", "/home/me/a\\b.zip", ["/home/me"]],
+    ["a drive root", "C:\\bundle.zip", []],
+    ["a drive root, forward slash", "E:/bundle.zip", []],
+    ["a share's root", "\\\\nas\\media\\bundle.zip", []],
+    ["a share's root, forward slashes", "//nas/media/bundle.zip", []],
+    ["the filesystem's root", "/bundle.zip", []],
+    ["a bare name", "bundle.zip", []],
+  ])("%s", async (_where, path, folders) => {
+    for (const [name, write] of Object.entries(writers)) {
+      const fs = new FolderFs();
+      await write(new ProjectStoreAccess(DIR, fs), path);
+      expect(fs.made, name).toEqual(folders);
+    }
+  });
+});
+
 describe("ProjectStoreAccess.lookAt: only the file system's own NotFound says nothing is there (art-daddy/backlog#824)", () => {
   class LookFs extends MockFs {
     refusal: unknown;

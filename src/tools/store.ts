@@ -144,6 +144,19 @@ function baseName(p: string): string {
   return parts[parts.length - 1] ?? "";
 }
 
+/** The folder a write at `path` must make first, or "" where there is none to make (a bare name, or a file right at a
+ *  drive's, a share's or the filesystem's root). `\` separates only in a Windows path: in a Mac or Linux path it is part
+ *  of a name. */
+function parentDir(path: string): string {
+  const posix = path.startsWith("/") && !path.startsWith("//");
+  const cut = posix
+    ? path.lastIndexOf("/")
+    : Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
+  if (cut <= 0) return "";
+  const parent = path.slice(0, cut);
+  return /^(?:[a-zA-Z]:|[\\/]{2}[^\\/]*(?:[\\/]+[^\\/]+)?)$/.test(parent) ? "" : parent;
+}
+
 /** True when `ref` is a raw system path an AGENT must never supply — a bare absolute path or a
  *  `..` escape. Absolute paths are INTERNAL only; the agent deals in library refs (media id /
  *  filename) and contained project-relative paths. Single source of the agent-ref rule, shared by
@@ -854,7 +867,7 @@ export class ProjectStoreAccess {
   async writeBytes(path: string, data: Uint8Array): Promise<void> {
     if (this.dead) return; // deleted project: drop the write (RF4)
     if (!this.fs.writeBytes) throw new Error("this filesystem does not support binary writes");
-    const parent = path.slice(0, path.lastIndexOf("/"));
+    const parent = parentDir(path);
     if (parent) await this.fs.mkdir(parent);
     await this.fs.writeBytes(path, data);
   }
@@ -865,7 +878,7 @@ export class ProjectStoreAccess {
   async writeBytesAtomic(path: string, data: Uint8Array): Promise<void> {
     if (this.dead) return; // deleted project: drop the write (RF4)
     if (!this.fs.writeBytes) throw new Error("this filesystem does not support binary writes");
-    const parent = path.slice(0, path.lastIndexOf("/"));
+    const parent = parentDir(path);
     if (parent) await this.fs.mkdir(parent);
     await atomicWriteBytes(this.fs, path, data);
   }
@@ -875,7 +888,7 @@ export class ProjectStoreAccess {
   async appendBytes(path: string, data: Uint8Array): Promise<boolean> {
     if (this.dead) return false;
     if (!this.fs.appendBytes) return false;
-    const parent = path.slice(0, path.lastIndexOf("/"));
+    const parent = parentDir(path);
     if (parent) await this.fs.mkdir(parent);
     await this.fs.appendBytes(path, data);
     return true;
@@ -973,7 +986,7 @@ export class ProjectStoreAccess {
   async copyFile(src: string, dst: string): Promise<void> {
     if (this.dead) return;
     if (!this.fs.copyFile) throw new Error("this filesystem does not support copy");
-    const parent = dst.slice(0, dst.lastIndexOf("/"));
+    const parent = parentDir(dst);
     if (parent) await this.fs.mkdir(parent);
     await this.fs.copyFile(src, dst);
   }
@@ -1031,7 +1044,7 @@ export class ProjectStoreAccess {
    *  owning session closed mid-write; returns whether the write committed. */
   async writeProjectText(full: string, contents: string, guard?: () => boolean): Promise<boolean> {
     if (this.dead) return false; // deleted project: drop the write (RF4)
-    const parent = full.slice(0, full.lastIndexOf("/"));
+    const parent = parentDir(full);
     if (parent) await this.fs.mkdir(parent);
     return atomicWriteText(this.fs, full, contents, guard);
   }
