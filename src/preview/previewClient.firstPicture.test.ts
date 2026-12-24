@@ -26,6 +26,7 @@ class FakeWorker {
   onerror: ((event: ErrorEvent) => void) | null = null;
   postMessage(message: { type: string }): void {
     if (message.type === "probe") this.emit({ type: "capabilities", webgl2: true, chip: "intel" });
+    if (message.type === "dispose") this.emit({ type: "disposed" });
   }
   terminate(): void {}
   emit(data: unknown): void {
