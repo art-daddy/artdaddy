@@ -236,26 +236,50 @@ describe("a paused playhead shows the picture it is on", () => {
     },
   );
 
-  it("wherever it jumps to, in any order", async () => {
+  it("wherever it jumps to, in any order, however long it stays there", async () => {
     await fc.assert(
       fc.asyncProperty(
         fc.constantFrom(...shapes),
         fc.nat(24),
         fc.boolean(),
-        fc.array(fc.nat(1000), { minLength: 1, maxLength: 8 }),
+        fc.array(fc.tuple(fc.nat(1000), fc.nat(80)), { minLength: 1, maxLength: 8 }),
         async (shape, n, countsQueue, jumps) => {
           Object.assign(decoder, { keeps: n, countsQueue });
           open = 0;
           const source = clip(shape);
-          for (const jump of jumps) {
+          for (const [jump, stay] of jumps) {
             const at = jump % SHAPES[shape].length;
             expect(await rest(source, at), `${shape}, ${n} kept back, at ${at}`).toBe(true);
+            for (let i = 0; i < stay; i++) await turn(source, at);
           }
           source.close();
           expect(open, "pictures left open after the clip closed").toBe(0);
         },
       ),
-      { numRuns: 100 },
+      {
+        numRuns: 100,
+        // Over a keyframe that pushed out the picture before it, at once and after a rest: little is inside then.
+        examples: [
+          [
+            "pyramid",
+            21,
+            false,
+            [
+              [24, 0],
+              [29, 0],
+            ],
+          ],
+          [
+            "pyramid",
+            16,
+            true,
+            [
+              [25, 60],
+              [29, 0],
+            ],
+          ],
+        ],
+      },
     );
   });
 

@@ -112,7 +112,8 @@ describe("HeldBack: learning what the decoder keeps", () => {
           rest(held, 0, keeps, 1, 400);
           for (const inside of seen) held.look(0, inside, true);
           expect(held.count).toBeGreaterThanOrEqual(keeps);
-          expect(held.count).toBeLessThanOrEqual(Math.max(keeps, ...seen));
+          expect(held.count).toBeLessThanOrEqual(Math.max(keeps, ...seen) + AHEAD);
+          expect(held.count).toBeLessThanOrEqual(MAX_HELD);
         },
       ),
     );

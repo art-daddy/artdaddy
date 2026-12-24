@@ -73,7 +73,9 @@ export class HeldBack {
    *  `atLeast` says a keyframe is among them. A keyframe can push out everything before it, so until
    *  it has come out itself the decoder may keep more than is inside; after that, exactly as many. */
   look(run: number, inside: number, atLeast: boolean): void {
-    if (run !== this.run || atLeast !== this.atLeast) this.low = Infinity;
+    // No more than was believed kept back: there is nothing to learn from that until more has been fed.
+    const idle = atLeast && this.low <= this.count;
+    if (run !== this.run || atLeast !== this.atLeast || idle) this.low = Infinity;
     this.run = run;
     this.atLeast = atLeast;
     if (inside < this.low) {
@@ -87,7 +89,8 @@ export class HeldBack {
     // A decoder that is slow looks the same as one that wants more. So each time it is believed to
     // want more, it gets twice as long before it is believed again; once it rests, the number is right.
     if (low > this.count) this.patience = Math.min(MOST_PATIENCE, 2 * this.patience);
-    else if (atLeast) return;
-    this.count = low;
+    // With a keyframe inside there is one more each time one more is fed, and every step costs patience. So a step is a
+    // whole look-ahead: four of them get to any number, wherever the playhead rested before, within two seconds.
+    this.count = atLeast ? Math.min(MAX_HELD, Math.max(low, this.count + 1 + LOOKAHEAD)) : low;
   }
 }
