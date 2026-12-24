@@ -7,7 +7,6 @@ const mocks = vi.hoisted(() => ({ captureError: vi.fn() }));
 vi.mock("../observability/sentry", () => ({ captureError: mocks.captureError }));
 
 import {
-  DOWNGRADE,
   PAID,
   PLANS,
   PREVIEW_DOWNGRADE,
@@ -16,6 +15,7 @@ import {
   STATE_SUBSCRIBED,
   TOPUP_READY,
   UPGRADE,
+  changeOf,
   deferred,
   endBilling,
   grantBilling,
@@ -721,7 +721,7 @@ describe("changing plan", () => {
   it("a downgrade needs no payment and says when it takes effect", async () => {
     const h = await loaded(STATE_SUBSCRIBED);
     h.api.previewChange.mockResolvedValue(PREVIEW_DOWNGRADE);
-    h.api.changePlan.mockResolvedValue(DOWNGRADE);
+    h.api.refresh.mockResolvedValue(stateOf("state_scheduled_downgrade"));
     await h.s().previewChange("starter");
     await h.s().confirmChange();
     expect(h.openLink).not.toHaveBeenCalled();
@@ -750,7 +750,11 @@ describe("changing plan", () => {
 
   it("a reply that is not a finished change keeps the id and says to check later", async () => {
     const h = await loaded(STATE_SUBSCRIBED);
-    h.api.changePlan.mockResolvedValueOnce({ ...UPGRADE, state: "unknown", payment_link: null });
+    h.api.changePlan.mockImplementationOnce(async (_grant, id, seen) => ({
+      ...changeOf(seen, id),
+      state: "unknown",
+      payment_link: null,
+    }));
     await h.s().previewChange("max");
     await h.s().confirmChange();
     expect(h.openLink).not.toHaveBeenCalled();
@@ -774,15 +778,13 @@ describe("changing plan", () => {
     await vi.waitFor(() => expect(h.api.refresh).toHaveBeenCalled());
   });
 
-  it("a refusal keeps the preview open so the person can read it again or cancel", async () => {
+  it("a refusal that says nothing of the account keeps the preview open so the person can read it again or cancel", async () => {
     const h = await loaded(STATE_SUBSCRIBED);
-    h.api.changePlan.mockRejectedValueOnce(
-      new BillingError(409, "billing_change_pending", "pending"),
-    );
+    h.api.changePlan.mockRejectedValueOnce(new BillingError(429, "too_many_requests", "slow down"));
     await h.s().previewChange("max");
     await h.s().confirmChange();
     expect(h.s().preview).not.toBeNull();
-    expect(h.s().error).toMatch(/waiting for payment/);
+    expect(h.s().error).toMatch(/busy/);
   });
 
   it("keeping the current plan cancels the scheduled switch and shows the account as it now is", async () => {
@@ -818,7 +820,7 @@ describe("a move to a lower plan, once the person has confirmed it", () => {
   it("asks the server what the move is and, as it is a downgrade, makes it, once", async () => {
     const h = await loaded(STATE_SUBSCRIBED);
     h.api.previewChange.mockResolvedValue(PREVIEW_DOWNGRADE);
-    h.api.changePlan.mockResolvedValue(DOWNGRADE);
+    h.api.refresh.mockResolvedValue(stateOf("state_scheduled_downgrade"));
     await h.s().downgrade(toStarter(h));
     expect(h.api.previewChange).toHaveBeenCalledWith(h.grant, "starter");
     expect(h.api.changePlan).toHaveBeenCalledTimes(1);
@@ -886,7 +888,6 @@ describe("a move to a lower plan, once the person has confirmed it", () => {
     const h = await loaded(STATE_SUBSCRIBED);
     const answer = deferred<typeof PREVIEW_DOWNGRADE>();
     h.api.previewChange.mockReturnValueOnce(answer.promise);
-    h.api.changePlan.mockResolvedValue(DOWNGRADE);
     const first = h.s().downgrade(toStarter(h));
     await h.s().downgrade(toStarter(h));
     answer.resolve(PREVIEW_DOWNGRADE);
@@ -898,9 +899,9 @@ describe("a move to a lower plan, once the person has confirmed it", () => {
   it("a downgrade the server could not confirm keeps its id, the one a confirmed preview would send", async () => {
     const h = await loaded(STATE_SUBSCRIBED);
     h.api.previewChange.mockResolvedValue(PREVIEW_DOWNGRADE);
-    h.api.changePlan
-      .mockRejectedValueOnce(new BillingError(409, "billing_change_unresolved", "unknown"))
-      .mockResolvedValue(DOWNGRADE);
+    h.api.changePlan.mockRejectedValueOnce(
+      new BillingError(409, "billing_change_unresolved", "unknown"),
+    );
     await h.s().downgrade(toStarter(h));
     expect(h.s().error).toMatch(/check your plan again later/);
     await h.s().previewChange("starter");

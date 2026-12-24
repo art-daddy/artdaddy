@@ -52,6 +52,9 @@ export interface PlansView {
   upgrade_collection: string;
   /** Null from a server that sends no free entry. */
   free: FreeTier | null;
+  /** The facts about the account this server can hold a change of plan to, by their names in `SeenChange`. Absent from a
+   *  server that knows of none: it refuses a request that names one. */
+  seen_fields?: string[];
 }
 
 export interface SubscriptionView {
@@ -125,6 +128,10 @@ export interface PlanPreviewView {
   effective_at: number | null;
   /** A downgrade: the new plan's regular price, in US cents. */
   new_price_cents: number | null;
+  /** The plan a switch that is set now goes to (null: none is set), and when the plan the account is on renews. Both
+   *  absent from a server that does not say, which is not the same as null. */
+  scheduled_plan?: string | null;
+  current_renews_at?: number | null;
 }
 
 /** What the person was shown of a change of plan when they agreed to it. It goes with the request, and the server makes
@@ -135,6 +142,10 @@ export interface SeenChange {
   kind: "upgrade" | "downgrade";
   /** The new plan's regular monthly price, in US cents. */
   new_price_cents: number;
+  /** The switch that is set, which this change takes the place of, and the day the plan renews, which is the day a move
+   *  down starts. Both are there only for a server that compares them (`PlansView.seen_fields`); null says "none". */
+  scheduled_plan?: string | null;
+  current_renews_at?: number | null;
 }
 
 export interface PlanChangeView {

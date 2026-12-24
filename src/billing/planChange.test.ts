@@ -1,17 +1,21 @@
 // The rules of a question about a change of plan (./planChange.ts), over any account and any plan list: what a question
 // says is true of the account and the list it is shown beside, it goes when any of that stops being true and not before,
-// and it counts as the one the person answered only when it would be put to them in the same words now.
+// and it counts as the one the person answered only when it would be put to them in the same words now. And what the
+// account has to show before a change is told of as made.
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 
 import {
+  DOWNGRADE,
   PLANS,
   PREVIEW_DOWNGRADE,
   PREVIEW_UPGRADE,
   STATE_SUBSCRIBED,
   stateOf,
+  UPGRADE,
 } from "../test/billingKit";
 import {
+  changeInAccount,
   downgradeQuestion,
   isChangeSeen,
   planQuestion,
@@ -24,8 +28,9 @@ import type { BillingState, PlanChangeView, PlanPreviewView, PlansView, SeenChan
 const KEYS = PLANS.plans.map((plan) => plan.key);
 const RENEWS_AT = STATE_SUBSCRIBED.subscription!.renews_at!;
 const MONTH = 30 * 24 * 3600;
+const FACTS = ["scheduled_plan", "current_renews_at"];
 
-/** An account and a plan list, as far as a question about a change of plan could depend on them. */
+/** An account, a plan list and a service, as far as a question about a change of plan could depend on them. */
 interface World {
   /** A plan the list has, or one it does not. */
   plan: string;
@@ -48,6 +53,10 @@ interface World {
   collect: "payment_link" | "saved_method";
   amount: number;
   currency: string;
+  /** What the service's list says a change is held to beside the move and its price (nothing, for one that says
+   *  nothing of it), and whether its previews tell the switch that is set and the renewal. */
+  held: string[] | undefined;
+  told: boolean;
 }
 
 const price = fc.constantFrom(1500, 2900, 3100);
@@ -59,7 +68,8 @@ const FIELDS: { [Field in keyof World]: fc.Arbitrary<World[Field]> } = {
   waiting: fc.constantFrom(null, ...KEYS),
   changeable: fc.constantFrom(true, true, true, false),
   blocked: fc.boolean(),
-  renews: fc.constantFrom(RENEWS_AT, RENEWS_AT + MONTH, null),
+  // The same renewal is written with or without a part of a second.
+  renews: fc.constantFrom(RENEWS_AT, RENEWS_AT + 0.25, RENEWS_AT + MONTH, null),
   credits: fc.nat(1000),
   prices: fc.record(Object.fromEntries(KEYS.map((key) => [key, price]))),
   listed: fc.oneof(fc.constant(KEYS), fc.subarray(KEYS, { minLength: 1 })),
@@ -67,6 +77,8 @@ const FIELDS: { [Field in keyof World]: fc.Arbitrary<World[Field]> } = {
   collect: fc.constantFrom("payment_link", "saved_method"),
   amount: fc.constantFrom(1400, 1600),
   currency: fc.constantFrom("USD", "EUR"),
+  held: fc.constantFrom(FACTS, FACTS, [...FACTS, "another"], FACTS.slice(0, 1), [], undefined),
+  told: fc.constantFrom(true, true, true, false),
 };
 const world: fc.Arbitrary<World> = fc.record(FIELDS);
 /** A world and what it has become, with a few things about it another way, or none. */
@@ -103,6 +115,7 @@ const listIn = (w: World): PlansView => ({
   plans: PLANS.plans
     .filter((plan) => w.listed.includes(plan.key))
     .map((plan) => ({ ...plan, rank: rankIn(w, plan.key), price_cents: w.prices[plan.key] })),
+  ...(w.held === undefined ? {} : { seen_fields: w.held }),
 });
 const wayIn = (w: World, to: string) =>
   rankIn(w, to) > rankIn(w, w.plan) ? "upgrade" : "downgrade";
@@ -111,24 +124,20 @@ const listedWay = (w: World, to: string) =>
   w.listed.includes(w.plan) && w.listed.includes(to) ? wayIn(w, to) : null;
 
 /** What the service says of a move to `to` by this account. */
-const previewIn = (w: World, to: string): PlanPreviewView =>
-  wayIn(w, to) === "upgrade"
+const previewIn = (w: World, to: string): PlanPreviewView => ({
+  ...(wayIn(w, to) === "upgrade"
     ? {
         ...PREVIEW_UPGRADE,
-        from_plan: w.plan,
-        to_plan: to,
         collect: w.collect,
         total_amount: w.amount,
         currency: w.currency,
         renews_at: w.renews,
       }
-    : {
-        ...PREVIEW_DOWNGRADE,
-        from_plan: w.plan,
-        to_plan: to,
-        effective_at: w.renews,
-        new_price_cents: w.prices[to],
-      };
+    : { ...PREVIEW_DOWNGRADE, effective_at: w.renews, new_price_cents: w.prices[to] }),
+  from_plan: w.plan,
+  to_plan: to,
+  ...(w.told ? { scheduled_plan: w.scheduled, current_renews_at: w.renews } : {}),
+});
 const questionIn = (w: World, to: string): PlanQuestion | null =>
   w.plan === to ? null : planQuestion(previewIn(w, to), accountIn(w), listIn(w));
 
@@ -143,35 +152,49 @@ const RESTS_ON = [
   "blocked",
 ] as const;
 const unmoved = (a: World, b: World) => RESTS_ON.every((field) => a[field] === b[field]);
+const second = (at: number | null) => at && Math.floor(at);
+/** Whether a change is held to the switch and the renewal by a service with this list and these previews. */
+const holds = (list: World, preview: World) =>
+  FACTS.every((fact) => list.held?.includes(fact)) && preview.told;
 const RUNS = { numRuns: 3000 };
 
 describe("a question about a change of plan", () => {
   it("is there when the service, the account and the list agree, and says what all three say", () => {
-    let agreed = 0;
-    let not = 0;
+    const seen = { held: 0, notHeld: 0, not: 0 };
     fc.assert(
       fc.property(thenAndLater, target, ([service, read], to) => {
         fc.pre(service.plan !== to);
         const way = wayIn(service, to);
+        const held = holds(read, service);
         const agree =
           read.changeable &&
           read.plan === service.plan &&
           read.listed.includes(to) &&
           (listedWay(read, to) ?? way) === way &&
-          (way === "upgrade" || read.prices[to] === service.prices[to]); // an upgrade's preview names no price
+          (way === "upgrade" || read.prices[to] === service.prices[to]) && // an upgrade's preview names no price
+          (!held || read.scheduled === service.scheduled) &&
+          (!held || second(read.renews) === second(service.renews));
         const question = planQuestion(previewIn(service, to), accountIn(read), listIn(read));
-        expect(question?.seen ?? null).toEqual(
-          agree
-            ? { from_plan: read.plan, to_plan: to, kind: way, new_price_cents: read.prices[to] }
-            : null,
-        );
-        if (question === null) return void (not += 1);
-        agreed += 1;
+        const change = {
+          from_plan: read.plan,
+          to_plan: to,
+          kind: way,
+          new_price_cents: read.prices[to],
+        };
+        // The switch and the renewal are in it only when the service holds the change to them, and then to these.
+        const facts = held
+          ? { scheduled_plan: service.scheduled, current_renews_at: service.renews }
+          : {};
+        expect(question?.seen ?? null).toEqual(agree ? { ...change, ...facts } : null);
+        if (question === null) return void (seen.not += 1);
+        seen[held ? "held" : "notHeld"] += 1;
+        // The only day it can name is the one the change is held to.
+        expect(question.effective_at).toBe(held && way === "downgrade" ? service.renews : null);
         expect(questionStands(question, accountIn(read), listIn(read))).toBe(true);
       }),
       RUNS,
     );
-    expect(Math.min(agreed, not)).toBeGreaterThan(300);
+    expect(Math.min(...Object.values(seen)), JSON.stringify(seen)).toBeGreaterThan(300);
   });
 
   it("stays exactly as long as what it says, and what it rests on, is so", () => {
@@ -186,7 +209,8 @@ describe("a question about a change of plan", () => {
           unmoved(asked, later) &&
           later.listed.includes(to) &&
           (listedWay(later, to) ?? kind) === kind &&
-          later.prices[to] === new_price_cents;
+          later.prices[to] === new_price_cents &&
+          (!holds(asked, asked) || second(asked.renews) === second(later.renews));
         expect(questionStands(question, accountIn(later), listIn(later))).toBe(stays);
         if (stays) stayed += 1;
         else went += 1;
@@ -197,14 +221,18 @@ describe("a question about a change of plan", () => {
   });
 
   it("is still the one that was answered only when nothing it rests on moved and it reads the same", () => {
-    // All a person is told that no payment page tells them again: the price a month, the day of a move down, and what is
-    // charged at once.
+    // All a person is told that no payment page tells them again: the price a month, the switch it takes the place of and
+    // the day of the renewal where the change is held to them, and what is charged at once until when.
     const reads = (w: World, to: string) =>
-      JSON.stringify(
-        wayIn(w, to) === "downgrade"
-          ? ["down", w.prices[to], w.renews]
-          : ["up", w.prices[to], w.collect, w.collect === "saved_method" && [w.amount, w.currency]],
-      );
+      JSON.stringify([
+        wayIn(w, to),
+        w.prices[to],
+        holds(w, w) && [w.scheduled, second(w.renews)],
+        wayIn(w, to) === "upgrade" && [
+          w.collect,
+          w.collect === "saved_method" && [w.amount, w.currency, second(w.renews)],
+        ],
+      ]);
     // Nearly always the same plan is asked about both times.
     const targets = fc
       .tuple(target, target, fc.nat(3))
@@ -214,7 +242,7 @@ describe("a question about a change of plan", () => {
     fc.assert(
       fc.property(thenAndLater, targets, ([asked, later], [to, toNow]) => {
         const [shown, now] = [questionIn(asked, to), questionIn(later, toNow)];
-        fc.pre(shown !== null && now !== null && asked.renews !== null && later.renews !== null);
+        fc.pre(shown !== null && now !== null);
         const still =
           to === toNow && unmoved(asked, later) && reads(asked, to) === reads(later, toNow);
         expect(sameQuestion(shown, now)).toBe(still);
@@ -224,13 +252,6 @@ describe("a question about a change of plan", () => {
       RUNS,
     );
     expect(Math.min(same, other)).toBeGreaterThan(300);
-  });
-
-  it("is not another one because one of the two gives no day for the switch", () => {
-    const question = planQuestion(PREVIEW_DOWNGRADE, STATE_SUBSCRIBED, PLANS)!;
-    const undated = { ...question, effective_at: null };
-    expect(sameQuestion(question, undated)).toBe(true);
-    expect(sameQuestion(undated, question)).toBe(true);
   });
 
   it("is not made of a move down that would cost something now: its words name no payment", () => {
@@ -251,9 +272,12 @@ describe("the question of the downgrade dialog, made before the service is asked
         if (own === null) return;
         asked += 1;
         const put = questionIn(w, to)!;
+        // A service whose list says more than its previews do is asked about once more, in the preview's words.
+        const agree = w.told || !holds(w, { ...w, told: true });
+        expect(sameQuestion(own, put)).toBe(agree);
+        if (!agree) return;
         expect(own.seen).toEqual(put.seen);
         expect(own.effective_at).toBe(put.effective_at);
-        expect(sameQuestion(own, put)).toBe(true);
       }),
       RUNS,
     );
@@ -303,4 +327,68 @@ it("an answer is about the change agreed to when it starts, ends and goes the sa
     }),
     RUNS,
   );
+});
+
+describe("what the account shows of a change the service says it made", () => {
+  const [LOW, MIDDLE, HIGH] = [...PLANS.plans].sort((a, b) => a.rank - b.rank).map((p) => p.key);
+  const link = UPGRADE.payment_link!;
+  type Now = Partial<NonNullable<BillingState["subscription"]>> & { waiting?: [string, string] };
+  const after = ({ waiting, ...sub }: Now): BillingState => ({
+    ...STATE_SUBSCRIBED,
+    can_change_plan: waiting === undefined,
+    pending_change: waiting
+      ? { to_plan: waiting[0], payment_link: waiting[1], expires_at: null }
+      : null,
+    subscription: { ...STATE_SUBSCRIBED.subscription!, plan: MIDDLE, scheduled_plan: null, ...sub },
+  });
+  /** The question about a move from the middle plan, and the service's answer once that was made. */
+  const moveTo = (to: string, payment_link: string | null, before: Now = {}) => {
+    const up = to === HIGH;
+    const preview = {
+      ...(up ? PREVIEW_UPGRADE : PREVIEW_DOWNGRADE),
+      from_plan: MIDDLE,
+      to_plan: to,
+    };
+    const price_cents = PLANS.plans.find((p) => p.key === to)!.price_cents;
+    const question = planQuestion(
+      { ...preview, new_price_cents: up ? null : price_cents },
+      after(before),
+      PLANS,
+    )!;
+    return { question, view: { ...(up ? UPGRADE : DOWNGRADE), payment_link } };
+  };
+  const switched = moveTo(LOW, null);
+  const toPay = moveTo(HIGH, link);
+  const paid = moveTo(HIGH, null);
+
+  it.each<[string, typeof switched, Now, "made" | "behind" | "gone"]>([
+    ["a switch that is set", switched, { scheduled_plan: LOW }, "made"],
+    ["a switch whose day has come", switched, { plan: LOW }, "made"],
+    ["a switch it does not have", switched, {}, "behind"],
+    ["a switch another one took the place of", switched, { scheduled_plan: HIGH }, "gone"],
+    ["a switch, on another plan by now", switched, { plan: HIGH }, "gone"],
+    ["a switch, set to end by now", switched, { cancels_at: RENEWS_AT }, "gone"],
+    ["an upgrade that waits on the page of the answer", toPay, { waiting: [HIGH, link] }, "made"],
+    ["an upgrade that is paid", toPay, { plan: HIGH }, "made"],
+    ["an upgrade it does not list", toPay, {}, "behind"],
+    ["an upgrade while another page waits", toPay, { waiting: [HIGH, `${link}-2`] }, "gone"],
+    ["an upgrade while one to another plan waits", toPay, { waiting: [LOW, link] }, "gone"],
+    ["an upgrade, on another plan by now", toPay, { plan: LOW }, "gone"],
+    ["an upgrade charged at once", paid, { plan: HIGH }, "made"],
+    ["an upgrade charged at once it does not show", paid, {}, "behind"],
+    ["an upgrade charged at once, only set for later", paid, { scheduled_plan: HIGH }, "gone"],
+  ])("%s", (_, { question, view }, now, shows) => {
+    expect(changeInAccount(view, question, after(now))).toBe(shows);
+  });
+
+  it("an account without a plan shows none", () => {
+    for (const { question, view } of [switched, toPay, paid])
+      expect(changeInAccount(view, question, stateOf("state_returning"))).toBe("gone");
+  });
+
+  it("a switch that was set to that plan already is there, whoever set it", () => {
+    const { question, view } = moveTo(LOW, null, { scheduled_plan: LOW });
+    expect(changeInAccount(view, question, after({ scheduled_plan: LOW }))).toBe("made");
+    expect(changeInAccount(view, question, after({}))).toBe("gone");
+  });
 });

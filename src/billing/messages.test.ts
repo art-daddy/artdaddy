@@ -9,12 +9,20 @@ import {
   billingMessage,
   freeGrantMessage,
   messageForCode,
+  replacedSwitchMessage,
 } from "./messages";
 
 type Sample = Record<string, unknown>;
 const samples = fixtures.samples as unknown as Record<string, Sample>;
 
 const dateOf = (seconds: number) => `D${seconds}`;
+
+/** What is said of a change of plan when an earlier try of it was never answered. */
+const IN_DOUBT = [
+  "billing_change_still_unsure",
+  "billing_change_moved",
+  "billing_change_not_shown",
+];
 
 describe("error messages", () => {
   it("has an explicit sentence for EVERY code the server can send (a new code must not read as a generic failure)", () => {
@@ -68,6 +76,7 @@ describe("error messages", () => {
       "billing_account_unknown",
       "billing_payment_failed",
       "billing_change_unchecked",
+      ...IN_DOUBT,
     ]) {
       const text = messageForCode(code);
       expect(text, code).not.toBeNull();
@@ -79,6 +88,13 @@ describe("error messages", () => {
   it("says that nothing was changed when a change of plan was refused as no longer the one shown, or never sent", () => {
     for (const code of ["billing_change_stale", "billing_change_unchecked"]) {
       expect(messageForCode(code), code).toMatch(/so nothing was changed\./);
+    }
+  });
+
+  it("does not say so while an earlier try of the change, or the change itself, may have been made", () => {
+    for (const code of [...IN_DOUBT, "billing_change_unresolved", "timeout"]) {
+      expect(messageForCode(code), code).not.toMatch(/nothing was changed/i);
+      expect(messageForCode(code), code).toMatch(/check your plan|look at it again/i);
     }
   });
 
@@ -102,6 +118,14 @@ describe("error messages", () => {
   it("names the support address wherever a person must write to us", () => {
     expect(billingMessage("billing_blocked", 403)).toContain(SUPPORT);
     expect(billingMessage("billing_customer_unresolved", 409)).toContain(SUPPORT);
+  });
+});
+
+describe("the switch of plan a change takes the place of", () => {
+  it("is named, or not spoken of when none is set, or spoken of in general when it may be another by then", () => {
+    expect(replacedSwitchMessage("Starter")).toContain("your switch to Starter");
+    expect(replacedSwitchMessage(null)).toBeNull();
+    expect(replacedSwitchMessage(undefined)).toMatch(/any other switch of plan you have set/);
   });
 });
 

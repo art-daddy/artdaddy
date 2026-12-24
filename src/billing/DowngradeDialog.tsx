@@ -13,7 +13,7 @@ import { Button } from "../components/ui";
 import { useAskForAttention } from "../components/useAttention";
 import { lostLines } from "./bestValue";
 import ConfirmButton from "./ConfirmButton";
-import { formatDate } from "./format";
+import { formatDate, formatUsd } from "./format";
 import type { PlanInfo, PlanLine } from "./types";
 
 export interface DowngradeDialogProps {
@@ -26,8 +26,10 @@ export interface DowngradeDialogProps {
   to: PlanInfo | null;
   /** Free's name and lines, as the server sent them. */
   free: { label: string; includes: readonly PlanLine[] };
-  /** When the plan renews, in epoch seconds; null when the server did not say. */
-  renewsAt: number | null;
+  /** The day the switch happens, in epoch seconds; null when none can be named. */
+  startsAt: number | null;
+  /** What is said of the switch of plan this one takes the place of; null when there is nothing to say. */
+  replaces: string | null;
   busy: boolean;
   onKeep: () => void;
   onDowngrade: () => void;
@@ -38,7 +40,8 @@ export default function DowngradeDialog({
   fromLabel,
   to,
   free,
-  renewsAt,
+  startsAt,
+  replaces,
   busy,
   onKeep,
   onDowngrade,
@@ -88,11 +91,13 @@ export default function DowngradeDialog({
   const lost = from ? lostLines(from.includes, to?.includes ?? free.includes) : [];
   const sentences = to
     ? [
-        renewsAt === null
+        startsAt === null
           ? "The switch happens at your next renewal."
-          : `The switch happens at your next renewal, on ${formatDate(renewsAt)}.`,
+          : `The switch happens at your next renewal, on ${formatDate(startsAt)}.`,
+        `From then on ${to.label} costs ${formatUsd(to.price_cents)}/month.`,
         `Until then you keep ${fromLabel} and its credits.`,
         `At the switch, ${to.label}'s ${formatCredits(to.monthly_credits)} credits replace your plan credits, and unused plan credits don't carry over.`,
+        ...(replaces === null ? [] : [replaces]),
         "Your top-up credits stay as they are.",
       ]
     : [
@@ -100,8 +105,7 @@ export default function DowngradeDialog({
         "Your top-up credits stay as they are.",
         "Downgrade opens Manage billing in your browser, where you cancel your plan.",
       ];
-  // Everything the question says, so that a word of it that changes while it is open (the day of the renewal, say) makes
-  // Downgrade wait again.
+  // Everything the question says, so that a word of it that changes while it is open makes Downgrade wait again.
   const question = JSON.stringify([
     fromLabel,
     toLabel,

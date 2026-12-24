@@ -54,6 +54,14 @@ const BY_CODE: Record<string, string> = {
   billing_payment_failed: "That payment didn't go through. You can start a new one.",
   billing_change_unchecked:
     "We couldn't check this change with the server, so nothing was changed. Please try again in a moment.",
+  // The next two are said while an earlier try of the same change was never answered, so neither says that nothing was
+  // changed.
+  billing_change_still_unsure:
+    "We couldn't check this change with the server, so it wasn't made this time. We still can't tell whether your earlier try went through: check your plan below before trying again.",
+  billing_change_moved:
+    "Your plan or its price changed after you saw this change. Look at it again before you confirm.",
+  billing_change_not_shown:
+    "Your account doesn't show this change now. Look at it again before you confirm.",
 };
 
 /** The sentence for a server error code, or null when the code has none (a test fails on that). */
@@ -71,6 +79,16 @@ export function billingMessage(code: string, status: number): string {
   if (status === 429) return "The service is busy. Please try again in a moment.";
   if (status >= 500) return "The service had a problem. Please try again in a moment.";
   return "Something went wrong with that request. Please try again.";
+}
+
+/** What a question about a change of plan says of the switch the change takes the place of, by the name of the plan that
+ *  one goes to. Null (nothing is said) when none is set. Undefined when the server does not hold the change to the switch
+ *  that is set: another one could be set unseen, so it is only said that a switch would go. */
+export function replacedSwitchMessage(to: string | null | undefined): string | null {
+  if (to === null) return null;
+  return to === undefined
+    ? "This replaces any other switch of plan you have set."
+    : `This replaces your switch to ${to}.`;
 }
 
 export const FREE_GRANT_REASONS = ["no_device", "device_claimed", "grants_paused", "unavailable"];

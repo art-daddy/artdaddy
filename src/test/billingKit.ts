@@ -30,6 +30,11 @@ export const samples = fixtures.samples as unknown as Record<string, Sample>;
 export { fixtures };
 
 export const PLANS = parsePlans(samples.plans);
+/** The same list of a service that holds a change of plan to the switch that is set and to the renewal too. */
+export const PLANS_HELD = parsePlans({
+  ...samples.plans,
+  seen_fields: ["scheduled_plan", "current_renews_at"],
+});
 export const stateOf = (name: string): BillingState => parseBillingState(samples[name]);
 export const STATE_NEW = stateOf("state_new");
 export const STATE_SUBSCRIBED = stateOf("state_subscribed");
@@ -57,10 +62,10 @@ export function previewOf(from: string, to: string): PlanPreviewView {
       };
 }
 
-/** What the service answers once it has made the change the person agreed to. */
-export function changeOf(seen: SeenChange): PlanChangeView {
+/** What the service answers this request with, once it has made the change the person agreed to. */
+export function changeOf(seen: SeenChange, request_id: string): PlanChangeView {
   const made = seen.kind === "upgrade" ? UPGRADE : DOWNGRADE;
-  return { ...made, from_plan: seen.from_plan, to_plan: seen.to_plan };
+  return { ...made, request_id, from_plan: seen.from_plan, to_plan: seen.to_plan };
 }
 
 /** Billing opened for the account signed in now on the server in use, as a /usage reply that says so opens it
@@ -99,13 +104,17 @@ export function harness(options: { account?: string | null } = {}) {
     ),
     checkout: vi.fn(async (_grant: BillingGrant, _id: string): Promise<CheckoutView> => READY),
     // The account it answers for is the one on screen; a test in which the two differ says so itself.
-    previewChange: vi.fn(
-      async (_grant: BillingGrant, plan: string): Promise<PlanPreviewView> =>
-        previewOf(store.getState().state?.subscription?.plan ?? "", plan),
-    ),
+    previewChange: vi.fn(async (_grant: BillingGrant, plan: string): Promise<PlanPreviewView> => {
+      const sub = store.getState().state?.subscription;
+      return {
+        ...previewOf(sub?.plan ?? "", plan),
+        scheduled_plan: sub?.scheduled_plan ?? null,
+        current_renews_at: sub?.renews_at ?? null,
+      };
+    }),
     changePlan: vi.fn(
-      async (_grant: BillingGrant, _id: string, seen: SeenChange): Promise<PlanChangeView> =>
-        changeOf(seen),
+      async (_grant: BillingGrant, id: string, seen: SeenChange): Promise<PlanChangeView> =>
+        changeOf(seen, id),
     ),
     cancelScheduledChange: vi.fn(async (_grant: BillingGrant) =>
       stateOf("state_after_cancelling_the_change"),

@@ -3,9 +3,10 @@
 // One account that can move at any moment (on the website, at a renewal, when a payment fails) and the plan list it is
 // shown beside. Every answer is built from payloads the real service produced (./billingKit.ts), so no test invents a
 // shape; what this adds is the behaviour, in the service's order: a request id that was used before brings back the change
-// made under it; a request that says what the person saw (`seen`) is made only while all of it still holds; and one that
-// does not say it is made as whatever the plan's name means by then. `made` is what each change really did, for a test to
-// hold beside what was on screen. `storeOn` puts the app's own store, billing calls and readers in front of it.
+// made under it, whatever has become of that change since; a request that says what the person saw (`seen`) is made only
+// while all of it still holds; and one that does not say it is made as whatever the plan's name means by then. `knows` is
+// how much of `seen` the service understands. `made` is what each change really did, for a test to hold beside what was on
+// screen. `storeOn` puts the app's own store, billing calls and readers in front of it.
 import { vi } from "vitest";
 
 import { billingApi } from "../billing/api";
@@ -16,13 +17,33 @@ import { grantBilling, samples, type Sample } from "./billingKit";
 const LIST = samples.plans.plans as { key: string; rank: number; price_cents: number }[];
 export const PLAN_KEYS = LIST.map((plan) => plan.key);
 const rankOf = (key: string | null): number => LIST.find((plan) => plan.key === key)?.rank ?? 0;
-const MONTH = 30 * 24 * 3600;
+const DAY = 24 * 3600;
+const MONTH = 30 * DAY;
 
 export const CHANGE = "/billing/plan-change";
 export const PREVIEW = "/billing/plan-change/preview";
 export const STATE = "/billing/state";
 export const REFRESH = "/billing/refresh";
 export const PLAN_LIST = "/billing/plans";
+
+const THE_CHANGE = ["from_plan", "to_plan", "kind", "new_price_cents"];
+const THE_ACCOUNT = ["scheduled_plan", "current_renews_at"];
+/** What of `seen` the service compares, in the order it learned it: nothing at first, then the change itself, then what
+ *  about the account the change rests on too (which its plan list says, and its preview reports). A request with a field
+ *  it does not know is refused whole. */
+const UNDERSTOOD = {
+  nothing: [] as string[],
+  "the change": THE_CHANGE,
+  "the account": [...THE_CHANGE, ...THE_ACCOUNT],
+};
+export type Knows = keyof typeof UNDERSTOOD;
+
+/** An upgrade that is not paid yet: the request that started it, and the page it is paid on. */
+export interface Upgrade {
+  id: string;
+  to: string;
+  link: string;
+}
 
 export interface PlanAccount {
   /** Null once the plan has ended. */
@@ -33,11 +54,16 @@ export interface PlanAccount {
   scheduled: string | null;
   /** It is set to end at the next renewal. */
   ending: boolean;
-  /** The plan an upgrade that is not paid yet goes to. */
-  waiting: string | null;
+  waiting: Upgrade | null;
   /** The next renewal, in epoch seconds. */
   renewsAt: number;
   credits: number;
+}
+
+/** What a change of plan really did: the move, the switch it took the place of, the renewal it was worked out from (the
+ *  day a move down starts), and the page an upgrade is paid on. */
+export interface MadeChange extends Required<SeenChange> {
+  link: string | null;
 }
 
 interface ChangeRequest {
@@ -46,14 +72,18 @@ interface ChangeRequest {
   seen?: SeenChange;
 }
 
+/** What can be lost of a request on its way: all of it; its answer; the end of the answer; or the answer to a gateway in
+ *  between, which says that it waited too long. In the last three the service did what it was asked. */
+export const LOSSES = [
+  "the request",
+  "the answer",
+  "the end of the answer",
+  "the answer to a gateway's timeout",
+] as const;
+export type Loss = (typeof LOSSES)[number];
+
 const refuse = (status: number, code: string): Response =>
   Response.json({ detail: { error: code, reason: "refused by the test's service" } }, { status });
-
-const sameChange = (a: SeenChange, b: SeenChange): boolean =>
-  a.from_plan === b.from_plan &&
-  a.to_plan === b.to_plan &&
-  a.kind === b.kind &&
-  a.new_price_cents === b.new_price_cents;
 
 export class FakePlanServer {
   account: PlanAccount;
@@ -61,20 +91,30 @@ export class FakePlanServer {
   readonly prices = Object.fromEntries(LIST.map((plan) => [plan.key, plan.price_cents]));
   /** How an upgrade is paid. */
   collect: "payment_link" | "saved_method" = "payment_link";
-  /** A service from before `seen`, which refuses a request with a field it does not know. */
-  older = false;
+  /** The day it is, in epoch seconds: an upgrade's new month starts today, and costs more the less is left of this one. */
+  today: number;
+  /** Payment pages say when they run out. One that does not is never listed with the account. */
+  dated = true;
   /** Every change of plan it made, as what it really did. */
-  readonly made: SeenChange[] = [];
-  /** Every request the app sent it, in order, a lost one too. */
-  readonly requests: { call: string; body?: Sample }[] = [];
+  readonly made: MadeChange[] = [];
+  /** Every request the app sent it, in order, a lost one too, with the status the app was answered with: null when no
+   *  whole answer of the service's came back. */
+  readonly requests: { call: string; body?: Sample; got: number | null }[] = [];
   private readonly changes = new Map<string, Sample>();
   private readonly meanwhile = new Map<string, () => void>();
-  private readonly losses = new Map<string, "request" | "answer">();
+  private readonly losses = new Map<string, Loss>();
   private readonly failures = new Map<string, Response>();
+  private readonly monthStarted: number;
   private record: PlanAccount | null = null;
+  private lagging = false;
+  private pages = 0;
 
-  constructor(plan: string) {
+  constructor(
+    plan: string,
+    readonly knows: Knows = "the account",
+  ) {
     const { renews_at } = samples.state_subscribed.subscription as { renews_at: number };
+    this.today = this.monthStarted = renews_at - 7 * DAY;
     this.account = {
       plan,
       unpaid: false,
@@ -91,8 +131,8 @@ export class FakePlanServer {
     this.meanwhile.set(path, happens);
   }
 
-  /** The next request for this route never arrives, or its answer never comes back. */
-  lose(path: string, what: "request" | "answer"): void {
+  /** This is lost of the next request for this route. */
+  lose(path: string, what: Loss): void {
     this.losses.set(path, what);
   }
 
@@ -115,23 +155,60 @@ export class FakePlanServer {
     this.record ??= { ...this.account };
   }
 
+  /** The same, and asking again does not help until it has caught up: what the service is told is itself a moment old. */
+  lag(): void {
+    this.fallBehind();
+    this.lagging = true;
+  }
+  catchUp(): void {
+    this.record = null;
+    this.lagging = false;
+  }
+
+  /** The account as far as the service can know it, by asking again. */
+  get known(): PlanAccount {
+    return (this.lagging ? this.record : null) ?? this.account;
+  }
+
+  /** An upgrade to this plan, as one that is started somewhere else than in the app. */
+  startedElsewhere(to: string): Upgrade {
+    const link = this.newPage();
+    return { id: `elsewhere-${this.pages}`, to, link };
+  }
+
   /** The bodies of the requests for a change of plan. */
   asked(): Sample[] {
     return this.requests.filter((r) => r.call === `POST ${CHANGE}`).map((r) => r.body ?? {});
   }
 
-  /** The change it would make now if it were asked for this plan; null when it would refuse. */
+  /** The id of a request for a change to this plan the app was never told the outcome of: no whole answer to it came
+   *  back, and none since that says what became of the change made under it. */
+  unanswered(plan: string): unknown {
+    let id: unknown = null;
+    for (const { call, body, got } of this.requests) {
+      if (call !== `POST ${CHANGE}` || body?.plan !== plan) continue;
+      if (got === null) id = body.request_id;
+      else if (got === 200 && body.request_id === id && this.changes.has(String(id))) id = null;
+    }
+    return id;
+  }
+
+  /** What a question about a change to this plan has to say now, as far as the service holds the change to it; null when
+   *  there is none to ask. */
   offer(to: string): SeenChange | null {
-    return this.refusal(to) === null && this.account.waiting === null ? this.move(to) : null;
+    if (this.refusal(to) !== null || this.listed(this.account) !== null) return null;
+    const { scheduled_plan, current_renews_at, ...change } = this.move(to);
+    return this.knows === "the account" ? { ...change, scheduled_plan, current_renews_at } : change;
   }
 
   /** All that a question about a change to this plan says or rests on, as it really is: two of these are equal exactly
    *  when a person who was asked the question then would be asked the same one now. */
   facts(to: string): string {
-    const { unpaid, scheduled, ending, waiting, renewsAt } = this.account;
+    const { unpaid, scheduled, ending, waiting } = this.account;
     const offer = this.offer(to);
-    const day = offer?.kind === "downgrade" ? renewsAt : null; // only the question about a move down names it
-    return JSON.stringify([offer, unpaid, scheduled, ending, waiting, day]);
+    const atOnce = offer?.kind === "upgrade" && this.collect === "saved_method";
+    const charged = atOnce ? [this.costNow(to), this.today] : null; // a payment page says these itself
+    return JSON.stringify([offer, unpaid, scheduled, ending, waiting, charged]);
   }
 
   readonly fetch = async (input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> => {
@@ -142,13 +219,19 @@ export class FakePlanServer {
       from.delete(path);
       return value;
     };
-    const body = init.body == null ? undefined : (JSON.parse(String(init.body)) as Sample);
-    this.requests.push({ call, body });
+    const request: (typeof this.requests)[number] = { call, got: null };
+    if (init.body != null) request.body = JSON.parse(String(init.body)) as Sample;
+    this.requests.push(request);
     const lost = take(this.losses);
-    if (lost === "request") throw new TypeError("Failed to fetch");
+    if (lost === "the request") throw new TypeError("Failed to fetch");
     take(this.meanwhile)?.();
-    const answer = take(this.failures) ?? this.answer(call, body ?? {});
-    if (lost === "answer") throw new TypeError("Failed to fetch");
+    const answer = take(this.failures) ?? this.answer(call, request.body ?? {});
+    if (lost === "the answer") throw new TypeError("Failed to fetch");
+    if (lost === "the answer to a gateway's timeout")
+      return new Response("upstream request timeout", { status: 504 });
+    if (lost === "the end of the answer")
+      return new Response((await answer.text()).slice(0, 20), { status: answer.status });
+    request.got = answer.status;
     return answer;
   };
 
@@ -158,12 +241,13 @@ export class FakePlanServer {
         return Response.json({
           ...samples.plans,
           plans: LIST.map((plan) => ({ ...plan, price_cents: this.prices[plan.key] })),
+          ...(this.knows === "the account" ? { seen_fields: THE_ACCOUNT } : {}),
         });
       case `GET ${STATE}`:
         return Response.json(this.state(this.record ?? this.account));
       case `POST ${REFRESH}`:
-        this.record = null;
-        return Response.json(this.state(this.account));
+        if (!this.lagging) this.record = null;
+        return Response.json(this.state(this.known));
       case `POST ${PREVIEW}`:
         return this.preview(String(body.plan));
       case `POST ${CHANGE}`:
@@ -173,17 +257,29 @@ export class FakePlanServer {
     }
   }
 
+  private newPage(): string {
+    this.pages += 1;
+    return `${String(samples.change_upgrade.payment_link)}-${this.pages}`;
+  }
+
+  /** The upgrade that is waiting for its payment, as far as the service can say that there is one. */
+  private listed(account: PlanAccount): Upgrade | null {
+    return this.dated ? account.waiting : null;
+  }
+
   private state(account: PlanAccount): Sample {
-    const { plan, unpaid, scheduled, ending, waiting, renewsAt, credits } = account;
+    const { plan, unpaid, scheduled, ending, renewsAt, credits } = account;
     if (plan === null) return samples.state_returning;
     const paid = samples.state_subscribed;
+    const waiting = this.listed(account);
     return {
       ...paid,
       can_change_plan: !unpaid && waiting === null,
-      pending_change:
-        waiting === null
-          ? null
-          : { ...(samples.state_pending_upgrade.pending_change as Sample), to_plan: waiting },
+      pending_change: waiting && {
+        ...(samples.state_pending_upgrade.pending_change as Sample),
+        to_plan: waiting.to,
+        payment_link: waiting.link,
+      },
       subscription: {
         ...((unpaid ? samples.state_past_due : paid).subscription as Sample),
         plan,
@@ -202,43 +298,47 @@ export class FakePlanServer {
     return this.account.plan === to ? refuse(409, "billing_same_plan") : null;
   }
 
-  private move(to: string): SeenChange {
-    const from = this.account.plan;
+  private move(to: string): Required<SeenChange> {
+    const { plan, scheduled, renewsAt } = this.account;
     return {
-      from_plan: from ?? "",
+      from_plan: plan ?? "",
       to_plan: to,
-      kind: rankOf(to) > rankOf(from) ? "upgrade" : "downgrade",
+      kind: rankOf(to) > rankOf(plan) ? "upgrade" : "downgrade",
       new_price_cents: this.prices[to],
+      scheduled_plan: scheduled,
+      current_renews_at: renewsAt,
     };
+  }
+
+  /** What an upgrade to this plan costs today, in US cents. */
+  private costNow(to: string): number {
+    const days = (this.today - this.monthStarted) / DAY;
+    return this.prices[to] - this.prices[this.account.plan ?? to] + 10 * days;
   }
 
   private preview(to: string): Response {
     const refused = this.refusal(to);
     if (refused !== null) return refused;
-    const { from_plan, kind, new_price_cents } = this.move(to);
-    const { renewsAt } = this.account;
-    return Response.json(
-      kind === "upgrade"
+    const { from_plan, kind, new_price_cents, scheduled_plan, current_renews_at } = this.move(to);
+    return Response.json({
+      ...(kind === "upgrade"
         ? {
             ...samples.preview_upgrade,
-            from_plan,
-            to_plan: to,
             collect: this.collect,
-            total_amount: new_price_cents - this.prices[from_plan],
-            renews_at: renewsAt,
+            total_amount: this.costNow(to),
+            renews_at: this.today + MONTH,
           }
-        : {
-            ...samples.preview_downgrade,
-            from_plan,
-            to_plan: to,
-            effective_at: renewsAt,
-            new_price_cents,
-          },
-    );
+        : { ...samples.preview_downgrade, effective_at: current_renews_at, new_price_cents }),
+      from_plan,
+      to_plan: to,
+      ...(this.knows === "the account" ? { scheduled_plan, current_renews_at } : {}),
+    });
   }
 
   private change({ request_id, plan, seen }: ChangeRequest): Response {
-    if (this.older && seen !== undefined) return refuse(400, "invalid_request");
+    const understood = UNDERSTOOD[this.knows];
+    if (seen !== undefined && !Object.keys(seen).every((field) => understood.includes(field)))
+      return refuse(400, "invalid_request");
     const before = this.changes.get(request_id);
     if (before !== undefined)
       return before.to_plan === plan
@@ -247,28 +347,47 @@ export class FakePlanServer {
     const refused = this.refusal(plan);
     if (refused !== null) return refused;
     const change = this.move(plan);
-    if (seen !== undefined && !sameChange(seen, change)) return refuse(409, "billing_change_stale");
+    const fields = Object.keys(seen ?? {}) as (keyof SeenChange)[];
+    if (!fields.every((field) => seen?.[field] === change[field]))
+      return refuse(409, "billing_change_stale");
     const { from_plan, kind } = change;
     const { account } = this;
-    if (account.waiting !== null)
-      return kind === "upgrade" && account.waiting === plan
-        ? Response.json({ ...samples.change_upgrade, from_plan, to_plan: plan })
+    const waiting = this.listed(account);
+    if (waiting !== null)
+      return kind === "upgrade" && waiting.to === plan
+        ? Response.json({
+            ...samples.change_upgrade,
+            request_id: waiting.id,
+            from_plan,
+            to_plan: plan,
+            payment_link: waiting.link,
+          })
         : refuse(409, "billing_change_pending");
 
-    this.made.push(change);
-    this.record = null;
-    let answer: Sample;
+    let link: string | null = null;
     if (kind === "downgrade") {
       this.account = { ...account, scheduled: plan };
-      answer = { ...samples.change_downgrade, effective_at: account.renewsAt };
-    } else if (this.collect === "payment_link") {
-      this.account = { ...account, scheduled: null, waiting: plan };
-      answer = samples.change_upgrade;
-    } else {
+    } else if (this.collect === "saved_method") {
       this.account = { ...account, scheduled: null, plan };
-      answer = { ...samples.change_upgrade, payment_link: null, expires_at: null };
+    } else {
+      link = this.newPage();
+      this.account = {
+        ...account,
+        scheduled: null,
+        waiting: { id: request_id, to: plan, link },
+      };
     }
-    answer = { ...answer, request_id, from_plan, to_plan: plan };
+    this.made.push({ ...change, link });
+    if (!this.lagging) this.record = null;
+    const answer: Sample = {
+      ...(kind === "downgrade"
+        ? { ...samples.change_downgrade, effective_at: account.renewsAt }
+        : { ...samples.change_upgrade, payment_link: link }),
+      request_id,
+      from_plan,
+      to_plan: plan,
+    };
+    if (link === null || !this.dated) answer.expires_at = null;
     this.changes.set(request_id, answer);
     return Response.json(answer);
   }
@@ -303,10 +422,15 @@ const becomes =
   };
 const costsMore = (plan: string) => (s: FakePlanServer) => void (s.prices[plan] += 100);
 const account =
-  (change: (now: PlanAccount) => Partial<PlanAccount>) =>
+  (change: (now: PlanAccount, s: FakePlanServer) => Partial<PlanAccount>) =>
   (s: FakePlanServer): void => {
-    if (s.account.plan !== null) s.account = { ...s.account, ...change(s.account) };
+    if (s.account.plan !== null) s.account = { ...s.account, ...change(s.account, s) };
   };
+/** A switch to this lower plan is set, in the place of any other. */
+const switchesTo = (to: string) =>
+  account(({ plan, waiting }) =>
+    rankOf(plan) <= rankOf(to) || waiting !== null ? {} : { scheduled: to },
+  );
 
 /** What can happen to an account or a price while a person looks at the screen, here or anywhere else. */
 export const HAPPENINGS = {
@@ -319,24 +443,30 @@ export const HAPPENINGS = {
   "Max's price went up": costsMore("max"),
   "a payment failed": account(() => ({ unpaid: true })),
   "the payment was made good": account(() => ({ unpaid: false })),
-  "a switch down was set": account(({ plan, waiting }) =>
-    plan === "starter" || waiting !== null ? {} : { scheduled: "starter" },
-  ),
+  "a switch to Starter was set": switchesTo("starter"),
+  "a switch to Pro was set": switchesTo("pro"),
   "the switch was undone": account(() => ({ scheduled: null })),
   "the plan was set to end": account(() => ({ ending: true })),
   "the plan was set to go on": account(() => ({ ending: false })),
-  "an upgrade was started": account(({ plan }) =>
-    plan === "max" ? {} : { waiting: "max", scheduled: null },
+  "an upgrade was started": account(({ plan }, s) =>
+    plan === "max" ? {} : { waiting: s.startedElsewhere("max"), scheduled: null },
   ),
   "the upgrade's payment page ran out": account(() => ({ waiting: null })),
+  "the upgrade was paid": account(({ plan, waiting }) => ({
+    plan: waiting?.to ?? plan,
+    waiting: null,
+  })),
   "the plan renewed": account(({ plan, scheduled, ending, renewsAt }) => ({
     plan: ending ? null : (scheduled ?? plan),
     scheduled: null,
     ending: false,
     renewsAt: renewsAt + MONTH,
   })),
+  "a day passed": (s) => void (s.today += DAY),
   "credits were spent": account(({ credits }) => ({ credits: credits - 10 })),
   "the service's record fell behind": (s) => s.fallBehind(),
+  "the service was told late": (s) => s.lag(),
+  "the service caught up": (s) => s.catchUp(),
 } satisfies Record<string, (s: FakePlanServer) => void>;
 
 export type Happening = keyof typeof HAPPENINGS;

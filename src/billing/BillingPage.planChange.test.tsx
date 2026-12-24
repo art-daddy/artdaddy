@@ -1,7 +1,7 @@
 // A change of plan is exactly the one on the person's screen when they agreed to it (art-daddy/backlog#1085), walked
 // through the real screen: what they saw is read off the page, what was made is what a small copy of the service really
 // did (src/test/planServer.ts), and the account moves in between, as it does when the plan is changed on the website while
-// the app is open. ./store.planChange.test.ts walks the same rule through every pair of plans; here are the two places
+// the app is open. ./store.planChange.test.ts walks the same rule through every order of things; here are the two places
 // that ask, the dialog of a move down and the panel of any other.
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
@@ -31,16 +31,22 @@ import {
   FakePlanServer,
   HAPPENINGS,
   quiet,
+  REFRESH,
   storeOn,
+  type Happening,
+  type Knows,
 } from "../test/planServer";
 import BillingPage from "./BillingPage";
 import { CONFIRM_ARM_MS } from "./ConfirmButton";
-import { formatDate } from "./format";
+import { formatDate, formatUsd } from "./format";
 import { __resetIntents } from "./intents";
 import { messageForCode } from "./messages";
+import { UNPAID_NO_CHANGE } from "./planStatus";
 import type { SeenChange } from "./types";
 
-const STALE = messageForCode("billing_change_stale");
+const STALE = messageForCode("billing_change_stale")!;
+const UNRESOLVED = messageForCode("billing_change_unresolved")!;
+const NOT_SHOWN = messageForCode("billing_change_not_shown")!;
 
 // The pause before an answer takes a press (./ConfirmButton.tsx) is the test's to end. Nothing else here waits on a timer.
 beforeEach(() => {
@@ -55,12 +61,10 @@ afterEach(() => {
 
 const settle = () => act(quiet);
 const labelOf = (key: string) => PLANS.plans.find((plan) => plan.key === key)!.label;
-const keyOf = (label: string) => PLANS.plans.find((plan) => plan.label === label)!.key;
-const cents = (dollars: string) => Math.round(Number(dollars) * 100);
 
-async function open(plan: string) {
+async function open(plan: string, knows?: Knows) {
   __resetIntents();
-  const server = new FakePlanServer(plan);
+  const server = new FakePlanServer(plan, knows);
   const { store, openLink, advance } = storeOn(server);
   const now = () => (server.account.renewsAt - 7 * 24 * 3600) * 1000;
   const page = render(
@@ -69,7 +73,13 @@ async function open(plan: string) {
     </MemoryRouter>,
   );
   await settle();
-  return { server, openLink, advance, close: page.unmount };
+  /** The person has been elsewhere, and looks at the app again. */
+  const comeBack = async () => {
+    advance(60_000);
+    fireEvent(window, new Event("focus"));
+    await settle();
+  };
+  return { server, openLink, comeBack, close: page.unmount };
 }
 
 const columnOf = (label: string) =>
@@ -82,34 +92,69 @@ async function choose(label: string) {
 
 const dialog = () => screen.queryByRole("dialog");
 const panel = () => screen.queryByRole("group", { name: "Confirm plan change" });
+const planShown = () => screen.getByText("Plan").nextElementSibling?.textContent;
 
-/** The change of plan the question on screen is about, as it can be read there: a question that does not say the new
- *  plan's monthly price stands beside the column that does. */
-function onScreen(): SeenChange | null {
-  const inColumn = (label: string) =>
-    cents(/\$([\d.]+)\/month/.exec(columnOf(label).textContent ?? "")?.[1] ?? "");
-  const read = (kind: SeenChange["kind"], from: string, to: string, price = inColumn(to)) => ({
-    from_plan: keyOf(from),
-    to_plan: keyOf(to),
+/** A question about a change of plan, in the words of the screen. */
+interface Asked {
+  kind: string;
+  from: string | null;
+  to: string | null;
+  monthly: string | null;
+  /** The day a move down starts; null when none is named. */
+  on: string | null;
+  /** The switch of plan it takes the place of; null when none is spoken of. */
+  replaces: string | null;
+}
+
+/** What the question about this change has to say, whichever place asks it. */
+function inWords(change: SeenChange | null): Asked | null {
+  if (change === null) return null;
+  const { kind, from_plan, to_plan, scheduled_plan: set, current_renews_at: renews } = change;
+  const down = kind === "downgrade";
+  const switching = set === null || set === to_plan ? null : set;
+  return {
     kind,
-    new_price_cents: price,
-  });
-  const box = dialog();
-  if (box !== null) {
-    const [, to] = /^Downgrade to (\w+)\?$/.exec(
-      within(box).getByRole("heading").textContent ?? "",
-    )!;
-    const [, from] = /^Keep (\w+)$/.exec(
-      within(box).getByRole("button", { name: /^Keep/ }).textContent ?? "",
-    )!;
-    return read("downgrade", from, to);
-  }
-  const text = panel()?.textContent;
-  if (text == null) return null;
-  const down = /switch to (\w+) on .+, at \$([\d.]+)\/month\. You keep (\w+) and/.exec(text);
-  if (down !== null) return read("downgrade", down[3], down[1], cents(down[2]));
-  const [, from, to] = /to move from (\w+) to (\w+)\./.exec(text)!;
-  return read("upgrade", from, to);
+    from: labelOf(from_plan),
+    to: labelOf(to_plan),
+    monthly: formatUsd(change.new_price_cents),
+    on: down && typeof renews === "number" ? formatDate(renews) : null,
+    replaces:
+      switching === undefined
+        ? "any other switch of plan you have set"
+        : switching && `your switch to ${labelOf(switching)}`,
+  };
+}
+
+/** The question on screen, as it can be read there and nowhere else. */
+function onScreen(): Asked | null {
+  const box = dialog() ?? panel();
+  if (box === null) return null;
+  const text = Array.from(box.querySelectorAll("h2, p"), (line) => line.textContent).join("\n");
+  const read = (says: RegExp): string | null => says.exec(text)?.[1] ?? null;
+  const money = { monthly: read(/(\$[\d.]+)\/month/), replaces: read(/This replaces (.+?)\./) };
+  if (dialog() !== null)
+    return {
+      ...money,
+      kind: "downgrade",
+      from: read(/^Until then you keep (\w+) and its credits\.$/m),
+      to: read(/^Downgrade to (\w+)\?$/m),
+      on: read(/^The switch happens at your next renewal, on (.+)\.$/m),
+    };
+  if (/to move from/.test(text))
+    return {
+      ...money,
+      kind: "upgrade",
+      from: read(/to move from (\w+) to \w+\./),
+      to: read(/to move from \w+ to (\w+)\./),
+      on: null,
+    };
+  return {
+    ...money,
+    kind: "downgrade",
+    from: read(/You keep (\w+) and its credits until then\./),
+    to: read(/^Your plan will switch to (\w+) /m),
+    on: read(/^Your plan will switch to \w+ on (.+?), at \$/m),
+  };
 }
 
 /** Say yes to the question on screen, once it has been there long enough to be read. */
@@ -133,36 +178,36 @@ describe.each([
   { from: "starter", to: "max", asks: "the panel" },
   { from: "pro", to: "max", asks: "the panel" },
 ])("a yes to $asks that asks about $from to $to", ({ from, to, asks }) => {
-  const ask = async () => {
-    const opened = await open(from);
+  const ask = async (knows?: Knows) => {
+    const opened = await open(from, knows);
     await choose(labelOf(to));
+    const agreed = opened.server.offer(to)!;
     expect(dialog() !== null).toBe(asks === "the dialog");
-    expect(onScreen()).toEqual(opened.server.offer(to));
-    return opened;
+    expect(onScreen()).toEqual(inWords(agreed));
+    return { ...opened, agreed };
   };
 
   it("makes that move, or none and asks again when it is no longer what the screen says", async () => {
     for (const what of EVERY_HAPPENING) {
-      const { server, close } = await ask();
-      const asked = onScreen();
+      const { server, agreed, close } = await ask();
       const before = server.facts(to);
       HAPPENINGS[what](server);
       const still = server.facts(to) === before;
       await sayYes();
-      expect(server.made, what).toEqual(still ? [asked] : []);
+      expect(server.made, what).toMatchObject(still ? [agreed] : []);
 
       if (!still) {
         expect(screen.getByRole("alert"), what).not.toBeEmptyDOMElement();
-        const again = onScreen();
-        expect(again, what).toEqual(server.offer(to));
+        const again = server.offer(to);
+        expect(onScreen(), what).toEqual(inWords(again));
         if (again !== null) {
           await sayYes();
-          expect(server.made, what).toEqual([again]);
+          expect(server.made, what).toMatchObject([again]);
         }
       }
       close();
     }
-  });
+  }, 120_000);
 
   it("makes none when the account moves to the third plan as the yes reaches the service, and asks again", async () => {
     const third = ["starter", "pro", "max"].find((key) => key !== from && key !== to)!;
@@ -172,30 +217,121 @@ describe.each([
     });
     await sayYes();
     expect(server.made).toEqual([]);
-    expect(screen.getByRole("alert")).toHaveTextContent(STALE!);
-    expect(onScreen()).toEqual(server.offer(to));
-    expect(onScreen()?.from_plan).toBe(third);
+    expect(screen.getByRole("alert")).toHaveTextContent(STALE);
+    expect(onScreen()).toEqual(inWords(server.offer(to)));
+    expect(onScreen()?.from).toBe(labelOf(third));
+  });
+
+  it("names no day, and says that a switch may be replaced, at a service that does not hold it to them", async () => {
+    const { server, agreed } = await ask("the change");
+    expect(onScreen()).toMatchObject({
+      on: null,
+      replaces: "any other switch of plan you have set",
+    });
+    await sayYes();
+    expect(server.made).toMatchObject([agreed]);
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 });
 
-describe("a question left open while the person is elsewhere", () => {
-  const comeBack = async (advance: (ms: number) => void) => {
-    advance(60_000);
-    fireEvent(window, new Event("focus"));
-    await settle();
-  };
+it.each<Happening>(["a switch to Starter was set", "the plan renewed"])(
+  "sets no switch to Pro when %s as the yes reaches the service, and asks about it as it is then",
+  async (what) => {
+    const { server } = await open("max");
+    await choose("Pro");
+    const first = onScreen();
+    server.before(CHANGE, () => HAPPENINGS[what](server));
+    await sayYes();
+    expect(server.made).toEqual([]);
+    expect(screen.getByRole("alert")).toHaveTextContent(STALE);
+    const now = server.offer("pro")!;
+    expect(onScreen()).toEqual(inWords(now));
+    expect(onScreen()).not.toEqual(first);
+    await sayYes();
+    expect(server.made).toMatchObject([now]);
+  },
+);
 
-  it("is gone when they come back to an account on another plan, or to another price", async () => {
+// The account moved after the last look, and the service refuses the yes with what the account is by then.
+it.each<[Happening, string, () => void]>([
+  ["the plan became Pro", "billing_same_plan", () => expect(planShown()).toBe("Pro")],
+  [
+    "a payment failed",
+    "billing_plan_not_active",
+    () => expect(screen.getByText(UNPAID_NO_CHANGE)).toBeInTheDocument(),
+  ],
+  [
+    "the plan ended",
+    "billing_no_subscription",
+    () => expect(screen.getByRole("heading", { name: "Choose a plan" })).toBeInTheDocument(),
+  ],
+  [
+    "an upgrade was started",
+    "billing_change_pending",
+    () => expect(screen.getByText("Upgrade waiting for payment")).toBeInTheDocument(),
+  ],
+])(
+  "closes the question and shows the account as it is when %s as the yes reaches the service",
+  async (what, code, showsIt) => {
+    const { server, openLink } = await open("starter");
+    await choose("Pro");
+    server.before(CHANGE, () => HAPPENINGS[what](server));
+    await sayYes();
+    expect(server.asked()).toHaveLength(1);
+    expect(server.made).toEqual([]);
+    expect(openLink).not.toHaveBeenCalled();
+    expect(screen.getByRole("alert")).toHaveTextContent(messageForCode(code)!);
+    expect(onScreen()).toBeNull();
+    showsIt();
+  },
+);
+
+it("does not say that a switch is set when it was undone elsewhere and an old answer to the same yes comes back", async () => {
+  const { server, comeBack } = await open("max");
+  await choose("Pro");
+  server.lose(CHANGE, "the answer");
+  server.lose(REFRESH, "the request");
+  await sayYes();
+  expect(server.made).toHaveLength(1);
+  expect(screen.getByRole("alert")).toHaveTextContent(UNRESOLVED);
+
+  HAPPENINGS["the switch was undone"](server);
+  await comeBack();
+  await choose("Pro");
+  await sayYes();
+  const [first, second] = server.asked();
+  expect(second.request_id).toBe(first.request_id);
+  expect(server.made).toHaveLength(1);
+  expect(server.account.scheduled).toBeNull();
+  expect(screen.queryByRole("status")).toBeNull();
+  expect(screen.getByRole("alert")).toHaveTextContent(NOT_SHOWN);
+
+  // The person decides again, and that is a new request.
+  expect(onScreen()).toEqual(inWords(server.offer("pro")));
+  await sayYes();
+  expect(server.asked()[2].request_id).not.toBe(first.request_id);
+  expect(server.made).toHaveLength(2);
+  expect(server.account.scheduled).toBe("pro");
+  expect(screen.getByRole("status")).toHaveTextContent("Your plan will switch to Pro on");
+});
+
+describe("a question left open while the person is elsewhere", () => {
+  it("is gone when they come back to another plan, price or day than it names", async () => {
     for (const [from, to] of [
       ["starter", "pro"],
       ["max", "pro"],
     ])
-      for (const what of ["the plan ended", "Pro's price went up", "a payment failed"] as const) {
-        const { server, advance, close } = await open(from);
+      for (const what of [
+        "the plan ended",
+        "Pro's price went up",
+        "the plan renewed",
+        "a payment failed",
+      ] as const) {
+        const { server, comeBack, close } = await open(from);
         await choose(labelOf(to));
         expect(onScreen(), what).not.toBeNull();
         HAPPENINGS[what](server);
-        await comeBack(advance);
+        await comeBack();
         expect(onScreen(), what).toBeNull();
         expect(server.asked(), what).toEqual([]);
         close();
@@ -204,22 +340,22 @@ describe("a question left open while the person is elsewhere", () => {
 
   it("is still there when nothing it says has changed", async () => {
     for (const from of ["starter", "max"]) {
-      const { server, advance, close } = await open(from);
+      const { server, comeBack, close } = await open(from);
       await choose("Pro");
       const asked = onScreen();
       HAPPENINGS["credits were spent"](server);
-      await comeBack(advance);
+      await comeBack();
       expect(onScreen()).toEqual(asked);
       close();
     }
   });
 
   it("about Free is gone too once the plan it would give up is another one", async () => {
-    const { server, advance } = await open("max");
+    const { server, comeBack } = await open("max");
     await choose("Free");
     expect(dialog()).toHaveTextContent("Downgrade to Free?");
     HAPPENINGS["the plan became Pro"](server);
-    await comeBack(advance);
+    await comeBack();
     expect(dialog()).toBeNull();
   });
 });

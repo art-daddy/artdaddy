@@ -35,6 +35,7 @@ import {
   freeGrantMessage,
   maxNudgeMessage,
   renewalProcessingMessage,
+  replacedSwitchMessage,
   SUPPORT,
 } from "./messages";
 import { maxNudge, renewalProcessing } from "./nudges";
@@ -375,6 +376,14 @@ function TopupBox({
   );
 }
 
+/** What a question about a change of plan says of the switch that is set, or null when there is nothing to say: none is
+ *  set, or it goes to the same plan. */
+function replacedSwitch(question: PlanQuestion, plans: readonly PlanInfo[]): string | null {
+  const to = question.seen.scheduled_plan;
+  if (to === question.to_plan) return null;
+  return replacedSwitchMessage(typeof to === "string" ? planLabel(to, plans) : to);
+}
+
 function PreviewPanel({
   preview,
   plans,
@@ -396,6 +405,9 @@ function PreviewPanel({
     preview.total_amount !== null && preview.currency
       ? formatMoney(preview.total_amount, preview.currency)
       : null;
+  const monthly = `${formatUsd(preview.seen.new_price_cents)}/month`;
+  const replaced = replacedSwitch(preview, plans);
+  const replaces = replaced === null ? "" : ` ${replaced}`;
   let text: string;
   let confirm: string;
   if (preview.kind === "downgrade") {
@@ -403,26 +415,29 @@ function PreviewPanel({
       preview.effective_at === null
         ? "at your next renewal"
         : `on ${formatDate(preview.effective_at)}`;
-    const price =
-      preview.new_price_cents === null ? "" : `, at ${formatUsd(preview.new_price_cents)}/month`;
-    text = `Your plan will switch to ${to} ${when}${price}. You keep ${from} and its credits until then.`;
+    text = `Your plan will switch to ${to} ${when}, at ${monthly}. You keep ${from} and its credits until then.${replaces}`;
     confirm = "Switch plan";
   } else {
     const credits =
       preview.credits_added === null
         ? ""
         : ` You get ${formatCredits(preview.credits_added)} credits right away.`;
+    // The new month starts when the upgrade is paid, so on the payment page's own time only today's payment has this day.
+    const ifToday = preview.collect === "payment_link" ? " if you pay today" : "";
     const renews =
-      preview.renews_at === null ? "" : ` Your plan renews on ${formatDate(preview.renews_at)}.`;
+      preview.renews_at === null
+        ? ""
+        : ` Your plan renews on ${formatDate(preview.renews_at)}${ifToday}.`;
+    const terms = `${credits} ${to} costs ${monthly}.${renews}${replaces}`;
     const pay = amount ?? "the difference for the rest of this period";
     if (preview.collect === "payment_link") {
-      text = `You'll pay ${pay} now (tax included) to move from ${from} to ${to}.${credits}${renews}`;
+      text = `You'll pay ${pay} now (tax included) to move from ${from} to ${to}.${terms}`;
       confirm = "Continue to payment";
     } else if (preview.collect === "saved_method") {
-      text = `We'll charge ${pay} (tax included) to your saved payment method now, to move from ${from} to ${to}.${credits}${renews}`;
+      text = `We'll charge ${pay} (tax included) to your saved payment method now, to move from ${from} to ${to}.${terms}`;
       confirm = "Upgrade now";
     } else {
-      text = `There is nothing to pay now. Your plan changes to ${to} right away.${credits}${renews}`;
+      text = `There is nothing to pay now. Your plan changes to ${to} right away.${terms}`;
       confirm = "Upgrade now";
     }
   }
@@ -640,16 +655,12 @@ export default function BillingPage({
   };
 
   // The question about a move down, while it still stands: the account is as it was when it was asked, and a lower plan
-  // is still lower than it, at the same price. When it no longer stands it is dropped, not shown. `asked` is the same
-  // question as the dialog puts it now (its day follows the account), and so what a press on Downgrade answers.
-  const asked = asking?.question
-    ? downgradeQuestion(state, plans, asking.question.to_plan)
-    : null;
+  // is still lower than it, at the same price. When it no longer stands it is dropped, not shown.
   const askingStands =
     asking !== null &&
     (asking.question === null
       ? state.can_change_plan && planShape(state) === asking.shape
-      : asked !== null && questionStands(asking.question, state, plans));
+      : questionStands(asking.question, state, plans));
   if (asking !== null && !askingStands) setAsking(null);
 
   return frame(
@@ -825,18 +836,19 @@ export default function BillingPage({
         .
       </p>
 
-      {askingStands && sub && (
+      {asking !== null && askingStands && sub && (
         <DowngradeDialog
           from={current}
           fromLabel={planLabel(sub.plan, plans.plans)}
-          to={plans.plans.find((p) => p.key === asked?.to_plan) ?? null}
+          to={plans.plans.find((p) => p.key === asking.question?.to_plan) ?? null}
           free={{ label: plans.free?.label ?? "Free", includes: plans.free?.includes ?? [] }}
-          renewsAt={sub.renews_at}
+          startsAt={asking.question?.effective_at ?? null}
+          replaces={asking.question && replacedSwitch(asking.question, plans.plans)}
           busy={busy}
           onKeep={() => setAsking(null)}
           onDowngrade={() => {
             setAsking(null);
-            if (asked) void store.getState().downgrade(asked);
+            if (asking.question) void store.getState().downgrade(asking.question);
             else void store.getState().openPortal();
           }}
         />
