@@ -69,6 +69,19 @@ describe("breadcrumbs", () => {
     expect(kept.data.url).toContain("https://api.example.com/thing");
   });
 
+  // art-daddy/backlog#1115: a file on this PC is read by an address that holds its whole path.
+  it.each([
+    "http://asset.localhost/C%3A%5CUsers%5CZq%5Cfilm.mp4",
+    "asset://localhost/%2FUsers%2Fzq%2Ffilm.mov",
+    "https://files.example.com/Zq%20film.mp4",
+  ])("never carries the name in %s", async (url) => {
+    const opts = await fresh();
+    const kept = opts.beforeBreadcrumb?.({ category: "fetch", data: { url } }) as {
+      data: { url: string };
+    };
+    expect(kept.data.url).not.toMatch(/zq/i);
+  });
+
   it("survives a crumb with no data", async () => {
     const opts = await fresh();
     expect(opts.beforeBreadcrumb?.({ category: "fetch" })).toBeTruthy();

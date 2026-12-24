@@ -239,6 +239,27 @@ describe("beforeSend", () => {
     expect(out.extra.model_id).toBe("m");
   });
 
+  // art-daddy/backlog#1115: an error's words can name the person's files.
+  it("takes file names and folders out of what an error says", async () => {
+    vi.stubEnv("VITE_SENTRY_DSN", "https://k@example.com/1");
+    const s = await fresh();
+    s.initSentry();
+    s.identifyUser("qa_account");
+    const beforeSend = (mockInit.mock.calls[0][0] as Any).beforeSend as (e: Any) => Any;
+    const out = beforeSend({
+      message: "could not read C:\\Users\\Zq Jones\\Zq film.mp4: Permission denied",
+      exception: {
+        values: [{ type: "Error", value: "/Users/zq/Zq film.mov: moov atom not found" }],
+      },
+      extra: { where: { at: "/home/zq/Zq films" }, code: 3 },
+      tags: { last: "\\\\Zqnas\\share\\a.wav" },
+    });
+    expect(JSON.stringify(out)).not.toMatch(/zq/i);
+    expect(out.message).toBe("could not read [file].mp4: Permission denied");
+    expect(out.exception.values[0].value).toBe("[file].mov: moov atom not found");
+    expect(out.extra.code).toBe(3);
+  });
+
   // Six of 21 client issues arrived as "<unknown>" with a blank location: a non-Error value
   // handed to captureException. They cost quota and triage and say nothing, so they are
   // dropped before they leave the process.

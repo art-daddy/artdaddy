@@ -7,6 +7,7 @@
 // transcript, so no breadcrumbs are needed to reconstruct the story.
 import * as Sentry from "@sentry/react";
 
+import { scrubPrivateText, scrubPrivateUrl } from "../api/privateText";
 import { platform } from "../platform";
 import { hostInfo, hostTag, resolveHostInfo } from "../platform/host";
 import { useAuth } from "../store/auth";
@@ -53,6 +54,7 @@ const SCRUB_KEYS = new Set([
 
 function scrub(value: unknown, depth = 0): unknown {
   if (depth > 6) return "…";
+  if (typeof value === "string") return scrubPrivateText(value);
   if (Array.isArray(value)) return value.slice(0, 20).map((v) => scrub(v, depth + 1));
   if (value && typeof value === "object") {
     const out: Record<string, unknown> = {};
@@ -96,6 +98,10 @@ function beforeSend(
     }
   }
   if (event.extra) event.extra = scrub(event.extra) as Record<string, unknown>;
+  if (event.tags) event.tags = scrub(event.tags) as typeof event.tags;
+  // An error's words can name the person's files. Stack frames stay: they point into the app's own code.
+  if (event.message) event.message = scrubPrivateText(event.message);
+  for (const v of event.exception?.values ?? []) if (v.value) v.value = scrubPrivateText(v.value);
   const auth = useAuth.getState();
   if (auth.status === "locked" || (auth.status === "offline" && !auth.hasStoredSession))
     return null;
@@ -126,13 +132,16 @@ function beforeSend(
  *
  *  Everything else is dropped on purpose: console crumbs would carry whatever we ever log,
  *  and `ui.input` would carry what the user typed. The query string goes too — nothing of ours
- *  puts a secret there today, and this way nothing can start to. */
+ *  puts a secret there today, and this way nothing can start to. A file on this PC is fetched
+ *  by an address that holds its whole path, so that address is not kept. */
 function beforeBreadcrumb(crumb: Sentry.Breadcrumb): Sentry.Breadcrumb | null {
   if (crumb.category !== "fetch" && crumb.category !== "xhr") return null;
+  if (crumb.message) crumb.message = scrubPrivateText(crumb.message);
   const url = crumb.data?.url;
   if (typeof url === "string") {
     const cut = url.indexOf("?");
-    crumb.data = { ...crumb.data, url: cut === -1 ? url : `${url.slice(0, cut)}?…` };
+    const bare = scrubPrivateUrl(cut === -1 ? url : url.slice(0, cut));
+    crumb.data = { ...crumb.data, url: cut === -1 ? bare : `${bare}?…` };
   }
   return crumb;
 }
