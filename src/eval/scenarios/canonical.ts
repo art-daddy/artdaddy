@@ -1289,6 +1289,8 @@ export const CANONICAL: Scenario[] = [
     scope: { change: ["a"] },
     title: "Crop to square",
     tags: ["crop"],
+    // How much comes off each side needs the clip's own size, which only a look tells (inspect_media: 1920x1080).
+    surface: "look",
     seed: () => timeline([vtrack("v2", 1, [vclip("a", "a.mp4", 0, 90)])]),
     prompt: "Crop the sides so the clip is square.",
     expect: (tl) => {

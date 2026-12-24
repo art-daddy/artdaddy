@@ -295,7 +295,13 @@ describe("the YouTube stand-in tells one story about each video", () => {
 });
 
 describe("the look cases get the app's free looks and library, and no paid tool", () => {
-  const LOOK_CASES = ["make_it_pop", "boost_contrast", "color_warm", "insert_between"];
+  const LOOK_CASES = [
+    "make_it_pop",
+    "boost_contrast",
+    "color_warm",
+    "insert_between",
+    "crop_square",
+  ];
 
   it("each runs on the look surface, which offers no tool that bills or fetches", () => {
     for (const id of LOOK_CASES) expect(byId(id).surface, id).toBe("look");
