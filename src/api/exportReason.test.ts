@@ -166,10 +166,8 @@ const WINDOWS = {
   folderGoneDe: "Das System kann den angegebenen Pfad nicht finden. (os error 3)",
   notReadyDe: "Das Gerät ist nicht bereit. (os error 21)",
   fullEn: "There is not enough space on the disk. (os error 112)",
-  fullDe:
-    "Es steht nicht genug Speicherplatz auf dem Datenträger zur Verfügung. (os error 112)",
-  pagingDe:
-    "Die Auslagerungsdatei ist zu klein, um diesen Vorgang durchzuführen. (os error 1455)",
+  fullDe: "Es steht nicht genug Speicherplatz auf dem Datenträger zur Verfügung. (os error 112)",
+  pagingDe: "Die Auslagerungsdatei ist zu klein, um diesen Vorgang durchzuführen. (os error 1455)",
 } as const;
 
 // art-daddy/backlog#85: the finished film could not take the place of the old one, which was open in a player, and the person was
@@ -204,7 +202,10 @@ describe("a finished file that could not be put in its place", () => {
 
   it.each([
     ["is gone", `${FOLDER_UNUSABLE}${WINDOWS.folderGoneDe}`],
-    ["is gone, and could not be made", `could not make the folder Z:\\Exports: ${WINDOWS.folderGoneDe}`],
+    [
+      "is gone, and could not be made",
+      `could not make the folder Z:\\Exports: ${WINDOWS.folderGoneDe}`,
+    ],
     ["refuses the export's own file", `${FOLDER_UNUSABLE}${WINDOWS.refusedDe}`],
     ["is taking another export with that name", "export destination is already reserved"],
   ])("a folder that %s", (_what, text) => {

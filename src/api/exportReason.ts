@@ -3,7 +3,12 @@
 // same reason as exportVocabulary.ts: the report (exportEvents.ts) and the places that explain a failure to
 // the person (the chat card, the assistant's export list) share ONE rule, and the report is replaced
 // wholesale in tests that exercise the queue.
-import { BLOCKED_OPENING, endedByCodeIntegrity, OS_ERROR, refusedByPolicy } from "../lib/appControl";
+import {
+  BLOCKED_OPENING,
+  endedByCodeIntegrity,
+  OS_ERROR,
+  refusedByPolicy,
+} from "../lib/appControl";
 
 /** The reasons the report files. The server refuses a whole report whose reason it does not know, and its own
  *  test reads this list: a reason is added here only once the server knows it. */
