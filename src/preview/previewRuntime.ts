@@ -18,7 +18,7 @@ import {
   sharedNow,
   sizeWord,
 } from "./firstPicture";
-import { LastPicture, STEP_S } from "./lastPicture";
+import { LastPicture } from "./lastPicture";
 import { PreviewRenderer } from "./renderer";
 import { type AssetDims, buildScene, clipOf, type Layer, textLayerToImageLayer } from "./scene";
 import { AnimatedStill } from "./stillAnimation";
@@ -437,15 +437,17 @@ export function startPreviewRuntime(scope: PreviewScope): () => void {
 
   /** What each video layer shows: its own picture, for a moment the one before it (lastPicture.ts), or else the poster or
    *  nothing. A picture none of them shows is let go. Answers whether anything else than in the last draw is shown. */
-  function choosePictures(films: Film[], now: number, jumped: boolean): boolean {
-    const before = new Set<string>(jumped ? [] : onStage.values());
+  function choosePictures(films: Film[], now: number): boolean {
     const shown = new Set<string>();
     for (const { layer, clip, place, wanted } of films) {
       const { source } = layer;
       const picture = uploaded.get(source);
       if (!picture) continue;
       if (picture.timestamp === wanted) picture.isRight(clip, now);
-      if (!picture.mayStay(clip, now, movedAt, !onStage.has(clip) && before.has(place))) continue;
+      const before = onStage.has(clip)
+        ? []
+        : [...onStage.keys()].filter((other) => onStage.get(other) === place);
+      if (!picture.mayStay(clip, before, wanted, now, movedAt)) continue;
       shown.add(source);
       layer.source = pictureOf(source);
     }
@@ -467,7 +469,6 @@ export function startPreviewRuntime(scope: PreviewScope): () => void {
     const at = time;
     const now = performance.now();
     let changed = dirty || at !== lastTime || drawn !== lastTimeline;
-    const jumped = !(Math.abs(at - lastTime) <= STEP_S); // so is the first draw
     if (at !== lastTime) movedAt = now;
     dirty = false;
     lastTime = at;
@@ -544,7 +545,7 @@ export function startPreviewRuntime(scope: PreviewScope): () => void {
         swap.offScreen(source);
       }
     }
-    if (choosePictures(films, now, jumped)) changed = true;
+    if (choosePictures(films, now)) changed = true;
     onStage = clips;
     const textLayers: Layer[] = [];
     for (const text of scene.textLayers) {

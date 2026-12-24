@@ -1,15 +1,17 @@
 // How long a video's last picture may stand in for the one the playhead is on (art-daddy/backlog#119).
 //
 // Until the decoder has the picture that is wanted, the one shown before it is still there. For a moment that is what a
-// seek is expected to look like. For longer, or in another clip, it is a picture that looks right and is not: the export
-// has a different one at this place. So after that the video's poster shows, or nothing.
+// seek is expected to look like. For longer it is a picture that looks right and is not: the export has a different one at
+// this place. So after that the video's poster shows, or nothing.
 
 /** For how long, counted from when it was last the right one, or from when the playhead last moved. */
 export const REST_MS = 1000;
-/** For how long at the most while the playhead moves: a decoder that is chasing it can have nothing to show all that time. */
-export const MOVING_MS = 3000;
-/** How far the playhead goes, in seconds, from one draw to the next while it plays or is stepped, and not when it jumps. */
-export const STEP_S = 0.25;
+/** For how long at the most where the poster would look like a jump of the film: while the playhead moves and a slow disk or
+ *  PC does not keep up with it, and next to the picture that is wanted. */
+export const LONGEST_MS = 10_000;
+/** Next to it: no further away in the film than this, in microseconds. A step back in a long group of a 4K file takes a slow
+ *  PC some seconds. */
+export const NEAR_US = 500_000;
 
 /** The picture a video's texture holds. A new one for each that is put there. */
 export class LastPicture {
@@ -26,17 +28,23 @@ export class LastPicture {
     this.rightAt.set(clip, now);
   }
 
-  /** Whether `clip` may show it, right or not. `follows`: the clip has come on screen after another of this file, on the same
-   *  track and without a jump of the playhead (a cut played over, an edit). Then it takes over the picture there is, for what
-   *  is left of its time: without that every cut inside one file would blink. Any other clip has to wait for its own picture,
-   *  and what was answered first for a clip holds until another picture comes. */
-  mayStay(clip: string, now: number, movedAt: number, follows: boolean): boolean {
-    let since = this.rightAt.get(clip);
-    if (since === undefined) {
-      since = follows ? Math.max(...this.rightAt.values()) : -Infinity;
-      this.rightAt.set(clip, since);
-    }
-    const behind = now - since;
-    return behind <= REST_MS || (now - movedAt <= REST_MS && behind <= MOVING_MS);
+  /** Whether `clip`, which is to show the picture at `wanted`, may show this one, right or not. `before`: where it has only
+   *  just come on screen, the clips of this file that were on its track until then (a cut, a jump of the playhead, an edit).
+   *  It takes over the picture one of them showed, for what is left of its time: without that every cut inside one file would
+   *  blink. Any other clip has to wait for its own picture. A no holds until this is the right one, or another comes. */
+  mayStay(
+    clip: string,
+    before: readonly string[],
+    wanted: number,
+    now: number,
+    movedAt: number,
+  ): boolean {
+    const since =
+      this.rightAt.get(clip) ??
+      Math.max(-Infinity, ...before.map((other) => this.rightAt.get(other) ?? -Infinity));
+    const goesOn = now - movedAt <= REST_MS || Math.abs(wanted - this.timestamp) <= NEAR_US;
+    const stays = now - since <= (goesOn ? LONGEST_MS : REST_MS);
+    this.rightAt.set(clip, stays ? since : -Infinity);
+    return stays;
   }
 }

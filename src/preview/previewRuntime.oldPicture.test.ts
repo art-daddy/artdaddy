@@ -1,8 +1,8 @@
 // What is on the stage while a video's reader has not got to the picture that is wanted (art-daddy/backlog#119). The one
-// before it may stay for a moment, where the film goes on from it; else the poster shows, or nothing. A picture of
-// another moment, or of a file the clip has no more, looks right and is not what the export writes. And whether what
-// nobody sees any more is let go. The renderer is a stand-in that keeps its textures by name, the reader one that takes
-// as long as it is told to get to another place.
+// before it may stay for a moment, in its own clip and in the one that takes its place on the track; then the poster shows,
+// or nothing. A picture of another moment, or of a file the clip has no more, looks right and is not what the export
+// writes. And whether what nobody sees any more is let go. The renderer is a stand-in that keeps its textures by name, the
+// reader one that takes as long as it is told to get to another place.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { startPreviewRuntime, type PreviewScope } from "./previewRuntime";
@@ -49,11 +49,11 @@ vi.mock("./loader", () => ({
 vi.mock("./videoSource", () => ({
   VideoSource: class implements Reader {
     dims = { w: 160, h: 90 };
-    end = 100;
+    end = 1000;
     codecFamily = "avc1";
     keptBack = 0;
     waitsFor = "first_frame";
-    wants = -Infinity;
+    at = -Infinity; // the number of the picture it was sent to
     there = 0;
     closed = false;
     constructor(private readonly url: string) {
@@ -62,17 +62,20 @@ vi.mock("./videoSource", () => ({
     whenReady = async () => {
       if (this.url === state.broken) throw new Error("cannot be read");
     };
+    get wants() {
+      return (this.at / 30) * 1e6;
+    }
     pump = (seconds: number) => {
       const at = Math.floor(seconds * 30 + 0.001);
-      if (at < this.wants || at > this.wants + 8) this.there = performance.now() + state.takes;
-      this.wants = at;
+      if (at < this.at || at > this.at + 8) this.there = performance.now() + state.takes;
+      this.at = at;
     };
     nearestFrame = () =>
       this.url !== state.broken && performance.now() >= this.there
-        ? { timestamp: this.wants, shows: `${this.url} ${this.wants}` }
+        ? { timestamp: this.wants, shows: `${this.url} ${this.at}` }
         : null;
     idle = () => {
-      this.wants = -Infinity;
+      this.at = -Infinity;
     };
     close = () => {
       this.closed = true;
@@ -149,27 +152,51 @@ describe("the picture before the one that is wanted", () => {
     expect(await during(200)).toEqual(["film.mp4 180", "film.jpg"]);
   });
 
-  it("stays for three seconds at most while the playhead is dragged", async () => {
-    await start(tracks([clip("one", 0, 100)]), 2);
+  // A step back in a long group: the decoder begins again at the keyframe before. The poster would be another scene.
+  it("stays beside the one that is wanted for ten seconds at most", async () => {
+    await start(tracks([clip("one", 0, 10)]), 2);
+    state.takes = 5000;
+    seek(59 / FPS);
+    expect(await during(5100)).toEqual(["film.mp4 60", "film.mp4 59"]);
     state.takes = Infinity;
-    const drag = (ms: number): number => 2 + ms / 50;
-    expect(await during(2900, drag)).toEqual(["film.mp4 60"]);
-    expect(await during(300, (ms) => drag(2900 + ms))).toEqual(["film.mp4 60", "film.jpg"]);
+    seek(58 / FPS);
+    expect(await during(9900)).toEqual(["film.mp4 59"]);
+    expect(await during(200)).toEqual(["film.mp4 59", "film.jpg"]);
   });
 
+  it("stays for ten seconds at most while the playhead is dragged", async () => {
+    await start(tracks([clip("one", 0, 300)]), 2);
+    state.takes = Infinity;
+    const drag = (ms: number): number => 2 + ms / 50;
+    expect(await during(9900, drag)).toEqual(["film.mp4 60"]);
+    expect(await during(300, (ms) => drag(9900 + ms))).toEqual(["film.mp4 60", "film.jpg"]);
+  });
+
+  // The clips of one recording: every click on another of them would blink.
   it.each([
     ["the poster shows", POSTERS, "film.jpg"],
     ["nothing shows where there is no poster", {}, "nothing"],
   ])(
-    "goes at once when it jumps to another clip of the same file: %s",
+    "stays for a second at most when it jumps to another clip of the same file on its track, then %s",
     async (_what, posters, instead) => {
       await start(tracks([clip("one", 0, 10), clip("far", 10, 10, 50)]), 2, posters);
       state.takes = 300;
       seek(15);
-      expect(await during(16)).toEqual(["film.mp4 60", instead]);
-      expect(await during(400)).toEqual([instead, "film.mp4 1650"]);
+      expect(await during(400)).toEqual(["film.mp4 60", "film.mp4 1650"]);
+      state.takes = Infinity;
+      seek(3);
+      expect(await during(900)).toEqual(["film.mp4 1650"]);
+      expect(await during(200)).toEqual(["film.mp4 1650", instead]);
     },
   );
+
+  it("goes at once when it jumps to a clip of the same file on another track", async () => {
+    await start(tracks([clip("one", 0, 10)], [clip("inset", 10, 10, 50)]), 2);
+    state.takes = 300;
+    seek(15);
+    expect(await during(16)).toEqual(["film.mp4 60", "film.jpg"]);
+    expect(await during(400)).toEqual(["film.jpg", "film.mp4 1650"]);
+  });
 
   // The film goes on from it there, and the poster would blink in at every cut inside one file.
   it.each([
@@ -186,12 +213,12 @@ describe("the picture before the one that is wanted", () => {
     },
   );
 
-  it("stays over a cut for three seconds at most", async () => {
-    await start(tracks([clip("one", 0, 5), clip("two", 5, 10, 50)]), 4.9);
+  it("stays over a cut that is played over for ten seconds at most", async () => {
+    await start(tracks([clip("one", 0, 5), clip("two", 5, 20, 50)]), 4.9);
     state.takes = Infinity;
     const play = (ms: number): number => 4.9 + ms / 1000;
-    expect((await during(2900, play)).at(-1)).toBe("film.mp4 149");
-    expect(await during(300, (ms) => play(2900 + ms))).toEqual(["film.mp4 149", "film.jpg"]);
+    expect((await during(9900, play)).at(-1)).toBe("film.mp4 149");
+    expect(await during(300, (ms) => play(9900 + ms))).toEqual(["film.mp4 149", "film.jpg"]);
   });
 
   it("stays under a playhead at rest when an edit puts another part of the file there, for a second at most", async () => {
@@ -205,16 +232,25 @@ describe("the picture before the one that is wanted", () => {
     expect(await during(200)).toEqual(["film.mp4 1590", "film.jpg"]);
   });
 
-  it.each([0, 300])(
-    "is never shown by a layer of its file that is at another moment (it takes %i ms)",
-    async (takes) => {
-      await start(tracks([clip("one", 0, 10)], [clip("inset", 5, 5, 50)]), 4.9);
+  const one = clip("one", 0, 10);
+  const inset = clip("inset", 5, 5, 50);
+  const cut = [clip("a", 0, 5), clip("b", 5, 5, 20)];
+  const cutInset = [clip("c", 0, 5, 50), clip("d", 5, 5, 70)];
+  it.each([
+    ["one comes on above it", 0, tracks([one], [inset])],
+    ["one comes on above it", 300, tracks([one], [inset])],
+    ["both are cut at once", 0, tracks(cut, cutInset)],
+    ["both are cut at once", 300, tracks(cut, cutInset)],
+  ])(
+    "is never shown by a layer of its file that is at another moment: %s (it takes %i ms)",
+    async (_what, takes, timeline) => {
+      await start(timeline, 4.9);
       state.takes = takes;
       const seen = await during(4000, (ms) => 4.9 + ms / 1000);
       expect(seen.at(-1)).toContain(" + ");
-      for (const [below, inset = "film.jpg"] of seen.map((stage) => stage.split(" + "))) {
-        expect(below).toMatch(/^film.jpg$|^film.mp4 [12]\d\d$/);
-        expect(inset).toMatch(/^film.jpg$|^film.mp4 1[56]\d\d$/);
+      for (const [below, above = "film.jpg"] of seen.map((stage) => stage.split(" + "))) {
+        expect(below).toMatch(/^film.jpg$|^film.mp4 \d{3}$/);
+        expect(above).toMatch(/^film.jpg$|^film.mp4 \d{4}$/);
       }
     },
   );
