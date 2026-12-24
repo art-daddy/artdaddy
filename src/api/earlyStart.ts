@@ -24,10 +24,11 @@ export function decideEarlyStart(): boolean {
   if (decided !== null) return decided;
   decided = false;
   if (platform.name !== "tauri" || authBypassed()) return decided;
+  // Before anything can send, and whichever way this start goes: every request of an account in this process goes out
+  // only for the session the server has confirmed.
+  holdUntilVerified();
   const hint = readSignInHint();
   if (!hint || !allowFromReceipt()) return decided;
-  // Before anything can send: the first request of the process already waits for the check.
-  holdUntilVerified();
   expectSessionOf(hint.account);
   useAuth.setState({ early: true });
   openedFor = hint.account;

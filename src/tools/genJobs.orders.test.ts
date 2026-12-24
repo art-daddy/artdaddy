@@ -10,12 +10,13 @@ vi.mock("../api/appEvents", async (importOriginal) => ({
   reportAppError: vi.fn(),
 }));
 
-import { setClerkTokenProvider } from "../api/auth";
+import { setClerkTokenProvider, verifyAccess } from "../api/auth";
 import { callAiProxy, toB64 } from "../api/ai";
 import { reportAppError } from "../api/appEvents";
 import { apiBase } from "../api/config";
 import { setSessionUserReader } from "../api/exportOwner";
-import { rateLimitConfig } from "../api/http";
+import { rateLimitConfig, SessionExpiredError } from "../api/http";
+import { identityChanged } from "../api/identity";
 import {
   __resetOrderPolling,
   orderPolling,
@@ -24,6 +25,7 @@ import {
   OrderFailedError,
   OrderNotFoundError,
 } from "../api/orders";
+import { __testing as gate, holdUntilVerified, sessionSettled } from "../api/sessionGate";
 import { clearUsage, getUsage, refreshUsage } from "../api/usage";
 import billingFixtures from "../billing/fixtures/server.json";
 import { DISCORD_URL } from "../lib/community";
@@ -54,7 +56,7 @@ import {
   type Settled,
 } from "../store/speechWakeHost";
 import { deferred } from "../test/billingKit";
-import { FakeOrderServer } from "../test/orderServer";
+import { FakeOrderServer, STORAGE } from "../test/orderServer";
 import { resetTestDocuments } from "../test/timelineKit";
 import { waysAround } from "../test/waysAround";
 import {
@@ -941,6 +943,105 @@ describe("whose generation it is", () => {
     await whenGenerationsSettle();
     expect((await jobs())[0]).toMatchObject({ status: "failed" });
     expect(await pendingMediaState(store, media_refs[0])).toBe("failed");
+  });
+
+  // The app as it runs on the desktop: a request of an account goes out only for the account it belongs to, and only once the
+  // server has confirmed that one as signed in (api/sessionGate.ts).
+  describe("once someone else signs in on this PC", () => {
+    /** Every request about the order, in turn, and whose token it carried ("nobody": the private link takes none). */
+    let asked: string[];
+    /** Long enough for anything that was going to be asked or landed to have been. */
+    const quiet = () => new Promise((resolve) => setTimeout(resolve, 30));
+
+    async function signIn(account: string): Promise<void> {
+      identityChanged();
+      const claims = JSON.stringify({ sub: account, iat: 1, exp: 4_000_000_000 });
+      const token = `h.${Buffer.from(claims).toString("base64url")}.s`;
+      setClerkTokenProvider(async () => token);
+      setSessionUserReader(() => account);
+      await verifyAccess();
+      sessionSettled("verified");
+    }
+
+    beforeEach(() => {
+      asked = [];
+      const orders = server.fetch;
+      vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+        if (url.endsWith("/auth/verify")) return new Response('{"ok":true}');
+        const token = new Headers(init?.headers).get("Authorization");
+        const who = token
+          ? JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString()).sub
+          : "nobody";
+        if (url.startsWith(STORAGE)) asked.push(`download, ${who}`);
+        else if (url.includes("/orders/"))
+          asked.push(`${url.endsWith("/ack") ? "confirm" : "poll"}, ${who}`);
+        return orders(url, init);
+      });
+      holdUntilVerified();
+    });
+    afterEach(() => gate.reset());
+
+    it.each([
+      ["the server still holds", false],
+      ["had landed but was not confirmed when the app closed", true],
+    ])("leaves a result that %s for its owner, who gets it when they are back", async (_, landed) => {
+      const ids = await stampedClosedOn({ owner: A, api: apiBase() });
+      if (landed) {
+        await fs.writeBytes(joinPath(DIR, `library/${ids[0]}.png`), PNG);
+        const cat = JSON.parse(await fs.readTextFile(joinPath(DIR, "internals/library.json")));
+        delete cat.clips[0].status;
+        await fs.writeTextFile(joinPath(DIR, "internals/library.json"), JSON.stringify(cat));
+      }
+      const order = server.seed(ID, "generate_image", "ready", ANSWERS.generate_image);
+      await signIn(B);
+      await openProjectJobs(store);
+      await quiet();
+      expect(asked).toEqual([]);
+      expect(order.state).toBe("ready");
+      expect((await jobs())[0]).toMatchObject({ status: "running" });
+      expect(pendingJobNotes(DIR)).toEqual([]);
+
+      await signIn(A);
+      await whenGenerationsSettle();
+      expect(asked).toEqual(
+        landed ? [`confirm, ${A}`] : [`poll, ${A}`, "download, nobody", `confirm, ${A}`],
+      );
+      expect(order.state).toBe("collected");
+      expect((await jobs())[0]).toMatchObject({ status: "done", media_refs: ids });
+      expect(await pendingMediaState(store, ids[0])).toBe("ready");
+    });
+
+    it("stops asking about a generation in the middle of the wait, and collects it for its owner later", async () => {
+      server.behaviour.pollsUntilDone = 3;
+      await signIn(A);
+      let pauses = 0;
+      orderPolling.sleep = async () => {
+        pauses += 1;
+        if (pauses > 20) throw new Error("the code kept asking");
+        if (pauses === 2) await signIn(B);
+      };
+      const { media_refs } = await submitImage();
+      await quiet();
+      expect(asked).toEqual([`poll, ${A}`, `poll, ${A}`]);
+      expect((await jobs())[0]).toMatchObject({ status: "running", owner: A });
+      expect(await pendingMediaState(store, media_refs[0])).toBe("generating");
+
+      await signIn(A);
+      await whenGenerationsSettle();
+      expect(asked.slice(2)).toEqual([`poll, ${A}`, "download, nobody", `confirm, ${A}`]);
+      expect((await jobs())[0]).toMatchObject({ status: "done" });
+      expect(await pendingMediaState(store, media_refs[0])).toBe("ready");
+    });
+
+    it("records nothing for a generation asked for under a session the server then refuses", async () => {
+      const submitted = submitImage().catch((e: unknown) => e);
+      await quiet();
+      sessionSettled("refused");
+      const outcome = await submitted;
+      expect(server.calls).toEqual([]);
+      expect(fs.files.has(joinPath(DIR, "internals/jobs.json"))).toBe(false);
+      expect(outcome).toBeInstanceOf(SessionExpiredError);
+    });
   });
 });
 

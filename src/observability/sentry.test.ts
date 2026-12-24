@@ -326,6 +326,89 @@ describe("beforeSend", () => {
   });
 });
 
+// The renewal of the saved session already names an account, before the server has said that it is still signed in.
+describe("an error in an editor that opened before its sign-in was confirmed (art-daddy/backlog#224)", () => {
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  /** That editor, with an error in it. The server's answer to the check of the session is the test's to give. */
+  async function openedEarly() {
+    vi.stubEnv("VITE_SENTRY_DSN", "https://k@example.com/1");
+    const sentry = await fresh();
+    const { useAuth } = await import("../store/auth");
+    const { setClerkTokenProvider } = await import("../api/auth");
+    const { identityChanged } = await import("../api/identity");
+    const { holdUntilVerified } = await import("../api/sessionGate");
+    let answer!: (status: number) => void;
+    vi.stubGlobal("fetch", (url: string) =>
+      url.endsWith("/auth/verify")
+        ? new Promise<Response>((resolve) => {
+            answer = (status) => resolve(new Response('{"ok":true}', { status }));
+          })
+        : Promise.resolve(new Response("{}", { status: 503 })),
+    );
+    holdUntilVerified();
+    useAuth.setState({ status: "checking", early: true });
+    sentry.initSentry();
+    mockSetUser.mockClear();
+    const beforeSend = (mockInit.mock.calls[0][0] as Any).beforeSend;
+    let sent: unknown = "waiting";
+    const report = Promise.resolve(beforeSend({ message: "start-up failure" })).then(
+      (event) => (sent = event),
+    );
+    return {
+      beforeSend,
+      identityChanged,
+      report,
+      sent: () => sent,
+      /** The app holds `account`'s session and asks the server about it. */
+      check(account: string): Promise<void> {
+        const claims = JSON.stringify({ sub: account, iat: 1, exp: 4_000_000_000 });
+        const token = `h.${Buffer.from(claims).toString("base64url")}.s`;
+        setClerkTokenProvider(async () => token);
+        const checked = useAuth.getState().verify();
+        sentry.identifyUser(account, `${account}@example.com`);
+        return checked;
+      },
+      answer: (status: number) => answer(status),
+    };
+  }
+
+  it.each([
+    ["is sent with their name once the server confirms them", 200],
+    ["is never sent when the server refuses them", 401],
+  ])("%s, and names nobody before that", async (_, status) => {
+    const editor = await openedEarly();
+    const checked = editor.check("user_a");
+    await tick();
+    expect(editor.sent()).toBe("waiting");
+    expect(mockSetUser).not.toHaveBeenCalled();
+    editor.answer(status);
+    await checked;
+    const event = await editor.report;
+    const person = { id: "user_a", email: "user_a@example.com" };
+    if (status === 200) {
+      expect(event).toMatchObject({ message: "start-up failure", user: person });
+      expect(mockSetUser).toHaveBeenLastCalledWith(person);
+    } else {
+      expect(event).toBeNull();
+      expect(mockSetUser).not.toHaveBeenCalledWith(person);
+    }
+  });
+
+  it("is not given to someone who signs in before its own account was named", async () => {
+    const editor = await openedEarly();
+    editor.identityChanged(); // the other person's sign-in link, while the renewal is still out
+    const checked = editor.check("user_b");
+    await tick();
+    editor.answer(200);
+    await checked;
+    expect(await editor.report).toBeNull();
+    expect(await editor.beforeSend({ message: "their own" })).toMatchObject({
+      user: { id: "user_b" },
+    });
+  });
+});
+
 // Five testers were using the app while every issue read "0 users affected", because
 // nothing identified anyone — a live bug was indistinguishable from local noise. The id was
 // then a HASH, which counted people correctly but could not name one: the first real crash

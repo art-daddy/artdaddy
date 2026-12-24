@@ -62,6 +62,7 @@ import { AUTO_RETRIES, autoRetryWait, type RoundFailure } from "../agent/autoRet
 import { noteTurnError, requestIdOf, turnErrorCode } from "../agent/turnError";
 import { buildReportContext } from "../observability/reportContext";
 import { submitFeedback, type FeedbackKind } from "../api/feedback";
+import { isSomeoneElses, workNow, type Work } from "../api/sessionGate";
 import { agentEventContext, setAgentContext, type TurnOutcome } from "../api/agentEvents";
 import { askForAttention } from "../lib/attention";
 import { TurnTelemetry } from "./turnTelemetry";
@@ -412,6 +413,8 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     controller: AbortController;
     readonly host: ToolHost;
     stopped: boolean;
+    /** Whose turn it is: its rounds and its tools' requests go out for that sign-in, or not at all. */
+    work: Work | undefined;
     /** Actions of this turn still running (the start, each approval answer, Continue). */
     inflight: number;
     /** What is reported about this turn: its start and end, where its time went, the person's answers. A
@@ -492,6 +495,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       controller: new AbortController(),
       host,
       stopped: false,
+      work: workNow(),
       inflight: 0,
       telemetry,
       wake: wakeChatKey(),
@@ -503,8 +507,11 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
   /** Re-arm the CURRENT turn for a resume (approve/deny/continue, or after Stop):
    *  a fresh controller + cleared stop flag, SAME identity. Not while an action of the turn still runs (an answer to a
    *  second card while the first answer's calls run): those calls listen to the controller they started with, and a
-   *  fresh one would leave Stop unable to reach them. */
-  function rearm(exec: TurnExecution): void {
+   *  fresh one would leave Stop unable to reach them.
+   *  `work` is given by a press: whoever is signed in now takes the turn up. Auto's own retry has none, so the turn
+   *  stays the work of whoever it was for. */
+  function rearm(exec: TurnExecution, work?: Work): void {
+    if (work) exec.work = work;
     if (exec.inflight === 0) {
       exec.controller = new AbortController();
       exec.stopped = false;
@@ -584,8 +591,12 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         void get().resumeForJobs(jobs);
       },
       // The words of files the assistant was told were not ready are asked, at this moment, whether they may
-      // start a turn now (speechWakeHost.ts); an export or a generation is never asked.
-      admit: (job) => admitWordsWake(dir, get().transcriptId, job),
+      // start a turn now (speechWakeHost.ts); an export or a generation is never asked. Words carry no account of
+      // their own: they are held while the turn that asked for them was for someone who is not signed in now.
+      admit: (job) =>
+        isSomeoneElses(currentExec?.work)
+          ? "hold"
+          : admitWordsWake(dir, get().transcriptId, job),
     });
   }
 
@@ -979,6 +990,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     host: ToolHost | null,
     isCurrent: () => boolean,
     project: Record<string, unknown> | null,
+    work: Work | undefined,
   ): CompactorDeps {
     return {
       turns: () => get().turns,
@@ -1001,7 +1013,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         noteBreakdown("compaction", part.after_tokens);
         return true;
       },
-      send: (body, signal) => compactConversation(body, signal),
+      send: (body, signal) => compactConversation(body, signal, work),
       stateBlock: (signal) =>
         host && canReadState(host) ? readStateBlock(host, signal) : Promise.resolve(null),
       frames: (turns) => historyAttachments(turns, host?.store() ?? null),
@@ -1054,6 +1066,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     trigger: "manual" | "retry",
     focus: string | undefined,
   ): Promise<CompactionOutcome | null> {
+    const work = workNow();
     const s = get();
     if (!s.projectId || s.closing || s.switching || s.compacting || compactOp) return null;
     if (s.pending?.length) return null;
@@ -1081,7 +1094,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       if (host) await host.ready.catch(() => (host = null));
       const project = (clientOwned && ed.store ? await projectConfig(ed.store) : undefined) ?? null;
       if (!isCurrent()) return null;
-      const outcome = await compactOnce(compactorDeps(host, isCurrent, project), {
+      const outcome = await compactOnce(compactorDeps(host, isCurrent, project, work), {
         trigger,
         ...(focus ? { focus } : {}),
         force: true,
@@ -1253,6 +1266,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
           },
           timing: (timing) => exec.telemetry.noteServerTiming(timing),
         },
+        exec.work,
       );
       // Learn the mode from a real answer only: an error round may come from a path that
       // never got as far as choosing one, and must not demote this model to the chain.
@@ -1313,7 +1327,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
           const cfg = projectEd.store ? await projectConfig(projectEd.store) : undefined;
           let trigger: CompactionTrigger = "auto";
           return sendRound(
-            compactorDeps(exec.host, () => !halted(), cfg ?? null),
+            compactorDeps(exec.host, () => !halted(), cfg ?? null, exec.work),
             {
               window: () => windowNow() ?? assumedWindow(get().model),
               build: () => buildRound(roundInput, attachments, cfg ?? null),
@@ -1373,6 +1387,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
             exec.host.run(name, args, {
               surface: "app",
               signal,
+              work: exec.work,
               model: traceLabels.model,
               transcriptId: traceLabels.transcript_id,
               trace,
@@ -2262,7 +2277,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         pending: rest,
         turns: rest.length ? s.turns : withLast(s.turns, (t) => ({ ...t, status: "streaming" })),
       }));
-      rearm(exec);
+      rearm(exec, workNow());
       await runTurn(exec, async () => {
         // The call runs only once the chat's file no longer says it is waiting. When that cannot be saved, it does not run
         // and its card comes back, so the person can answer it again.
@@ -2300,7 +2315,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         approvalNote: s.approvalNote && withoutCalls(s.approvalNote, [id]),
       }));
       persistCurrentSession();
-      rearm(currentExec);
+      rearm(currentExec, workNow());
       await runTurn(currentExec, () => currentRunner!.deny(reason, id));
     },
 
@@ -2720,7 +2735,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         canContinue: false,
         turns: withLast(s.turns, (t) => ({ ...t, status: "streaming" })),
       }));
-      rearm(currentExec);
+      rearm(currentExec, workNow());
       await runTurn(currentExec, () => currentRunner!.continueRun());
     },
 
@@ -2730,6 +2745,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       if (!projectId || streaming || closing || switching || !canRetry) return;
       if (!currentRunner || !currentExec) return;
       if (!currentRunner.canRetry) return;
+      currentExec.work = workNow();
       await sendRoundAgain(currentExec, projectId);
     },
 
@@ -2800,8 +2816,11 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       // The compaction first, on the idle chat, as "Compact now" makes it (Stop ends it). The round that was refused goes
       // out again only once the chat is smaller: a compaction that was refused, found nothing or failed leaves the chat
       // as it was, which the round's refusal stands for, so nothing is sent and the card stays, its note beside it.
+      const work = workNow();
       const outcome = await compactIdle("retry", undefined);
       if (outcome?.kind === "compacted") {
+        // The press was for the round as it was asked for: whoever signed in since has not asked for it.
+        if (isSomeoneElses(work)) return;
         // A fresh go at the round, on the smaller chat: it may compact by itself again if it must.
         const exec = currentExec;
         if (exec) exec.compaction = { request: null, autoOff: false };
@@ -2834,16 +2853,20 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       if (!projectId) return false;
       const ed = useEditor.getState();
       const store = ed.store && ed.projectId === projectId ? ed.store : null;
+      const work = workNow();
       const bundle = await buildFeedbackBundle(store, buildRequests(turns), ed.timeline ?? null);
-      return submitFeedback({
-        kind,
-        transcript_id: transcriptId ?? undefined,
-        project_id: projectId,
-        note: opts.note,
-        request_id: opts.requestId,
-        bundle,
-        context: buildReportContext({ model: get().model }),
-      });
+      return submitFeedback(
+        {
+          kind,
+          transcript_id: transcriptId ?? undefined,
+          project_id: projectId,
+          note: opts.note,
+          request_id: opts.requestId,
+          bundle,
+          context: buildReportContext({ model: get().model }),
+        },
+        work,
+      );
     },
   };
 };

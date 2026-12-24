@@ -98,7 +98,7 @@ vi.mock("../api/desktopAuth", () => ({ startDesktopSignIn }));
 
 import { uploadFiles, importPaths, importFootage, filesFromItems } from "../lib/upload";
 import { recordImport } from "../api/editorEvents";
-import { identityChanged } from "../api/identity";
+import { identityChanged, identityEpoch } from "../api/identity";
 import { refusedNotice } from "../agent/refusedFrames";
 import { CONTINUE_PROMPT, CONTINUED_NOTE, CUT_LINE } from "../agent/cutReply";
 import { DISCORD_URL } from "../lib/community";
@@ -278,17 +278,20 @@ describe("ChatView", () => {
   // project while the check is out. If the sign-in is refused instead, whoever signs in next may be someone else: the
   // prompt waits in the box for them to send, and nothing goes out by itself under their account.
   it.each([
-    ["while its chat waits for the sign-in", false],
-    ["before its chat is open", true],
-  ])(
+    "while its project was being made",
+    "before its chat is open",
+    "while its chat waits for the sign-in",
+  ] as const)(
     "does not send the start-screen prompt by itself once the account changed %s; it waits in the box",
-    (_when, beforeTheChat) => {
+    (when) => {
       __resetComposer();
-      setFirstPrompt("p1", "Make my reel");
+      const pressedStart = identityEpoch();
+      if (when === "while its project was being made") act(() => identityChanged());
+      setFirstPrompt("p1", "Make my reel", [], pressedStart);
       authState.status = "checking";
-      if (beforeTheChat) act(() => identityChanged());
+      if (when === "before its chat is open") act(() => identityChanged());
       const view = render(<ChatView />);
-      if (!beforeTheChat) act(() => identityChanged());
+      if (when === "while its chat waits for the sign-in") act(() => identityChanged());
       authState.status = "locked";
       view.rerender(<ChatView />);
       authState.status = "unlocked";

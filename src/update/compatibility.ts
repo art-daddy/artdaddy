@@ -2,6 +2,7 @@ import { create } from "zustand";
 import { authedFetch } from "../api/auth";
 import { noteServerAnswered } from "../api/serverContact";
 import { apiBase, onApiBaseChange } from "../api/config";
+import { accountFetch } from "../api/sessionGate";
 import { catalogIdentity } from "../contract";
 import { ArtDaddyError } from "../lib/errors";
 import { platform } from "../platform";
@@ -235,7 +236,7 @@ export function assertCompatibleClient(): void {
 
 export async function fetchCompatibleClient(url: string, init: RequestInit): Promise<Response> {
   assertCompatibleClient();
-  if (platform.name !== "tauri") return fetch(url, init);
+  if (platform.name !== "tauri") return accountFetch(url, init);
   const service = apiBase();
   const cacheKey = key();
   try {
@@ -245,7 +246,7 @@ export async function fetchCompatibleClient(url: string, init: RequestInit): Pro
     throw error;
   }
   try {
-    const response = await fetch(url, init);
+    const response = await accountFetch(url, init);
     if (response.status === 426) {
       remember(cacheKey, false);
       if (service === apiBase()) markUpdateRequired();

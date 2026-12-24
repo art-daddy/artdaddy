@@ -1,6 +1,6 @@
 // The editor opens before the saved sign-in is confirmed (art-daddy/backlog#224) only when this PC was signed in on this
-// server last time and this build was found supported there last time. Then nothing that carries the account goes out
-// before the check, and the renewal may bring back only the account the editor was opened for.
+// server last time and this build was found supported there last time. Either way nothing that carries the account goes
+// out before the check, and the renewal may bring back only the account the editor was opened for.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { catalogIdentity } from "../contract";
 
@@ -148,7 +148,8 @@ describe("decideEarlyStart", () => {
     expect(app.opened).toBe(false);
     expect(app.auth.getState().early).toBe(false);
     expect(app.compatibility.getState().status).toBe("checking");
-    expect(await wouldSend(app.gate)).toBe(true);
+    // The app holds an account's requests until the server's yes on every start, early or not; the browser never does.
+    expect(await wouldSend(app.gate)).toBe(platformName === "web");
   });
 
   it("does not open on the sign-in another server had", async () => {
@@ -158,15 +159,15 @@ describe("decideEarlyStart", () => {
     await before({ supported: true });
     const app = await start();
     expect(app.opened).toBe(false);
-    expect(await wouldSend(app.gate)).toBe(true);
+    expect(app.auth.getState().early).toBe(false);
   });
 
-  it("decides once: a sign-in later in a start that waited does not make its requests wait", async () => {
+  it("decides once: a sign-in later in a start that waited does not open the editor early", async () => {
     await before({ supported: true });
     const app = await start();
     expect(app.opened).toBe(false);
     (await import("./signInHint")).writeSignInHint("user_a");
     expect(app.early.decideEarlyStart()).toBe(false);
-    expect(await wouldSend(app.gate)).toBe(true);
+    expect(app.auth.getState().early).toBe(false);
   });
 });

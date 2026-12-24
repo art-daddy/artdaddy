@@ -246,27 +246,77 @@ describe("AuthProvider, an editor opened before the sign-in was confirmed", () =
     expect(title().value).toBe("My cut");
     expect(vi.mocked(verifyAccess)).not.toHaveBeenCalled();
 
-    // A server that could not be reached confirmed nothing: what is asked after waking still waits.
+    // A server that could not be reached confirmed nothing: what is asked now has it asked again, and fails with it.
+    vi.mocked(verifyAccess).mockRejectedValueOnce(new SessionRenewalUnavailableError());
+    await act(async () => {
+      await expect(whenSessionVerified()).rejects.toBeInstanceOf(SessionRenewalUnavailableError);
+    });
+    expect(useAuth.getState().status).toBe("offline");
+
+    // The network is back and the session is renewed at once; the server takes 5 s over the check of it.
+    let answer!: (ok: boolean) => void;
+    vi.mocked(verifyAccess).mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+    mocks.userId = "user_a";
+    await act(async () => {
+      window.dispatchEvent(new Event("online"));
+      await vi.advanceTimersByTimeAsync(0);
+    });
     let askedAfter: "waiting" | "sent" | "failed" = "waiting";
     void whenSessionVerified().then(
       () => (askedAfter = "sent"),
       () => (askedAfter = "failed"),
     );
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(5_000);
     });
     expect(askedAfter).toBe("waiting");
-
-    mocks.userId = "user_a";
     await act(async () => {
-      window.dispatchEvent(new Event("online"));
+      answer(true);
       await vi.advanceTimersByTimeAsync(0);
     });
     expect(askedAfter).toBe("sent");
     expect(useAuth.getState().status).toBe("unlocked");
-    expect(vi.mocked(verifyAccess)).toHaveBeenCalledOnce();
     expect(title()).toBeVisible();
     expect(title().value).toBe("My cut");
+    expect(mounts).toBe(1);
+  });
+});
+
+describe("AuthProvider, a start whose session is renewed at once while the server is slow to check it", () => {
+  it.each([
+    ["an editor that opened early", true],
+    ["a start that waited", false],
+  ])("goes on offline after 15 s in %s, and is signed in by itself when the answer comes", async (_, early) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    useAuth.setState({ early });
+    mocks.storedSessionKnown.mockReturnValue(true);
+    mocks.userId = "user_a";
+    mocks.refresh.mockImplementationOnce(
+      () =>
+        new Promise((resolve) =>
+          setTimeout(() => resolve({ status: "refreshed", hasStoredSession: true }), 1_000),
+        ),
+    );
+    let answer!: (ok: boolean) => void;
+    vi.mocked(verifyAccess).mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+    app();
+    const pass = (ms: number) =>
+      act(async () => {
+        await vi.advanceTimersByTimeAsync(ms);
+      });
+
+    await pass(14_999);
+    expect(useAuth.getState().status).toBe("checking");
+    await pass(1);
+    expect(useAuth.getState().status).toBe("offline");
+    expect(title()).toBeVisible();
+    await pass(45_000);
+    expect(screen.queryByText(/couldn't read your saved session/)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Sign in again" })).toBeNull();
+    answer(true);
+    await pass(0);
+    expect(useAuth.getState().status).toBe("unlocked");
+    expect(title()).toBeVisible();
     expect(mounts).toBe(1);
   });
 });

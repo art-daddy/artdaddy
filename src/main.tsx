@@ -14,7 +14,7 @@ import "./index.css";
 // The first thing the app's own code does: the launch marker says how long the start took from here (startupTiming.ts).
 beginStartupTiming();
 // Whether the editor opens before the saved sign-in is confirmed (art-daddy/backlog#224). Before anything below can
-// send a request, so the first one of the process already waits for the confirmation when it does.
+// send a request: from here on, one that belongs to an account waits until the server has confirmed who is signed in.
 decideEarlyStart();
 
 // The caption families are bundled, not installed: any canvas that draws text on

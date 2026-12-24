@@ -20,6 +20,7 @@ import { SessionRenewalUnavailableError } from "./http";
 import { identityChanged } from "./identity";
 import { noteServerAnswered } from "./serverContact";
 import { clearSignInHint } from "./signInHint";
+import { accountOf, claimsOf, type TokenClaims } from "./tokenClaims";
 
 const DESKTOP_AUTH_URL = "https://artdaddy.app/auth";
 const DEEP_LINK_PREFIX = "artdaddy://auth/callback";
@@ -239,18 +240,8 @@ function lifetimeMs(tokens: { access_token: string; expires_in?: unknown }): num
 /** Claims from the current access token, for Sentry correlation and expiry only — this reads the
  *  JWT payload without verifying its signature, which is fine here since it is never used for
  *  authorization (the backend still verifies the token itself on every request). */
-function claims(): { sub?: string; email?: string; exp?: number; iat?: number } {
+function claims(): TokenClaims {
   return accessToken ? claimsOf(accessToken) : {};
-}
-
-function claimsOf(token: string): { sub?: string; email?: string; exp?: number; iat?: number } {
-  try {
-    const payload = token.split(".")[1];
-    const json = atob(payload.replace(/-/g, "+").replace(/_/g, "/"));
-    return JSON.parse(json) as { sub?: string; email?: string; exp?: number; iat?: number };
-  } catch {
-    return {};
-  }
 }
 
 export function getUserId(): string | null {
@@ -400,6 +391,10 @@ async function commitTokens(
     // signOutDesktop increments synchronously before joining this queue. If it started while
     // the keychain write was in flight, it owns the final state and will clear this token next.
     if (sessionGeneration !== expectedGeneration) return false;
+    // Another account's token takes the place of the one held: whatever was asked for until this instant was asked for
+    // the account before (src/api/identity.ts), also between a sign-in's code and its token.
+    if (accessToken !== null && accountOf(accessToken) !== accountOf(tokens.access_token))
+      identityChanged();
     accessToken = tokens.access_token;
     storedSession = true;
     expectedAccount = null;

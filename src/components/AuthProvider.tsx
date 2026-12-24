@@ -37,7 +37,8 @@ import { WaitingOnPerson } from "./useAttention";
 import { wakingLine } from "./waking";
 import WakingLine from "./WakingLine";
 
-/** How long launch waits on the session before opening (offline) for one that is stored. */
+/** How long launch waits on the session, its renewal and the server's check of it together, before opening (offline) for one
+ *  that is stored. */
 const BOOT_PATIENCE_MS = 15_000;
 /** The longest a server has been seen to take to wake (UJ-010). Past it, a launch screen still waiting offers the controls again. */
 const STUCK_AFTER_MS = 45_000;
@@ -215,27 +216,16 @@ export default function AuthProvider({ children }: { children: React.ReactNode }
     automaticRetry.current = false;
     setKeychainUnanswered(false);
     attemptInFlight.current = true;
+    const patience = setTimeout(() => {
+      // The server is still waking (up to ~45 s, UJ-010): a stored session opens offline now, and the renewal or the
+      // check that carries on brings AI back by itself.
+      if (useAuth.getState().status !== "checking" || storedSessionKnown() !== true) return;
+      useAuth.getState().setStoredSession(true);
+      useAuth.getState().markOffline();
+    }, BOOT_PATIENCE_MS);
     void (async () => {
-      const restoring = refreshDesktopSession();
-      let patience: ReturnType<typeof setTimeout> | undefined;
-      let result = await Promise.race([
-        restoring,
-        new Promise<null>((resolve) => {
-          patience = setTimeout(() => resolve(null), BOOT_PATIENCE_MS);
-        }),
-      ]);
-      clearTimeout(patience);
+      let result = await refreshDesktopSession();
       if (cancelled) return;
-      if (result === null) {
-        // The server is still waking (up to ~45 s, UJ-010): a stored session opens offline now,
-        // and the renewal that carries on brings AI back by itself.
-        if (storedSessionKnown() === true) {
-          useAuth.getState().setStoredSession(true);
-          useAuth.getState().markOffline();
-        }
-        result = await restoring;
-        if (cancelled) return;
-      }
       if (result.status === "superseded") {
         result = await refreshDesktopSession();
         if (cancelled) return;
@@ -252,20 +242,24 @@ export default function AuthProvider({ children }: { children: React.ReactNode }
         setKeychainUnanswered(true);
         return;
       }
+      let checking: Promise<void> | undefined;
       if (result.status === "unavailable") useAuth.getState().markOffline();
       else if (result.status === "missing" || result.status === "invalid")
         useAuth.getState().markLocked();
-      else void useAuth.getState().verify();
+      else checking = useAuth.getState().verify();
       identifyUser(getDesktopUserId(), getDesktopUserEmail()); // so an issue names a real person
       // Fired here rather than at startup: before the session restores there is nobody to
       // attribute the launch to, and an unattributed launch answers none of the questions
       // this marker exists for.
       if (getDesktopUserId()) reportLaunchOnce();
+      await checking;
     })().finally(() => {
+      clearTimeout(patience);
       if (!cancelled) attemptInFlight.current = false;
     });
     return () => {
       cancelled = true;
+      clearTimeout(patience);
     };
   }, [restoreAttempt]);
 

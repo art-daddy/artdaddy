@@ -19,21 +19,24 @@ interface Pending {
   projectId: string;
   text: string;
   footage: Footage[];
-  /** Who the app acted for when it was given (src/api/identity.ts). */
+  /** Who the app acted for when Start was pressed (src/api/identity.ts). */
   identity: number;
 }
 
 let pending: Pending | null = null;
 
+/** `identity` is who the app acted for when the person pressed Start. Read it before the project is made: making one takes a
+ *  while, and someone else can have signed in by the time it is there. */
 export function setFirstPrompt(
   projectId: string,
   text: string,
   footage: readonly Footage[] = [],
+  identity: number = identityEpoch(),
 ): void {
   const message = text.trim();
   pending =
     projectId && message
-      ? { projectId, text: message, footage: [...footage], identity: identityEpoch() }
+      ? { projectId, text: message, footage: [...footage], identity }
       : null;
 }
 

@@ -77,6 +77,7 @@ export const APP_CODE_RETRIES: Readonly<Record<string, number>> = {
   order_expired: 0,
   order_collected: 0,
   order_wait_suspended: 0,
+  order_owner_away: 0,
   order_result_unreadable: 0,
   billing_bad_reply: 0,
 };

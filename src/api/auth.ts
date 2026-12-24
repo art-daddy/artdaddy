@@ -7,7 +7,18 @@ import { DEVICE_HEADER, deviceHash, devicePermit } from "./device";
 import { settledWithin } from "../lib/settledWithin";
 import { noteFailedRequest, noteFailedResponse } from "../observability/paidCallFailures";
 import { platform } from "../platform";
-import { sessionHeld, whenSessionVerified } from "./sessionGate";
+import { SessionExpiredError } from "./http";
+import {
+  accountFetch,
+  isSomeoneElses,
+  owned,
+  sessionConfirmed,
+  sessionHeld,
+  whenSessionVerified,
+  workNow,
+  workOf,
+} from "./sessionGate";
+import { accountOf } from "./tokenClaims";
 
 type TokenProvider = () => Promise<string | null>;
 let clerkTokenProvider: TokenProvider | null = null;
@@ -53,33 +64,39 @@ type Send = (url: string, init: RequestInit) => Promise<Response>;
 /** The one way a request carries the session's token. The server checks it before doing any work,
  *  so a 401 means nothing ran: renew and send the same request once more (UJ-010).
  *
+ *  It belongs to whoever is signed in when it is asked for (or to the `work` marked on `init`), and goes out for them
+ *  or not at all (./sessionGate.ts). A `send` of the caller's own ends in `accountFetch`.
+ *
  *  It is also the one place a failed PAID call is noted for a problem report (the final answer only: a 429 the
  *  retry layer waited out never reaches here as a failure). Noting only observes. */
 export async function authedFetch(
   url: string,
   init: RequestInit = {},
-  send: Send = (u, i) => fetch(u, i),
+  send: Send = accountFetch,
 ): Promise<Response> {
-  return sendNoting(url, init, send, true);
+  return (await sendNoting(url, owned(workOf(init) ?? workNow(), init), send, true)).res;
 }
 
-/** `held`: the request waits for the saved session to be confirmed when the editor opened before that (./sessionGate.ts).
- *  Only the confirmation itself (verifyAccess) goes without waiting. */
+/** An answer, and the token the request that got it carried. */
+type Answered = { token: string | null; res: Response };
+
+/** `held`: the request waits until the server has confirmed the session (./sessionGate.ts). Only the confirmation itself
+ *  (verifyAccess) goes without waiting. */
 async function sendNoting(
   url: string,
   init: RequestInit,
   send: Send,
   held: boolean,
-): Promise<Response> {
-  let res: Response;
+): Promise<Answered> {
+  let answered: Answered;
   try {
-    res = await sendRenewing(url, init, send, held);
+    answered = await sendRenewing(url, init, send, held);
   } catch (error) {
     noteFailedRequest(url, error);
     throw error;
   }
-  await noteFailedResponse(url, res);
-  return res;
+  await noteFailedResponse(url, answered.res);
+  return answered;
 }
 
 async function sendRenewing(
@@ -87,10 +104,11 @@ async function sendRenewing(
   init: RequestInit,
   send: Send,
   held: boolean,
-): Promise<Response> {
-  const attempt = async () => {
+): Promise<Answered> {
+  const work = workOf(init);
+  const attempt = async (): Promise<Answered> => {
     // Before the token is even asked for: one that is read only after the confirmation is the one the server confirmed.
-    if (held && sessionHeld()) await whenSessionVerified(init.signal);
+    if (held && sessionHeld(work)) await whenSessionVerified(init.signal, work);
     const token = await getAccessToken();
     // The computer's hash goes only where the server asked for it (src/api/device.ts: off until then, and the desktop
     // is not even asked), only with a session, and only to that server. The permission is checked again after the
@@ -111,25 +129,63 @@ async function sendRenewing(
     };
     return { token, res: await send(url, { ...init, headers }) };
   };
-  const first = await attempt();
-  if (first.res.status !== 401 || !sessionRenewer) return first.res;
-  if (!(await sessionRenewer(first.token).catch(() => false))) return first.res;
-  await first.res.body?.cancel().catch(() => undefined);
-  return (await attempt()).res;
+  let answered = await attempt();
+  if (answered.res.status !== 401) return answered;
+  const renewed =
+    sessionRenewer !== null &&
+    !isSomeoneElses(work) &&
+    (await sessionRenewer(answered.token).catch(() => false));
+  if (renewed && !isSomeoneElses(work)) {
+    await answered.res.body?.cancel().catch(() => undefined);
+    answered = await attempt();
+  }
+  if (answered.res.status !== 401 || !isSomeoneElses(work)) return answered;
+  // Someone else is signed in by now. The request is not theirs to send again, and the refusal is not theirs either: it
+  // must not reach a caller that would have their session renewed or ended over it.
+  await answered.res.body?.cancel().catch(() => undefined);
+  throw new SessionExpiredError();
 }
+
+/** The longest one check of the session is given. Past it the server counts as unreachable, and the next request that
+ *  needs the session asks again: a connection that hangs must not stand in the way of every later check. */
+const VERIFY_TIMEOUT_MS = 90_000;
 
 /** Check the current Clerk session against the server.
  *  - 200 (or an ungated server) -> true (unlocked)
  *  - 401 -> false (no/invalid session -> prompt sign-in)
  *  - network error / other (e.g. Clerk verification temporarily unavailable
- *    server-side) -> throws (can't currently tell -> offline, not locked). */
+ *    server-side) -> throws (can't currently tell -> offline, not locked).
+ *
+ *  Where requests are held for its answer (the desktop app, ./sessionGate.ts), only the server's own yes counts: a 404,
+ *  or a 200 that is not its answer, comes from something in front of it, confirms nobody and throws too. */
 export async function verifyAccess(): Promise<boolean> {
-  // The one request that does not wait for the confirmation: it is the confirmation.
-  const res = await sendNoting(`${apiBase()}/auth/verify`, {}, (u, i) => fetch(u, i), false);
-  if (res.status === 401) return false;
-  if (res.status === 404) return true; // server has no gate endpoint -> open
-  if (!res.ok) throw new Error(`verify ${res.status}`);
-  return true;
+  const work = workNow();
+  const giveUp = new AbortController();
+  const timer = setTimeout(() => giveUp.abort(), VERIFY_TIMEOUT_MS);
+  try {
+    // The one request that does not wait for the confirmation: it is the confirmation.
+    const { token, res } = await sendNoting(
+      `${apiBase()}/auth/verify`,
+      owned(work, { signal: giveUp.signal }),
+      (url, init) =>
+        isSomeoneElses(work) ? Promise.reject(new SessionExpiredError()) : fetch(url, init),
+      false,
+    );
+    if (res.status === 401) return false;
+    if (!work && res.status === 404) return true; // server has no gate endpoint -> open
+    if (!res.ok) throw new Error(`verify ${res.status}`);
+    if (!work) return true;
+    const answer = (await res.json()) as { ok?: unknown } | null;
+    if (answer?.ok !== true) throw new Error("verify: not the server's answer");
+    sessionConfirmed({
+      server: work.server,
+      epoch: work.epoch,
+      account: token ? accountOf(token) : null,
+    });
+    return true;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export interface Profile {
@@ -183,7 +239,7 @@ export async function fetchExportPolicy(userId: string): Promise<ExportPolicy | 
       { cache: "no-store", signal: controller.signal },
       (url, init) => {
         sentToken = new Headers(init.headers).get("Authorization")?.slice(7) ?? null;
-        return fetch(url, init);
+        return accountFetch(url, init);
       },
     );
     if (!res.ok) return null;

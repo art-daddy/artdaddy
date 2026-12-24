@@ -7,14 +7,24 @@
 // transcript, so no breadcrumbs are needed to reconstruct the story.
 import * as Sentry from "@sentry/react";
 
+import {
+  isConfirmedAccount,
+  isSomeoneElses,
+  onSessionConfirmed,
+  workNow,
+} from "../api/sessionGate";
 import { platform } from "../platform";
 import { hostInfo, hostTag, resolveHostInfo } from "../platform/host";
 import { useAuth } from "../store/auth";
 
 let enabled = false;
-let identity: { id: string; email?: string } | null = null;
+type Person = { id: string; email?: string };
+/** Who the app says is signed in. */
+let named: Person | null = null;
+/** Whom a report may name: `named`, once the server has confirmed them (src/api/sessionGate.ts). */
+let identity: Person | null = null;
 let offAuth: (() => void) | null = null;
-const pendingErrors = new Set<(user: typeof identity) => void>();
+const pendingErrors = new Set<(user: Person | null) => void>();
 
 // The active project/transcript/model ids — set once per turn. Kept independent
 // of `enabled` so the ids are still forwarded to the SERVER (which may run its
@@ -99,15 +109,18 @@ function beforeSend(
   const auth = useAuth.getState();
   if (auth.status === "locked" || (auth.status === "offline" && !auth.hasStoredSession))
     return null;
-  const attach = (user: typeof identity): Sentry.ErrorEvent | null => {
-    if (!user || (event.user?.id && event.user.id !== user.id)) return null;
+  // An editor that opened before the check is somebody's from its first moment: an error in it is not given to
+  // whoever signs in next.
+  const work = auth.early ? workNow() : undefined;
+  const attach = (user: Person | null): Sentry.ErrorEvent | null => {
+    if (!user || isSomeoneElses(work) || (event.user?.id && event.user.id !== user.id)) return null;
     event.user = { ...user };
     return event;
   };
-  if (identity) return attach(identity);
+  if (identity && isConfirmedAccount(identity.id)) return attach(identity);
   if (pendingErrors.size >= 50) return null;
   return new Promise((resolve) => {
-    const deliver = (user: typeof identity): void => {
+    const deliver = (user: Person | null): void => {
       clearTimeout(timeout);
       pendingErrors.delete(deliver);
       resolve(attach(user));
@@ -159,11 +172,16 @@ export function initSentry(): boolean {
   });
   enabled = true;
   offAuth?.();
-  offAuth = useAuth.subscribe((auth) => {
+  const offStatus = useAuth.subscribe((auth) => {
     if (auth.status === "locked" || (auth.status === "offline" && !auth.hasStoredSession)) {
       identifyUser(null);
     }
   });
+  const offConfirmed = onSessionConfirmed(publishIdentity);
+  offAuth = () => {
+    offStatus();
+    offConfirmed();
+  };
   tagHost();
   // The authoritative OS/arch needs an IPC round-trip; tag again once it lands.
   void resolveHostInfo().then(tagHost, () => {});
@@ -214,21 +232,25 @@ export function correlationBody(): { project_id?: string; transcript_id?: string
  *
  *  This is deliberate PII: `sendDefaultPii` stays off (no IPs, no request bodies, no
  *  headers) and user CONTENT is still scrubbed — the identity is the exception, because a
- *  bug report we cannot trace to a person is a bug we cannot follow up. */
+ *  bug report we cannot trace to a person is a bug we cannot follow up.
+ *
+ *  Nobody is named, and nothing waiting is sent, before the server has confirmed them. */
 export function identifyUser(userId: string | null, email?: string | null): void {
   if (!enabled) return;
-  if (!userId || (identity && identity.id !== userId)) {
+  if (!userId || (named && named.id !== userId)) {
     for (const deliver of [...pendingErrors]) deliver(null);
-  }
-  if (!userId) {
     identity = null;
     Sentry.setUser(null);
-    return;
   }
-  identity = {
-    id: userId.slice(0, 200),
-    ...(email ? { email: email.slice(0, 320) } : {}),
-  };
+  named = userId
+    ? { id: userId.slice(0, 200), ...(email ? { email: email.slice(0, 320) } : {}) }
+    : null;
+  publishIdentity();
+}
+
+function publishIdentity(): void {
+  if (!named || !isConfirmedAccount(named.id)) return;
+  identity = named;
   Sentry.setUser(identity);
   for (const deliver of [...pendingErrors]) deliver(identity);
 }
@@ -237,6 +259,7 @@ export function __resetSentry(): void {
   for (const deliver of [...pendingErrors]) deliver(null);
   offAuth?.();
   offAuth = null;
+  named = null;
   identity = null;
   enabled = false;
 }

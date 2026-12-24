@@ -641,10 +641,11 @@ describe("a renewal for an editor opened for one account", () => {
     jsonResponse(200, { access_token: tokenFor(sub), refresh_token: refresh, expires_in: 900 });
 
   function keychain(saved: string | null) {
-    const kc = { saved, writeFails: false };
+    const kc = { saved, writeFails: false, writing: Promise.resolve() };
     invoke.mockImplementation(async (cmd: string, args?: { token?: string }) => {
       if (cmd === "load_refresh_token") return kc.saved;
       if (cmd === "store_refresh_token") {
+        await kc.writing;
         if (kc.writeFails) throw new Error("keychain write failed");
         kc.saved = args?.token ?? null;
       }
@@ -697,6 +698,38 @@ describe("a renewal for an editor opened for one account", () => {
       hasStoredSession: true,
     });
     expect(getUserId()).toBe("user_b");
+  });
+
+  // Until the new token is saved the app still holds the one before, so what is asked for meanwhile is that account's
+  // and must not go out with the new token.
+  it("tells what was asked for while a sign-in was being saved from what the new account asks for", async () => {
+    const kc = keychain("rt-a");
+    const { refreshDesktopSession, startDesktopSignIn, handleDeepLinkCallback, getUserId } =
+      await importFresh();
+    const { identityEpoch } = await import("./identity");
+    fetchMock.mockResolvedValueOnce(renewedAs("user_a"));
+    await refreshDesktopSession();
+    const asked = identityEpoch();
+    fetchMock.mockResolvedValueOnce(renewedAs("user_a", "rt-a-3"));
+    await refreshDesktopSession();
+    expect(identityEpoch()).toBe(asked); // a renewal: still the same person
+
+    await startDesktopSignIn();
+    const opened = invoke.mock.calls.find(([cmd]) => cmd === "open_desktop_auth")![1].url;
+    const state = new URL(opened).searchParams.get("state")!;
+    let saved!: () => void;
+    kc.writing = new Promise<void>((resolve) => (saved = resolve));
+    fetchMock.mockResolvedValueOnce(renewedAs("user_b"));
+    const signingIn = handleDeepLinkCallback(`artdaddy://auth/callback?code=c&state=${state}`);
+    await vi.waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("store_refresh_token", { token: "rt-user_b-2" }),
+    );
+    expect(getUserId()).toBe("user_a");
+    const askedMeanwhile = identityEpoch();
+    saved();
+    await expect(signingIn).resolves.toEqual({ ok: true });
+    expect(getUserId()).toBe("user_b");
+    expect(identityEpoch()).not.toBe(askedMeanwhile);
   });
 
   it("leaves a token another writer saved meanwhile in the keychain", async () => {
