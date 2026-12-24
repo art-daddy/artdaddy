@@ -28,6 +28,7 @@ vi.mock("./renderer", () => ({
     dispose = vi.fn();
     captureJpeg = vi.fn(async () => new Uint8Array([42]).buffer);
     hasTexture = vi.fn(() => false);
+    dropTextures = vi.fn();
   },
 }));
 vi.mock("./loader", () => ({ loadImage: state.load }));

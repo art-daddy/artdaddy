@@ -126,6 +126,12 @@ const PUMP_MARGIN = 12; // samples fed past the target to flush the reorder buff
 export const INDEX_CHUNK = 1 << 20; // bytes per read while hunting the moov (Tauri caps a range at ~1 MB)
 export const INDEX_BUDGET = 64 << 20; // give up looking for an index after this much; a file whose
 // moov never appears is not decodable here anyway, and an unbounded hunt is the bug we are fixing
+/** A part of the file that could not be read is asked for again after this long, then after twice as long each time. The
+ *  draw loop asks 60 times a second: without a pause a drive that is gone would be asked as often. */
+const READ_AGAIN_MS = 250;
+const READ_AGAIN_MOST_MS = 8000;
+/** So many reads in a row that failed are a failure to report: one is a hiccup that the next makes good. */
+const READS_FAILED = 3;
 
 /** The clock a file's pictures are shown by: its ticks a second, the tick of its first picture, and the one its last
  *  picture ends at. */
@@ -188,6 +194,9 @@ export class VideoSource {
   private wantedEnd = -1; // last sample the playhead needs NOW: what is queued past it is not handed over
   private feeding: Promise<void> = Promise.resolve();
   private feedEpoch = 0; // bumped on restart/seek so in-flight reads drop their output
+  /** Where the file could not be read last (a sample), when it is asked for again, and how many reads in a row that were.
+   *  A read that works ends it. */
+  private unread: { at: number; again: number; times: number } | null = null;
   private drainedRun = -1; // the feedEpoch whose run pump already drained at the stream's end
   private runStart = -1; // keyframe index the current run began at
   private pending: Pending | null = null;
@@ -227,6 +236,11 @@ export class VideoSource {
   /** How many pictures this file's decoder keeps back, as far as was learned. */
   get keptBack(): number {
     return this.held.count;
+  }
+
+  /** The picture the playhead is on, decoded or not: the timestamp it has. */
+  get wants(): number {
+    return this.keepTs;
   }
 
   private load(): Promise<void> {
@@ -578,7 +592,7 @@ export class VideoSource {
    *  are released as soon as they are queued — EncodedVideoChunk copies them. */
   private feedRange(from: number, to: number): void {
     from = Math.max(from, this.requestedIndex + 1);
-    if (from > to) return;
+    if (from > to || (from === this.unread?.at && performance.now() < this.unread.again)) return;
     this.requestedIndex = to;
     const run = this.feedEpoch; // NOT bumped here: sequential feeds append to the same run
     // The pictures that lead the keyframe this run started from (shown before it, decoded after it: HEVC's RASL after
@@ -608,15 +622,15 @@ export class VideoSource {
             bytes += this.samples[j].size;
           }
           const start = this.samples[i].offset;
-          const { bytes: buf } = await this.readRange(start, start + bytes - 1);
+          const read = await this.readRange(start, start + bytes - 1).catch(() => null);
           if (run !== this.feedEpoch || !this.decoder) return;
+          if (!read) return this.readFailed(i);
+          const buf = read.bytes;
           for (; i <= Math.min(j, last()); i++) {
             const s = this.samples[i];
             const at = s.offset - start;
-            if (at + s.size > buf.length) {
-              this.onUnreadable?.();
-              return; // short read: stop rather than decode garbage
-            }
+            if (at + s.size > buf.length) return this.readFailed(i); // a short read: not half a picture
+            this.unread = null;
             if (i > key && s.cts < keyCts) {
               this.fedIndex = i;
               continue;
@@ -641,6 +655,15 @@ export class VideoSource {
         if (run === this.feedEpoch && from <= this.fedIndex + 1 && this.fedIndex < to)
           this.requestedIndex = this.fedIndex;
       });
+  }
+
+  /** The file could not be read at sample `i`. It is read again there after a pause, and anywhere else at once. */
+  private readFailed(i: number): void {
+    const times = (this.unread?.times ?? 0) + 1;
+    const pause = Math.min(READ_AGAIN_MS * 2 ** (times - 1), READ_AGAIN_MOST_MS);
+    this.unread = { at: i, again: performance.now() + pause, times };
+    if (times === 1) this.onUnreadable?.();
+    if (times === READS_FAILED) this.onFailure?.("read_failed");
   }
 
   private onOutput(frame: VideoFrame): void {

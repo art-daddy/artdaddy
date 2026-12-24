@@ -35,6 +35,7 @@ vi.mock("./renderer", () => ({
     };
     setTexture = () => undefined;
     hasTexture = () => false;
+    dropTextures = () => undefined;
     dispose = () => undefined;
   },
 }));

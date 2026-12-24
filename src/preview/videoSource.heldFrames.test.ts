@@ -55,8 +55,10 @@ const shapes = allShapes.filter((shape) => shape !== "oneGroup");
 const USUAL = { keeps: 0, pumpsEach: 0, countsQueue: true, keyPushes: true, begun: true };
 const decoder = { ...USUAL };
 
-/** What the source asked to read, while a test answers by hand: one 1 MB read after another. */
-const reads = { byHand: false, waiting: [] as Array<() => void> };
+/** What the source asked to read, while a test answers by hand: one 1 MB read after another. And how often it `asked`,
+ *  whether the file is `refused`, and where it ends when it was cut short. */
+const READABLE = { byHand: false, refused: false, upTo: Infinity };
+const reads = { ...READABLE, waiting: [] as Array<() => void>, asked: 0 };
 const ZEROS = new Uint8Array(1 << 20);
 
 let open = 0;
@@ -130,8 +132,7 @@ class FakeDecoder {
 
 beforeEach(() => {
   Object.assign(decoder, USUAL);
-  reads.byHand = false;
-  reads.waiting.length = 0;
+  Object.assign(reads, READABLE, { waiting: [], asked: 0 });
   open = 0;
   mostOpen = 0;
   live.clear();
@@ -152,7 +153,7 @@ afterEach(() => {
 
 /** A source over a made-up file: `size` bytes a picture, back to back, everything shown two pictures
  *  late, as a muxer writes a file with B-frames. */
-function clip(shape: Shape, size = 100): VideoSource {
+function clip(shape: Shape, size = 100, onFailure?: (reason: string) => void): VideoSource {
   const stored = SHAPES[shape];
   decoder.keyPushes = shape !== "openGroups";
   const samples = stored.map(({ at, key }, i) => ({
@@ -168,10 +169,13 @@ function clip(shape: Shape, size = 100): VideoSource {
   };
   vi.spyOn(proto, "load").mockResolvedValue();
   vi.spyOn(proto, "readRange").mockImplementation(async (from, to) => {
+    reads.asked++;
     if (reads.byHand) await new Promise<void>((answer) => reads.waiting.push(answer));
-    return { bytes: ZEROS.subarray(0, to - from + 1), start: from, total: samples.length * size };
+    if (reads.refused) throw new Error("the drive is gone");
+    const bytes = ZEROS.subarray(0, Math.max(0, Math.min(to + 1, reads.upTo) - from));
+    return { bytes, start: from, total: samples.length * size };
   });
-  return Object.assign(new VideoSource("asset://clip.mp4"), {
+  return Object.assign(new VideoSource("asset://clip.mp4", onFailure), {
     samples,
     config: { codec: "avc1.640028" },
     timescale: FPS * LASTS,
@@ -368,6 +372,58 @@ describe("the pictures held open stay few, wherever the playhead goes meanwhile"
   });
 });
 
+// A drive that was pulled out, a file cut short. The draw loop asks 60 times a second, and the picture before stays on
+// the stage only for a moment: the file has to be asked again, not that often, and the failure said.
+describe("a part of the file that cannot be read", () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  /** The draw loop for so many seconds with the playhead on picture `at`. Answers what there is to draw after that. */
+  async function seconds(source: VideoSource, at: number, count: number): Promise<number | null> {
+    let shown: number | null = null;
+    for (let i = 0; i < count * 60; i++) {
+      shown = await turn(source, at);
+      vi.advanceTimersByTime(16);
+    }
+    return shown;
+  }
+
+  it.each([
+    ["is refused", { refused: true }],
+    ["ends too early", { upTo: 550 }],
+  ])("%s: it is asked for again, but seldom, said once, and shown once it is there", async (_what, broken) => {
+    const said: string[] = [];
+    const source = clip("inOrder", 100, (reason) => said.push(reason));
+    Object.assign(reads, broken);
+    expect(await seconds(source, 10, 10)).toBe(null);
+    expect(reads.asked).toBeGreaterThanOrEqual(4);
+    expect(reads.asked).toBeLessThanOrEqual(12);
+    await seconds(source, 10, 60);
+    expect(said).toEqual(["read_failed"]);
+    Object.assign(reads, READABLE);
+    expect(await seconds(source, 10, 9)).toBe(10);
+  });
+
+  it("does not keep the rest of the file waiting", async () => {
+    const source = clip("inOrder");
+    reads.refused = true;
+    await seconds(source, 10, 5);
+    reads.refused = false;
+    expect(await rest(source, 70, 5)).toBe(true); // no time goes by here
+    expect(await rest(source, 10, 5)).toBe(true);
+  });
+
+  it("only once is no failure, and its picture comes soon", async () => {
+    const said: string[] = [];
+    const source = clip("inOrder", 100, (reason) => said.push(reason));
+    reads.refused = true;
+    await turn(source, 10);
+    reads.refused = false;
+    expect(await seconds(source, 10, 0.5)).toBe(10);
+    expect(said).toEqual([]);
+  });
+});
+
 describe("playback", () => {
   it.each(shapes.flatMap((shape) => [0, 2, 5, 9, 16].map((n) => [shape, n] as const)))(
     "%s keeps moving when the decoder keeps %i back",
@@ -402,6 +458,7 @@ describe("a picture that is not there yet", () => {
     Object.assign(source, { config });
     source.pump(during(10));
     said.add(source.waitsFor);
+    expect(source.wants).toBe(stamp(10)); // the timestamp its picture will have
     for (let i = 0; i < 20; i++) {
       await turn(source, 10);
       said.add(source.waitsFor);
