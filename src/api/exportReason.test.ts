@@ -1,13 +1,22 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
+
 import { describe, expect, it } from "vitest";
 
-import { ENCODER_FAILURE_LOG, FAILURE_TEXT_ROWS } from "../test/failureTexts";
+import {
+  ENCODER_FAILURE_LOG,
+  FAILURE_TEXT_ROWS,
+  H264_SLICES_WARNING,
+  NAMES_LIKE_REASONS,
+  TEXTS_WITH_A_NAME,
+} from "../test/failureTexts";
+import { production, rustFiles, SHELL } from "../test/rustSource";
 import {
   EXPORT_REASON_CODES,
+  FAILED_STEPS,
   FAILURE_REASONS,
-  FOLDER_UNUSABLE,
   reasonOfError,
   reportedReason,
-  SAVE_FAILED,
   type ExportReasonCode,
 } from "./exportReason";
 
@@ -170,21 +179,34 @@ const WINDOWS = {
   pagingDe: "Die Auslagerungsdatei ist zu klein, um diesen Vorgang durchzuführen. (os error 1455)",
 } as const;
 
+/** What the app process says when the system refuses a step (src-tauri/src/jobs.rs `step_failed`): the step, the system with its error
+ *  number, and the system's own words. */
+const refusedAt = (step: string, words: string, system = "windows"): string =>
+  `${step} [${system} ${/os error (\d+)/.exec(words)![1]}]: ${words}`;
+const SAVING = "the finished file could not be saved";
+const FOLDER = "the folder for the finished file could not be used";
+const SOURCE = "a source file could not be read";
+const CHECKING = "the finished file could not be checked";
+const OWN_FILES = "the export's own files could not be written";
+
 // art-daddy/backlog#85: the finished film could not take the place of the old one, which was open in a player, and the person was
-// told "Something went wrong while exporting." The app process hands over Windows' words alone, and they do not say which file they
-// are about; the page knows what it was doing, and says it in front of them (timeline/exportQueue.ts).
+// told "Something went wrong while exporting." Windows' words do not say which file they are about, so the app process says it.
 describe("a finished file that could not be put in its place", () => {
   it.each<[string, string, ExportReasonCode]>([
-    ["the old one is open in another program", WINDOWS.heldEn, "storage_unavailable"],
-    ["the same, on a German PC", WINDOWS.heldDe, "storage_unavailable"],
-    ["the folder refuses it", WINDOWS.refusedDe, "storage_unavailable"],
-    ["the folder is gone", WINDOWS.folderGoneDe, "storage_unavailable"],
+    [
+      "the old one is open in another program",
+      refusedAt(SAVING, WINDOWS.heldEn),
+      "storage_unavailable",
+    ],
+    ["the same, on a German PC", refusedAt(SAVING, WINDOWS.heldDe), "storage_unavailable"],
+    ["the folder refuses it", refusedAt(SAVING, WINDOWS.refusedDe), "storage_unavailable"],
+    ["the folder is gone", refusedAt(SAVING, WINDOWS.folderGoneDe), "storage_unavailable"],
+    ["the drive is full", refusedAt(SAVING, WINDOWS.fullDe), "storage_full"],
     [
       "another export is reading the old one",
       "file is leased by an active export through another path",
       "storage_unavailable",
     ],
-    ["the drive is full", WINDOWS.fullDe, "storage_full"],
     [
       "it is not the file that was checked",
       "export artifact identity differs at publication",
@@ -196,17 +218,17 @@ describe("a finished file that could not be put in its place", () => {
       "verification_failed",
     ],
     ["for a reason nobody has seen before", "unknown export intent", "unknown"],
-  ])("%s", (_what, words, code) => {
-    expect(reasonOfError(`${SAVE_FAILED}${words}`)).toBe(code);
+  ])("%s", (_what, text, code) => {
+    expect(reasonOfError(text)).toBe(code);
   });
 
   it.each([
-    ["is gone", `${FOLDER_UNUSABLE}${WINDOWS.folderGoneDe}`],
+    ["is gone", refusedAt(FOLDER, WINDOWS.folderGoneDe)],
     [
       "is gone, and could not be made",
       `could not make the folder Z:\\Exports: ${WINDOWS.folderGoneDe}`,
     ],
-    ["refuses the export's own file", `${FOLDER_UNUSABLE}${WINDOWS.refusedDe}`],
+    ["refuses the export's own file", refusedAt(FOLDER, WINDOWS.refusedDe)],
     ["is taking another export with that name", "export destination is already reserved"],
   ])("a folder that %s", (_what, text) => {
     expect(reasonOfError(text)).toBe("storage_unavailable");
@@ -241,19 +263,106 @@ describe("a finished file that could not be put in its place", () => {
   });
 });
 
+// The same words of the system are about a different file at every step, so the step decides which file is meant, and the system's number
+// why it was refused.
+describe("the step that failed, and the system's own number for it", () => {
+  it.each<[string, string, ExportReasonCode]>([
+    [
+      "the library file it copies is gone",
+      refusedAt(SOURCE, WINDOWS.fileGoneDe),
+      "source_unavailable",
+    ],
+    [
+      "a clip's file is held by another program",
+      refusedAt(SOURCE, WINDOWS.heldDe),
+      "source_unavailable",
+    ],
+    [
+      "the finished file is gone at its check",
+      refusedAt(CHECKING, WINDOWS.fileGoneEn),
+      "verification_failed",
+    ],
+    [
+      "the finished file is held at its check",
+      refusedAt(CHECKING, WINDOWS.heldEn),
+      "verification_failed",
+    ],
+    ["the app's own files are refused", refusedAt(OWN_FILES, WINDOWS.refusedDe), "unknown"],
+    ["the app's own files find no room", refusedAt(OWN_FILES, WINDOWS.fullDe), "storage_full"],
+    [
+      "the app's own files find no memory",
+      refusedAt(OWN_FILES, WINDOWS.pagingDe),
+      "memory_limit",
+    ],
+  ])("%s", (_what, text, code) => {
+    expect(reasonOfError(text)).toBe(code);
+  });
+
+  it.each<[string, ExportReasonCode, readonly number[]]>([
+    ["windows", "storage_full", [39, 112, 1295]],
+    ["linux", "storage_full", [28, 122]],
+    ["macos", "storage_full", [28, 69]],
+    ["windows", "memory_limit", [8, 14, 1455]],
+    ["linux", "memory_limit", [12]],
+    ["macos", "memory_limit", [12]],
+    // What is a full drive or no memory on one system is something else on another: 112 is a host that is down on Linux, 28 a printer
+    // out of paper on Windows.
+    ["windows", "storage_unavailable", [12, 28, 69, 122]],
+    ["linux", "storage_unavailable", [8, 14, 39, 69, 112, 1455]],
+    ["macos", "storage_unavailable", [8, 14, 39, 112, 122, 1455]],
+  ])("reads the numbers of %s as its own: %s for %j", (system, code, numbers) => {
+    for (const number of numbers)
+      expect(
+        reasonOfError(refusedAt(SAVING, `sagt das System (os error ${number})`, system)),
+        String(number),
+      ).toBe(code);
+  });
+
+  it("reads a number with no system beside it as Windows', and only where nothing says it is another's", () => {
+    const writing = (words: string) => `native output write failed: ${words}`;
+    expect(reasonOfError(writing(WINDOWS.fullDe))).toBe("storage_full");
+    for (const text of [
+      writing("Host is down (os error 112)"),
+      writing("Directory not empty (os error 39)"),
+      "could not make the folder /media/mia/Exports: Le répertoire n'est pas vide (os error 39)",
+    ])
+      expect(reasonOfError(text), text).toBe("storage_unavailable");
+  });
+
+  it("knows every step the app process names, as it names it, and has none that nobody says", () => {
+    const jobs = production(path.join(SHELL, "jobs.rs")).join("\n");
+    const words = new Map(
+      [...jobs.matchAll(/^const (\w+): &str = "([^"]*)";$/gm)].map(([, name, said]) => [name, said]),
+    );
+    const named = [...jobs.matchAll(/\b(?:step_failed\(|identity_during\(Some\()([A-Z_]+)\b/g)].map(
+      ([, name]) => words.get(name),
+    );
+    expect(new Set(named).size).toBe(5);
+    for (const step of named) expect(Object.keys(FAILED_STEPS)).toContain(step);
+    // The way it puts them together, which `refusedAt` above writes too; its own test reads the finished words.
+    expect(jobs).toContain('format!("{step} [{} {number}]: {error}", std::env::consts::OS)');
+    const said = [
+      jobs,
+      ...rustFiles(path.join(SHELL, "jobs", "stream", "output")).flatMap(production),
+      readFileSync(path.join(__dirname, "..", "timeline", "exportQueue.ts"), "utf8"),
+    ].join("\n");
+    for (const step of Object.keys(FAILED_STEPS)) expect(said).toContain(`"${step}`);
+  });
+});
+
 describe("the system's own words, told by their number where they are not in English", () => {
   it.each<[string, ExportReasonCode]>([
-    [WINDOWS.heldEn, "storage_unavailable"],
-    [WINDOWS.heldDe, "storage_unavailable"],
-    [WINDOWS.refusedDe, "storage_unavailable"],
     [WINDOWS.fullEn, "storage_full"],
     [WINDOWS.fullDe, "storage_full"],
-    [WINDOWS.fileGoneEn, "source_unavailable"],
-    [WINDOWS.fileGoneDe, "source_unavailable"],
-    ["export dependency is unavailable at admission", "source_unavailable"],
     [WINDOWS.pagingDe, "memory_limit"],
+    ["export dependency is unavailable at admission", "source_unavailable"],
   ])("files %j under %s", (text, code) => {
     expect(reasonOfError(text)).toBe(code);
+  });
+
+  it("does not guess which file is meant where no step says it", () => {
+    for (const words of [WINDOWS.heldDe, WINDOWS.refusedDe, WINDOWS.fileGoneDe])
+      expect(reasonOfError(words), words).toBe("unknown");
   });
 
   it("reads a program of the app's that could not start as the program's trouble, never as a file of the person's", () => {
@@ -319,19 +428,28 @@ describe("a failure after which the page found a clip's file gone", () => {
         "[in#3 @ 0000021] Error during demuxing: I/O error | Conversion failed!\n",
     ],
     [
-      "the system says that a file is not there",
-      `native streaming render failed: producer 2 could not start: ${WINDOWS.fileGoneDe}\n`,
+      "the app process could not read a clip's file",
+      `native streaming render failed: producer 2 could not start: ${refusedAt(SOURCE, WINDOWS.fileGoneDe)}\n`,
     ],
   ])("is about that file when %s", (_when, text) => {
     expect(reasonOfError(text + found())).toBe("source_unavailable");
   });
 
-  it("never reads the file's name, which can be any words", () => {
-    for (const file of ["memory limit exceeded.mp4", "the disk is full.mp4", "the deadline.mov"])
-      expect(
-        reasonOfError(`native render failed: worker exited with exit code: 1\n${found(file)}`),
-        file,
-      ).toBe("render_failed");
+  it("never beats what the failure itself says of the drive or the memory, whatever that file is called", () => {
+    const clips = "too many clips to render in one pass.mp4";
+    for (const [code, words] of [
+      ["storage_full", "av_interleaved_write_frame(): No space left on device"],
+      ["memory_limit", "Error while filtering: Cannot allocate memory"],
+    ] as const)
+      expect(reasonOfError(`ffmpeg render failed (code=1): ${words}\n${found(clips)}`)).toBe(code);
+  });
+});
+
+// A file or a folder can have any name. What the name says is not what happened to it.
+describe("a failure that names a file", () => {
+  it.each(TEXTS_WITH_A_NAME)("means the same whatever the file is called: %s", (_what, code, text) => {
+    for (const name of ["a.mp4", ...NAMES_LIKE_REASONS])
+      expect(reasonOfError(text(name)), text(name)).toBe(code);
   });
 });
 
@@ -477,6 +595,25 @@ describe("what the app itself found wrong", () => {
       `rendered video could not be validated: spawn failed: ${WINDOWS.refusedDe}`,
     ],
   ])("files %s: %j", (code, text) => {
+    expect(reasonOfError(text)).toBe(code);
+  });
+
+  // The words of a reason in a text that means something else: what the app says of its own records, and what a decoder warns of and
+  // decodes on after.
+  it.each<[ExportReasonCode, string]>([
+    ["unknown", "private export infrastructure namespace changed; restart is required"],
+    ["unknown", "native job has a malformed execution deadline"],
+    ["unknown", "export intent was cancelled or superseded during verification"],
+    ["render_failed", "render execution deadline overflow"],
+    [
+      "render_failed",
+      `ffmpeg render failed (code=-1): ${H264_SLICES_WARNING}Conversion failed!`,
+    ],
+    [
+      "render_failed",
+      `native render failed: worker exited with exit code: 1; stderr: ${H264_SLICES_WARNING}Conversion failed!`,
+    ],
+  ])("does not take a word for the reason: %s, %j", (code, text) => {
     expect(reasonOfError(text)).toBe(code);
   });
 

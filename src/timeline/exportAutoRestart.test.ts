@@ -3489,9 +3489,9 @@ describe("a long export drawn in segments, when it stops", () => {
   // decoder was built for, warned "recompile if there are artifacts", decoded on and ended well on the chip; then the join was refused
   // at its start. The app process says the join never ran, and its error carries no account of a failure (jobs.rs
   // `end_with_own_words`, the refused start of jobs/parallel_tests.rs). Refused for words no reason has of its own, the job's whole
-  // output reads as a check that failed, for the report; refused because a source changed while a segment ran, it reads as that. The
-  // step the export failed on ran no chip's encoder. It fails once, the chip is not set aside, and the person's Try again keeps the
-  // chip.
+  // output reads as a render that failed, never as a check of the finished file (the decoder's "artifacts"); refused because a source
+  // changed while a segment ran, it reads as that. The step the export failed on ran no chip's encoder. It fails once, the chip is not
+  // set aside, and the person's Try again keeps the chip.
   const SEGMENT_WARNED = H264_SLICES_WARNING + encoderWord("completed", false, true, "exit 0");
   const refusedAtStart = (step: number, words: string) =>
     encoderWord("unknown", step === 4, false, "not started") +
@@ -3500,7 +3500,7 @@ describe("a long export drawn in segments, when it stops", () => {
     [
       "because its worker could not be tied to the export's job",
       "could not start ffmpeg: could not tie the render worker to the export's job: Not enough quota is available to process this command. (os error 1816)",
-      "verification_failed",
+      "render_failed",
     ],
     ["because a source changed", "export source changed; recovery refused", "source_changed"],
   ] as const;

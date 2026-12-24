@@ -71,8 +71,7 @@ const onChip = (encoder: EncoderKind): encoder is ChipMaker =>
 const JOIN_REFUSED =
   account({ chip: false, ended: "unknown", final: true, status: "not started" }) +
   "export source changed; recovery refused\nrender step 4 of 4 failed\n";
-/** The same join refused at its start because Windows would not tie its worker to the export's job: words no reason has of its own, so
- *  what another step printed is what the whole output reads as. */
+/** The same join refused at its start because Windows would not tie its worker to the export's job: words no reason has of its own. */
 const JOIN_NOT_TIED =
   account({ chip: false, ended: "unknown", final: true, status: "not started" }) +
   "could not start ffmpeg: could not tie the render worker to the export's job: " +
@@ -298,13 +297,13 @@ describe("the one rule for a failure the graphics chip can cause", () => {
   // Review 187-r3, round 7 (its blocker and both witnesses): the reason the failure's words give used to blame the chip before the
   // step the run failed on was read, and those words can carry the job's whole output. Two segments ended well on AMD's chip, having
   // decoded a source whose pictures hold more slices than FFmpeg's decoder was built for ("recompile if there are artifacts"), and the
-  // join was then refused at its start. Refused for words no reason has of its own, the whole output reads as a check that failed, the
-  // join's own evidence as a render that failed on no chip; refused because a source changed, which has a reason of its own, both read
-  // as that. An export the page found ended after the app restarted, refused at its recovery because a source is now an empty file,
-  // names no step and carries only that error, which reads as a check that failed too and holds no account of the app process's.
+  // join was then refused at its start. Refused for words no reason has of its own, the whole output and the join's own evidence read as
+  // a render that failed, on no chip; refused because a source changed, which has a reason of its own, both read as that. An export the
+  // page found ended after the app restarted, refused at its recovery because a source is now an empty file, names no step and carries
+  // only that error, which reads as a check that failed and holds no account of the app process's.
   it("never takes a reason the job's whole output gives for a failure of the chip: a refused join, a refused recovery", () => {
     for (const [why, join, wholeReads, ownReads] of [
-      ["not tied", JOIN_NOT_TIED, "verification_failed", "render_failed"],
+      ["not tied", JOIN_NOT_TIED, "render_failed", "render_failed"],
       ["a source changed", JOIN_REFUSED, "source_changed", "source_changed"],
     ] as const) {
       const whole = `${SEGMENT_WARNED}${SEGMENT_WARNED}${join}`;
@@ -344,8 +343,11 @@ describe("the one rule for a failure the graphics chip can cause", () => {
   it("holds a failed check of the finished file and an idle stop against the chip as events, never as words", () => {
     expect(failureOf(CHECK_FAILED).code).toBe("verification_failed");
     expect(failureOf(STALLED).code).toBe("time_limit");
-    const gone =
-      "rendered video failed validation (ffprobe failed (code=1): D:/Exports/film.mp4: No such file or directory)";
+    // The check could not be made at all: the PC had no memory for it, or the finished file was gone before it was opened.
+    const checking = (words: string) =>
+      `rendered video failed validation (ffprobe failed (code=1): D:/Exports/film.mp4: ${words})`;
+    const gone = checking("No such file or directory");
+    expect(failureOf(gone).code).toBe("verification_failed");
     for (const encoder of ENCODERS)
       for (const step of [null, undefined]) {
         const chip = onChip(encoder) ? encoder : null;
@@ -354,14 +356,15 @@ describe("the one rule for a failure the graphics chip can cause", () => {
           chipFailureOf(choiceOf(encoder), CHECK_FAILED, { step, checkFailed: true }),
           label,
         ).toBe(chip);
-        expect(chipFailureOf(choiceOf(encoder), CHECK_FAILED, { step }), label).toBeNull();
+        for (const error of [CHECK_FAILED, gone])
+          expect(chipFailureOf(choiceOf(encoder), error, { step }), label).toBeNull();
         expect(chipFailureOf(choiceOf(encoder), STALLED, { step, stop: "idle" }), label).toBe(chip);
         for (const stop of ["ceiling", null, undefined] as const)
           expect(
             chipFailureOf(choiceOf(encoder), STALLED, { step, stop }),
             `${label} / ${stop}`,
           ).toBeNull();
-        for (const error of [gone, WORDS.storage_full!]) {
+        for (const error of [checking("Cannot allocate memory"), WORDS.storage_full!]) {
           expect(failureOf(error).code, error).not.toBe("render_failed");
           for (const run of [{ checkFailed: true }, { stop: "idle" as const }])
             expect(

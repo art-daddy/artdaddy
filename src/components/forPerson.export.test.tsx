@@ -205,7 +205,7 @@ describe("the export screens: a sentence for the person is drawn like the reply"
       projectDir: "/proj",
       state: "failed" as const,
       startedAt: 1_000_000,
-      canRetry: true,
+      canRetry: true as const,
     };
     made.rows = [
       {

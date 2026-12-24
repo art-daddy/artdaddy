@@ -190,6 +190,24 @@ describe("local export resource snapshots", () => {
     });
   });
 
+  // Two exports on two drives must not be charged as one: the page needs to know whether the drives are the same, and nothing else.
+  it("keeps the id of a drive only when it is one the app process makes, and says nothing where it is not", async () => {
+    const [a, b] = ["0123456789abcdef", "fedcba9876543210"];
+    invoke.mockResolvedValueOnce({ ...UNKNOWN, scratch_volume: a, destination_volume: b });
+    expect(await resolveExportResources("")).toEqual({
+      ...UNKNOWN,
+      scratch_volume: a,
+      destination_volume: b,
+    });
+    for (const odd of ["C:\\", "0123456789ABCDEF", `${a}0`, "", 7, null, { id: a }]) {
+      invoke.mockResolvedValueOnce({ ...UNKNOWN, scratch_volume: a, destination_volume: odd });
+      expect(await resolveExportResources(""), JSON.stringify(odd)).toEqual({
+        ...UNKNOWN,
+        scratch_volume: a,
+      });
+    }
+  });
+
   it("does not query native resources for web or already-aborted requests", async () => {
     shell.name = "web";
     expect(await resolveExportResources("C:/qa/movie.mp4")).toEqual(UNKNOWN);

@@ -33,6 +33,7 @@ import {
   promiseLineOf,
   promiseMultipleOf,
   resolutionChoices,
+  roomNeeded,
   runsExtraThreads,
   STREAMED_PART_SECONDS,
   totalExpectation,
@@ -46,6 +47,7 @@ import {
 } from "./exportOptions";
 import { CHIP_CAUTIOUS_GAIN, ENCODER_IDS, FASTER_X264_GAIN, sizeClassOf } from "./exportEncoder";
 import { UNMEASURED_RESERVE_BYTES, planRung } from "./exportPlan";
+import type { ExportResources } from "../platform/host";
 import type { RenderWorkload } from "./renderPlan";
 
 describe("one-pass picture ceiling", () => {
@@ -440,6 +442,100 @@ describe("export preflight assessment", () => {
         },
       ),
       { numRuns: 200 },
+    );
+  });
+
+  describe("an export whose file goes to one drive and whose temporary files stand on another", () => {
+    const [C, D] = ["c".repeat(16), "d".repeat(16)];
+    const GB = 1e9;
+    /** The finding about room for 4 GB of video and 3 GB of temporary files, with 5 GB free on each drive unless said otherwise. */
+    const found = (drives: Partial<ExportResources>) =>
+      assessExport(
+        workload,
+        {
+          ...resources,
+          scratch_free_bytes: 5 * GB,
+          destination_free_bytes: 5 * GB,
+          ...drives,
+        },
+        { ...estimates, finalBytes: 4 * GB, temporaryBytes: 3 * GB },
+        budgets,
+      ).reasons.includes("disk_shortage");
+
+    it("fits when each drive has room for what is put on it", () => {
+      expect(found({ scratch_volume: C, destination_volume: D })).toBe(false);
+      expect(found({ scratch_volume: C, destination_volume: C })).toBe(true);
+    });
+
+    it("does not fit when one of the two is short of its own share", () => {
+      const apart = { scratch_volume: C, destination_volume: D };
+      expect(found({ ...apart, destination_free_bytes: 3.9 * GB })).toBe(true);
+      expect(found({ ...apart, scratch_free_bytes: 2.9 * GB })).toBe(true);
+      expect(found({ ...apart, destination_free_bytes: 4 * GB, scratch_free_bytes: 3 * GB })).toBe(
+        false,
+      );
+    });
+
+    it("is judged as one drive when the PC cannot say which drive one of them is", () => {
+      expect(found({})).toBe(true);
+      expect(found({ scratch_volume: C })).toBe(true);
+      expect(found({ destination_volume: D })).toBe(true);
+    });
+  });
+});
+
+describe("what a request puts on each drive", () => {
+  const drive = fc.constantFrom("a", "b", "c");
+  /** Up to six exports. `real` is where their files stand; `told` is that as the PC says it, which may leave a drive out. */
+  const requests = fc
+    .array(
+      fc.record({
+        finalBytes: fc.integer({ min: 0, max: 1e10 }),
+        temporaryBytes: fc.option(fc.integer({ min: 0, max: 1e10 })),
+        saving: fc.record({ on: drive, told: fc.boolean() }),
+        working: fc.record({ on: drive, told: fc.boolean() }),
+      }),
+      { minLength: 1, maxLength: 6 },
+    )
+    .map((exports) => {
+      const as = (all: boolean) =>
+        exports.map(({ finalBytes, temporaryBytes, saving, working }) => ({
+          finalBytes,
+          temporaryBytes,
+          resources: {
+            destination_volume: all || saving.told ? saving.on : undefined,
+            scratch_volume: all || working.told ? working.on : undefined,
+          },
+        }));
+      return { real: as(true), told: as(false) };
+    });
+
+  it("loses no byte and counts none twice: the drives together hold the whole request", () => {
+    fc.assert(
+      fc.property(requests, ({ real }) => {
+        const on = new Map<string | undefined, number>();
+        roomNeeded(real).forEach(({ destination, scratch }, index) => {
+          on.set(real[index].resources.destination_volume, destination);
+          on.set(real[index].resources.scratch_volume, scratch);
+        });
+        expect([...on.values()].reduce((a, b) => a + b, 0)).toBe(
+          real.reduce((sum, one) => sum + one.finalBytes + (one.temporaryBytes ?? 0), 0),
+        );
+      }),
+      { numRuns: 300 },
+    );
+  });
+
+  it("is never less than it turns out to be, whatever the PC could not say about its drives", () => {
+    fc.assert(
+      fc.property(requests, ({ real, told }) => {
+        const truth = roomNeeded(real);
+        roomNeeded(told).forEach((needed, index) => {
+          expect(needed.destination).toBeGreaterThanOrEqual(truth[index].destination);
+          expect(needed.scratch).toBeGreaterThanOrEqual(truth[index].scratch);
+        });
+      }),
+      { numRuns: 300 },
     );
   });
 });

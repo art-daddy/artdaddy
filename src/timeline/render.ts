@@ -14,6 +14,7 @@ import {
   type CommandStep,
 } from "../tools/command";
 import { causeAt } from "../api/exportReason";
+import { withoutNames } from "../api/failureNames";
 import {
   INTERNAL_DIR,
   isAbsolutePath,
@@ -4814,7 +4815,7 @@ export async function explainRenderExit(
   overArgBudget: boolean,
 ): Promise<CommandResult> {
   if (res.code === 0) return res;
-  if (/ENAMETOOLONG|os error 206|too long/i.test(res.stderr) && overArgBudget)
+  if (/ENAMETOOLONG|os error 206|too long/i.test(withoutNames(res.stderr)) && overArgBudget)
     return {
       ...res,
       stderr:

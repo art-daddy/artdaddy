@@ -253,10 +253,36 @@ describe("the numbers on the screen", () => {
             picture(["disk_shortage"], { spaceNeededBytes: needed, destinationFreeBytes: has }),
           );
           expect(bytesOf(space.facts[0].value)).toBeGreaterThan(bytesOf(space.facts[1].value));
+          const [working] = planQuestions(
+            picture(["disk_shortage"], {
+              destinationShort: false,
+              scratchShort: true,
+              scratchNeededBytes: needed,
+              scratchFreeBytes: has,
+            }),
+          );
+          expect(working.kind).toBe("working_space");
+          expect(bytesOf(working.facts[0].value)).toBeGreaterThan(bytesOf(working.facts[1].value));
         },
       ),
       { numRuns: 600 },
     );
+  });
+
+  it("tells each drive's own share when the video goes to one drive and its temporary files stand on another", () => {
+    const apart = { spaceNeededBytes: 4 * GB, scratchNeededBytes: 3 * GB, scratchShort: true };
+    const [video, working] = planQuestions(picture(["disk_shortage"], apart));
+    expect(video.kind).toBe("output_space");
+    expect(bytesOf(video.facts[0].value)).toBe(4 * GB);
+    expect(video.lines.join(" ")).toMatch(/room on drive D: for the exported video\.$/);
+    expect(working.kind).toBe("working_space");
+    expect(bytesOf(working.facts[0].value)).toBe(3 * GB);
+    const [videos] = planQuestions(picture(["disk_shortage"], { ...apart, count: 3 }));
+    expect(videos.lines.join(" ")).toMatch(/for the exported videos together\.$/);
+    // On one drive the two are one amount, and the words say what it is made of.
+    const [both] = planQuestions(picture(["disk_shortage"], { spaceNeededBytes: 7 * GB }));
+    expect(bytesOf(both.facts[0].value)).toBe(7 * GB);
+    expect(both.lines.join(" ")).toContain("the exported video and its temporary files");
   });
 
   it("says unknown rather than a made-up number", () => {

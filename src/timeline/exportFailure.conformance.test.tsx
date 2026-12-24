@@ -4,9 +4,10 @@
 // The first ends a real export with every reason there is (FAILURE_REASONS: a new one fails here until test/failureTexts.ts has a
 // text for it) and compares what the card offers with what the assistant is told, when it asks and when it is woken.
 //
-// The second reads every text the app itself can end an export with, out of the app process's Rust and the page's TypeScript. It
-// fails when one whose words name a cause would reach the person as "Something went wrong while exporting.": then either the rule
-// (api/exportReason.ts) learns it, or it is said below why the cause is nothing the person can do anything about.
+// The second reads every text the app itself can end an export with, out of the app process's Rust and the page's TypeScript. Each
+// one whose words name a cause stands below under the reason it means, or under why the cause is nothing the person can do anything
+// about, and the rule (api/exportReason.ts) must read it as that. So it fails for a text that would reach the person as "Something
+// went wrong while exporting.", and for one that would reach them as the wrong cause.
 import { cleanup, render, screen } from "@testing-library/react";
 import { readFileSync } from "node:fs";
 import path from "node:path";
@@ -116,8 +117,109 @@ describe("a failed export, whatever its reason", () => {
 const NAMES_A_CAUSE =
   /\b(?:space|disk|capacity|budget|exceeds?|exceeded|too (?:many|much|large|long|big)|memory|deadline|expired|stalled|timed out|denied|permission|read-only|blocked|leased|reserved|missing|gone|offline|not found|unavailable|changed|damaged|corrupt)\b/i;
 
+/** Texts that name a cause the person is told, each under the reason it MEANS. The lists are written from what a text says and where
+ *  the app says it, never from what the rule makes of it. `{...}` stands where a value goes. */
+const MEANS: Readonly<Partial<Record<ExportReasonCode, readonly string[]>>> = {
+  source_unavailable: [
+    "a source file could not be read",
+    "copy export source is unavailable",
+    "copy source unavailable",
+    "export dependency is unavailable at admission",
+    "media offline: clip {} uses '{}', which is not on disk (moved, deleted, or still in the cloud). Relink it in the library.",
+    "still generating — {} is not ready yet. Export once it finishes.",
+    "{} is not in the library. media_refs take library ids (media_...); import a file first.",
+    "{} is offline: its file was moved or deleted. Relink it in the library, then export again.",
+    "{} media files are offline ({}). Relink them in the library, then export again.",
+  ],
+  source_changed: [
+    "copied artifact differs from the admitted library source",
+    "copy source changed before execution",
+    "copy source changed; recovery refused",
+    "export dependency changed during rendering",
+    "export source changed; recovery refused",
+  ],
+  storage_unavailable: [
+    "export destination is already reserved",
+    "file is leased by an active export through another path",
+    "native output flush failed: {error}",
+    "native output write failed: {error}",
+    "path is leased by an active export",
+    "scratch is leased by an active export",
+    "the finished file could not be saved",
+    "the folder for the finished file could not be used",
+  ],
+  size_limit: [
+    "export has no temporary capacity for its pending output",
+    "export scratch budget already exceeded",
+    "export scratch budget exceeded before write",
+    "export scratch entry budget exceeded",
+    "export workspace allocation budget exceeded before write",
+    "export workspace allocation budget exceeded by retained scratch",
+    "export workspace already exceeds its allocation budget",
+    "export workspace already exceeds its temporary budget",
+    "export workspace budget exceeded before write",
+    "export workspace budget exceeded by retained scratch",
+    "export workspace directory budget exceeded",
+    "export workspace entry budget exceeded before infrastructure creation",
+    "export workspace entry budget exceeded before write",
+    "export workspace entry budget exceeded by retained infrastructure",
+    "export workspace entry budget exceeded by retained scratch",
+    "native output capacity exceeded: offset={offset}, bytes={}, cap={}",
+    "pending output exceeds its allocation budget",
+    "render staged text budget exceeded",
+    "render staging entry budget exceeded",
+    "streaming partition count exceeds its native handle budget",
+  ],
+  time_limit: [
+    "export stopped: it had not started making progress after {} min (stalled)",
+    "export stopped: it made no new picture for {} min although the PC stayed busy (stalled)",
+    "export stopped: it made no picture in {} min although the PC stayed busy (stalled)",
+    "export stopped: it made no progress for {} min (stalled)",
+    "render execution deadline expired before worker start",
+    "render execution deadline expired; worker group stopped",
+    "render execution deadline has already expired",
+  ],
+  too_many_clips: [
+    "continuous audio mix exceeds the native command budget; active-source audio scheduling is required",
+    "export dependency count exceeds admission budget",
+    "export dependency count exceeds journal budget",
+    "render command exceeds the safe process command-line limit",
+    "this timeline has too many clips to render in one pass on this computer ({} inputs). Render a shorter section, or combine clips first.\n{}",
+    "too many simultaneous source inputs at project frame {} for the safe render command/native reader budget",
+  ],
+  picture_unreadable: [
+    "render aborted: '{}' could not be decoded into a picture. It may be damaged or not fully downloaded; replace it, or convert it to JPEG or PNG and import that.",
+    "render aborted: '{}' could not be drawn into a picture. It may have been changed or damaged since it was imported; replace it.",
+    "render aborted: '{}' {}.",
+  ],
+  verification_failed: [
+    "destination is not the verified export artifact",
+    "export artifact changed while hashing",
+    "export artifact identity changed",
+    "export artifact identity differs at publication",
+    "export artifact is empty or not a file",
+    "export artifact path changed during publication verification",
+    "ffprobe returned malformed artifact metadata",
+    "published destination identity changed",
+    "published export has no artifact identity",
+    "rendered artifact has no supported output contract; export again with the current client",
+    "rendered audio could not be validated: {}",
+    "rendered audio failed validation ({})",
+    "rendered video could not be validated: {}",
+    "rendered video failed validation ({})",
+    "staged export changed after verification",
+    "streaming artifact identity is unavailable",
+    "the finished file could not be checked",
+    "verified export has no artifact identity",
+  ],
+  interrupted: [
+    "export was interrupted before initial entry ownership was confirmed; existing entries are retained without adoption or deletion",
+    "export was interrupted before its render plan was retained; export again",
+  ],
+};
+
 /** Texts whose words name a cause that is not the person's: "Something went wrong while exporting." and Try again are the truth about
- *  them. One that is reworded, or that the rule learns, leaves the list (the walk says which). */
+ *  them. */
 const NOT_THE_PERSONS: Readonly<Record<string, readonly string[]>> = {
   "the app's own records of its exports": [
     "automatic copy recovery budget exhausted",
@@ -153,6 +255,7 @@ const NOT_THE_PERSONS: Readonly<Record<string, readonly string[]>> = {
     "output intent is no longer eligible while waiting for temporary capacity",
     "output intent vanished while waiting for temporary capacity",
     "output was cancelled or superseded while waiting for temporary capacity",
+    "private export infrastructure namespace changed; restart is required",
     "retained export command identity changed; recovery refused",
   ],
   "what the app could not measure, or was not told": [
@@ -181,9 +284,11 @@ const NOT_THE_PERSONS: Readonly<Record<string, readonly string[]>> = {
     "bundled font changed while staging",
     "bundled render font root is unavailable",
     "could not open the shared memory control of the steps: {error}",
+    "native job has a malformed execution deadline",
     "native output data peer capacity exceeded",
     "native output sink is unavailable",
     "native render work root is unavailable",
+    "render execution deadline overflow",
     "render scratch cleanup parent is unavailable",
     "render staged input changed before worker admission",
     "render staging request changed or its previous write did not complete",
@@ -265,19 +370,33 @@ describe("every text the app itself ends an export with", () => {
     expect(texts).toContain("export stopped: it made no progress for {} min (stalled)");
   });
 
-  it("is read as the cause its words name, or is listed as none of the person's", () => {
-    const unnamed = said.filter(
-      ({ text }) => NAMES_A_CAUSE.test(text) && NAMES_NOTHING.includes(reasonOfError(text)),
-    );
-    const listed = new Set(Object.values(NOT_THE_PERSONS).flat());
+  it("has the reason its words name, and no other", () => {
+    /** The reasons a text may be read as: the one it means, or the two that name nothing. */
+    const due = new Map<string, readonly ExportReasonCode[]>();
+    for (const texts of Object.values(NOT_THE_PERSONS))
+      for (const text of texts) due.set(text, NAMES_NOTHING);
+    for (const [reason, texts] of Object.entries(MEANS))
+      for (const text of texts) {
+        expect(due.has(text), `listed twice: ${text}`).toBe(false);
+        due.set(text, [reason as ExportReasonCode]);
+      }
+
+    const naming = said
+      .map((one) => ({ ...one, read: reasonOfError(one.text) }))
+      .filter(({ text, read }) => NAMES_A_CAUSE.test(text) || !NAMES_NOTHING.includes(read));
+    const line = ({ where, text, read }: (typeof naming)[number]) => `${where}: ${text} (${read})`;
     expect(
-      unnamed.filter(({ text }) => !listed.has(text)).map(({ where, text }) => `${where}: ${text}`),
-      "teach api/exportReason.ts these, or list them with the reason they are not the person's",
+      naming.filter(({ text }) => !due.has(text)).map(line),
+      "says a cause and stands in neither list: put it under what it means",
     ).toEqual([]);
-    const found = new Set(unnamed.map(({ text }) => text));
     expect(
-      [...listed].filter((text) => !found.has(text)),
-      "listed, but no longer said or no longer unnamed",
+      naming.filter(({ text, read }) => !due.get(text)?.includes(read)).map(line),
+      "read as another cause than the one it stands under: teach api/exportReason.ts",
+    ).toEqual([]);
+    const found = new Set(naming.map(({ text }) => text));
+    expect(
+      [...due.keys()].filter((text) => !found.has(text)),
+      "listed, but no longer said",
     ).toEqual([]);
   });
 

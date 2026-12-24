@@ -1,14 +1,10 @@
 // Why an export ended the way it did: the closed list of reasons, which of them the report files, and the
-// rule that reads one off the text a failure arrives in. Its one import imports nothing, on purpose, for the
+// rule that reads one off the text a failure arrives in. Its two imports import nothing, on purpose, for the
 // same reason as exportVocabulary.ts: the report (exportEvents.ts) and the places that explain a failure to
 // the person (the chat card, the assistant's export list) share ONE rule, and the report is replaced
 // wholesale in tests that exercise the queue.
-import {
-  BLOCKED_OPENING,
-  endedByCodeIntegrity,
-  OS_ERROR,
-  refusedByPolicy,
-} from "../lib/appControl";
+import { BLOCKED_OPENING, endedByCodeIntegrity, OS_ERROR, refusedByPolicy } from "../lib/appControl";
+import { withoutFinding, withoutNames } from "./failureNames";
 
 /** The reasons the report files. The server refuses a whole report whose reason it does not know, and its own
  *  test reads this list: a reason is added here only once the server knows it. */
@@ -91,43 +87,59 @@ export function causeOf(text: string): string {
 /** How much of a failure's text is read, so a runaway log cannot make the rule slow. */
 const READ_CHARS = 32_768;
 
-/** What the page puts in front of the system's words when the finished file cannot be put in its place, and when its folder
- *  cannot be used (timeline/exportQueue.ts). The app process hands over the system's words alone: they are in the PC's own
- *  language, and they do not say which file they are about. */
-export const SAVE_FAILED = "the finished file could not be saved: ";
-export const FOLDER_UNUSABLE = "the folder for the finished file could not be used: ";
+/** What the app was doing with a file of the person's when it failed, in the words that open such a failure (lower case), and the
+ *  reason each one means. The app process says the step itself (src-tauri/src/jobs.rs `step_failed`), because the system's words are
+ *  in the PC's own language and do not say which file they are about; then the page's words for a folder it could not make
+ *  (timeline/exportQueue.ts `FOLDER_REFUSAL`), and the app process's as it writes the finished file (src-tauri/src/jobs/stream/output). */
+export const FAILED_STEPS: Readonly<Record<string, ExportReasonCode>> = {
+  "the folder for the finished file could not be used": "storage_unavailable",
+  "the finished file could not be saved": "storage_unavailable",
+  "a source file could not be read": "source_unavailable",
+  "the finished file could not be checked": "verification_failed",
+  "the export's own files could not be written": "unknown",
+  "could not make the folder ": "storage_unavailable",
+  "native output write failed": "storage_unavailable",
+  "native output flush failed": "storage_unavailable",
+};
+/** Such an opening, with the system and its error number where the app process names them: `a source file could not be read
+ *  [windows 32]: ...`. */
+const STEP = new RegExp(
+  `(?:^|: |")(${Object.keys(FAILED_STEPS).join("|")})(?: \\[(windows|linux|macos) (\\d+)\\])?`,
+  "m",
+);
 
-/** Every way a failure about the place the finished file was going opens: those two, the page's for a folder it could not make
- *  (timeline/exportQueue.ts `FOLDER_REFUSAL`), and the app process's as it writes the file (src-tauri/src/jobs/stream/output). */
-const ABOUT_THE_SAVE = [
-  SAVE_FAILED,
-  FOLDER_UNUSABLE,
-  "could not make the folder ",
-  "native output write failed: ",
-  "native output flush failed: ",
-] as const;
+/** The numbers each system gives for a drive with no room left (or no room left for this person or this share), and for memory it
+ *  could not give. A number means nothing without its system: 112 is a full drive on Windows and a host that is down on Linux. Where
+ *  no system is named (`unnamed`), the number is read as Windows', which alone writes its words in the PC's own language, and only
+ *  one that every other system says in other words ({@link NOT_WINDOWS}). */
+const NO_ROOM: Readonly<Record<string, readonly number[]>> = {
+  windows: [39, 112, 1295],
+  linux: [28, 122],
+  macos: [28, 69],
+  unnamed: [39, 112],
+};
+const NO_MEMORY: Readonly<Record<string, readonly number[]>> = {
+  windows: [8, 14, 1455],
+  linux: [12],
+  macos: [12],
+  unnamed: [1455],
+};
+/** What Linux and macOS say with those numbers, and a path of theirs (its root is all that is left of it). */
+const NOT_WINDOWS =
+  /host is down|directory not empty|destination address required|(?:^|[\s'"(=,[])\/(?=$|[:"'\s])/;
 
-/** Windows' numbers for what its words say in the PC's own language, where the rule has only English words: a full drive; a file
- *  or a folder that is not there; one that may not be written (refused, write protected, not ready, open in another program,
- *  locked); and a paging file too small for the memory that was asked. */
-const FULL_NUMBERS: readonly number[] = [39, 112];
-const GONE_NUMBERS: readonly number[] = [2, 3];
-const REFUSED_NUMBERS: readonly number[] = [5, 19, 21, 32, 33];
-const PAGING_FILE_TOO_SMALL = 1455;
-
-const DISK_FULL = /no space left|enospc|disk.*full|not enough space on the disk/;
+const DISK_FULL = /no space left|enospc|\bdisk (?:is )?full\b|not enough space on the disk/;
 const LEASED = /leased by an active export/;
 const SOURCE_GONE =
   /no such file|(?:source|dependency).*(?:missing|unavailable)|enoent|\bis offline\b|\bmedia files? (?:are|is) offline\b|still (?:being )?generat(?:ing|ed)|failed to generate|is not in the library/;
 const NOT_WRITABLE =
   /permission denied|access is denied|eacces|read.only|destination.*unavailable|destination is already reserved/;
 
-/** The page's own finding, last in the text of a run that failed: a clip's file that is not on the disk now (timeline/render.ts
- *  `offlineInputs`). It looked after the failure, so this alone does not say why the run failed; and the line holds the file's name,
- *  which can be any words at all. */
-const FOUND_GONE = /\bmedia offline: .*$/gm;
-/** ffmpeg could not open an input, or could not read on in it, for any reason but damaged data. */
+/** ffmpeg could not open an input, or could not read on in it, for any reason but damaged data; it was not allowed to open one; and
+ *  it could not open the file it writes, because the folder is not there. */
 const INPUT_LOST = /\berror (?:opening input|during demuxing): (?!invalid data)/;
+const INPUT_REFUSED = /\berror opening input(?: files)?: permission denied/;
+const OUTPUT_FOLDER_GONE = /\berror opening output\b[^\n]*: no such file/;
 /** Nothing but the page's own opening of a run that failed. */
 const SAID_NOTHING = /^\s*(?:ffmpeg render failed \(code=-?\d+\):?)?\s*$/;
 
@@ -137,28 +149,25 @@ const SAID_NOTHING = /^\s*(?:ffmpeg render failed \(code=-?\d+\):?)?\s*$/;
 const REFUSED_START =
   /(?:^|: )(?:could not start [^\s:]+|producer \d+ could not start|could not open the shared memory control of the steps|spawn failed): (.*)$/gm;
 
-/** The system's error number in `words`, or NaN. */
-const systemNumber = (words: string): number => Number(OS_ERROR.exec(words)?.[1]);
-
 const firstLine = (words: string): string => words.split("\n", 1)[0];
 
-/** What a failure about the place the finished file was going says of it, from its own line alone, or null when it says none of
- *  this: a full drive, a check of the finished file that failed, or, for any other number the system gave, a folder or a file
- *  that would not take it. */
-function reasonOfSave(error: string): ExportReasonCode | null {
-  const opening = ABOUT_THE_SAVE.find((words) => error.includes(words));
-  if (opening === undefined) return null;
-  const words = firstLine(error.slice(error.indexOf(opening)));
-  const number = systemNumber(words);
-  if (DISK_FULL.test(words) || FULL_NUMBERS.includes(number)) return "storage_full";
-  if (!Number.isNaN(number) || LEASED.test(words)) return "storage_unavailable";
-  return /artifact|verif|identity/.test(words) ? "verification_failed" : null;
+/** What the system's error number says of the failure `line` tells: no room, no memory, or nothing. `step` is the opening found in
+ *  it, with the system and the number the app process named. */
+function toldByNumber(
+  line: string,
+  step: RegExpExecArray | null,
+): "storage_full" | "memory_limit" | null {
+  const system = step?.[2] ?? "unnamed";
+  if (system === "unnamed" && NOT_WINDOWS.test(line)) return null;
+  const number = Number(step?.[3] ?? OS_ERROR.exec(line)?.[1]);
+  if (NO_ROOM[system].includes(number)) return "storage_full";
+  return NO_MEMORY[system].includes(number) ? "memory_limit" : null;
 }
 
 /** Whether Windows would not let one of the app's own programs run: the page's account of it (tools/helperBlocked.ts), a start
  *  the app process was refused with an app control policy's number or words, or a program ended by its code integrity. */
-function blockedByWindows(said: string, cause: string, refusedStart: string | undefined): boolean {
-  const ended = /\bexit code: 0x([0-9a-f]{8})\b/i.exec(cause)?.[1];
+function blockedByWindows(said: string, error: string, refusedStart: string | undefined): boolean {
+  const ended = /\bexit code: 0x([0-9a-f]{8})\b/.exec(error)?.[1];
   return (
     said.includes(BLOCKED_OPENING) ||
     (refusedStart !== undefined && refusedByPolicy(refusedStart)) ||
@@ -167,14 +176,14 @@ function blockedByWindows(said: string, cause: string, refusedStart: string | un
 }
 
 /** The app's own words for the failures it names itself (timeline/render.ts, src-tauri/src/jobs.rs, jobs/workspace.rs and
- *  jobs/stream): too many clips for one command, a picture that could not be made ready, a file that changed under the export,
- *  and more room, or more files, than the app lets exports use. The budget for its own records (its "infrastructure") is not that
- *  one: nothing about the video makes it fit. */
+ *  jobs/stream): too many clips for one command, a picture that could not be made ready (told before any program ran, so it opens
+ *  the text), a file that changed under the export, and more room, or more files, than the app lets exports use. The budget for its
+ *  own records (its "infrastructure") is not that one: nothing about the video makes it fit. */
 const TOO_MANY_CLIPS =
-  /too many clips to render in one pass|exceeds the safe process command-line limit|too many simultaneous source inputs|continuous audio mix exceeds the native command budget|export dependency count exceeds (?:admission|journal) budget/;
-const PICTURE_UNREADABLE = /\brender aborted: '/;
+  /this timeline has too many clips to render in one pass|exceeds the safe process command-line limit|too many simultaneous source inputs|continuous audio mix exceeds the native command budget|export dependency count exceeds (?:admission|journal) budget/;
+const PICTURE_UNREADABLE = /^\s*(?:ffmpeg render failed \(code=-?\d+\): )?render aborted: '/;
 const SOURCE_CHANGED =
-  /\b(?:export|copy) source changed\b|\bexport dependency changed\b|\bcopied artifact differs from the admitted\b/;
+  /\b(?:export|copy) source changed\b|\bexport dependency changed\b|\bcopied artifact differs from the admitted\b|\ba source file could not be read: export artifact changed\b/;
 const PAST_A_BUDGET =
   /(?:workspace|scratch|staging|staged text) (?:\w+ )?budget (?:already )?exceeded|exceeds its (?:native handle|temporary|allocation) budget|no temporary capacity for its pending output|native output capacity exceeded/;
 /** The app process's account of a finished file it did not keep (src-tauri/src/jobs/stream.rs `FinalOutput::finish`): the most the
@@ -184,55 +193,61 @@ const grewToItsLimit = (error: string): boolean => {
   const told = NOT_KEPT.exec(error);
   return told !== null && Number(told[2]) >= Number(told[1]);
 };
-/** The finished file did not pass its check: the app process's words for it, and the page's own (timeline/render.ts
- *  `validateRendered`), whether the check found something wrong or could not be made. */
+/** The page's own check of the finished file failed (timeline/render.ts `validateRendered`), whether it found something wrong or
+ *  could not be made: whatever ffprobe says in it is about the finished file, never about a clip or a folder. */
+const CHECKING = /\brendered (?:video|audio) (?:failed validation|could not be validated)\b/;
+/** The finished file did not pass its check: that one, and the app process's words for its own. A decoder that warns of "artifacts" and
+ *  decodes on says nothing of it. */
 const CHECK_FAILED =
-  /artifact|verification|destination identity|frame.*count|duration.*mismatch|failed validation|could not be validated/;
+  /\bartifact\b|\bverification failed\b|\b(?:failed|after) verification\b|destination identity|frame.*count|duration.*mismatch|failed validation|could not be validated/;
+/** A time limit that passed, and an app that closed under an export. The app process has a deadline and a restart in what it says of its
+ *  own records too, which is neither. */
+const OUT_OF_TIME = /\bdeadline (?:passed|expired|exceeded)\b|execution.*expired|timed out|\bstalled\b/;
+const APP_CLOSED = /\binterrupted\b|\bapp (?:was )?restarted\b|\bcrash/;
 
-/** The reason a failure's text points at, read from its cause ({@link causeOf}); what the page itself found wrong is read from the
- *  whole text, because it can stand in front of the app process's account. Only the first 32 KiB of each is read. The order is the
- *  order of confidence: a failure the app names itself, then the place the file was going, then the words and numbers of the system
- *  and of ffmpeg (a full disk is named before a render failed). A number is read from the cause's first line only: a later one can
- *  be about something else. A clip's file found gone after the failure is the reason only where the failure itself was about an
- *  input or a file that is not there, or said nothing. */
+/** The reason a failure's text points at: what failed, and the system's own number for why, never a word that stands in a file's name
+ *  (the names are cut out first, and the page's finding of a clip's file gone, which it looked for only after the failure). It is
+ *  read from the failure's cause ({@link causeOf}); what the page itself found wrong is read from the whole text, because it can stand
+ *  in front of the app process's account. Only the first 32 KiB of each is read. The order is the order of confidence: a failure the
+ *  app names itself; a drive with no room and memory the system could not give, whatever was being done; the step that failed, where
+ *  the text says it; then the words of the system and of ffmpeg. A number is read from the failure's own line only: a later one can be
+ *  about something else. The clip found gone is the reason only where ffmpeg lost an input, or said nothing. */
 export function reasonOfError(text: string): ExportReasonCode {
   const all = String(text ?? "");
-  const said = all.slice(0, READ_CHARS);
-  const read = causeOf(all).slice(0, READ_CHARS);
-  const cause = read.replace(FOUND_GONE, "");
-  const foundGone = cause !== read;
-  const refusedStart = [...cause.matchAll(REFUSED_START)].pop()?.[1];
-  if (blockedByWindows(said, cause, refusedStart)) return "helper_blocked";
+  const told = withoutFinding(all);
+  const foundGone = told !== all;
+  const said = withoutNames(told.slice(0, READ_CHARS));
+  const error = withoutNames(causeOf(told).slice(0, READ_CHARS)).toLowerCase();
+  const refusedStart = [...error.matchAll(REFUSED_START)].pop()?.[1];
+  if (blockedByWindows(said, error, refusedStart)) return "helper_blocked";
   if (TOO_MANY_CLIPS.test(said)) return "too_many_clips";
-  if (PICTURE_UNREADABLE.test(said)) return "picture_unreadable";
-  if (SOURCE_CHANGED.test(cause)) return "source_changed";
+  if (PICTURE_UNREADABLE.test(told)) return "picture_unreadable";
+  if (SOURCE_CHANGED.test(error)) return "source_changed";
 
-  const error = cause.toLowerCase();
-  const aboutTheSave = reasonOfSave(error);
-  if (aboutTheSave) return aboutTheSave;
-
-  const line = refusedStart ?? firstLine(error);
-  const number = systemNumber(line);
-  if (DISK_FULL.test(error) || FULL_NUMBERS.includes(number)) return "storage_full";
-  const gone = GONE_NUMBERS.includes(number) && !/no such process/.test(line);
-  if (foundGone && (gone || INPUT_LOST.test(error) || SAID_NOTHING.test(error)))
-    return "source_unavailable";
-  // A start that was refused is about the program, never about a file or a folder of the person's.
-  if (refusedStart === undefined) {
-    if (SOURCE_GONE.test(error) || (gone && causeAt(all) < 0)) return "source_unavailable";
-    const refused = REFUSED_NUMBERS.includes(number) && !/broken pipe/.test(line);
-    if (NOT_WRITABLE.test(error) || LEASED.test(error) || refused) return "storage_unavailable";
-  }
+  const failure = refusedStart ?? error;
+  const step = STEP.exec(failure);
+  const number = toldByNumber(firstLine(failure.slice(step?.index ?? 0)), step);
+  if (DISK_FULL.test(error) || number === "storage_full") return "storage_full";
   if (
     /memory.*(?:budget|limit|exceeded|floor)/.test(error) ||
     MEMORY_REFUSED.test(error) ||
-    number === PAGING_FILE_TOO_SMALL
+    number === "memory_limit"
   )
     return "memory_limit";
+  if (step) return FAILED_STEPS[step[1]];
+
+  // A start that was refused is about the program, and a check is about the finished file: neither is about a clip or a folder.
+  if (refusedStart === undefined && !CHECKING.test(error)) {
+    if (OUTPUT_FOLDER_GONE.test(error)) return "storage_unavailable";
+    const inputGone = foundGone && (INPUT_LOST.test(error) || SAID_NOTHING.test(error));
+    if (inputGone || SOURCE_GONE.test(error) || INPUT_REFUSED.test(error))
+      return "source_unavailable";
+    if (NOT_WRITABLE.test(error) || LEASED.test(error)) return "storage_unavailable";
+  }
   if (PAST_A_BUDGET.test(error) || grewToItsLimit(error)) return "size_limit";
-  if (/deadline|execution.*expired|timed out|\bstalled\b/.test(error)) return "time_limit";
+  if (OUT_OF_TIME.test(error)) return "time_limit";
   if (CHECK_FAILED.test(error)) return "verification_failed";
-  if (/interrupted|restart|crash/.test(error)) return "interrupted";
+  if (APP_CLOSED.test(error)) return "interrupted";
   if (/ffmpeg|encoder|render/.test(error)) return "render_failed";
   return "unknown";
 }

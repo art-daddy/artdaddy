@@ -88,6 +88,7 @@ import {
   estimateExport,
   expectationOf,
   peakSamples,
+  roomNeeded,
   type ExportAssessment,
   type ExportCalibration,
   type ExportEstimates,
@@ -159,8 +160,8 @@ import {
   parseNativeDiagnostics,
   type NativeRunFacts,
 } from "./nativeDiagnostics";
-import { causeAt, causeOf, FOLDER_UNUSABLE, SAVE_FAILED } from "../api/exportReason";
-import { OS_ERROR } from "../lib/appControl";
+import { causeAt, causeOf } from "../api/exportReason";
+import { withoutNames } from "../api/failureNames";
 import { CHIP_CAN_CAUSE } from "./chipRestart";
 import { attempts, type Restarted, type RestartLink } from "./exportAttempts";
 import { checkForExport } from "./exportReads";
@@ -993,9 +994,10 @@ const HARDWARE_ENCODER_WORDS =
   /\bh264_(?:amf|nvenc|qsv|videotoolbox)\b|\b(?:amf|nvenc|qsv|mfx|nvcuda|cuda|videotoolbox)\b/i;
 
 /** Whether a failure's cause names a hardware encoder ({@link HARDWARE_ENCODER_WORDS}), read from the app process's account of the
- *  failure that came first (`causeOf`): an encoder that only logged its name before another worker failed did not fail. */
+ *  failure that came first (`causeOf`): an encoder that only logged its name before another worker failed did not fail, and a file
+ *  named after one is no encoder (`withoutNames`). */
 function namesHardwareEncoder(error: string): boolean {
-  return HARDWARE_ENCODER_WORDS.test(causeOf(error));
+  return HARDWARE_ENCODER_WORDS.test(causeOf(withoutNames(error)));
 }
 
 /** Words that say something failed. A hardware encoder that names itself with them says it failed; without them it only says
@@ -1005,7 +1007,7 @@ const FAILURE_WORDS = /\b(?:errors?|fail(?:s|ed|ure)?|cannot|can't|could not|una
 
 /** Whether a worker said, anywhere in `stderr`, that a hardware encoder failed: a line that names one with words of a failure. */
 function hardwareEncoderFailedIn(stderr: string): boolean {
-  return stderr
+  return withoutNames(stderr)
     .split(/\r?\n/)
     .some((line) => HARDWARE_ENCODER_WORDS.test(line) && FAILURE_WORDS.test(line));
 }
@@ -1370,10 +1372,6 @@ export interface ExportSubmission {
  *  assistant what to do about it (exportItems.ts) recognises it by this. */
 export const FOLDER_REFUSAL = "could not make the folder ";
 
-/** A refusal of the app process that is about the finished file's own place, saying so (api/exportReason.ts): what the app process
- *  hands over is the system's words alone, in the PC's own language, and they do not say which file they are about. */
-const refusedPlace = (what: string, error: unknown): Error =>
-  new Error(`${what}${error instanceof Error ? error.message : String(error)}`);
 
 export class ExportRequestError extends Error {
   result?: Record<string, unknown>;
@@ -1994,29 +1992,36 @@ async function measurePreflight(
   if (specs.some((spec) => spec.submissionSignal?.aborted || !spec.store.sessionLive()))
     return refuse("cancelled");
   const reasons = new Set(checks.flatMap((check, index) => raisedFor(specs[index], check.reasons)));
-  let spaceNeeded: number | null = null;
-  let destinationShort = false;
+  let room: ReturnType<typeof roomNeeded> | null = null;
+  let shortDestination = -1;
   let scratchShort = false;
   // The files' own size is the least the request needs. Temporary space nothing has measured (most exports run as one command, which has
   // no working files of its own) counts as nothing, so it never keeps the drive the video goes to from being compared with the video, and
-  // it blames neither the drive of the working files nor their limit (art-daddy/backlog#86).
+  // it blames neither the drive of the working files nor their limit (art-daddy/backlog#86). Each drive is compared with what the request
+  // puts on that drive (`roomNeeded`).
   if (checks.every((check) => check.estimates.finalBytes !== null)) {
     const temporaryKnown = checks.every((check) => check.estimates.temporaryBytes !== null);
     const needed = checks.reduce(
       (total, check) => total + check.estimates.finalBytes! + (check.estimates.temporaryBytes ?? 0),
       0,
     );
-    spaceNeeded = needed;
-    destinationShort = snapshots.some(
-      (snapshot) =>
-        snapshot.destination_free_bytes !== null && needed > snapshot.destination_free_bytes,
+    const each = roomNeeded(
+      checks.map(({ estimates }, index) => ({
+        finalBytes: estimates.finalBytes!,
+        temporaryBytes: estimates.temporaryBytes,
+        resources: snapshots[index],
+      })),
+    );
+    room = each;
+    shortDestination = snapshots.findIndex(
+      ({ destination_free_bytes: free }, index) => free !== null && each[index].destination > free,
     );
     scratchShort =
       temporaryKnown &&
       snapshots.some(
-        (snapshot) => snapshot.scratch_free_bytes !== null && needed > snapshot.scratch_free_bytes,
+        ({ scratch_free_bytes: free }, index) => free !== null && each[index].scratch > free,
       );
-    if (destinationShort || scratchShort) reasons.add("disk_shortage");
+    if (shortDestination >= 0 || scratchShort) reasons.add("disk_shortage");
     if (
       temporaryKnown &&
       snapshots.some(
@@ -2029,12 +2034,10 @@ async function measurePreflight(
   const storageReady = !["disk_unknown", "disk_shortage", "temporary_limit"].some((reason) =>
     reasons.has(reason as (typeof checks)[number]["reasons"][number]),
   );
-  const shortDestination = snapshots.findIndex(
-    (snapshot) =>
-      spaceNeeded !== null &&
-      snapshot.destination_free_bytes !== null &&
-      spaceNeeded > snapshot.destination_free_bytes,
-  );
+  // The drive the question is about: the first that is short, else the first file's.
+  const asked = Math.max(0, shortDestination);
+  const { scratch_volume: workingDrive, destination_volume: savingDrive } = snapshots[asked];
+  const apart = workingDrive !== undefined && savingDrive !== undefined && workingDrive !== savingDrive;
   const seconds = checks.every((check) => check.estimates.seconds !== null)
     ? checks.reduce((total, check) => total + check.estimates.seconds!, 0)
     : null;
@@ -2044,12 +2047,16 @@ async function measurePreflight(
       via: specs[0].via ?? (specs[0].origin ? "chat" : "other"),
       count: specs.length,
       reasons,
-      spaceNeededBytes: spaceNeeded,
-      destinationFreeBytes: least(snapshots.map((snapshot) => snapshot.destination_free_bytes)),
+      spaceNeededBytes: room && room[asked].destination,
+      ...(room && apart ? { scratchNeededBytes: room[asked].scratch } : {}),
+      destinationFreeBytes:
+        shortDestination < 0
+          ? least(snapshots.map((snapshot) => snapshot.destination_free_bytes))
+          : snapshots[asked].destination_free_bytes,
       scratchFreeBytes: least(snapshots.map((snapshot) => snapshot.scratch_free_bytes)),
-      destinationShort,
+      destinationShort: shortDestination >= 0,
       scratchShort,
-      drive: driveOf(specs[Math.max(0, shortDestination)].destPath),
+      drive: driveOf(specs[asked].destPath),
       movable: specs.length === 1 && specs[0].movable === true,
       seconds,
       secondsGuessed: checks.some((check) => check.estimates.secondsGuessed === true),
@@ -2500,20 +2507,15 @@ async function admitExport(
           : null;
         if (copyOf && !copyPath) throw new Error("copy export source is unavailable");
         lease?.assertCanCommit();
-        try {
-          await port.prepare(
-            jobId,
-            spec.store.projectDir,
-            spec.stagePath,
-            spec.destPath,
-            spec.copyOf
-              ? { kind: "copy", path: copyPath!, media_ref: spec.copyOf }
-              : { kind: "render", paths: [...spec.dependencies] },
-          );
-        } catch (error) {
-          // A refusal in the app's own words says what it is about already.
-          throw OS_ERROR.test(String(error)) ? refusedPlace(FOLDER_UNUSABLE, error) : error;
-        }
+        await port.prepare(
+          jobId,
+          spec.store.projectDir,
+          spec.stagePath,
+          spec.destPath,
+          spec.copyOf
+            ? { kind: "copy", path: copyPath!, media_ref: spec.copyOf }
+            : { kind: "render", paths: [...spec.dependencies] },
+        );
         lease?.assertCanCommit();
         if (!spec.store.sessionLive() || spec.submissionSignal?.aborted)
           throw new Error("export cancelled during native preparation");
@@ -2965,10 +2967,8 @@ async function settle(x: Settle): Promise<void> {
       } catch (error) {
         const receipt = (await port.list()).find((intent) => intent.id === x.jobId);
         if (!receipt?.identity || (receipt.state !== "publishing" && receipt.state !== "published"))
-          throw refusedPlace(SAVE_FAILED, error);
-        published = await port.publish(x.jobId).catch((again: unknown) => {
-          throw refusedPlace(SAVE_FAILED, again);
-        });
+          throw error;
+        published = await port.publish(x.jobId);
       }
       publishedIdentity = published.identity;
       publicationPending = false;

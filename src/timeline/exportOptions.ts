@@ -1002,6 +1002,32 @@ export function promiseMultipleOf(line: PromiseLine): 2 | 4 {
   return line === "hd" ? 2 : 4;
 }
 
+/** What each export of a request finds on the drives it writes to: everything the request puts on the drive its file goes to, and everything it
+ *  puts on the drive the exporter keeps its temporary files on. The two add up only where they are one drive. A drive the PC could not name is
+ *  taken to be the same one, so a question can come too early and never too late. Temporary space nothing has measured (null) counts as nothing. */
+export function roomNeeded(
+  exports: readonly {
+    readonly finalBytes: number;
+    readonly temporaryBytes: number | null;
+    readonly resources: Pick<ExportResources, "scratch_volume" | "destination_volume">;
+  }[],
+): { readonly destination: number; readonly scratch: number }[] {
+  const same = (a: string | undefined, b: string | undefined): boolean =>
+    a === undefined || b === undefined || a === b;
+  const putOn = (drive: string | undefined): number =>
+    exports.reduce(
+      (total, { finalBytes, temporaryBytes, resources }) =>
+        total +
+        (same(drive, resources.destination_volume) ? finalBytes : 0) +
+        (same(drive, resources.scratch_volume) ? (temporaryBytes ?? 0) : 0),
+      0,
+    );
+  return exports.map(({ resources }) => ({
+    destination: putOn(resources.destination_volume),
+    scratch: putOn(resources.scratch_volume),
+  }));
+}
+
 export function assessExport(
   workload: RenderWorkload,
   resources: ExportResources,
@@ -1046,9 +1072,10 @@ export function assessExport(
     reasons.push("disk_unknown");
   else {
     if (temporary + final > budgets.temporaryBytes) reasons.push("temporary_limit");
+    const [needed] = roomNeeded([{ finalBytes: final, temporaryBytes: temporary, resources }]);
     if (
-      temporary + final > resources.scratch_free_bytes ||
-      temporary + final > resources.destination_free_bytes
+      needed.scratch > resources.scratch_free_bytes ||
+      needed.destination > resources.destination_free_bytes
     )
       reasons.push("disk_shortage");
   }
