@@ -670,26 +670,35 @@ test("a page server that is refused a port starts again on another one, and name
   await assert.rejects(listenOnFreePort(always, 50_000, async () => ++next), /refused: 50000, 50001, 50002, 50003, 50004, 50005 \(listen EACCES/);
   assert.equal(always.asked.length, 6);
 
+  // A pick that only ever returns the refused port ends as well.
+  let same = 0;
+  const once = refusing(denied);
+  await assert.rejects(listenOnFreePort(once, 40_000, async () => { assert.ok(++same < 50, "it went on picking"); return 40_000; }), /refused: 40000 \(listen EACCES/);
+  assert.deepEqual(once.asked, [40_000]);
+
   const broken = refusing(() => Object.assign(new Error("listen EINVAL"), { code: "EINVAL" }));
   await assert.rejects(listenOnFreePort(broken, 40_000), /listen EINVAL/);
   assert.deepEqual(broken.asked, [40_000]);
 });
 
 test("a real Vite server whose port is taken serves on another one", async () => {
-  const holder = net.createServer();
-  await new Promise((resolve) => holder.listen(0, "127.0.0.1", resolve));
-  const held = holder.address().port;
-  const root = await mkdtemp(path.join(os.tmpdir(), "exporter-vite-"));
-  await writeFile(path.join(root, "index.html"), "<!doctype html><title>qa</title>");
-  const server = await createServer({ root, configFile: false, logLevel: "silent", server: { ...(await qaServerOptionsForRun()), port: held } });
+  // How to end each thing, noted as soon as it exists.
+  const ends = [];
   try {
+    const holder = net.createServer();
+    await new Promise((resolve) => holder.listen(0, "127.0.0.1", resolve));
+    ends.push(() => new Promise((resolve) => holder.close(resolve)));
+    const held = holder.address().port;
+    const root = await mkdtemp(path.join(os.tmpdir(), "exporter-vite-"));
+    ends.push(() => rm(root, { recursive: true, force: true }));
+    await writeFile(path.join(root, "index.html"), "<!doctype html><title>qa</title>");
+    const server = await createServer({ root, configFile: false, logLevel: "silent", server: { ...(await qaServerOptionsForRun()), port: held } });
+    ends.push(() => server.close());
     const port = await listenOnFreePort(server, held);
     assert.notEqual(port, held);
     assert.equal(server.httpServer.address().port, port);
   } finally {
-    await server.close();
-    await new Promise((resolve) => holder.close(resolve));
-    await rm(root, { recursive: true, force: true });
+    for (const end of ends.reverse()) await end();
   }
 });
 

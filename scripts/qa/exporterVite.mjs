@@ -30,20 +30,23 @@ const PORT_RETRIES = 5;
 /** Listens on `port`, and on another free one when that is refused: Windows keeps port ranges for itself (EACCES), and a
  *  port that was free when picked can be taken by then. Returns the port the server listens on. */
 export async function listenOnFreePort(server, port, freePort = freeLoopbackPort) {
-  const tried = [port];
-  for (;;) {
-    try {
-      await server.listen(port);
-      return port;
-    } catch (error) {
-      // With strictPort, Vite 5.4 throws an error of its own for a taken port, without a code.
-      if (!["EACCES", "EADDRINUSE"].includes(error.code) && error.message !== `Port ${port} is already in use`) throw error;
-      if (tried.length > PORT_RETRIES)
-        throw new Error(`No port to serve the page on, refused: ${tried.join(", ")} (${error.message})`, { cause: error });
+  const refused = [];
+  let cause;
+  for (let picks = 0; ; picks += 1) {
+    // Only a port not refused before: handed the refused one again, Vite 5.4 serves on 5173.
+    if (!refused.includes(port)) {
+      try {
+        await server.listen(port);
+        return port;
+      } catch (error) {
+        // With strictPort, Vite 5.4 throws an error of its own for a taken port, without a code.
+        if (!["EACCES", "EADDRINUSE"].includes(error.code) && error.message !== `Port ${port} is already in use`) throw error;
+        refused.push(port);
+        cause = error;
+      }
     }
-    // Only a port not tried before: handed the refused one again, Vite 5.4 serves on 5173.
-    do port = await freePort(); while (tried.includes(port));
-    tried.push(port);
+    if (picks === PORT_RETRIES) throw new Error(`No port to serve the page on, refused: ${refused.join(", ")} (${cause.message})`, { cause });
+    port = await freePort();
   }
 }
 
