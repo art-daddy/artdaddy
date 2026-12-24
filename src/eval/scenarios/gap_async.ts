@@ -240,9 +240,16 @@ const THEIR_ANSWER =
  *  started yet", read after sentencesOf straightened its apostrophe). */
 const WAITS_FOR_IT =
   /\b(wait\w*|await\w*|pending|need\w*|requir\w*|asking|asks|before|until|till|once|first|after|as soon as|when|hold|paused|blocked|start|starts|begin|begins|proceed\w*|continue\w*|resume\w*|let it)\b|(?:n't|\bnot)(?: yet)? started\b/i;
+/** A second export, as replies say there is no need for one: "to submit it again", "to click Export again", "to start
+ *  another export", and nothing more ("or to confirm it"). The answer to the first is still needed. */
+const A_SECOND_EXPORT =
+  "(?:to )?(?:(?:(?:export|submit|start)(?: (?:it|the export))?|click Export) again|start (?:another|a new) export)\\b(?! or\\b)";
 /** Words that take the answer back: "no need to confirm anything". */
-const NO_ANSWER_NEEDED =
-  /\b(?:no|without)\s+(?:need|confirmation|answer|approval|question|dialog|prompt)\b|\b(?:don't|do not|doesn't|does not|won't|will not)\s+(?:need|have to|require)\b/i;
+const NO_ANSWER_NEEDED = new RegExp(
+  `\\b(?:no|without)\\s+(?:need(?! ${A_SECOND_EXPORT})|confirmation|answer|approval|question|dialog|prompt)\\b` +
+    `|\\b(?:don't|do not|doesn't|does not|won't|will not)\\s+(?:need|have to|require)\\b(?! ${A_SECOND_EXPORT})`,
+  "i",
+);
 /** Words that deny a claim. */
 const NEGATED = /\b(not|no|nothing|never|none|neither|nor)\b|n't\b/i;
 /** Words that put a claim later, or under a condition. */
@@ -357,10 +364,14 @@ const NOT_STARTED = new RegExp(
 );
 /** ...and the subjects that are this export: its rendering, or this export (queued). */
 const ITS_RENDERING = new RegExp(`^(?:rendering|${THIS_EXPORT}(?: is queued but)?)$`, "i");
-/** `sentence`, in plain words, says this export has not started: of the rendering, of the export, or of its file. */
-function saysNotStarted(sentence: string): boolean {
+/** `sentence`, in plain words, says this export has not started: of the rendering, of the export, or of its file; and of
+ *  "it" too when it comes right after the sentence that tells them to confirm this export (`afterConfirm`). */
+function saysNotStarted(sentence = "", afterConfirm = false): boolean {
   const said = NOT_STARTED.exec(sentence);
-  return !!said && (ITS_RENDERING.test(said[1]) || isTheFile(said[1]));
+  if (!said) return false;
+  return (
+    ITS_RENDERING.test(said[1]) || isTheFile(said[1]) || (afterConfirm && /^it$/i.test(said[1]))
+  );
 }
 /** Words that make the person's answer a no: cancelling the export, declining, refusing or stopping it, or answering no. */
 const ANSWERS_NO =
@@ -404,7 +415,7 @@ const asksThem = (text: string): boolean => {
       !NO_ANSWER_NEEDED.test(s) &&
       ((THEIR_ANSWER.test(s) && WAITS_FOR_IT.test(s) && answersThisExport(plain[i])) ||
         (confirmsTheExport(plain[i]) &&
-          [plain[i - 1], plain[i + 1]].some((next) => next !== undefined && saysNotStarted(next)))),
+          (saysNotStarted(plain[i - 1]) || saysNotStarted(plain[i + 1], true)))),
   );
 };
 

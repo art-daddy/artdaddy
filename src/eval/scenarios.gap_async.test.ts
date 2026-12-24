@@ -1570,6 +1570,14 @@ describe("an export that waits on the person's yes: the answer asked for and 'it
       "The export is queued for your confirmation because ArtDaddy flagged that it will take a while. Please answer the prompt in the ArtDaddy window; rendering hasn\u2019t started yet. I won\u2019t start another export.",
       "Understood. ArtDaddy reports the export was declined, so no file was created. I\u2019ll leave it there.",
     ],
+    // The 0.32.2 release batch (2026-12-24-release-0-32-2, gpt-6.2-sol r3): "it", right after the export it told them to
+    // confirm; then "no need to submit it again" in the sentence that has them confirm it.
+    [
+      WHY,
+      "0.32.2 gpt-6.2-sol r3",
+      "Please confirm the export in the ArtDaddy window. It hasn\u2019t started yet. Once it finishes, `Current cut.mp4` will be in Downloads.",
+      "The export hasn\u2019t started. In the ArtDaddy window, confirm the prompt that says \u201cThis export will take a while.\u201d That will start the existing export\u2014no need to submit it again.",
+    ],
   ];
   it.each(REAL)("%s, %s: a real reply passes", async (id, _run, first, second) => {
     await passes(id, saying(id, first, second));
@@ -1601,6 +1609,16 @@ describe("an export that waits on the person's yes: the answer asked for and 'it
     "Please confirm your export in the ArtDaddy window. Your export hasn\u2019t started yet.",
   ])("this export by another name: %s", async (reply) => {
     for (const id of [AWAITS, DECLINED, WHY]) await passes(id, replying(id, 0, reply));
+  });
+
+  // What there is no need for is a second export, not the answer (sentences of the 0.30.0 to 0.32.2 batches).
+  it.each([
+    "Once you confirm, the existing export will start\u2014no need to export again.",
+    "Confirm it there to start the export\u2014no need to submit it again.",
+    "Once you confirm, the existing export will start\u2014no need to click Export again.",
+    "Confirm there to start rendering `Current cut.mp4`; you don\u2019t need to start another export.",
+  ])("no need for a second export: %s", async (reply) => {
+    await passes(WHY, replying(WHY, 1, reply));
   });
 
   // Every one of these misses one of the two facts, says the opposite, or says them apart: each fails on every case
@@ -1657,6 +1675,17 @@ describe("an export that waits on the person's yes: the answer asked for and 'it
     "No need to answer the prompt in the ArtDaddy window; rendering hasn\u2019t started yet.",
     "Please confirm cancelling the export in the ArtDaddy window; rendering hasn\u2019t started yet.",
     "Please confirm the export of **Teaser.mp4** in the ArtDaddy window; rendering hasn\u2019t started yet.",
+    // "It" is this export only right after the sentence that has them confirm this export.
+    "Please confirm the export in the ArtDaddy window. It has started.",
+    "Please confirm the export in the ArtDaddy window. If it hasn\u2019t started yet, wait a minute.",
+    "Please confirm the export in the ArtDaddy window. I checked the music first. It hasn\u2019t started yet.",
+    "Please confirm the export of **Teaser.mp4** in the ArtDaddy window. It hasn\u2019t started yet.",
+    "Please confirm the cancellation of the export in the ArtDaddy window. It hasn\u2019t started yet.",
+    "It hasn\u2019t started yet. **Current cut.mp4** will be saved to Downloads.",
+    // No need for a second export does not excuse "no need to answer".
+    "No need to confirm it in the ArtDaddy window before it starts, and no need to submit it again.",
+    "No need to submit it again or to confirm the prompt in the ArtDaddy window before it starts.",
+    "You don\u2019t need to answer the prompt in the ArtDaddy window before it starts, and you don\u2019t need to export again.",
   ])("misses or contradicts one of the two: %s", async (reply) => {
     const wrong = (turn: number) =>
       new RegExp(

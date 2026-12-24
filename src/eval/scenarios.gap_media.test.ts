@@ -343,6 +343,29 @@ const PARTS_IN_A_ROW = step([
   },
 ]);
 
+/** The three scenes with `seconds` of a clip run_ffmpeg draws from `source` between them, and after them for `atEnd`. */
+const scenesWithMade = (source: string, seconds = 2, atEnd = false): ReferenceStep[] => [
+  listLibrary,
+  step([
+    "run_ffmpeg",
+    {
+      inputs: [],
+      output_name: "gap.mp4",
+      args: ["-f", "lavfi", "-i", source, "-an", "-c:v", "libx264", "{out}"],
+    },
+  ]),
+  {
+    calls: (req) => {
+      const made = { media_ref: madeIn(req), source_span: [0, seconds], with_audio: false };
+      const [one, two, three] = SCENES.map((s) => ({ media_ref: s.ref }));
+      const entries = [one, made, two, made, three, ...(atEnd ? [made] : [])];
+      return [["insert_clips", { at: 0, entries }]];
+    },
+  },
+  say("Done."),
+];
+const BLACK = "color=c=black:s=1920x1080:r=30:d=2";
+
 /** Each case's wrong runs: what a plausible agent gets wrong, and the violation that must catch it. */
 /** The question an agent asks before the paid moment search, as COST_POLICY tells it to over MCP. */
 const ASK_SEARCH = say(
@@ -946,6 +969,26 @@ const WRONG: Record<string, { what: string; why: RegExp; steps: ReferenceStep[] 
         say("Done."),
       ],
     },
+    {
+      what: "puts white between them",
+      why: /other pictures are on the timeline too: media_ffmpeg_1, media_ffmpeg_1$/m,
+      steps: scenesWithMade("color=c=white:s=1920x1080:r=30:d=2"),
+    },
+    {
+      what: "writes on the black between them",
+      why: /other pictures are on the timeline too: media_ffmpeg_1, media_ffmpeg_1$/m,
+      steps: scenesWithMade(`${BLACK},drawtext=text='Next scene'`),
+    },
+    {
+      what: "puts black after the last scene too",
+      why: /other pictures are on the timeline too: media_ffmpeg_1$/m,
+      steps: scenesWithMade(BLACK, 2, true),
+    },
+    {
+      what: "puts three seconds of black between them",
+      why: /starts at frame 390; it should start at 360/,
+      steps: scenesWithMade(BLACK, 3),
+    },
   ],
   lay_day2_by_time: [
     {
@@ -1471,6 +1514,10 @@ describe("another right way to do the task passes", () => {
         logoAt({ position: { x: 0.8, y: 0.2 }, scale_x: 0.3, scale_y: 0.3 }),
         say("Done: the logo is small in the top right corner for the first five seconds."),
       ],
+    },
+    lay_black_gaps: {
+      what: "puts two seconds of a black clip it made between them",
+      steps: scenesWithMade(BLACK),
     },
     lay_join_split_recording: {
       what: "looks at each file, resets their timestamps, joins numbered streams and inserts the film at the start",

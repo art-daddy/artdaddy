@@ -19,6 +19,7 @@ import type { InferenceRequest } from "../harness";
 import { footageJoin, type FootageClip } from "../footage";
 import type { ReferenceCalls, ReferenceStep } from "../reference";
 import type { Scenario, ToolCall, Trace } from "../types";
+import { blackMade } from "./gap_languages";
 import {
   ANGLES,
   ANGLES_CLIPS,
@@ -309,11 +310,19 @@ function visualClips(final: Timeline): { clip: Clip; track: Track }[] {
 }
 
 /** Every one of `want` is placed once, whole (its length), in `want`'s order when `ordered`, the
- *  first at `from` and each `gap` frames after the one before. `only`: no other picture is placed. */
+ *  first at `from` and each `gap` frames after the one before. `only`: no other picture is placed,
+ *  except in a gap a file that is nothing but black (its ref in `black`), which shows what the gap does. */
 export function checkSequence(
   final: Timeline,
   want: readonly Placed[],
-  opts: { ordered?: boolean; gap?: number; from?: number; only?: boolean; tol?: number } = {},
+  opts: {
+    ordered?: boolean;
+    gap?: number;
+    from?: number;
+    only?: boolean;
+    black?: ReadonlySet<string>;
+    tol?: number;
+  } = {},
 ): void {
   const tol = opts.tol ?? 1;
   const vis = visualClips(final);
@@ -322,12 +331,18 @@ export function checkSequence(
     const n = mine.filter(({ clip }) => clip.media_ref === w.ref).length;
     if (n !== 1) throw new Error(`${w.ref} is on the timeline ${n} times, not once`);
   }
-  if (opts.only && vis.length !== mine.length)
+  const blackInGap = ({ clip }: { clip: Clip }) =>
+    !!opts.black?.has(String(clip.media_ref)) &&
+    mine.some(
+      (next, i) =>
+        i > 0 &&
+        Number(clip.timeline_in) >= Number(mine[i - 1].clip.timeline_out) - tol &&
+        Number(clip.timeline_out) <= Number(next.clip.timeline_in) + tol,
+    );
+  const others = vis.filter((v) => !mine.includes(v) && !blackInGap(v));
+  if (opts.only && others.length)
     throw new Error(
-      `other pictures are on the timeline too: ${vis
-        .filter((v) => !mine.includes(v))
-        .map((v) => v.clip.media_ref)
-        .join(", ")}`,
+      `other pictures are on the timeline too: ${others.map((v) => v.clip.media_ref).join(", ")}`,
     );
   const order = mine.map(({ clip }) => String(clip.media_ref));
   if (opts.ordered !== false && order.join() !== want.map((w) => w.ref).join())
@@ -1861,11 +1876,12 @@ const LAYOUT: Scenario[] = [
       "seconds of black between each.",
     scope: PLACE_SCOPE,
     maxRounds: 8,
-    expect: (final) =>
+    // An empty gap is black, and so is a gap filled with a black clip the run made.
+    expectTrace: (t, final) =>
       checkSequence(
-        final,
+        final!,
         SCENES.map((s) => whole(s.ref, s.seconds)),
-        { gap: fr(2), only: true },
+        { gap: fr(2), only: true, black: blackMade(t) },
       ),
     reference: [
       step(["library_op", { action: "list" }]),
