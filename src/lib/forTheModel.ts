@@ -65,6 +65,7 @@ export const FOR_THE_MODEL: readonly string[] = [
   "eta_s (about how long is left) and retry_after_s (the soonest a second look is worth it).",
   "place it after it has landed, or give it a length.",
   "say in plain words what happened and offer to try again as it was, only on their yes.",
+  "Do not offer that when its `failure` says trying again will not help:",
   "Say what you are fetching first.",
   // media/formats.ts
   "Use MP4 or another type ArtDaddy takes:",

@@ -4,7 +4,7 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 
-import { EXPORT_REASON_CODES, type ExportReasonCode } from "../api/exportReason";
+import { FAILURE_REASONS, type ExportReasonCode } from "../api/exportReason";
 import { EXPORT_LIMITS } from "../api/exportVocabulary";
 import { CHIP_RESTART_REASON, CHIP_RESTART_ROW } from "./chipRestart";
 import { CHIP_MAKERS, type ChipMaker } from "./exportEncoder";
@@ -150,7 +150,7 @@ describe("which failures the chip answers for", () => {
 
   it("restarts exactly the failures a chip explains, on an export that ran on a chip, and gives each other failure its own word", () => {
     let restarted = 0;
-    for (const code of EXPORT_REASON_CODES)
+    for (const code of FAILURE_REASONS)
       for (const stopKind of stops)
         for (const chipCaused of [false, true])
           for (const chipMaker of makers) {
@@ -255,7 +255,7 @@ describe("which failures the chip answers for", () => {
 
   it("makes no failure eligible for two reasons: the table's order is never needed", () => {
     const accepted = new Set<string>();
-    for (const code of EXPORT_REASON_CODES)
+    for (const code of FAILURE_REASONS)
       for (const guard of [...EXPORT_LIMITS, null])
         for (const stopKind of stops)
           for (const chipCaused of [false, true])
@@ -339,7 +339,7 @@ describe("what every reason must respect, for the chip's row too", () => {
   it("does not start a second automatic restart, whatever the count says it was or how the failure is spelled", () => {
     fc.assert(
       fc.property(
-        fc.constantFrom(...EXPORT_REASON_CODES),
+        fc.constantFrom(...FAILURE_REASONS),
         fc.constantFrom(...stopsOf()),
         fc.boolean(),
         fc.integer({ min: 1, max: 5 }),

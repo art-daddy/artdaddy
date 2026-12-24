@@ -1,7 +1,7 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 
-import { EXPORT_REASON_CODES, type ExportReasonCode } from "../api/exportReason";
+import { FAILURE_REASONS, type ExportReasonCode } from "../api/exportReason";
 import { EXPORT_LIMITS, type ExportLimit } from "../api/exportVocabulary";
 import { ENCODER_IDS, type ExportEncoder } from "./exportEncoder";
 import { GIB, ceilingBytes, planRung, type Rung } from "./exportPlan";
@@ -476,7 +476,7 @@ describe("stage 1: the PC itself ran short", () => {
       });
     for (const guard of OWN_CEILING_GUARDS)
       expect(eligibleReasons(facts({ failure: { guard } }))).not.toContain("memory_short");
-    for (const code of EXPORT_REASON_CODES.filter((code) => code !== "memory_limit"))
+    for (const code of FAILURE_REASONS.filter((code) => code !== "memory_limit"))
       expect(decideRestart(facts({ failure: { code } }))).toEqual({
         restart: false,
         why: "not_memory",
@@ -814,7 +814,7 @@ describe("a run that spent extra memory for speed (art-daddy/backlog#474)", () =
       decideRestart(facts({ attempt: { extraMemory: true, rung: 1 } }), WITH_ALL),
     ).toMatchObject({ reason: "extra_memory", override: { frugal: true }, failedRungN: 1 });
     // a failure that is not a memory stop is never its
-    for (const code of EXPORT_REASON_CODES.filter((one) => one !== "memory_limit"))
+    for (const code of FAILURE_REASONS.filter((one) => one !== "memory_limit"))
       expect(eligibleReasons(extraFacts({ failure: { code } }), WITH_ALL), code).not.toContain(
         "extra_memory",
       );
@@ -1013,7 +1013,7 @@ describe("what every reason must respect", () => {
   });
 
   it("does not restart a stop that is not memory, with any limit", () => {
-    for (const code of EXPORT_REASON_CODES.filter((code) => code !== "memory_limit"))
+    for (const code of FAILURE_REASONS.filter((code) => code !== "memory_limit"))
       for (const guard of [...EXPORT_LIMITS, null])
         expect(decideRestart(ceilingFacts({ failure: { code, guard } }), { table: TABLE })).toEqual(
           {
@@ -1410,7 +1410,7 @@ describe("a second reason in the table", () => {
   function exclusivity(rows: readonly AutoRestartReason[]) {
     const violations: string[] = [];
     const accepted = new Set<string>();
-    for (const code of EXPORT_REASON_CODES)
+    for (const code of FAILURE_REASONS)
       for (const guard of [...EXPORT_LIMITS, null])
         for (const chipMaker of [null, "amd"] as const)
           for (const chipCaused of [false, true])
@@ -1599,7 +1599,7 @@ const factsOver: fc.Arbitrary<Over> = fc.record({
   failure: fc.record({
     code: fc.oneof(
       { weight: 9, arbitrary: fc.constant<ExportReasonCode>("memory_limit") },
-      { weight: 1, arbitrary: fc.constantFrom(...EXPORT_REASON_CODES) },
+      { weight: 1, arbitrary: fc.constantFrom(...FAILURE_REASONS) },
     ),
     guard: fc.oneof(
       {

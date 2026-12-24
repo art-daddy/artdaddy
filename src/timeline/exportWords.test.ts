@@ -1,7 +1,7 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 
-import { EXPORT_REASON_CODES, reasonOfError } from "../api/exportReason";
+import { FAILURE_REASONS, reasonOfError } from "../api/exportReason";
 import { EXPORT_MODE_REASONS } from "../api/exportVocabulary";
 import {
   ENCODER_FAILURE_LOG,
@@ -17,6 +17,7 @@ import { NO_TIME_LEFT, type TimeLeft } from "./exportTimeLeft";
 import { STALL_LOG_SECONDS } from "./exportTrace";
 import {
   canSaveElsewhere,
+  canTryAgain,
   describeBusy,
   describeChipFailure,
   describeDialogProgress,
@@ -393,7 +394,7 @@ describe("what Try again will do, in words", () => {
   });
 
   it("says nothing for a failure a gentler setting does not touch", () => {
-    for (const reason of EXPORT_REASON_CODES) {
+    for (const reason of FAILURE_REASONS) {
       if (reason === "memory_limit" || reason === "time_limit") continue;
       for (const rung of [undefined, 0, 1, 2] as const)
         expect(describeTryAgain(reason, rung)).toBe("");
@@ -408,7 +409,7 @@ describe("what Try again will do, in words", () => {
         expect(line).not.toMatch(/gentler|lighter|less memory|faster|quicker/);
       }
     // The ceiling is a stop for time: any other reason keeps saying nothing about it.
-    for (const reason of EXPORT_REASON_CODES) {
+    for (const reason of FAILURE_REASONS) {
       if (reason === "memory_limit" || reason === "time_limit") continue;
       expect(describeTryAgain(reason, 0, 2, true)).toBe("");
     }
@@ -632,8 +633,8 @@ describe("waiting in the queue", () => {
 });
 
 describe("the reason an export stopped, in plain words", () => {
-  it("has a sentence for every reason the report knows, without jargon or codes", () => {
-    for (const code of EXPORT_REASON_CODES) {
+  it("has a sentence for every reason, without jargon or codes", () => {
+    for (const code of FAILURE_REASONS) {
       const sentence = plainFailure(code);
       expect(sentence.length, code).toBeGreaterThan(0);
       expect(sentence).not.toMatch(/ffmpeg|stderr|_limit|_failed|_unavailable|undefined|null/i);
@@ -688,7 +689,7 @@ describe("the reason an export stopped, in plain words", () => {
 describe("what a place with no Try again button says about a failed export", () => {
   it("is the card's own sentence for every reason a text can be read as, and never the text", () => {
     // the table is every way a text can be read: the states that carry no text are the only reasons it does not have
-    expect(EXPORT_REASON_CODES.filter((code) => !(code in FAILURE_TEXTS))).toEqual(
+    expect(FAILURE_REASONS.filter((code) => !(code in FAILURE_TEXTS))).toEqual(
       REASONS_WITHOUT_TEXT,
     );
     for (const [code, text] of FAILURE_TEXT_ROWS) {
@@ -725,7 +726,7 @@ describe("what a place with no Try again button says about a failed export", () 
 
   it("is one of a closed list of sentences for any text at all, with the chip or without it", () => {
     const sentences = new Set<string>([
-      ...EXPORT_REASON_CODES.map((code) => plainFailure(code)),
+      ...FAILURE_REASONS.map((code) => plainFailure(code)),
       describeChipFailure("again"),
     ]);
     // noise with the trigger words of every reason inside it, so each way of reading a text is met
@@ -749,9 +750,26 @@ describe("what a place with no Try again button says about a failed export", () 
   });
 });
 
+describe("Try again", () => {
+  const stops = FAILURE_REASONS.filter((code) => !REASONS_WITHOUT_TEXT.includes(code));
+
+  it("is offered after every failure but the one the same export would meet again: Windows blocks our program", () => {
+    expect(stops.filter((code) => !canTryAgain(code))).toEqual(["helper_blocked"]);
+  });
+
+  it("is not in the sentence of a failure the card offers no Try again for, which says instead that trying again will not help, and no other does", () => {
+    for (const code of stops) {
+      const says = plainFailure(code);
+      // The assistant has no button to miss: these words are how it knows not to offer another try (mcp/instructions.ts).
+      expect(says.includes("trying again will not help"), code).toBe(!canTryAgain(code));
+      if (!canTryAgain(code)) expect(says, code).not.toMatch(/\btry again\b/i);
+    }
+  });
+});
+
 describe("Save somewhere else", () => {
   it("is offered after exactly the failures about the place the file was going, and no other", () => {
-    const offered = EXPORT_REASON_CODES.filter((code) => canSaveElsewhere(code));
+    const offered = FAILURE_REASONS.filter((code) => canSaveElsewhere(code));
     expect(offered).toEqual(["storage_unavailable", "storage_full"]);
   });
 

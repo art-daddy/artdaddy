@@ -27,6 +27,7 @@ import {
   type TraceEvent,
 } from "./exportEvents";
 import { pendingReports, queueReport } from "./exportOutbox";
+import { FAILURE_REASONS } from "./exportReason";
 
 afterEach(() => {
   setClerkTokenProvider(null);
@@ -302,6 +303,23 @@ describe("the export beacon", () => {
       reason_code: "source_unavailable",
       readiness: "unknown",
     });
+  });
+
+  // The app has words for more reasons than the server knows, and the server refuses a whole report whose reason it does not know
+  // (art-daddy/backlog#792). What the failure said still goes with the report.
+  it("files a reason only the app knows as one the server knows: read from the failure, handed over, or kept from an earlier try", async () => {
+    const blocked =
+      "ffmpeg render failed (code=-1): could not start ffmpeg: Eine Anwendungssteuerungsrichtlinie hat diese Datei blockiert. " +
+      "(os error 4551)";
+    expect(await sentBody(blocked)).toMatchObject({ reason_code: "render_failed", error: blocked });
+    const known: readonly string[] = EXPORT_REASON_CODES;
+    for (const code of FAILURE_REASONS) {
+      const filed = (await sent({ status: "failed", reason_code: code })).reason_code;
+      expect(filed, code).toBe(known.includes(code) ? code : "render_failed");
+      expect(composeBody({ status: "failed", reason_code: code })?.reason_code, code).toBe(filed);
+    }
+    for (const junk of ["a reason nobody has", "toString", {}, 5, null, undefined])
+      expect(composeBody({ status: "failed", reason_code: junk })?.reason_code).toBe("unknown");
   });
 
   it.each(["done", "failed"] as const)(

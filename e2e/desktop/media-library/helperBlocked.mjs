@@ -5,8 +5,9 @@
 //   A  nothing blocked: a file is imported and a 1 s timeline exported (timed), as before
 //   B  ffprobe denied: a new file is imported; the window must say Windows blocked ArtDaddy's video helper, not the
 //      file, and the tool read (inspect_media) must hand back a few words that say not to retry
-//   C  ffmpeg denied: an export; the window (the notice or the card) and what an assistant following it is told
-//      (manage_exports) must say the same, never "could not start ffmpeg: <Windows' words>", and no file is written
+//   C  ffmpeg denied: an export; the card must say itself that Windows blocked ArtDaddy's video helper, and offer no Try
+//      again (art-daddy/backlog#792); an assistant following it is told the same with a code of its own (manage_exports),
+//      never "could not start ffmpeg: <Windows' words>", and no file is written
 //   D  allowed again: a new file comes in, inspect_media reads, an export lands, a damaged file is still the file's
 //      failure, and no notice comes back
 // Judged on the window (the notice, the export card, a screenshot), the MCP replies and the exported files.
@@ -50,6 +51,10 @@ const NOTICE =
   /Windows blocked ArtDaddy's video helper on this PC \(Smart App Control or another app control policy\), not your file\./;
 const AGENT_WORDS =
   "Windows blocked ArtDaddy's own video helper on this PC (os error 4551), not the file: do not retry, and do not ask for another copy of it.";
+/** The card's own sentence for an export Windows would not let start (src/timeline/exportWords.ts), which `manage_exports`
+ *  gives the assistant as the row's `failure`. */
+const CARD_WORDS =
+  "Windows blocked ArtDaddy's video helper on this PC, not your file. Nothing can be exported while Windows blocks it, so trying again will not help.";
 // Windows' words for os error 4551 differ by edition and language ("An Application Control policy has blocked this
 // file" on Windows 11, "Your organization used Device Guard to block this app" on Server 2022).
 const WINDOWS_WORDS = /Application Control policy has blocked|Device Guard|support person/i;
@@ -262,15 +267,25 @@ try {
   if (card) time("helper blocked (desktop): export until the card says why", Date.now() - t0);
   report.screen.exportCard = card;
   report.screen.noticeAfterExport = await noticeText();
-  report.screen.tryAgainOffered = !!(await s.exec("return !!document.querySelector('[aria-label^=\"try again \"]');").catch(() => null));
+  // The buttons on this export's card, by what they are called there; null when the window could not be read.
+  report.screen.cardButtons = await s
+    .exec(
+      "return [...document.querySelectorAll('[aria-label=exports] button')].map((b) => b.getAttribute('aria-label') || b.textContent.trim()).filter((l) => l.includes('blocked.mp4'));",
+    )
+    .catch(() => null);
+  report.screen.tryAgainOffered = report.screen.cardButtons?.includes("try again blocked.mp4") ?? null;
   await shot("export-ffmpeg-denied");
   // What an assistant following the export is told (manage_exports list, as the export reply asks it to).
   const followed = exp?.job_id ? await call("manage_exports", { action: "list", job_id: exp.job_id, wait_seconds: card ? 5 : 30 }) : null;
   report.replies.manageExportsFfmpegDenied = followed;
+  const row = followed?.exports?.find((e) => e.job_id === exp?.job_id);
   const exportSaid = `${card}\n${report.screen.noticeAfterExport}\n${JSON.stringify(exp)}\n${JSON.stringify(followed)}`;
   check("C: the export stops", /Export stopped/.test(card ?? ""), card ?? "(no ending on the card in 60 s)");
   check("C: the window says Windows blocked ArtDaddy's video helper (notice or card)", NOTICE.test(report.screen.noticeAfterExport ?? "") || /Windows blocked ArtDaddy's (own )?video helper/.test(card ?? ""), `${card} | ${report.screen.noticeAfterExport}`);
+  check("C: the card itself says Windows blocked the helper, not the file, and that trying again will not help", card?.replace(/\s+/g, " ").includes(CARD_WORDS) && !/Something went wrong/.test(card), card ?? "");
+  check("C: the card offers no Try again and no Save somewhere else, only to put it away", JSON.stringify(report.screen.cardButtons) === JSON.stringify(["dismiss blocked.mp4"]), JSON.stringify(report.screen.cardButtons));
   check("C: the assistant following the export is told Windows blocked ArtDaddy's helper", /Windows blocked ArtDaddy's own video helper/.test(JSON.stringify(followed)), JSON.stringify(followed));
+  check("C: the assistant's row has the failure's own code and the card's sentence, so it does not offer another try", row?.failure_code === "helper_blocked" && row?.failure?.startsWith(CARD_WORDS), JSON.stringify(row ?? followed));
   check("C: nothing says 'could not start ffmpeg', 'spawn failed' or Windows' words", !/could not start|spawn failed/i.test(exportSaid) && !WINDOWS_WORDS.test(exportSaid), exportSaid);
   check("C: no file is written", !existsSync(blocked), blocked);
   const frames = await call("inspect_media", { media_ref: camera?.media_ref, max_frames: 2 });

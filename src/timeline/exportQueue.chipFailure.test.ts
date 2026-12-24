@@ -32,8 +32,13 @@ const WORDS: Partial<Record<ExportReasonCode, string>> = {
     "ffmpeg render failed (code=-1): native render failed: worker exited with signal: 11 (SIGSEGV)",
   interrupted: "the export was interrupted",
   unknown: "it stopped",
+  helper_blocked:
+    "ffmpeg render failed (code=-1): Windows blocked ArtDaddy's own video helper on this PC (os error 4551), not the file",
 };
 const FAILURES = Object.entries(WORDS) as Array<[ExportReasonCode, string]>;
+/** What the page finds wrong by itself. It puts its words in front of the app process's account, so they count wherever they stand
+ *  (api/exportReason.ts), and none of them is a failure of an encoder. */
+const FOUND_BY_THE_PAGE = ["helper_blocked"] as const;
 
 const ENCODERS: readonly EncoderKind[] = ["x264", "x264_fast", ...CHIP_MAKERS];
 const ENGINES = ["file-sequence-v1", "partition-pipes-v1", "segments-v1"] as const;
@@ -183,12 +188,13 @@ describe("the one rule for a failure the graphics chip can cause", () => {
       );
   });
 
-  it("keeps a source, a disk and memory apart from the chip even when its words and a crash of its encoder are there", () => {
+  it("keeps a source, a disk, memory and what the app names itself apart from the chip even when its words and a crash of its encoder are there", () => {
     for (const code of [
       "source_unavailable",
       "storage_full",
       "storage_unavailable",
       "memory_limit",
+      "helper_blocked",
     ] as const)
       expect(
         chipFailureOf(choiceOf("apple"), WORDS[code]!, {
@@ -406,6 +412,7 @@ describe("the one rule for a failure the graphics chip can cause", () => {
     );
     fc.assert(
       fc.property(encoders, engines, words, words, (encoder, engine, before, said) => {
+        fc.pre(!FOUND_BY_THE_PAGE.some((code) => before.includes(WORDS[code]!)));
         const choice = choiceOf(encoder);
         if (causeAt(said) < 0)
           expect(chipFailureOf(choice, said, { step: null, engine })).toBeNull();

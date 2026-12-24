@@ -940,6 +940,27 @@ describe("ExportCard", () => {
       expect(screen.queryByText(/Try again uses/)).toBeNull();
     });
 
+    // art-daddy/backlog#792: while Windows will not let the app's own ffmpeg run, every export on that PC ends the same way.
+    it("is not offered after Windows blocked the app's own video helper, though that export could be started again: the card says why instead", async () => {
+      const sub = await failing(
+        "ffmpeg render failed (code=-1): could not start ffmpeg: Eine Anwendungssteuerungsrichtlinie hat diese Datei blockiert. (os error 4551)",
+      );
+      offerExportRetry(sub.job_id, async () => ({ ok: true }));
+      await whenExportsSettle();
+      expect(listExportRecords()[0].canRetry, "something could start it again").toBe(true);
+      render(<ExportCard />);
+      const said = screen.getByTestId("export-card-failure");
+      expect(said).toBeVisible();
+      expect(said).toHaveTextContent(/^Windows blocked ArtDaddy's video helper on this PC/);
+      expect(said).toHaveTextContent(/trying again will not help/);
+      expect(screen.queryByRole("button", { name: "try again one.mp4" })).toBeNull();
+      expect(screen.queryByText(/^Try again/)).toBeNull();
+      expect(screen.queryByRole("button", { name: "save one.mp4 somewhere else" })).toBeNull();
+      // it stays until the person has read it
+      fireEvent.click(screen.getByRole("button", { name: "dismiss one.mp4" }));
+      expect(screen.queryByText("Export stopped")).toBeNull();
+    });
+
     it("says it is starting and cannot be pressed twice while the new export is being started", async () => {
       const sub = await failing(MEMORY);
       let release!: () => void;

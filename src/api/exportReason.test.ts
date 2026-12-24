@@ -3,8 +3,10 @@ import { describe, expect, it } from "vitest";
 import { ENCODER_FAILURE_LOG, FAILURE_TEXT_ROWS } from "../test/failureTexts";
 import {
   EXPORT_REASON_CODES,
+  FAILURE_REASONS,
   FOLDER_UNUSABLE,
   reasonOfError,
+  reportedReason,
   SAVE_FAILED,
   type ExportReasonCode,
 } from "./exportReason";
@@ -63,9 +65,9 @@ describe("reasonOfError", () => {
     expect(reasonOfError(text)).toBe(code);
   });
 
-  it("answers a reason the report knows, for any text at all", () => {
+  it("answers a reason the app has words for, for any text at all", () => {
     for (const text of ["", " ", "\u0000", "x".repeat(100_000), "NO SPACE LEFT", "💥"])
-      expect(EXPORT_REASON_CODES).toContain(reasonOfError(text));
+      expect(FAILURE_REASONS).toContain(reasonOfError(text));
   });
 
   it("is not fooled by upper case, and looks only at the start of a very long text", () => {
@@ -329,5 +331,66 @@ describe("a failure after which the page found a clip's file gone", () => {
         reasonOfError(`native render failed: worker exited with exit code: 1\n${found(file)}`),
         file,
       ).toBe("render_failed");
+  });
+});
+
+// art-daddy/backlog#792: Windows' app control would not let the app's own ffmpeg run, so no export could work, and the person was
+// told to try again.
+describe("a helper of the app's that Windows would not let run", () => {
+  const BLOCKED = {
+    en: "An Application Control policy has blocked this file. (os error 4551)",
+    de: "Eine Anwendungssteuerungsrichtlinie hat diese Datei blockiert. (os error 4551)",
+    hu: "Egy alkalmazásvezérlési házirend letiltotta ezt a fájlt. (os error 4551)",
+  };
+
+  it.each([
+    [
+      "the page started it, and says so itself",
+      "ffmpeg render failed (code=-1): Windows blocked ArtDaddy's own video helper on this PC (os error 4551), not the file: " +
+        "do not retry, and do not ask for another copy of it.",
+    ],
+    ...Object.entries(BLOCKED).flatMap(([lang, words]): [string, string][] => [
+      [
+        `the app process started it for one command (${lang})`,
+        `ffmpeg render failed (code=-1): could not start ffmpeg: ${words}`,
+      ],
+      [
+        `the app process started it beside others (${lang})`,
+        `native streaming render failed: producer 2 could not start: ${words}`,
+      ],
+    ]),
+    [
+      "it was ended by the PC's code integrity before it printed a word",
+      "native render failed: worker exited with exit code: 0xc0e90002",
+    ],
+    [
+      "at a later step of an export drawn in steps",
+      `ffmpeg render failed (code=-1): frame=  120 fps= 30 q=23.0\n[h264 @ 0000021] mmco: unref short failure\ncould not start ffmpeg: ${BLOCKED.de}`,
+    ],
+    [
+      "and the page then found a clip's file gone too",
+      `native streaming render failed: producer 2 could not start: ${BLOCKED.de}\n` +
+        "media offline: clip v1c uses 'gone.mp4', which is not on disk (moved, deleted, or still in the cloud). " +
+        "Relink it in the library.",
+    ],
+  ])("%s", (_how, text) => {
+    expect(reasonOfError(text)).toBe("helper_blocked");
+  });
+
+  it("does not take another refusal, or another end of a program, for one", () => {
+    for (const text of [
+      `ffmpeg render failed (code=-1): could not start ffmpeg: ${WINDOWS.refusedDe}`,
+      "native render failed: worker exited with exit code: 0xc0000005",
+      "native render failed: worker exited with exit code: 0xc0000135",
+      "Error opening input file D:/clips/Smart App Control explained.mp4.",
+    ])
+      expect(reasonOfError(text), text).not.toBe("helper_blocked");
+  });
+});
+
+describe("reportedReason", () => {
+  it("files every reason under one the server knows: its own when it has one", () => {
+    for (const code of EXPORT_REASON_CODES) expect(reportedReason(code)).toBe(code);
+    for (const code of FAILURE_REASONS) expect(EXPORT_REASON_CODES).toContain(reportedReason(code));
   });
 });

@@ -58,6 +58,7 @@ vi.mock("@tauri-apps/plugin-fs", () => ({
 }));
 
 import { createToolRegistry } from ".";
+import { reasonOfError } from "../api/exportReason";
 import { useProjectNotice } from "../store/projectNotice";
 import { FakeJobs } from "../test/fakeJobs";
 import { ExportMemFs, resetTestDocuments, seededCtx } from "../test/timelineKit";
@@ -399,13 +400,20 @@ describe("the runner: every helper the app starts", () => {
         useProjectNotice.setState({ message: null });
         __resetHelperBlocked();
         // Windows' words of one refusal, with the number of another: the number decides.
-        app.state.answer = () => ({ refused: blocked.replace("4551", String(os)) });
+        const refused = blocked.replace("4551", String(os));
+        app.state.answer = () => ({ refused });
         const r = await new TauriCommandRunner().run("ffprobe", []);
         const isBlock = (os >= 4550 && os <= 4599) || os === 1260;
         expect(r.stderr.startsWith("Windows blocked ArtDaddy's own video helper")).toBe(isBlock);
         expect(notice() !== null).toBe(isBlock);
         expect(reports().length).toBe(isBlock ? 1 : 0);
         if (isBlock) expect(r.stderr).toContain(`(os error ${os})`);
+        // An export that ends on that refusal is told as blocked exactly then, in the page's words or in the app process's own.
+        for (const words of [r.stderr, `could not start ffmpeg: ${refused}`])
+          expect(
+            reasonOfError(`ffmpeg render failed (code=-1): ${words}`) === "helper_blocked",
+            words,
+          ).toBe(isBlock);
       }),
       { numRuns: 300 },
     );
@@ -457,6 +465,10 @@ describe("the app's jobs", () => {
       blockedReply("ffmpeg", { code: -1, stdout: "", stderr: refusedJob("ffmpeg") }),
     );
     expect(r.stderr).not.toMatch(WINDOWS_WORDS);
+    // The card and the assistant read why the export failed off that text (art-daddy/backlog#792).
+    expect(reasonOfError(`ffmpeg render failed (code=${r.code}): ${r.stderr}`)).toBe(
+      "helper_blocked",
+    );
     expect(notice()).toBe(blockedNotice("ffmpeg"));
     expect(reports()).toEqual(["helper_blocked: ffmpeg (start refused, os error 4551)"]);
   });

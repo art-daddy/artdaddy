@@ -47,7 +47,13 @@ import {
   type ExportStarter,
   type TraceEvent,
 } from "./exportVocabulary";
-import { EXPORT_REASON_CODES, causeOf, reasonOfError, type ExportReasonCode } from "./exportReason";
+import {
+  FAILURE_REASONS,
+  causeOf,
+  reasonOfError,
+  reportedReason,
+  type ExportReasonCode,
+} from "./exportReason";
 
 // What happened to an export (the trace, the run facts) is vocabulary shared with the recorder that
 // builds it; it lives in exportVocabulary.ts and is re-exported so a report's callers have one door.
@@ -163,7 +169,7 @@ function reasonFor(ev: ExportEvent): ExportReasonCode {
   if (ev.status === "done") return "none";
   if (ev.status === "cancelled") return "cancelled";
   if (ev.status === "declined") return "declined";
-  if (EXPORT_REASON_CODES.includes(ev.reason_code as ExportReasonCode)) return ev.reason_code!;
+  if (FAILURE_REASONS.includes(ev.reason_code as ExportReasonCode)) return ev.reason_code!;
   return reasonOfError(String(ev.error ?? ""));
 }
 
@@ -207,7 +213,8 @@ export function composeBody(input: Record<string, unknown>): ReportBody | null {
     warnings: Math.round(bounded(input.warnings, 10_000)),
     error: boundedError(scrubHardwareIdentity(String(input.error ?? ""))),
     project_id: String(input.project_id ?? "").slice(0, 200),
-    reason_code: oneOf(EXPORT_REASON_CODES, input.reason_code, "unknown"),
+    // A reason only the app knows is filed as the one the server knows for it.
+    reason_code: reportedReason(oneOf(FAILURE_REASONS, input.reason_code, "unknown")),
     operation: oneOf(EXPORT_OPERATIONS, input.operation, "unknown"),
     project_size_band: oneOf(EXPORT_SIZE_BANDS, input.project_size_band, "unknown"),
     readiness: oneOf(READINESS, input.readiness, "unknown"),

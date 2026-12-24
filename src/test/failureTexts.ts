@@ -19,6 +19,9 @@ export const FAILURE_TEXTS: Readonly<Partial<Record<ExportReasonCode, string>>> 
   render_failed:
     "native render failed: [h264_amf @ 0000028f] Error submitting video frame to the encoder",
   unknown: "something odd",
+  helper_blocked:
+    "ffmpeg render failed (code=-1): Windows blocked ArtDaddy's own video helper on this PC (os error 4551), not the file: " +
+    "do not retry, and do not ask for another copy of it.",
 };
 
 /** The table as rows: the reason, and a text that means it. */

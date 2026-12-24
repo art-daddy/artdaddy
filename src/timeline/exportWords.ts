@@ -595,11 +595,36 @@ export function describeWaiting(position: number): string {
     : "Waiting";
 }
 
-/** After a failure about the place the file was going (a drive that filled up, a folder that would not take it) the
- *  person can choose another folder and the export starts again there (the card's Save somewhere else). A failure
- *  anywhere else is not helped by a different folder, so none is offered. */
+/** Which of the card's two ways on a failure offers, for every reason. Try again: the same export, as it is now, can end another
+ *  way. Save somewhere else (choose another folder and the export starts again there): only after a failure about the place the
+ *  file was going (a drive that filled up, a folder that would not take it), because no other failure is helped by a different
+ *  folder. */
+const OFFERS: Readonly<
+  Record<ExportReasonCode, { readonly again: boolean; readonly elsewhere: boolean }>
+> = {
+  none: { again: false, elsewhere: false },
+  source_unavailable: { again: true, elsewhere: false },
+  storage_unavailable: { again: true, elsewhere: true },
+  storage_full: { again: true, elsewhere: true },
+  memory_limit: { again: true, elsewhere: false },
+  time_limit: { again: true, elsewhere: false },
+  verification_failed: { again: true, elsewhere: false },
+  render_failed: { again: true, elsewhere: false },
+  interrupted: { again: true, elsewhere: false },
+  cancelled: { again: false, elsewhere: false },
+  declined: { again: false, elsewhere: false },
+  unknown: { again: true, elsewhere: false },
+  helper_blocked: { again: false, elsewhere: false },
+};
+
+/** Whether the card offers Try again after this failure. */
+export function canTryAgain(reason: ExportReasonCode): boolean {
+  return OFFERS[reason].again;
+}
+
+/** Whether the card offers Save somewhere else after this failure. */
 export function canSaveElsewhere(reason: ExportReasonCode): boolean {
-  return reason === "storage_unavailable" || reason === "storage_full";
+  return OFFERS[reason].elsewhere;
 }
 
 /** What the card says about Save somewhere else, beside Try again. */
@@ -622,6 +647,8 @@ const PLAIN: Record<ExportReasonCode, string> = {
   cancelled: "The export was cancelled.",
   declined: "You chose not to continue.",
   unknown: "Something went wrong while exporting. Your project was not changed.",
+  helper_blocked:
+    "Windows blocked ArtDaddy's video helper on this PC, not your file. Nothing can be exported while Windows blocks it, so trying again will not help. On a work or school PC, ask whoever manages it to allow ArtDaddy.",
 };
 
 export function plainFailure(code: ExportReasonCode): string {

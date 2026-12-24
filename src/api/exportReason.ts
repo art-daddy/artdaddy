@@ -1,10 +1,12 @@
-// Why an export ended the way it did, as the report files it: a closed list of reasons, and the rule that
-// reads one off the text a failure arrives in. Its one import imports nothing, on purpose, for the same
-// reason as exportVocabulary.ts: the report (exportEvents.ts) and the places that explain a failure to the
-// person (the chat card, the assistant's export list) share ONE rule, and the report is replaced wholesale
-// in tests that exercise the queue.
-import { OS_ERROR } from "../lib/appControl";
+// Why an export ended the way it did: the closed list of reasons, which of them the report files, and the
+// rule that reads one off the text a failure arrives in. Its one import imports nothing, on purpose, for the
+// same reason as exportVocabulary.ts: the report (exportEvents.ts) and the places that explain a failure to
+// the person (the chat card, the assistant's export list) share ONE rule, and the report is replaced
+// wholesale in tests that exercise the queue.
+import { BLOCKED_OPENING, endedByCodeIntegrity, OS_ERROR, refusedByPolicy } from "../lib/appControl";
 
+/** The reasons the report files. The server refuses a whole report whose reason it does not know, and its own
+ *  test reads this list: a reason is added here only once the server knows it. */
 export const EXPORT_REASON_CODES = [
   "none",
   "source_unavailable",
@@ -19,7 +21,23 @@ export const EXPORT_REASON_CODES = [
   "declined",
   "unknown",
 ] as const;
-export type ExportReasonCode = (typeof EXPORT_REASON_CODES)[number];
+export type ReportedReasonCode = (typeof EXPORT_REASON_CODES)[number];
+
+/** Every reason the app gives the person and the assistant: the report's, and the ones only the app knows. */
+export const FAILURE_REASONS = [...EXPORT_REASON_CODES, "helper_blocked"] as const;
+export type ExportReasonCode = (typeof FAILURE_REASONS)[number];
+
+type AppOnlyReason = Exclude<ExportReasonCode, ReportedReasonCode>;
+
+/** What the report files a reason only the app knows as. */
+const FILED_AS: Readonly<Record<AppOnlyReason, ReportedReasonCode>> = {
+  helper_blocked: "render_failed",
+};
+
+/** The reason as the report files it: always one the server knows. */
+export function reportedReason(code: ExportReasonCode): ReportedReasonCode {
+  return code in FILED_AS ? FILED_AS[code as AppOnlyReason] : (code as ReportedReasonCode);
+}
 
 /** The ways ffmpeg and its encoders say that a request for memory was refused, and the ways the app process says the system
  *  ended a worker for lack of memory (lower case; read from the failure's text, never from a process's own words about a limit
@@ -121,17 +139,31 @@ function reasonOfSave(error: string): ExportReasonCode | null {
   return /artifact|verif|identity/.test(words) ? "verification_failed" : null;
 }
 
-/** The reason a failure's text points at, read from its cause ({@link causeOf}). Only the first 32 KiB is read. The order is the
- *  order of confidence: the place the file was going, then the words and numbers of the system and of ffmpeg (a full disk is named
- *  before a render failed). A number is read from the cause's first line only: a later one can be about something else. A clip's
- *  file found gone after the failure is the reason only where the failure itself was about an input or a file that is not there, or
- *  said nothing. */
+/** Whether Windows would not let one of the app's own programs run: the page's account of it (tools/helperBlocked.ts), a start
+ *  the app process was refused with an app control policy's number or words, or a program ended by its code integrity. */
+function blockedByWindows(said: string, cause: string, refusedStart: string | undefined): boolean {
+  const ended = /\bexit code: 0x([0-9a-f]{8})\b/i.exec(cause)?.[1];
+  return (
+    said.includes(BLOCKED_OPENING) ||
+    (refusedStart !== undefined && refusedByPolicy(refusedStart)) ||
+    (ended !== undefined && endedByCodeIntegrity(parseInt(ended, 16) | 0))
+  );
+}
+
+/** The reason a failure's text points at, read from its cause ({@link causeOf}); what the page itself found wrong is read from the
+ *  whole text, because it can stand in front of the app process's account. Only the first 32 KiB of each is read. The order is the
+ *  order of confidence: a failure the app names itself, then the place the file was going, then the words and numbers of the system
+ *  and of ffmpeg (a full disk is named before a render failed). A number is read from the cause's first line only: a later one can
+ *  be about something else. A clip's file found gone after the failure is the reason only where the failure itself was about an
+ *  input or a file that is not there, or said nothing. */
 export function reasonOfError(text: string): ExportReasonCode {
   const all = String(text ?? "");
+  const said = all.slice(0, READ_CHARS);
   const read = causeOf(all).slice(0, READ_CHARS);
   const cause = read.replace(FOUND_GONE, "");
   const foundGone = cause !== read;
   const refusedStart = [...cause.matchAll(REFUSED_START)].pop()?.[1];
+  if (blockedByWindows(said, cause, refusedStart)) return "helper_blocked";
 
   const error = cause.toLowerCase();
   const aboutTheSave = reasonOfSave(error);

@@ -3,11 +3,17 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 
-import { EXPORT_REASON_CODES, type ExportReasonCode } from "../api/exportReason";
+import {
+  EXPORT_REASON_CODES,
+  FAILURE_REASONS,
+  type ExportReasonCode,
+  type ReportedReasonCode,
+} from "../api/exportReason";
 import { describeChipFailure, describeTryAgain, plainFailure } from "./exportWords";
 import { describeLower } from "./lowerWords";
 
-const PLAIN_0_27_0: Record<ExportReasonCode, string> = {
+/** 0.27.0 knew the reasons the report still files, so this table has those and no other. */
+const PLAIN_0_27_0: Record<ReportedReasonCode, string> = {
   none: "The export finished.",
   source_unavailable:
     "Some clips couldn't be read. They may have been moved or renamed, or are on a drive that is disconnected.",
@@ -46,6 +52,8 @@ const ADVICE: Record<ExportReasonCode, "memory" | "time" | null> = {
   cancelled: null,
   declined: null,
   unknown: null,
+  // it says what to do in the failure's own sentence
+  helper_blocked: null,
 };
 
 const MEMORY =
@@ -77,8 +85,8 @@ describe("E8-3: what to lower after a failure", () => {
   });
 
   it("walks every failure code of the closed list: each one gains exactly what the table says, and every other code gains nothing", () => {
-    expect(Object.keys(ADVICE).sort()).toEqual([...EXPORT_REASON_CODES].sort());
-    for (const code of EXPORT_REASON_CODES)
+    expect(Object.keys(ADVICE).sort()).toEqual([...FAILURE_REASONS].sort());
+    for (const code of FAILURE_REASONS)
       for (const quick of [true, false]) {
         const said = describeLower({ code, quick });
         const kind = ADVICE[code];
@@ -90,7 +98,7 @@ describe("E8-3: what to lower after a failure", () => {
   });
 
   it("gives the chip's sentence for a chip failure whatever the code under it says, and nothing for a failure the chip did not cause", () => {
-    for (const code of EXPORT_REASON_CODES)
+    for (const code of FAILURE_REASONS)
       for (const quick of [true, false]) {
         expect(describeLower({ code, chipFailed: true, quick }), code).toBe(
           quick ? CHIP_WITH_QUICK : CHIP_WITHOUT_QUICK,
@@ -105,7 +113,7 @@ describe("E8-3: what to lower after a failure", () => {
   it("names Quick exactly where Quick exists: a property over every code, chip state and availability", () => {
     fc.assert(
       fc.property(
-        fc.constantFrom(...EXPORT_REASON_CODES),
+        fc.constantFrom(...FAILURE_REASONS),
         fc.boolean(),
         fc.boolean(),
         (code, chipFailed, quick) => {
@@ -121,7 +129,7 @@ describe("E8-3: what to lower after a failure", () => {
 
   it("speaks of the picture size, the frame rate and a shorter section, the things the person can change, and promises nothing", () => {
     const every: string[] = [];
-    for (const code of EXPORT_REASON_CODES)
+    for (const code of FAILURE_REASONS)
       for (const chipFailed of [true, false])
         for (const quick of [true, false]) {
           const said = describeLower({ code, chipFailed, quick });

@@ -75,6 +75,7 @@ describe("the export rules an MCP agent is handed", () => {
     /Never guess how long one takes; when asked, give manage_exports' `time_left_s`/,
     /Leave `resolution`, `quality` and `fps` out unless the person names one; never lower them to speed it up/,
     /On a failure, say in plain words what happened and offer to try again as it was, only on their yes/,
+    /Do not offer that when its `failure` says trying again will not help: pass on what it says to do instead/,
   ];
 
   it("reach the agent with the shared prompt and without it", async () => {

@@ -44,6 +44,7 @@ import { describeEstimateLine } from "../timeline/estimateWords";
 import { lowerAdvice3c } from "../timeline/exportHelpWatch";
 import {
   canSaveElsewhere,
+  canTryAgain,
   describeChipFailure,
   describeEncoder,
   describeExpected,
@@ -309,21 +310,22 @@ export default function ExportCard({
             ? (restartWords(r.restartReason)?.failedAgain ?? null)
             : null;
         const detail = failedAgain ?? result.detail;
-        const tryAgain =
-          r.state === "failed" && r.canRetry
-            ? r.chipFailed
-              ? describeChipFailure("card")
-              : describeTryAgain(
-                  failureOf(r.error).code,
-                  r.rung,
-                  gentlestRungOf(r),
-                  isCeilingStop(r.error),
-                )
-            : r.state === "failed" && r.chipFailed
-              ? describeChipFailure("again")
-              : "";
-        const elsewhere =
-          r.state === "failed" && r.canRetry === true && canSaveElsewhere(failureOf(r.error).code);
+        // Try again is there only after a failure the same export can end better from (exportWords.ts `canTryAgain`).
+        const retriable =
+          r.state === "failed" && r.canRetry === true && canTryAgain(failureOf(r.error).code);
+        const tryAgain = retriable
+          ? r.chipFailed
+            ? describeChipFailure("card")
+            : describeTryAgain(
+                failureOf(r.error).code,
+                r.rung,
+                gentlestRungOf(r),
+                isCeilingStop(r.error),
+              )
+          : r.state === "failed" && r.chipFailed
+            ? describeChipFailure("again")
+            : "";
+        const elsewhere = retriable && canSaveElsewhere(failureOf(r.error).code);
         // What to lower, after the plain sentence and Try again's line, where there is something true to say.
         const lower =
           r.state === "failed" ? lowerAdvice3c(failureOf(r.error).code, r.chipFailed === true) : "";
@@ -341,18 +343,29 @@ export default function ExportCard({
               {r.state !== "done" && (
                 <div className="truncate text-[11px] text-neutral-500">{r.filename}</div>
               )}
-              {detail && <div className="text-[11px] text-neutral-400">{detail}</div>}
-              {tryAgain && <div className="text-[11px] text-neutral-400">{tryAgain}</div>}
+              {detail && (
+                <div
+                  data-testid={r.state === "failed" ? "export-card-failure" : undefined}
+                  className={
+                    r.state === "failed"
+                      ? "for-person mt-0.5 border-l-2 border-red-400 pl-2"
+                      : "text-[11px] text-neutral-400"
+                  }
+                >
+                  {detail}
+                </div>
+              )}
+              {tryAgain && <div className="for-person mt-1">{tryAgain}</div>}
               {lower && (
-                <div data-testid="export-card-lower" className="text-[11px] text-neutral-400">
+                <div data-testid="export-card-lower" className="for-person mt-1">
                   {lower}
                 </div>
               )}
-              {elsewhere && (
-                <div className="text-[11px] text-neutral-400">{SAVE_ELSEWHERE_LINE}</div>
+              {elsewhere && <div className="for-person mt-1">{SAVE_ELSEWHERE_LINE}</div>}
+              {r.note && (
+                <div className="for-person mt-1 border-l-2 border-amber-400 pl-2">{r.note}</div>
               )}
-              {r.note && <div className="text-[11px] text-amber-300">{r.note}</div>}
-              {r.state === "failed" && r.canRetry && (
+              {retriable && (
                 <div className="mt-1.5 flex flex-wrap items-center gap-2">
                   <button
                     type="button"
