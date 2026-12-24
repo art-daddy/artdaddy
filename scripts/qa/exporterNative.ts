@@ -80,13 +80,13 @@ async function exercise(): Promise<void> {
       { kind: "render", paths: [source] });
     await supervisor.delivery.prepare(id, joinPath(root, "project"), stage, destination, { kind: "render", paths: [source] });
     const cwd = await supervisor.delivery.stageScratch(id, [], []);
-    await supervisor.submit({ id, lane: "export", program: "ffmpeg", cwd,
-      // Slow on purpose: the harness looks for this encoder and then crashes the app under it. ffmpeg reads the first
-      // 0.5 s at once and slows only gradually after it, so at any low rate it ended within about 7 s; with almost no
-      // burst it runs about 20 s.
-      args: ["-y", "-nostdin", "-hide_banner", "-loglevel", "error", "-readrate", "0.025", "-readrate_initial_burst", "0.01", "-i", source,
-        "-map", "0:v:0", "-map", "0:a:0", "-c:v", "ffv1", "-pix_fmt", "yuv420p", "-c:a", "pcm_f64le",
-        "-progress", "pipe:1", "-f", "nut", "captured.nut"],
+    // Slow on purpose: the harness looks for this encoder, by these arguments, and then crashes the app under it. ffmpeg
+    // reads the first 0.5 s at once and slows only gradually after it, so at any low rate it ended within about 7 s; with
+    // almost no burst it runs about 20 s.
+    const command = ["-y", "-nostdin", "-hide_banner", "-loglevel", "error", "-readrate", "0.025", "-readrate_initial_burst", "0.01", "-i", source,
+      "-map", "0:v:0", "-map", "0:a:0", "-c:v", "ffv1", "-pix_fmt", "yuv420p", "-c:a", "pcm_f64le",
+      "-progress", "pipe:1", "-f", "nut", "captured.nut"];
+    await supervisor.submit({ id, lane: "export", program: "ffmpeg", cwd, args: command,
       steps: [["-y", "-nostdin", "-hide_banner", "-loglevel", "error", "-i", "captured.nut",
         "-map", "0:v:0", "-map", "0:a:0", "-c", "copy", "-progress", "pipe:1", "-f", "nut", stage]],
       meta: { kind: "export", qa: "native_capture_recovery", projectDir: joinPath(root, "project"), stagePath: stage, destPath: destination },
@@ -103,7 +103,7 @@ async function exercise(): Promise<void> {
     const job = (await supervisor.list()).find((entry) => entry.id === id);
     check(job?.state === "running", `Crash target is not running: ${JSON.stringify(job)}`);
     await writeTextFile(armedPath, JSON.stringify({ id, cwd, source, stage, destination, queuedCopy, unbound, identifier, progress,
-      resources: await resolveExportResources(destination), protocol: EXPORT_PROTOCOL_VERSION }));
+      launch: await supervisor.launchId(), command, resources: await resolveExportResources(destination), protocol: EXPORT_PROTOCOL_VERSION }));
     status.textContent = "Native job armed";
     return;
   }

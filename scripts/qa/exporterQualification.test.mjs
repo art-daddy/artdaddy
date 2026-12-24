@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
@@ -18,7 +19,7 @@ import {
 } from "./exporterQualification.mjs";
 import { coldStartFailure } from "./exporterColdStart.mjs";
 import { freeLoopbackPort, listenOnFreePort, qaServerOptionsForRun } from "./exporterVite.mjs";
-import { startRecovery } from "./exporterRecovery.mjs";
+import { crashOwned, startRecovery } from "./exporterRecovery.mjs";
 import { BLACK_TAIL_PHOTO_PICTURES, REAL_ALLOWANCE_BYTES, REAL_CAPTION_SAMPLES, REAL_COLD_MESSAGE, REAL_MEASURED_MESSAGE, REAL_PHONE_PICTURES, REAL_PHOTO_PICTURES,
   REAL_WEB_PICTURES, STILL_PHOTO_PICTURES } from "./exporterQualification.fixtures.mjs";
 
@@ -761,8 +762,22 @@ test("the harness page queues a promise pass as the Export dialog queues its exp
 
 test("the native proof's source set names every harness module a run depends on", async () => {
   const source = await readFile(new URL("./exporterNative.mjs", import.meta.url), "utf8");
-  for (const name of ["exporterVite.mjs", "exporterColdStart.mjs", "exporterQualification.mjs", "exporterConformance.ts", "exporterHistory.ts"])
+  for (const name of ["exporterVite.mjs", "exporterRecovery.mjs", "exporterColdStart.mjs", "exporterQualification.mjs", "exporterConformance.ts", "exporterHistory.ts"])
     assert.ok(source.includes(`"scripts/qa/${name}"`), `${name} is missing from the proof's source set`);
+});
+
+test("a crash is over only when the instance and every process it is about have ended, and a kill that leaves one is no crash", async () => {
+  const [child, app] = [0, 1].map(() => spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" }));
+  const bounds = { endMs: 300, pollMs: 10 };
+  try {
+    await assert.rejects(crashOwned(child, [app.pid], () => {}, bounds), new RegExp(`No crash: the instance and process ${app.pid} still ran`));
+    const late = await crashOwned(child, [app.pid], () => { child.kill("SIGKILL"); setTimeout(() => app.kill("SIGKILL"), 400); }, { endMs: 10_000, pollMs: 10 });
+    assert.ok(late.endedAfterMs >= 390, `the crash was over ${late.endedAfterMs} ms after the kill, before its app had ended`);
+    assert.throws(() => process.kill(app.pid, 0), { code: "ESRCH" });
+    const other = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+    try { await assert.rejects(crashOwned(other, [process.pid], () => other.kill("SIGKILL"), bounds), new RegExp(`No crash: process ${process.pid} still ran`)); }
+    finally { other.kill("SIGKILL"); }
+  } finally { for (const process of [child, app]) process.kill("SIGKILL"); }
 });
 
 // The recovery instance that exited 0 a moment after starting, in two of sixteen back-to-back pilots on 2026-10-23, was the single-instance

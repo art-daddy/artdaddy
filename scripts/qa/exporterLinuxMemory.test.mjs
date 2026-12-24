@@ -116,29 +116,60 @@ function linuxEvidence(limit = 8 * 1024 ** 3) {
   return { result: { platform: "linux", profileRunId: runId }, envelope, receipt };
 }
 
-test("the look inside the cap accepts only the staged worker, and says what the cgroup held when there is none", async () => {
+const armedCommand = ["-y", "-loglevel", "error", "-readrate", "0.025", "-i", "source.nut", "-c:v", "ffv1", "-progress", "pipe:1", "-f", "nut", "captured.nut"];
+
+/** A cgroup folder and its processes, each `[pid, name, parent, ...arguments]`, and the look at it for the app 12 and `armedCommand`. */
+async function withCgroup(action) {
   const root = await mkdtemp(path.join(os.tmpdir(), "artdaddy-cgroup-look-"));
   try {
     const proc = path.join(root, "proc");
-    for (const [pid, name] of [["11", "node"], ["12", "artdaddy-ffmpeg"]]) {
-      await mkdir(path.join(proc, pid), { recursive: true });
-      await writeFile(path.join(proc, pid, "comm"), `${name}\n`);
-    }
-    await writeFile(path.join(root, "cgroup.procs"), "11\n12\n");
+    const hold = async (...members) => {
+      for (const [pid, name, parent, ...args] of members) {
+        await mkdir(path.join(proc, String(pid)), { recursive: true });
+        await writeFile(path.join(proc, String(pid), "comm"), `${name}\n`);
+        await writeFile(path.join(proc, String(pid), "status"), `Name:\t${name}\nPid:\t${pid}\nPPid:\t${parent}\nTracerPid:\t0\n`);
+        await writeFile(path.join(proc, String(pid), "cmdline"), [`/run/${name}`, ...args, ""].join("\0"));
+      }
+      await writeFile(path.join(root, "cgroup.procs"), members.map(([pid]) => `${pid}\n`).join(""));
+    };
     const group = linuxEvidence().receipt.before;
-    const look = (changes = {}) => observeCappedEncoders({ cgroupDirectory: root, procDirectory: proc, expected: group,
+    const look = (changes = {}) => observeCappedEncoders({ cgroupDirectory: root, procDirectory: proc, expected: group, app: 12, command: armedCommand,
       stagedWorker: "/staged/artdaddy-ffmpeg", hash: async (file) => (file.startsWith("/other/") ? "c" : "b").repeat(64),
       readExecutable: async () => "/run/artdaddy-ffmpeg", readCgroup: async (pid) => ({ ...group, process_id: pid }), ...changes });
-    assert.deepEqual(await look(), [{ cgroup: { ...group, process_id: 12 }, sha256: "b".repeat(64) }]);
+    await action({ hold, look, group });
+  } finally { await rm(root, { recursive: true, force: true }); }
+}
+const harness = [11, "node", 1], app = [12, "artdaddy", 11];
+// As the app starts it: the progress goes to stderr, the output it captures to stdout.
+const armedEncoder = (pid, parent) => [pid, "artdaddy-ffmpeg", parent, ...armedCommand.slice(0, -5), "-progress", "pipe:2", "-f", "nut", "pipe:1"];
+
+test("the look inside the cap accepts only the staged worker, and says what the cgroup held when there is none", () =>
+  withCgroup(async ({ hold, look, group }) => {
+    await hold(harness, app, armedEncoder(13, 12));
+    assert.deepEqual(await look(), [{ cgroup: { ...group, process_id: 13 }, sha256: "b".repeat(64) }]);
     await assert.rejects(look({ readCgroup: async (pid) => ({ ...group, identity: "29:999", process_id: pid }) }), /escaped the kernel cap/);
     await assert.rejects(look({ readExecutable: async () => "/other/artdaddy-ffmpeg" }), /not the staged worker/);
     // It ended between the list and the look.
     const gone = Object.assign(new Error("gone"), { code: "ENOENT" });
-    await assert.rejects(look({ readExecutable: async () => { throw gone; } }), /No actual encoder was observed.*11 node, 12 artdaddy-ffmpeg/);
-    await writeFile(path.join(root, "cgroup.procs"), "11\n");
-    await assert.rejects(look(), /No actual encoder was observed.*11 node/);
-  } finally { await rm(root, { recursive: true, force: true }); }
-});
+    await assert.rejects(look({ readExecutable: async () => { throw gone; } }), /No actual encoder was observed.*11 node, 12 artdaddy, 13 artdaddy-ffmpeg/);
+    await hold(harness, app);
+    await assert.rejects(look(), /No actual encoder was observed.*11 node, 12 artdaddy$/);
+  }));
+
+test("neither the job's next step nor another app's encoder stands in for the encoder the job was armed with", () =>
+  withCgroup(async ({ hold, look }) => {
+    const nextStep = [14, "artdaddy-ffmpeg", 12, "-y", "-loglevel", "error", "-i", "captured.nut", "-c", "copy", "-progress", "pipe:1", "-f", "nut", "pipe:3"];
+    const otherApp = [21, "artdaddy", 1], elsewhere = armedEncoder(22, 21);
+    await hold(harness, app, nextStep);
+    await assert.rejects(look(), /No actual encoder was observed.*not the armed one: 14 running .*-i captured\.nut -c copy/);
+    await hold(harness, app, otherApp, elsewhere);
+    await assert.rejects(look(), /No actual encoder was observed.*not the armed one: 22 outside the app 12 running /);
+    await hold(harness, app, otherApp, elsewhere, nextStep, armedEncoder(13, 12));
+    assert.deepEqual((await look()).map((worker) => worker.cgroup.process_id), [13]);
+    // Without the two facts there is nothing to tell them apart by.
+    for (const missing of [{ app: undefined }, { command: undefined }, { command: ["-progress", "pipe:1"] }])
+      await assert.rejects(look(missing), /needs the app's process and the command/);
+  }));
 
 test("only a matching demonstrated cap qualifies; more host RAM never substitutes for it", () => {
   fc.assert(fc.property(fc.integer({ min: 256, max: 32768 }), fc.integer({ min: 256, max: 32768 }), (capMiB, boundMiB) => {

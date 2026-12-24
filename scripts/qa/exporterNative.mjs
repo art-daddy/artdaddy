@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { createServer, normalizePath } from "vite";
 import { readLinuxMemoryCgroup, cgroupFits, sameCgroup, observeCappedEncoders } from "./exporterLinuxMemory.mjs";
 import { listenOnFreePort, noFileWatcher, qaServerOptionsForRun } from "./exporterVite.mjs";
-import { startRecovery } from "./exporterRecovery.mjs";
+import { crashOwned, launchProcessId, startRecovery } from "./exporterRecovery.mjs";
 import { BASE_OUTCOME_BUDGET_MS, captionsFadedIn, describePhotoFailures, describePictureFailures, estimateFailures, judgePhotoPictures, judgeSourcePictures, outcomeBudgetMs, photoSamples, sha256OfFile, temporarySpaceFailures } from "./exporterQualification.mjs";
 
 const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
@@ -514,7 +514,7 @@ try {
       "src-tauri/tauri.conf.json", "scripts/qa/exporterNative.mjs", "scripts/qa/exporterNative.ts", "scripts/qa/exporterNative.html", "scripts/qa/exporterConformance.ts",
       "scripts/qa/exporterHistory.ts",
       "scripts/qa/exporterMemory.ps1", "scripts/qa/exporterLinuxMemory.mjs", "scripts/qa/exporterPromiseCases.json",
-      "scripts/qa/exporterPromiseReport.mjs", "scripts/qa/exporterQualification.mjs", "scripts/qa/exporterVite.mjs", "scripts/qa/exporterColdStart.mjs",
+      "scripts/qa/exporterPromiseReport.mjs", "scripts/qa/exporterQualification.mjs", "scripts/qa/exporterVite.mjs", "scripts/qa/exporterRecovery.mjs", "scripts/qa/exporterColdStart.mjs",
       "scripts/qa/exporterLinuxMemory.test.mjs",
       "scripts/qa/exporterPromiseReport.test.mjs", ".github/workflows/exporter-native-qa.yml");
     proof.sourceFiles = await Promise.all(sourceFiles.sort().map(async (filename) => ({ path: filename.replaceAll(path.sep, "/"), sha256: await fileHash(path.join(repository, filename)) })));
@@ -538,17 +538,20 @@ try {
   const admitted = await changedFile(path.join(root, "native-armed.json"), (report) => Boolean(report.id), first);
   // Kept before the look, so a failed one still says when the harness heard the job was armed.
   proof.steps.push({ phase: "native-job-armed", atMs: Date.now() - started, ...admitted });
+  const app = launchProcessId(admitted.launch), encoders = [];
   if (proof.memoryCgroupEvidence) {
     const evidence = proof.memoryCgroupEvidence;
     evidence.nativeBefore = admitted.resources?.memory_cgroup;
     assert.ok(sameCgroup(evidence.nodeBefore, evidence.nativeBefore), "First native app did not inherit the kernel cap");
-    assert.deepEqual(await readLinuxMemoryCgroup(evidence.nativeBefore.process_id), evidence.nativeBefore,
-      "Native cgroup evidence did not match its actual process");
+    assert.equal(evidence.nativeBefore.process_id, app, "Native cgroup evidence came from another process than the armed job's app");
+    assert.deepEqual(await readLinuxMemoryCgroup(app), evidence.nativeBefore, "Native cgroup evidence did not match its actual process");
     evidence.workers = await observeCappedEncoders({ cgroupDirectory: path.join("/sys/fs/cgroup", evidence.nodeBefore.path),
-      expected: evidence.nodeBefore, stagedWorker: executable("artdaddy-ffmpeg"), hash: fileHash });
+      expected: evidence.nodeBefore, stagedWorker: executable("artdaddy-ffmpeg"), hash: fileHash, app, command: admitted.command });
+    encoders.push(...evidence.workers.map((worker) => worker.cgroup.process_id));
+    proof.steps.push({ phase: "armed-encoder-observed", atMs: Date.now() - started, processes: encoders });
   }
-  stopOwned(first);
-  proof.steps.push({ phase: "owned-native-process-crashed", atMs: Date.now() - started });
+  const crash = await crashOwned(first, [app, ...encoders], stopOwned);
+  proof.steps.push({ phase: "owned-native-process-crashed", atMs: Date.now() - started, ...crash });
   const second = await startRecovery((label) => start(config, label), proof.steps);
   const report = await changedFile(path.join(root, "native-report.json"), (report) => report.ok === true, second, outcomeBudgetMs(promiseCase));
   if (proof.memoryCgroupEvidence) {

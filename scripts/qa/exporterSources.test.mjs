@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, writeFile, rm, stat } from "node:fs/promises";
 import { spawn, spawnSync } from "node:child_process";
-import { EventEmitter } from "node:events";
+import { EventEmitter, once } from "node:events";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -11,6 +11,8 @@ import { runInNewContext } from "node:vm";
 import typescript from "typescript";
 import * as qualification from "./exporterQualification.mjs";
 import { describePictureFailures, judgeSourcePictures } from "./exporterQualification.mjs";
+import { sameCgroup } from "./exporterLinuxMemory.mjs";
+import { crashOwned, launchProcessId } from "./exporterRecovery.mjs";
 
 const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const driver = path.join(repository, "scripts/qa/exporterNative.mjs");
@@ -170,6 +172,55 @@ test("the encoder the harness crashes is still running long after its first prog
       await ended;
     }
   } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+// The harness's own steps from the armed job to the recorded crash, run on real processes: an instance with its app under it.
+test("the harness records a crash only when it ended the app itself, with the encoder its job was armed for still running", async () => {
+  const text = await readFile(driver, "utf8");
+  const syntax = typescript.createSourceFile(driver, text, typescript.ScriptTarget.Latest, true, typescript.ScriptKind.JS);
+  const declares = (name) => (node) => typescript.isVariableStatement(node) &&
+    node.declarationList.declarations.some((entry) => entry.name.getText(syntax) === name);
+  const run = syntax.statements.filter(typescript.isTryStatement).map((node) => node.tryBlock.statements).find((nodes) => nodes.some(declares("first")));
+  const flow = run.slice(run.findIndex(declares("first")) + 1, run.findIndex(declares("second"))).map((node) => node.getText(syntax)).join("\n");
+  const stop = syntax.statements.find((node) => typescript.isFunctionDeclaration(node) && node.name?.text === "stopOwned").getText(syntax);
+  const context = { assert, path, process, spawnSync, root: "run", started: Date.now(), crashOwned, launchProcessId, sameCgroup,
+    executable: String, fileHash: async () => "b".repeat(64) };
+  const stopOwned = runInNewContext(`${stop}; stopOwned`, context);
+
+  const instance = (script) => spawn(process.execPath, ["-e", script], { stdio: ["ignore", "pipe", "ignore"], detached: process.platform !== "win32" });
+  const stay = "setInterval(() => {}, 1000)";
+  const first = instance(`console.log(require("node:child_process").spawn(process.execPath, ["-e", "${stay}"], { stdio: "ignore" }).pid); ${stay}`);
+  const over = instance("");
+  const group = { version: 2, path: "/qa.service", identity: "29:712", process_id: 1, memory_max_bytes: 1, swap_max_bytes: 0 };
+  const command = ["-i", "source.nut", "-progress", "pipe:1", "captured.nut"];
+  let look;
+  const crash = async (first, app, encoder) => {
+    const proof = { steps: [], ...(encoder ? { memoryCgroupEvidence: { nodeBefore: group } } : {}) };
+    const armed = { launch: `launch-18c0a4-${app.toString(16)}`, command, resources: { memory_cgroup: { ...group, process_id: app } } };
+    const failure = await runInNewContext(`${stop}; (async () => { ${flow} })()`, { ...context, first, proof, changedFile: async () => armed,
+      readLinuxMemoryCgroup: async (pid) => ({ ...group, process_id: pid }),
+      observeCappedEncoders: async (asked) => { look = asked; return [{ cgroup: { ...group, process_id: encoder }, sha256: "b".repeat(64) }]; } })
+      .then(() => null, (error) => error.message);
+    return { failure, crashed: proof.steps.find((step) => step.phase === "owned-native-process-crashed") };
+  };
+  try {
+    const [[line]] = await Promise.all([once(first.stdout, "data"), once(over, "exit")]);
+    const app = Number(line), noProcess = 0x7ffffffc;
+
+    const byItself = await crash(over, over.pid);
+    assert.equal(byItself.crashed, undefined, "an instance that had ended by itself was recorded as crashed");
+    assert.match(byItself.failure, /Nothing to crash: the instance \(code=0/);
+
+    const encoderOver = await crash(first, app, noProcess);
+    assert.equal(encoderOver.crashed, undefined, "a crash was recorded though its encoder had already ended");
+    assert.match(encoderOver.failure, new RegExp(`Nothing to crash: process ${noProcess} had already ended`));
+    assert.deepEqual([look.app, look.command], [app, command], "the look was not told which app and which command the job was armed with");
+
+    const real = await crash(first, app);
+    assert.equal(real.failure, null);
+    assert.deepEqual([...real.crashed.processes], [app]);
+    assert.throws(() => process.kill(app, 0), { code: "ESRCH" }, "the app still ran when its crash was recorded");
+  } finally { for (const child of [first, over]) stopOwned(child); }
 });
 
 test("original-audio checks accept preserved sound and reject missing or wrong channels", async () => {
