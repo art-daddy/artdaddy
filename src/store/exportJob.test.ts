@@ -777,6 +777,24 @@ describe("the live feed of the running export", () => {
     expect(state().finishing).toEqual({});
   });
 
+  it("shows the check of a film an earlier launch left, beside the export that is rendering", () => {
+    const store = useExportJob.getState();
+    store.beginLive("now");
+    store.setLiveStage("now", "rendering");
+    store.beginChecking("left");
+    store.beginChecking("now"); // it has its feed already
+    store.update({ fraction: 0.4, frame: 40 });
+    const feed = (id: string) => liveFeedOf(useExportJob.getState(), id);
+    expect(feed("left")).toMatchObject({ stage: "checking", fraction: null, frame: 0 });
+    expect(feed("now")).toMatchObject({ stage: "rendering", fraction: 0.4 });
+    store.setLiveStage("left", "saving");
+    store.beginChecking("left");
+    expect(feed("left")?.stage).toBe("saving");
+    store.endLive("left");
+    expect(feed("left")).toBeNull();
+    expect(feed("now")?.stage).toBe("rendering");
+  });
+
   it("knows nothing about an export that never began", () => {
     expect(liveFeedOf(useExportJob.getState(), "nope")).toBeNull();
   });

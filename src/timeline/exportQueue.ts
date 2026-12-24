@@ -2931,7 +2931,7 @@ async function settle(x: Settle): Promise<void> {
   let { error } = x.run;
   let publishedIdentity: ExportDelivery["identity"] = null;
   let publicationPending = false;
-  const { cancelled, stderrTail } = x.run;
+  let { cancelled, stderrTail } = x.run;
   let warnings = x.run.warnings;
   let besideNote: string | undefined;
   if (!error && staged) {
@@ -2974,13 +2974,19 @@ async function settle(x: Settle): Promise<void> {
   // stays listed, for the next launch to remove.
   if (error && staged) {
     const failed = await delivery?.fail(x.jobId).catch(() => false);
-    if (publicationPending) {
-      const receipt = failed
-        ? undefined
-        : (await delivery?.list().catch(() => []))?.find((intent) => intent.id === x.jobId);
-      publicationPending =
-        !failed && (!receipt || (receipt.state !== "failed" && receipt.state !== "cancelled"));
+    const receipt = failed
+      ? undefined
+      : (await delivery?.list().catch(() => []))?.find((intent) => intent.id === x.jobId);
+    // A Stop ends the check of a finished file, and the check's answer can be here before the Stop's own: the export was stopped, not refused.
+    if (receipt?.state === "cancelled" && !refused && !x.story?.stalledOut) {
+      cancelled = true;
+      error = "export cancelled";
+      stderrTail = undefined;
     }
+    publicationPending =
+      publicationPending &&
+      !failed &&
+      (!receipt || (receipt.state !== "failed" && receipt.state !== "cancelled"));
     if (!publicationPending) {
       await x.store.remove(x.stagePath).then(
         () => releaseStaging(x.stagePath),
@@ -3657,6 +3663,20 @@ async function finishAdopted(
   const recovered = ledger
     .list()
     .some((record) => record.id === v.id && record.status === "interrupted");
+  const port = deliveryPorts.get(v.id);
+  const delivery =
+    !copyError && ended?.code === 0 && !ended.killed
+      ? (await port?.list())?.find((intent) => intent.id === v.id)
+      : undefined;
+  // A page had this file checked before. One that still lies where it was made has not been saved: the app process checks it once more
+  // and plays one of an earlier launch through. The page's own check was made then, maybe by an older version, and is not made again.
+  // A drive that does not answer says nothing about the file: that check finds out.
+  const wasChecked =
+    !!delivery?.identity && ["verified", "publishing", "published"].includes(delivery.state);
+  const waits =
+    wasChecked &&
+    delivery?.state !== "published" &&
+    (await ctx.store.existsSure(m.stagePath).catch(() => true));
   const run: RunOutcome = { error: null, cancelled: false, warnings: m.plan?.warnings ?? [] };
   if (copyError && !ended?.killed) {
     run.error = copyError;
@@ -3669,44 +3689,40 @@ async function finishAdopted(
     run.error =
       run.stderrTail ||
       `${m.copyOf ? "native library copy" : "native export"} failed (code=${ended.code ?? "unknown"})`;
-  } else if (!m.copyOf && (!m.plan || (await import("./render")).renderContractError(m.plan))) {
+  } else if (
+    !m.copyOf &&
+    !waits &&
+    (!m.plan || (await import("./render")).renderContractError(m.plan))
+  ) {
     run.error = m.plan
       ? (await import("./render")).renderContractError(m.plan)
       : "unsupported render contract; export again with the current client";
+  } else if (wasChecked && !waits) {
+    if (m.scratch) await ctx.store.remove(m.scratch).catch(() => undefined);
   } else {
-    const port = deliveryPorts.get(v.id);
-    const delivery = port ? (await port.list()).find((intent) => intent.id === v.id) : undefined;
-    if (
-      ended.code === 0 &&
-      delivery?.identity &&
-      ["verified", "publishing", "published"].includes(delivery.state) &&
-      !(await ctx.store.exists(m.stagePath))
-    ) {
-      if (m.scratch) await ctx.store.remove(m.scratch).catch(() => undefined);
+    if (ended.code === 0) useExportJob.getState().beginChecking(v.id);
+    const { finishRenderJob } = await import("./render");
+    const res = (
+      m.copyOf || waits
+        ? { ok: true }
+        : await finishRenderJob(ctx, { ...m, plan: m.plan! }, jobResult(ended))
+    ) as {
+      ok?: boolean;
+      error?: string;
+      stderr_tail?: string;
+      checkFailed?: boolean;
+      warnings?: string[];
+    };
+    if (!res.ok) {
+      run.error = String(res.error ?? "render failed");
+      if (typeof res.stderr_tail === "string") run.stderrTail = res.stderr_tail;
+      if (res.checkFailed === true) run.checkFailed = true;
     } else {
-      const { finishRenderJob } = await import("./render");
-      const res = (
-        m.copyOf
-          ? { ok: true }
-          : await finishRenderJob(ctx, { ...m, plan: m.plan! }, jobResult(ended))
-      ) as {
-        ok?: boolean;
-        error?: string;
-        stderr_tail?: string;
-        checkFailed?: boolean;
-        warnings?: string[];
-      };
-      if (!res.ok) {
-        run.error = String(res.error ?? "render failed");
-        if (typeof res.stderr_tail === "string") run.stderrTail = res.stderr_tail;
-        if (res.checkFailed === true) run.checkFailed = true;
-      } else {
-        try {
-          if (!port) throw new Error("export delivery owner is missing");
-          await port.verify(v.id);
-        } catch (error) {
-          run.error = String(error);
-        }
+      try {
+        if (!port) throw new Error("export delivery owner is missing");
+        await port.verify(v.id);
+      } catch (error) {
+        run.error = String(error);
       }
     }
   }
@@ -3726,9 +3742,17 @@ async function finishAdopted(
     run,
     recovered,
   });
+  // The dialog can be another export's by now, started while this one's file was being checked.
+  const dialog = useExportJob.getState();
   const done = records.find((r) => r.job_id === v.id);
-  if (done && useExportJob.getState().abort && done.state !== "running" && done.state !== "queued")
-    useExportJob.getState().finish({
+  if (
+    done &&
+    dialog.abort &&
+    dialog.jobId === v.id &&
+    done.state !== "running" &&
+    done.state !== "queued"
+  )
+    dialog.finish({
       phase: done.state === "done" ? "done" : done.state === "cancelled" ? "cancelled" : "failed",
       savedTo: done.state === "done" ? done.destPath : null,
       error: done.error ?? null,

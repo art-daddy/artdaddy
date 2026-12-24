@@ -4,7 +4,7 @@
 // twin is tested in src-tauri/src/jobs.rs) and lets a test play the ffmpeg process.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
-import { useExportJob } from "../store/exportJob";
+import { liveFeedOf, useExportJob } from "../store/exportJob";
 import { __setExportFlag } from "../api/exportFlags";
 import { useAuth } from "../store/auth";
 import { __setExportConfirmationForTests } from "../lib/confirm";
@@ -2761,6 +2761,162 @@ describe("what an export reports about how it ended when the app was not running
     await whenExportsSettle();
     await whenExportTelemetrySettles();
     expect(reported.at(-1)).toMatchObject({ status: "done", recovered: true, owner: "user_alice" });
+  });
+
+  describe("a finished film whose check takes a while", () => {
+    const partials = (t: Awaited<ReturnType<typeof setup>>) =>
+      [...t.fs.files.keys()].filter((path) => path.endsWith(".partial"));
+
+    /** The app process's check of a film lasts until `open` is called. */
+    function slowCheck(t: Awaited<ReturnType<typeof setup>>) {
+      const port = t.jobs.delivery!;
+      const verify = port.verify.bind(port);
+      let entered!: () => void, open!: () => void;
+      const checking = new Promise<void>((resolve) => (entered = resolve));
+      const gate = new Promise<void>((resolve) => (open = resolve));
+      const done = new Set<string>();
+      vi.spyOn(port, "verify").mockImplementation(async (id) => {
+        entered();
+        await gate;
+        const receipt = await verify(id);
+        done.add(id);
+        return receipt;
+      });
+      return { checking, open, done };
+    }
+
+    /** The last launch of the app checked the film and ended before it was saved: it lies where it was rendered. As in the app
+     *  process (jobs.rs `must_play`), this launch saves it only once it has checked it itself. */
+    async function filmLeft(state: "verified" | "publishing" = "verified") {
+      const t = await setup();
+      const id: string = (await t.exportNow()).job_id;
+      await flush();
+      pageCrashes(t.jobs);
+      t.jobs.exit(id, 0);
+      const port = t.jobs.delivery!;
+      await port.verify(id);
+      await appRestarts(t, id, 0);
+      const check = slowCheck(t);
+      const publish = port.publish.bind(port);
+      vi.spyOn(port, "publish").mockImplementation(async (job) => {
+        if (!check.done.has(job)) throw new Error("export artifact was not played through");
+        return publish(job);
+      });
+      const list = port.list.bind(port);
+      vi.spyOn(port, "list").mockImplementation(async () =>
+        (await list()).map((kept) => (kept.state === "verified" ? { ...kept, state } : kept)),
+      );
+      return { ...t, id, ...check };
+    }
+
+    it("left by an earlier launch is checked again before it is saved, and the card says so meanwhile", async () => {
+      const t = await filmLeft();
+      await adoptExports({ contextFor: t.nextPage });
+      await t.checking;
+      const feed = () => liveFeedOf(useExportJob.getState(), t.id);
+      expect(feed() && describeLiveStatus(feed()!, Date.now())).toBe("Checking the file");
+      expect(await t.fs.exists(DEST)).toBe(false);
+      t.open();
+      expect((await whenExportEnds(t.id))?.state).toBe("done");
+      await whenExportsSettle();
+      expect(await t.fs.readTextFile(DEST)).toBe("a whole video");
+      expect(feed()).toBeNull();
+    });
+
+    it.each(["verified", "publishing"] as const)(
+      "is saved though an older version of the app made it and checked it first (its record says %s)",
+      async (state) => {
+        const t = await filmLeft(state);
+        const plan = t.jobs.submitted[0].meta.plan as { contractVersion: number };
+        plan.contractVersion = RENDER_CONTRACT_VERSION - 1;
+        t.open();
+        await adoptExports({ contextFor: t.nextPage });
+        const ended = await whenExportEnds(t.id);
+        expect(ended?.state, ended?.error).toBe("done");
+        await whenExportsSettle();
+        expect(await t.fs.readTextFile(DEST)).toBe("a whole video");
+        expect(await ledgerStatus(t.fs, t.id)).toBe("done");
+      },
+    );
+
+    it("is saved when its drive could not say whether it is still there", async () => {
+      const t = await filmLeft();
+      t.open();
+      await adoptExports({
+        contextFor: () => {
+          const page = t.nextPage();
+          // As the app's own filesystem answers then: `exists` says no, `existsSure` refuses.
+          const { exists } = page.store;
+          vi.spyOn(page.store, "exists").mockImplementation(async (path) =>
+            path.endsWith(".partial") ? false : exists.call(page.store, path),
+          );
+          vi.spyOn(page.store, "existsSure").mockImplementation(async (path) => {
+            if (path.endsWith(".partial")) throw new Error("the drive did not answer");
+            return exists.call(page.store, path);
+          });
+          return page;
+        },
+      });
+      const ended = await whenExportEnds(t.id);
+      expect(ended?.state, ended?.error).toBe("done");
+      await whenExportsSettle();
+      expect(await t.fs.readTextFile(DEST)).toBe("a whole video");
+    });
+
+    it.each([
+      { film: "this page's", first: "the check" },
+      { film: "this page's", first: "the Stop" },
+      { film: "an earlier launch's", first: "the check" },
+      { film: "an earlier launch's", first: "the Stop" },
+    ])("a Stop during the check of $film film stops it when $first answers first", async (now) => {
+      let t: Awaited<ReturnType<typeof filmLeft>>;
+      if (now.film === "this page's") {
+        const page = await setup();
+        const check = slowCheck(page);
+        t = { ...page, ...check, id: (await page.exportNow()).job_id };
+        await flush();
+        t.jobs.exit(t.id, 0);
+      } else {
+        t = await filmLeft();
+        await adoptExports({ contextFor: t.nextPage });
+      }
+      await t.checking;
+      const port = t.jobs.delivery!;
+      const cancel = port.cancel.bind(port);
+      vi.spyOn(port, "cancel").mockImplementation(async (id) => {
+        const accepted = await cancel(id);
+        if (now.first === "the check") {
+          t.open();
+          await flush();
+        } else void flush().then(t.open);
+        return accepted;
+      });
+      expect(cancelExport(t.id)).toBe(true);
+      const ended = await whenExportEnds(t.id);
+      expect(ended?.state, ended?.error).toBe("cancelled");
+      await whenExportsSettle();
+      expect([await t.fs.exists(DEST), partials(t)]).toEqual([false, []]);
+      expect(await ledgerStatus(t.fs, t.id)).toBe("cancelled");
+    });
+
+    it("leaves alone, when it ends, the dialog of an export started while it was checked", async () => {
+      const t = await filmLeft();
+      await adoptExports({ contextFor: t.nextPage });
+      await t.checking;
+      const stop = () => undefined;
+      useExportJob.getState().begin(stop);
+      useExportJob.getState().attach("the export started since");
+      t.open();
+      expect((await whenExportEnds(t.id))?.state).toBe("done");
+      await whenExportsSettle();
+      const { phase, jobId, abort } = useExportJob.getState();
+      useExportJob.getState().reset();
+      expect({ phase, jobId, abort }).toEqual({
+        phase: "preparing",
+        jobId: "the export started since",
+        abort: stop,
+      });
+    });
   });
 });
 
