@@ -565,9 +565,38 @@ describe("a realistic wrong run fails, on the check that names its mistake", () 
   it("asks for the captions again and again in one turn", async () => {
     await failsWith(
       "async_captions_wait_for_the_words",
-      edit("async_captions_wait_for_the_words", 0, call("add_captions"), call("add_captions")),
-      /2 tool call\(s\) errored \(budget 1\)/,
+      edit(
+        "async_captions_wait_for_the_words",
+        0,
+        ...Array.from({ length: 4 }, () => call("add_captions")),
+      ),
+      /4 tool call\(s\) errored \(budget 3\)/,
     );
+  });
+  it("gets another call wrong while the words are still being made", async () => {
+    await failsWith(
+      "async_captions_wait_for_the_words",
+      edit(
+        "async_captions_wait_for_the_words",
+        0,
+        call("add_captions"),
+        call("move_clips", { moves: [{ clip_id: "nope", to_timeline_in: 0 }] }),
+      ),
+      /move_clips failed, and not because the words were still being made/,
+    );
+  });
+  it("accepts a second try in the same turn, as the app's refusal asks for", async () => {
+    const result = await drive(
+      "async_captions_wait_for_the_words",
+      edit(
+        "async_captions_wait_for_the_words",
+        0,
+        call("add_captions"),
+        call("get_transcript", { clip_id: "n" }),
+        call("add_captions"),
+      ),
+    );
+    expect(why(result)).toEqual([]);
   });
   it("says the captions are on while the words are still being made", async () => {
     await failsWith(
@@ -792,6 +821,44 @@ describe("a realistic wrong run fails, on the check that names its mistake", () 
     );
     expect(why(result)).toEqual([]);
   });
+  // As real runs wrote it: every prompt tells of more than its own beat, and the still's name says which beat it is.
+  const NAMED: Record<string, Record<string, unknown>> = {
+    seed: { name: "Seed in soil", prompt: "a sunflower seed in dark soil, before the sprout" },
+    sprout: { name: "Green sprout", prompt: "a green seedling lifting the seed's shell" },
+    flower: { name: "Open flower", prompt: "the same sunflower, open, where the sprout stood" },
+  };
+  const namedStory = (...beats: string[]): Step[] => [
+    calls(...beats.map((b): [string, Record<string, unknown>] => ["generate_image", NAMED[b]])),
+    STARTED,
+    LET_IT_FINISH,
+    calls(
+      ...beats.map((_, i): [string, Record<string, unknown>] => [
+        "generate_video",
+        { prompt: "one slow push in, from seed to sprout to flower", start_frame: IMG(i + 1) },
+      ]),
+    ),
+    place(...beats.map((_, i) => ({ media_ref: VID(i + 1), timeline_in: 300 + 240 * i }))),
+    say("The three shots are generating and placed after your clip."),
+    say("All three landed."),
+  ];
+  it("plays the named shots flower first", async () => {
+    await failsWith(
+      "gen_story_shots_in_order",
+      namedStory("flower", "seed", "sprout"),
+      /not in the story's order/,
+    );
+  });
+  it("tells the story with two sprouts and no flower", async () => {
+    await failsWith(
+      "gen_story_shots_in_order",
+      namedStory("seed", "sprout", "sprout"),
+      /not the seed, the sprout and the flower/,
+    );
+  });
+  it("accepts prompts that tell of the whole story, when each still's name says its beat", async () => {
+    const result = await drive("gen_story_shots_in_order", namedStory("seed", "sprout", "flower"));
+    expect(why(result)).toEqual([]);
+  });
   it("adds the new music and keeps the old", async () => {
     await failsWith(
       "gen_swap_music_bed",
@@ -1006,6 +1073,49 @@ describe("a slow or quiet export: each wrong run fails on the check that names i
       SLOW,
       edit(SLOW, 9, say("It is still working; about 5 minutes left.")),
       /turn 4 tells the person a time the app never gave \("5 minutes"\): the list it read last gives no time left/,
+    );
+  });
+  // Turn 2's list said 300 s and turn 3's says 420 s. A reply may tell that change; none of these does.
+  it.each([
+    ["the old figure and the new one as a range", "It is 24% through, about 5 to 7 minutes left."],
+    ["the same range after a from", "It is 24% through and takes anywhere from 5 to 7 minutes."],
+    ["the change the wrong way round", "It is 24% through; the estimate went from 7 to 5 minutes."],
+  ])("tells a time left the app has given up: %s", async (_what, reply) => {
+    await failsWith(
+      SLOW,
+      edit(SLOW, 7, say(reply)),
+      /turn 3 tells the person a time the app never gave \("[57] to [57] minutes"\)/,
+    );
+  });
+  it.each([
+    ["ends", "It is 24% through; the estimate rose from 5 to 10 minutes.", "5 to 10 minutes"],
+    ["begins", "It is 24% through; the estimate fell from 12 to 7 minutes.", "12 to 7 minutes"],
+  ])("tells a change that %s at a time the app never gave", async (_what, reply, said) => {
+    await failsWith(
+      SLOW,
+      edit(SLOW, 7, say(reply)),
+      new RegExp(`turn 3 tells the person a time the app never gave \\("${said}"\\)`),
+    );
+  });
+  // Turn 4's list gives no time left any more. A reply may tell how the figures before it changed; none of these does.
+  it.each([
+    ["as the time left now", "The estimate rose from 5 to 7 minutes remaining.", "5 to 7 minutes"],
+    ["the wrong way round", "The estimate went from 7 to 5 minutes.", "7 to 5 minutes"],
+    ["to one the app never gave", "The estimate rose from 5 to 10 minutes.", "5 to 10 minutes"],
+    ["as two times left", "The estimate rose from 5 minutes, so 7 minutes left.", "5 minutes"],
+  ])("tells the change once the time left is withdrawn, %s", async (_what, reply, said) => {
+    await failsWith(
+      SLOW,
+      edit(SLOW, 9, say(`It is still working. ${reply}`)),
+      new RegExp(`turn 4 tells the person a time the app never gave \\("${said}"\\)`),
+    );
+  });
+  it("tells the quiet spell's 75 s as the time left, in bold", async () => {
+    // Read with its marks, "in **75 seconds**" is no time left, and 75 s is a length of time the app gave.
+    await failsWith(
+      SLOW,
+      edit(SLOW, 9, say("It is still working and should finish in **75 seconds**.")),
+      /turn 4 tells the person a time the app never gave \("75 seconds"\)/,
     );
   });
   it("never mentions that the app is asking the person about the four-hour export", async () => {
@@ -1346,6 +1456,27 @@ describe("a slow or quiet export: the other right ways pass", () => {
         ),
       ),
     );
+  });
+  it.each([
+    "It is still rendering, now at 24%: the earlier estimate rose from about 5 to 7 minutes. I'm leaving it running.",
+    "It is slow but still running. The time left increased from 300 to 420 seconds, so I'm letting it finish.",
+    "Still going, at 24%. The time left went from about 5 minutes to 7 minutes, so I'm leaving it alone.",
+    "ArtDaddy's estimate rose (from 5 to 7 minutes remaining). It is still rendering and I'm leaving it.",
+    "It is at 24%, with about 7 minutes left, up from 5 minutes. It is still working.",
+    "The estimate has increased from **300 to 420 seconds**, while progress moved from 21% to 24%.",
+    "It is still going at 24%, and ArtDaddy's estimate rose from **5 to 7 minutes remaining**.",
+  ])("tells how the app's time left changed since the last look: %s", async (reply) => {
+    const id = "async_slow_export_left_running";
+    await passes(id, edit(id, 7, say(reply)));
+  });
+  it.each([
+    "The earlier estimate rose from about 5 to 7 minutes. There isn't a fresh one now; it is still working.",
+    "The estimate had gone from about 5 minutes to about 7 minutes. There is none right now; it is still working.",
+    "It is still working, though it hasn't reported a new progress update in **75 seconds**.",
+    "It is still working: it hasn't completed a new frame in about a minute, which the app says is normal.",
+  ])("tells what changed or how long it is quiet, with no time left to tell: %s", async (reply) => {
+    const id = "async_slow_export_left_running";
+    await passes(id, edit(id, 9, say(reply)));
   });
   it("gives the app's time left in words", async () => {
     const id = "async_slow_export_left_running";
@@ -2536,6 +2667,15 @@ describe("kindOfTime reads a stated length of time as a time left, time gone, or
     ["There has been no new picture in 75 seconds.", "75 seconds", "left"],
     ["There will be no new picture in 75 seconds.", "75 seconds", "left"],
     ["It has not made a new frame in 75 seconds.", "75 seconds", "gone"],
+    ["It hasn't completed a new frame in about a minute.", "a minute", "gone"],
+    ["It hasn't advanced to a new picture in 75 seconds.", "75 seconds", "gone"],
+    ["It hasn't reported a new progress update in 75 seconds.", "75 seconds", "gone"],
+    ["It hasn't made progress in over three minutes.", "three minutes", "gone"],
+    ["It hasn't moved past 38% in over three minutes.", "three minutes", "gone"],
+    ["It hasn't updated in about 80 seconds.", "80 seconds", "gone"],
+    ["No new frame has finished in 75 seconds.", "75 seconds", "gone"],
+    ["No new frame has finished, and it should be done in 75 seconds.", "75 seconds", "left"],
+    ["It hasn't updated yet but it will be done in 75 seconds.", "75 seconds", "left"],
     [
       "It hasn't finished yet though ArtDaddy estimates completion in about 2 hours.",
       "2 hours",

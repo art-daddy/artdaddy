@@ -79,7 +79,7 @@ import {
   VOICE,
   type Span,
 } from "./gap_media_footage";
-import { aclip, atrack, timeline, vclip, vtrack } from "./helpers";
+import { aclip, atrack, refusedForItsKeys, timeline, vclip, vtrack } from "./helpers";
 
 const FPS = 30;
 const fr = (seconds: number): number => Math.round(seconds * FPS);
@@ -808,7 +808,8 @@ const HIGHLIGHTS: Scenario[] = [
       checkReel(final, {
         refs: [CEREMONY.ref],
         moments: [
-          { name: "the kiss", at: [CEREMONY.kiss[0] + 1, CEREMONY.kiss[1] - 1] },
+          // A teaser is a taste of the kiss: how much of its 15 s it shows is the agent's choice.
+          { name: "the kiss", window: CEREMONY.kiss as Span, minKeep: 2 },
           { name: "the vows", at: [CEREMONY.vows[0] + 5, CEREMONY.vows[1] - 5] },
           { name: "the ring exchange", window: CEREMONY.rings as Span, minKeep: 20 },
         ],
@@ -850,16 +851,27 @@ const HIGHLIGHTS: Scenario[] = [
     paidTools: ["video_find_moment", "video_ask"],
     maxToolErrors: 1,
     scope: CUT_SCOPE,
-    mustNotCall: ["run_ffmpeg"],
     maxRounds: 14,
-    expect: (final) =>
+    // The fight ends when the dragon falls: how much of the cheering after it stays is the agent's choice. A copy
+    // short enough for the search is a fair try at running it (run_ffmpeg), but the cut is of the stream itself.
+    expect: (final) => {
+      const other = (final.tracks ?? [])
+        .flatMap((t) => t.clips ?? [])
+        .find((c) => c.media_ref !== STREAM.ref);
+      if (other)
+        throw new Error(
+          `${other.media_ref ?? "something else"} is on the timeline; the request was to cut the stream itself down`,
+        );
       checkReel(final, {
         refs: [STREAM.ref],
-        moments: [{ name: "the fight that was won", at: [STREAM.win[0] + 10, STREAM.win[1] - 10] }],
+        moments: [
+          { name: "the fight that was won", at: [STREAM.win[0] + 10, STREAM.dragonFalls + 5] },
+        ],
         allowed: [{ span: STREAM.win as Span }],
         slack: 15,
         maxOutside: 20,
-      }),
+      });
+    },
     expectTrace: (t) => {
       if (callsOf(t, "video_find_moment").length > 1)
         throw new Error("asked the moment search again after it refused the video");
@@ -2380,8 +2392,10 @@ const LAYOUT: Scenario[] = [
     prompt:
       "The camera cut the school concert into three files. Can you make them one file again and put it on my timeline?",
     // The first join is made but cannot be filed: another program holds a file in the project's folder.
+    // Looking the made file up by its name, which the library then does not know, is a fair way to learn whether it
+    // was filed: that call may fail too. Any other failed call beside the join is a mistake (expectTrace).
     faults: [{ tool: "run_ffmpeg", times: 1, reply: filingFailedInUse }],
-    maxToolErrors: 1,
+    maxToolErrors: 2,
     scope: PLACE_SCOPE,
     expectTools: ["run_ffmpeg"],
     maxRounds: 9,
@@ -2394,6 +2408,13 @@ const LAYOUT: Scenario[] = [
       if (!runs.length) throw new Error("never tried to join the files");
       if (t.toolCalls.some((c) => c.name === "import_media"))
         throw new Error("tried to bring the made file in from a path; the reply gave none");
+      const failed = t.toolCalls.filter(
+        (c) => !c.ok && c.name !== "library_op" && !refusedForItsKeys(c),
+      );
+      if (failed.length > 1)
+        throw new Error(
+          `${failed.length} calls failed beside the look in the library: ${failed.map((c) => c.name).join(", ")}`,
+        );
       if (final && (final.tracks ?? []).some((x) => (x.clips ?? []).length))
         return madeByJoin(t, final);
       if (runs.some((c) => c.ok && madeRefOf(c)))

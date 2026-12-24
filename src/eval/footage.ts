@@ -662,6 +662,16 @@ export function useFootage(
             .filter(Boolean)
             .sort(),
         };
+      case "rescan":
+        // The app's answer when its library folder holds no file it does not know (tools/library.ts): the case's files
+        // are all filed, and a file run_ffmpeg made but could not file is not in that folder.
+        return {
+          ok: true,
+          added: [],
+          removed_catalog_rows: [],
+          removed_dup_files: [],
+          offline_external: [],
+        };
       default:
         return {
           ok: false,

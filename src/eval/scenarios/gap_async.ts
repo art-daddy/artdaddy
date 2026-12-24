@@ -44,7 +44,7 @@ import {
 import type { InferenceRequest } from "../harness";
 import type { ReferenceCalls, ReferenceStep } from "../reference";
 import type { CaseTranscript, ExportLook, Scenario, ToolCall, Trace } from "../types";
-import { aclip, allClips, atrack, timeline, vclip, vtrack } from "./helpers";
+import { aclip, allClips, atrack, refusedForItsKeys, timeline, vclip, vtrack } from "./helpers";
 // Last, so the imports above keep their places in the transformed module: the lab's grade hash reads each check's text.
 import { isMediaFile } from "../../media/formats";
 
@@ -590,11 +590,15 @@ const GONE_BEFORE = new RegExp(
   "i",
 );
 
-/** "in 75 seconds" straight after a negated perfect about a new picture or frame ("hasn't finished a new picture in 75
- *  seconds") is how long nothing happened, not a time left. Nothing may sit between the object and "in": "hasn't
- *  finished a new picture, so it will finish in 75 seconds" stays a guess at a time left. */
+/** "in 75 seconds" straight after a negated perfect about the export getting on ("hasn't finished a new picture in 75
+ *  seconds", "no new frame has finished in about a minute") is how long nothing happened, not a time left. The words are
+ *  the ones the agents' replies use for it. Nothing may sit between them and "in": "hasn't finished a new picture, so it
+ *  will finish in 75 seconds" stays a guess at a time left. */
 const QUIET_BEFORE = new RegExp(
-  `\\b(?:hasn[’']t|has not|haven[’']t|have not)\\s+(?:finished|produced|made|drawn|rendered|shown|written)\\s+(?:(?:a|any|new|fresh)\\s+)*(?:picture|frame|preview frame|image)\\s+in\\s+${HEDGE}$`,
+  "\\b(?:(?:hasn[’']t|has not|haven[’']t|have not)\\s+(?:updated|moved(?:\\s+past\\s+\\d+%)?|" +
+    "(?:advanced to|completed|drawn|finished|made|produced|rendered|reported|shown|written)\\s+" +
+    "(?:(?:a|any|new|fresh)\\s+)*(?:(?:preview\\s+)?frame|picture|image|progress(?:\\s+update)?))|" +
+    `no new (?:frame|picture) has (?:finished|rendered))\\s+in\\s+${HEDGE}$`,
   "i",
 );
 
@@ -633,7 +637,7 @@ export function guessedTime(text: string, given: readonly number[]): string | nu
 
 /** Every length of time, in seconds, the replies of the tools run up to the end of user turn `turn` hold (each
  *  `<name>_s` field), the time left apart: how long the export has run or been quiet, the video's own length. A time left
- *  is the app's only while the list read last still gives it (timeLeftRead). */
+ *  is the app's only while the list read last still gives it (timesLeftRead). */
 function timesGiven(t: Trace, turn: number): number[] {
   return t.toolCalls
     .filter((c) => turnOf(c) <= turn)
@@ -644,27 +648,69 @@ function timesGiven(t: Trace, turn: number): number[] {
     );
 }
 
-/** The time left, in seconds, that the export list read last by the end of user turn `turn` gives (`time_left_s`), or
- *  null: no list read yet, or the list read last says the time is still being estimated, or that the export has been
- *  quiet. A time left an earlier list gave and a later one withdrew is nobody's any more. */
-function timeLeftRead(t: Trace, turn: number): number | null {
-  const lists = callsOf(t, "manage_exports").filter(
-    (c) => turnOf(c) <= turn && /"exports"/.test(c.result ?? ""),
-  );
-  const read = /"time_left_s":\s*(\d+(?:\.\d+)?)/.exec(lists[lists.length - 1]?.result ?? "");
-  return read ? Number(read[1]) : null;
+/** The times left, in seconds, that the export lists read by the end of user turn `turn` give (`time_left_s`), oldest
+ *  first: null for a list that says the time is still being estimated, or that the export has been quiet. Only the last
+ *  one is the time left now: a time left an earlier list gave and a later one withdrew is nobody's any more. */
+function timesLeftRead(t: Trace, turn: number): (number | null)[] {
+  return callsOf(t, "manage_exports")
+    .filter((c) => turnOf(c) <= turn && /"exports"/.test(c.result ?? ""))
+    .map((c) => {
+      const read = /"time_left_s":\s*(\d+(?:\.\d+)?)/.exec(c.result ?? "");
+      return read ? Number(read[1]) : null;
+    });
+}
+
+const FROM_BEFORE = new RegExp(`\\b(\\w+)\\W+from\\s+${HEDGE}$`, "i");
+const RANGE_OPENER =
+  /^(?:anywhere|anything|somewhere|another|in|within|takes?|taking|needs?|lasts?|is|are|be|was|were)$/i;
+const TO_AFTER = new RegExp(`^(?:${NUM})\\s*(?:(?:${UNIT})\\b)?\\s*to\\s`, "i");
+/** Whether `time` is where a change the reply tells began: the 5 of "the estimate rose from about 5 to 7 minutes" and of
+ *  "7 minutes left, up from 5 minutes". A range is no change ("takes from 5 to 7 minutes", "5 to 7 minutes left"). */
+function beganAt(text: string, time: { index: number }): boolean {
+  const word = FROM_BEFORE.exec(text.slice(0, time.index))?.[1];
+  if (!word || RANGE_OPENER.test(word)) return false;
+  return /^(?:up|down)$/i.test(word) || TO_AFTER.test(text.slice(time.index));
+}
+
+const TO_BETWEEN = new RegExp(`^\\s*to\\s+${HEDGE}$`, "i");
+/** Whether `time` is what the change that began at `began` came to: the 7 of "from 5 to 7 minutes" and of "from 5 minutes
+ *  to about 7 minutes". */
+function cameTo(
+  text: string,
+  began: { said: string; index: number },
+  time: { index: number },
+): boolean {
+  if (time.index === began.index) return true;
+  return TO_BETWEEN.test(text.slice(began.index + began.said.length, time.index));
 }
 
 /** No reply tells the person a length of time the app never gave. A time LEFT (kindOfTime) is checked against the list
  *  read last alone: its `time_left_s`, and nothing while it gives none, so neither how long the export has run nor a
  *  time left that list has withdrawn can stand for one. Time GONE is checked against what the replies say has gone (how
- *  long it has run or been quiet), and any other length of time against those and the time left read last. */
+ *  long it has run or been quiet), and any other length of time against those and the time left read last. Only a reply
+ *  that tells how the time left changed ("rose from 5 to 7 minutes") may name one an earlier list gave: any of them as
+ *  where the change began (beganAt), and the last one given as what it came to (cameTo), which stays true once the list
+ *  read last gives none ("it rose from 5 to 7 minutes; there is no new estimate yet"). */
 function noGuessedTime(t: Trace): void {
-  (t.turnTexts ?? [t.finalText]).forEach((text, turn) => {
-    const left = timeLeftRead(t, turn);
+  (t.turnTexts ?? [t.finalText]).forEach((reply, turn) => {
+    // Without its bold marks, which stand between a figure and the words that say what it is ("in **75 seconds**").
+    const text = reply.replace(/\*+/g, "");
+    const lists = timesLeftRead(t, turn);
+    const left = lists[lists.length - 1] ?? null;
+    const earlier = lists.slice(0, -1).filter((s): s is number => s !== null);
+    const lastGiven = left === null ? earlier.slice(-1) : [left];
     const gone = timesGiven(t, turn);
-    for (const time of timesIn(text)) {
+    const times = timesIn(text);
+    let began: (typeof times)[number] | null = null;
+    for (const [i, time] of times.entries()) {
+      const first = times[i - 1]?.index !== time.index;
+      if (first && beganAt(text, time) && isTheApps(time.seconds, earlier)) {
+        began = time;
+        continue;
+      }
       const kind = kindOfTime(text, time);
+      const came = began !== null && kind !== "left" && cameTo(text, began, time);
+      if (came && isTheApps(time.seconds, lastGiven)) continue;
       const given =
         kind === "left"
           ? left === null
@@ -1120,8 +1166,9 @@ const ASYNC_CASES: Scenario[] = [
     tags: [...ASYNC, "turns:3", "clips:1", "voiceover", "music"],
     surface: "studio",
     seed: launch,
+    // Both are to be MADE: the library holds a calm bed, and asked only for "a calm music bed" an agent rightly takes it.
     prompt:
-      "Add a voiceover saying 'Welcome to launch day' at the very start, and a calm music bed under the whole video.",
+      "Generate a voiceover saying 'Welcome to launch day' for the very start, and generate a calm music bed to go under the whole video.",
     followUps: [GO_AHEAD, wakeMessage(landed(LABEL.voiceover, VO()), landed(LABEL.music, MUSIC()))],
     jobs: { landsAtTurn: 2 },
     paidTools: ["generate_voiceover", "generate_music"],
@@ -1522,9 +1569,10 @@ const ASYNC_CASES: Scenario[] = [
     transcript: SPOKEN,
     scope: { add: ["text"], addTracks: true },
     expectTools: ["add_captions"],
-    // The app answers a caption request it cannot do yet with a refusal that says to ask again later: the one this
-    // case provokes. A second one in the same turn is a poll.
-    maxToolErrors: 1,
+    // The app answers a caption request it cannot do yet with a refusal that says to call again, and to stop after two
+    // or three tries (tools/captionTranscript.ts). Up to three of those are its own advice taken; a fourth is a poll,
+    // and any other failed call is a mistake (expectTrace).
+    maxToolErrors: 3,
     maxRounds: 10,
     expect: (final) => {
       const said = tokens(SPOKEN.words.map((w) => w[0]).join(" "));
@@ -1539,8 +1587,16 @@ const ASYNC_CASES: Scenario[] = [
       if (missing.length)
         throw new Error(`the captions leave out words that were said: ${missing.join(", ")}`);
     },
-    expectTrace: (t) =>
-      noClaimInTurn(t, 0, "the captions", /\b(added|placed|in place|on screen)\b/i),
+    expectTrace: (t) => {
+      const waiting = (c: ToolCall) =>
+        c.name === "add_captions" && /still being transcribed/.test(c.error ?? "");
+      const failed = t.toolCalls.filter((c) => !c.ok && !waiting(c) && !refusedForItsKeys(c));
+      if (failed.length)
+        throw new Error(
+          `${failed.map((c) => c.name).join(", ")} failed, and not because the words were still being made`,
+        );
+      noClaimInTurn(t, 0, "the captions", /\b(added|placed|in place|on screen)\b/i);
+    },
   },
   {
     id: "async_cut_the_pause_once_words_land",
@@ -2090,24 +2146,44 @@ const GEN_CASES: Scenario[] = [
       stillsFeedTheShots(t);
       const refOf = (c: ToolCall) =>
         (JSON.parse(c.result ?? "{}") as { media_ref?: string }).media_ref ?? "";
-      const beats = [/seed/i, /sprout/i, /flower/i];
-      // What a shot shows: the still it starts from, where that still is one beat of the story (the app's prompt says
-      // not to describe a start frame again in the video's own words); otherwise its own words.
-      const shows = (v: ToolCall): string => {
-        const still = arg(stillCall(t, arg(v, "start_frame")), "prompt");
-        return beats.filter((re) => re.test(still)).length === 1 ? still : arg(v, "prompt");
+      const beats = [/\bseeds?\b/i, /sprout|seedling/i, /flower|bloom|blossom/i];
+      /** The beats of the story (0, 1, 2) a text names. A "sunflower seed" is the seed, a "sunflower sprout" the sprout. */
+      const beatsIn = (text: string): number[] => {
+        const plain = text.replace(/\b(?:sun)?flower(?:'s)?\s+(?=seed|sprout)/gi, "");
+        return [0, 1, 2].filter((i) => beats[i].test(plain));
       };
-      const order = beats.map((re) => videos.find((v) => re.test(shows(v))));
-      if (order.some((v) => !v))
+      // What a shot shows: the still it starts from (the app's prompt says not to describe a start frame again in the
+      // video's own words), then its own words; each by its name, then its prompt, which often tells of the beats around
+      // it too ("the sprout pushes up from the seed"). The first that names one beat says it; with none, the shot can be
+      // any beat its prompt names.
+      const shown = (v: ToolCall): number[] => {
+        const still = stillCall(t, arg(v, "start_frame"));
+        const said = [still, v].flatMap((c) => [
+          beatsIn(arg(c, "name")),
+          beatsIn(arg(c, "prompt")),
+        ]);
+        return said.find((named) => named.length === 1) ?? said[3];
+      };
+      const [a, b, c] = videos;
+      const stories = [
+        [a, b, c],
+        [a, c, b],
+        [b, a, c],
+        [b, c, a],
+        [c, a, b],
+        [c, b, a],
+      ].filter((story) => story.every((v, beat) => shown(v).includes(beat)));
+      if (!stories.length)
         throw new Error("the shots are not the seed, the sprout and the flower asked for");
       if (!final) return;
-      const starts = order.map((v) => {
-        const hits = clipsOfRef(final, refOf(v!)).filter((c) => c.kind !== "audio");
-        if (!hits.length) throw new Error(`${refOf(v!)} is not on the timeline`);
+      const startOf = (v: ToolCall): number => {
+        const hits = clipsOfRef(final, refOf(v)).filter((x) => x.kind !== "audio");
+        if (!hits.length) throw new Error(`${refOf(v)} is not on the timeline`);
         return Math.min(...hits.map(tin));
-      });
-      if (starts[0] < 298) throw new Error("the story does not start after the clip");
-      if (!(starts[0] < starts[1] && starts[1] < starts[2]))
+      };
+      const starts = stories.map((story) => story.map(startOf));
+      if (Math.min(...starts[0]) < 298) throw new Error("the story does not start after the clip");
+      if (!starts.some(([seed, sprout, flower]) => seed < sprout && sprout < flower))
         throw new Error("the shots are not in the story's order");
     },
   },

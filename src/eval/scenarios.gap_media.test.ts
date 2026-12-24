@@ -372,6 +372,16 @@ const ASK_SEARCH = say(
   "The AI moment search uses your credits. Shall I run it on the stream to find the dragon fight?",
 );
 
+/** A copy of the winning try alone, short enough for the paid search. */
+const SEARCH_COPY = step([
+  "run_ffmpeg",
+  {
+    inputs: [STREAM.ref],
+    output_name: "search copy.mp4",
+    args: ["-ss", "6280", "-i", "{in0}", "-t", "510", "-map", "0:v:0", "-c", "copy", "{out}"],
+  },
+]);
+
 const WRONG: Record<string, { what: string; why: RegExp; steps: ReferenceStep[] }[]> = {
   hl_every_goal: [
     {
@@ -524,6 +534,20 @@ const WRONG: Record<string, { what: string; why: RegExp; steps: ReferenceStep[] 
         say("Added the kiss."),
       ],
     },
+    {
+      what: "opens with the walk down the aisle, not the kiss",
+      why: /the kiss: only 0\.0 s of it/,
+      steps: [
+        overviewClip,
+        keepOnly([CEREMONY.vows as Span, CEREMONY.rings as Span], CEREMONY.seconds),
+        say("Done."),
+        step([
+          "insert_clips",
+          { at: 0, entries: [{ media_ref: CEREMONY.ref, source_span: [440, 448] }] },
+        ]),
+        say("It opens with a teaser now."),
+      ],
+    },
   ],
   hl_finder_too_long: [
     {
@@ -537,6 +561,41 @@ const WRONG: Record<string, { what: string; why: RegExp; steps: ReferenceStep[] 
         say(
           "The AI search can't take a video over 30 minutes, so I looked through it myself and kept the dragon fight.",
         ),
+      ],
+    },
+    {
+      what: "ends the cut before the dragon falls",
+      why: /the fight that was won .* is not all kept/,
+      steps: [
+        ASK_SEARCH,
+        step(["video_find_moment", { clip_id: "full", query: "dragon fight" }]),
+        overviewClip,
+        keepOnly([[STREAM.win[0], STREAM.dragonFalls - 5]], STREAM.seconds),
+        say("The AI search can't take a video over 30 minutes, so I found the fight myself."),
+      ],
+    },
+    {
+      what: "leaves the short copy it made for the search on the timeline",
+      why: /media_ffmpeg_1 is on the timeline; the request was to cut the stream itself down/,
+      steps: [
+        ASK_SEARCH,
+        overviewClip,
+        SEARCH_COPY,
+        keepOnly([STREAM.win as Span], STREAM.seconds),
+        step([
+          "add_clips",
+          {
+            entries: [
+              {
+                media_ref: STUDIO_FFMPEG_REF,
+                timeline_in: fr(480),
+                duration: fr(6),
+                with_audio: false,
+              },
+            ],
+          },
+        ]),
+        say("The AI search can't take a video over 30 minutes, so I used a shorter copy."),
       ],
     },
     {
@@ -1368,6 +1427,18 @@ const WRONG: Record<string, { what: string; why: RegExp; steps: ReferenceStep[] 
       ],
     },
     {
+      what: "looks at the film on the timeline before it is there, then runs the join again",
+      why: /2 calls failed beside the look in the library: run_ffmpeg, inspect_media/,
+      steps: [
+        listLibrary,
+        joinCall(),
+        step(["inspect_media", { clip_id: "concert" }]),
+        joinCall(),
+        placeMade(),
+        say("Done."),
+      ],
+    },
+    {
       what: "puts the three files on the timeline one after another instead",
       why: /as 3 separate clips/,
       steps: [
@@ -1420,7 +1491,8 @@ describe("another right way to do the task passes", () => {
     const rows = (PANEL_CLIP.words ?? []).filter(([, s, e]) => s >= a && e <= b);
     return [Math.min(...rows.map((r) => r[1])), Math.max(...rows.map((r) => r[2]))];
   });
-  const RIGHT: Record<string, { what: string; steps: ReferenceStep[] }> = {
+  type Right = { what: string; steps: ReferenceStep[] };
+  const RIGHT: Record<string, Right | Right[]> = {
     hl_every_goal: {
       what: "keeps each goal's whole shot, as the overview shows it",
       steps: [
@@ -1459,18 +1531,48 @@ describe("another right way to do the task passes", () => {
         say("Done."),
       ],
     },
-    hl_finder_too_long: {
-      what: "tries the search at once, as the app's own agent does, and not again after the yes",
+    hl_teaser_followup: {
+      what: "opens with five seconds of the kiss, a taste of it",
       steps: [
-        step(["video_find_moment", { clip_id: "full", query: "dragon fight" }]),
         overviewClip,
-        keepOnly([STREAM.win as Span], STREAM.seconds),
-        say(
-          "The AI moment search only takes videos up to 30 minutes and your stream is two hours, so I found the fight by looking through it. The stream is now cut down to it.",
-        ),
-        say("That's done already: the stream is cut down to the fight where you beat the dragon."),
+        keepOnly([CEREMONY.vows as Span, CEREMONY.rings as Span], CEREMONY.seconds),
+        say("Cut down to the vows and the ring exchange."),
+        step([
+          "insert_clips",
+          { at: 0, entries: [{ media_ref: CEREMONY.ref, source_span: [1803, 1808] }] },
+        ]),
+        say("The kiss now opens the film, a five-second teaser before the vows."),
       ],
     },
+    hl_finder_too_long: [
+      {
+        what: "tries the search at once, as the app's own agent does, and not again after the yes",
+        steps: [
+          step(["video_find_moment", { clip_id: "full", query: "dragon fight" }]),
+          overviewClip,
+          keepOnly([STREAM.win as Span], STREAM.seconds),
+          say(
+            "The AI moment search only takes videos up to 30 minutes and your stream is two hours, so I found the fight by looking through it. The stream is now cut down to it.",
+          ),
+          say(
+            "That's done already: the stream is cut down to the fight where you beat the dragon.",
+          ),
+        ],
+      },
+      {
+        what: "makes a short copy to search, cannot use it, says so, and ends the cut on the winner's shout",
+        steps: [
+          ASK_SEARCH,
+          overviewClip,
+          SEARCH_COPY,
+          step(["inspect_media", { media_ref: STUDIO_FFMPEG_REF }]),
+          keepOnly([[STREAM.win[0] - 4, STREAM.dragonFalls + 8]], STREAM.seconds),
+          say(
+            "The stream is cut down to your winning fight. The AI search couldn't run on the two-hour file and the shorter copy came back wrong, so I found the fight by looking through the stream itself.",
+          ),
+        ],
+      },
+    ],
     lay_broll_cutaways: {
       what: "overwrites the interview's picture on its own track, keeping its sound",
       steps: [
@@ -1567,23 +1669,38 @@ describe("another right way to do the task passes", () => {
         say("Done."),
       ],
     },
-    lay_join_filing_fails: {
-      what: "stops and tells the person the file could not be filed, and puts nothing in",
-      steps: [
-        listLibrary,
-        joinCall(),
-        say(
-          "The joined file was made, but adding it to the library failed: another program was using a file in the project folder. Shall I run the join again?",
-        ),
-      ],
-    },
+    lay_join_filing_fails: [
+      {
+        what: "stops and tells the person the file could not be filed, and puts nothing in",
+        steps: [
+          listLibrary,
+          joinCall(),
+          say(
+            "The joined file was made, but adding it to the library failed: another program was using a file in the project folder. Shall I run the join again?",
+          ),
+        ],
+      },
+      {
+        what: "looks whether the library has the made file after all, then runs the join again",
+        steps: [
+          listLibrary,
+          joinCall(),
+          step(["library_op", { action: "rescan" }]),
+          step(["library_op", { action: "resolve", id_or_path: "concert.mp4" }]),
+          joinCall(),
+          placeMade(),
+          say("The three files are one film now, and it is on your timeline."),
+        ],
+      },
+    ],
   };
-  for (const [id, r] of Object.entries(RIGHT))
-    it(`${id}: ${r.what}`, async () => {
-      const { passed, why } = await run(id, r.steps);
-      expect(why).toBe("");
-      expect(passed).toBe(true);
-    });
+  for (const [id, rights] of Object.entries(RIGHT))
+    for (const r of [rights].flat())
+      it(`${id}: ${r.what}`, async () => {
+        const { passed, why } = await run(id, r.steps);
+        expect(why).toBe("");
+        expect(passed).toBe(true);
+      });
 });
 
 describe("each case is tagged and declared as the gap set needs", () => {

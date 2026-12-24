@@ -735,11 +735,14 @@ const musicFadesOut =
     if (!music) fail(`${nameOf(lib, ref)} is not under the video`);
     const c = music!.clip;
     const fadeOut = Number((c.fade as { out?: number } | undefined)?.out ?? 0);
-    const len = tout(c) - tin(c);
+    // A keyed fade goes from music that is heard to nothing, at the end: over the last ten seconds, so music held low
+    // under a voice half-way is still a fade, and music silent long before the end is none.
+    const end = tout(c) - 1;
+    const last = Array.from({ length: Math.min(10 * FPS, end - tin(c)) }, (_, i) => end - i);
     const keyed =
       Array.isArray(c.volume) &&
-      levelAt(c, tout(c) - 1) <= 0.1 &&
-      levelAt(c, tin(c) + Math.floor(len / 2)) > 0.3;
+      levelAt(c, end) <= 0.1 &&
+      Math.max(...last.map((f) => levelAt(c, f))) > 0.3;
     if (fadeOut < 15 && !keyed)
       fail("the music does not fade out at the end; the request asked for it to");
   };

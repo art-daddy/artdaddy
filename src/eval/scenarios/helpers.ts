@@ -4,6 +4,7 @@
 // ROBUST: assert the essential outcome of the task, not fragile exact geometry the
 // model has reasonable latitude over.
 import type { Clip, Timeline, Track } from "../../timeline/model";
+import type { ToolCall } from "../types";
 
 export function timeline(tracks: Track[], canvas?: Partial<Timeline["canvas"]>): Timeline {
   return {
@@ -90,6 +91,10 @@ export function clipById(tl: Timeline, id: string): Clip | undefined {
 export function span(c: Clip | undefined): number {
   return c ? Number(c.timeline_out) - Number(c.timeline_in) : NaN;
 }
+/** A call refused for a key its tool does not have. A client that sends such keys by itself is forgiven them in the
+ *  budget (maxToolErrors), so a case that says WHICH calls may fail leaves these to the budget. */
+export const refusedForItsKeys = (c: ToolCall): boolean =>
+  !c.ok && /unknown param\(s\)/i.test(c.error ?? "");
 /** True if the sorted clips of a track have no gaps and no overlaps (abutting). */
 export function contiguousFrom(tl: Timeline, trackId: string, start = 0, tol = 1): boolean {
   const cs = clipsOf(tl, trackId);
