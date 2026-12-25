@@ -5,6 +5,7 @@
 // Windows runner, run 46235291514: the whole length, its first 512 KiB zeros but for the two sizes), and
 // the engine kept the window as "no audio". The rule: one ffmpeg run per file at a time, shared by every
 // caller; a caller is handed the file only once it is whole; a file found unfinished or torn is made again.
+import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("./resolve", () => ({
@@ -12,15 +13,19 @@ vi.mock("./resolve", () => ({
 }));
 
 import { ConformError, type WindowSound, conformWindow, openWindowSound } from "./conformAudio";
+import { HANG_TIMEOUT_MS } from "../test/busyPc";
 import {
   DATA_OFFSET,
   MemDisk,
+  type Uneven,
   ffmpegLike,
+  rf64Head,
   serveDisk,
   wavFile,
   wavSample,
 } from "../test/conformDisk";
-import { clearHasAudioCache } from "../timeline/placement";
+import { clearHasAudioCache, sourceHasAudio } from "../timeline/placement";
+import type { ClientToolContext } from "../tools/context";
 import { beginProjectClose } from "../tools/coordinator";
 import { ProjectStoreAccess } from "../tools/store";
 import type { WavReader } from "./wavChunks";
@@ -99,15 +104,18 @@ describe("the preview's sound file: one run per file, handed out whole (art-dadd
     const got = await asks();
     expect(p.ffmpeg.outputs).toHaveLength(1);
     for (const g of got) {
-      expect(g.wav).toMatch(/\/internals\/cache\/preview\/audio_r3_[0-9a-f]{12}_1000_500\.wav$/);
+      expect(g.wav).toMatch(
+        /\/internals\/cache\/preview\/audio_r4_[0-9a-f]{12}_1000_500_500\.wav$/,
+      );
       expect(g.bytes).toEqual(WHOLE);
     }
     // Nothing else is left beside it: no temporary file.
     expect(p.disk.list(p.folder)).toEqual([got[0].wav!.split("/").pop()]);
   });
 
-  /** What an older version, which wrote in place, can leave on disk. */
-  const leftBehind: Array<[string, () => Uint8Array]> = [
+  /** What can be left on disk (an older version wrote in place), and how long the file is where that is
+   *  not all it holds here. */
+  const leftBehind: Array<[string, () => Uint8Array, number?]> = [
     ["empty: a run had only just opened it", () => new Uint8Array(0)],
     [
       "a header and half the sound, its sizes never written: a run that died",
@@ -123,25 +131,46 @@ describe("the preview's sound file: one run per file, handed out whole (art-dadd
         return torn;
       },
     ],
+    [
+      "past 4 GiB with its sizes never written: a run that died",
+      () => wavFile(FRAMES, false),
+      4.5 * 2 ** 30,
+    ],
+    ["past 4 GiB and shorter than its header says", () => rf64Head(5 * 2 ** 30), 4.5 * 2 ** 30],
   ];
 
-  it.each(leftBehind)("a file found %s is made again, never handed out", async (_case, bad) => {
-    const p = project();
-    const { wav } = await p.conform();
-    p.disk.put(wav!, bad());
-    const again = await p.conform();
-    expect(again.wav).toBe(wav);
-    expect(again.bytes).toEqual(WHOLE);
-    expect(p.ffmpeg.outputs).toHaveLength(2);
-  });
+  it.each(leftBehind)(
+    "a file found %s is made again, never handed out",
+    async (_case, bad, size) => {
+      const p = project();
+      const { wav } = await p.conform();
+      p.disk.put(wav!, bad(), size);
+      const again = await p.conform();
+      expect(again.wav).toBe(wav);
+      expect(again.bytes).toEqual(WHOLE);
+      expect(p.ffmpeg.outputs).toHaveLength(2);
+    },
+  );
 
-  it("a whole file is reused with no second run, and so is one past 4 GiB, whose sizes ffmpeg cannot write", async () => {
+  it.each(["stat", "readHead"] as const)(
+    "a file the platform will not say is whole (it refuses %s) is made again, never handed out",
+    async (look) => {
+      const p = project();
+      const { wav } = await p.conform();
+      p.disk.put(wav!, WHOLE.slice(0, DATA_OFFSET + FRAMES * 2));
+      p.disk.refuses = (asked, path) => asked === look && path.endsWith(".wav");
+      const again = await p.conform();
+      expect(again.wav).toBe(wav);
+      expect(again.bytes).toEqual(WHOLE);
+    },
+  );
+
+  it("a whole file is reused with no second run, and so is one past 4 GiB, whose sizes ffmpeg writes in 64 bits", async () => {
     const p = project();
     const { wav } = await p.conform();
     expect((await p.conform()).bytes).toEqual(WHOLE);
     expect(p.ffmpeg.outputs).toHaveLength(1);
-    // Past 4 GiB ffmpeg leaves the placeholders: taking that for unfinished would make it every time.
-    p.disk.put(wav!, wavFile(0, false), 4.5 * 2 ** 30);
+    p.disk.put(wav!, rf64Head(4.5 * 2 ** 30), 4.5 * 2 ** 30);
     expect((await p.conform()).wav).toBe(wav);
     expect(p.ffmpeg.outputs).toHaveLength(1);
   });
@@ -170,6 +199,29 @@ describe("the preview's sound file: one run per file, handed out whole (art-dadd
     const p = project({ silent: true });
     expect((await p.conform()).wav).toBeNull();
     expect(p.ffmpeg.outputs).toHaveLength(1);
+  });
+
+  // Placing a clip asks whether its file has sound, and keeps the answer while the file's size stays the same.
+  it.each<[string, boolean]>([
+    ["had no sound and now has some: a failed run is an error", true],
+    ["had sound and now has none: that is a window with no sound", false],
+  ])("a file replaced by one of the same size, which %s", async (_case, has) => {
+    const opts: Parameters<typeof ffmpegLike>[1] = { silent: has };
+    const p = project(opts);
+    const ctx = { store: p.store, runner: p.ffmpeg } as unknown as ClientToolContext;
+    expect(await sourceHasAudio(ctx, SOURCE)).toBe(!has);
+    p.disk.put(SOURCE, new Uint8Array(64).fill(1));
+    Object.assign(opts, { silent: !has, fails: () => true });
+    if (has) await expect(p.conform()).rejects.toThrow(ConformError);
+    else expect((await p.conform()).wav).toBeNull();
+  });
+
+  it("a failed run is an error too when ffprobe cannot say whether the file has sound", async () => {
+    const p = project({ fails: () => true });
+    const { run } = p.ffmpeg;
+    p.ffmpeg.run = async (program, args, signal) =>
+      program === "ffprobe" ? { code: 1, stdout: "", stderr: "" } : run(program, args, signal);
+    await expect(p.conform()).rejects.toThrow(ConformError);
   });
 });
 
@@ -202,6 +254,8 @@ describe("the preview's sound file: a run that hangs or outlives its project (ar
       1,
       1.5,
     );
+    // Checked below. The close can reject it before then, and vitest reports a rejection nobody heard.
+    first.catch(() => undefined);
     await vi.waitFor(() => expect(hung.outputs).toHaveLength(1));
 
     // The person closes the project and opens it again; this time ffmpeg is healthy.
@@ -211,7 +265,7 @@ describe("the preview's sound file: a run that hangs or outlives its project (ar
     const again = await within(conformWindow({ store, runner: healthy }, SOURCE, 1, 1.5), 3_000);
     expect(again).toEqual({
       value: expect.objectContaining({
-        wav: expect.stringMatching(/\/preview\/audio_r3_[0-9a-f]{12}_1000_500\.wav$/),
+        wav: expect.stringMatching(/\/preview\/audio_r4_[0-9a-f]{12}_1000_500_500\.wav$/),
         exact: true,
       }),
     });
@@ -272,7 +326,7 @@ describe("the preview's sound file: a run that hangs or outlives its project (ar
     expect(told).toEqual([]); // still writing, past the old cap: not given up
     await vi.advanceTimersByTimeAsync(300_000);
     expect(told).toEqual([
-      expect.stringMatching(/^made .*\/preview\/audio_r3_[0-9a-f]{12}_1000_600000\.wav$/),
+      expect.stringMatching(/^made .*\/preview\/audio_r4_[0-9a-f]{12}_1000_600000_600000\.wav$/),
     ]);
     expect(disk.bytes(told[0].slice("made ".length))).toEqual(wavFile(4_800));
     expect(slow.signals[0]?.aborted).toBe(false);
@@ -348,9 +402,10 @@ describe("openWindowSound: the readers' one way to a clip's sound (art-daddy/bac
 
 // art-daddy/backlog#289: a trim, a split or an undo gives a clip a new window of its source, and each new
 // window was extracted afresh although the extract of the window it came from already held its sound: on a
-// 3-hour video, 2.2 GB written and minutes of ffmpeg for every trim. The rule: one source file (its path,
-// size and write time) and one window of its sound already extracted, whole on disk or being made, give no
-// new ffmpeg run for any window inside it; that window's sound is read from there, and is the source's.
+// 3-hour video, 2 GB written for every trim. The rule: a window inside one already
+// extracted from the same source file, whole on disk or being made, gives no new ffmpeg run, and what is
+// read for it is, sample for sample, what an extract of its own would hold. Where the two may differ (after a
+// gap or an overlap in the sound, across a change of its format, or on a clock too coarse), it gets its own.
 describe("a window inside one already extracted is read from it, with no new run (art-daddy/backlog#289)", () => {
   const RATE = 48_000;
   /** The source's sound: 8 s of the ramp. */
@@ -371,6 +426,15 @@ describe("a window inside one already extracted is read from it, with no new run
           inSec,
           outSec,
         );
+        if (got?.kind !== "chunks") throw new Error(`not read by range: ${got?.kind}`);
+        return got.reader;
+      },
+      /** What a project that extracted nothing before is given for it. */
+      alone: async (inSec: number, outSec: number): Promise<WavReader> => {
+        const store = new ProjectStoreAccess(`C:/projects/p${++projects}`, p.disk);
+        const { gap, change, coarse } = opts;
+        const runner = ffmpegLike(p.disk, { sourceFrames: LENGTH, gap, change, coarse });
+        const got = await openWindowSound({ store, runner }, SOURCE, inSec, outSec);
         if (got?.kind !== "chunks") throw new Error(`not read by range: ${got?.kind}`);
         return got.reader;
       },
@@ -399,8 +463,89 @@ describe("a window inside one already extracted is read from it, with no new run
     return null;
   }
 
+  /** The first frame at which two readers' sound differs (either channel, or one ends), or null when they
+   *  read the same sound. */
+  async function firstDifference(a: WavReader, b: WavReader): Promise<number | null> {
+    for (let k = 0; k < Math.max(a.chunks, b.chunks); k++) {
+      const [x, y] = [await a.read(k), await b.read(k)];
+      for (let i = 0; i < Math.max(x.length, y.length); i++)
+        if (x[i] !== y[i]) return k * a.chunkFrames + (i >> 1);
+    }
+    return null;
+  }
+
   /** The bytes of an extract of `seconds` of sound. */
   const extractOf = (seconds: number) => DATA_OFFSET + seconds * RATE * 4;
+
+  it.each<[string, Uneven]>([
+    ["with a gap of 80 ms in its sound", { gap: { at: RATE, frames: 3_840 } }],
+    ["with an overlap of 80 ms in its sound", { gap: { at: RATE, frames: -3_840 } }],
+    ["whose sound changes its sample rate", { change: RATE }],
+    ["whose clock counts whole milliseconds", { coarse: true }],
+  ])(
+    "a source %s: whatever was extracted before, and whatever is asked for at the same moment, a window reads what an extract of its own holds",
+    async (_case, uneven) => {
+      // The clip is placed on the source's first 2 s, then trimmed, one or two windows asked for at a time.
+      // The sound breaks at 1 s: cuts lie on it, close by on both sides, and well away.
+      const cuts = [0, 0.35, 0.7, 0.95, 1, 1.05, 1.1, 1.6, 2];
+      const trim = fc.subarray(cuts, { minLength: 2, maxLength: 2 });
+      const atOnce = fc.array(trim, { minLength: 1, maxLength: 2 });
+      const steps = fc.array(atOnce, { minLength: 3, maxLength: 5 });
+      await fc.assert(
+        fc.asyncProperty(trim, steps, async (first, then) => {
+          const s = source(uneven);
+          const asked = [[[0, 2], first], ...then];
+          for (const trims of asked) {
+            const read = await Promise.all(trims.map(([from, to]) => s.open(from, to)));
+            for (const [i, [from, to]] of trims.entries()) {
+              const wrong = await firstDifference(read[i], await s.alone(from, to));
+              expect(wrong, `${from} to ${to} s of ${JSON.stringify(asked)}`).toBeNull();
+            }
+          }
+        }),
+        { seed: 289, numRuns: 5, endOnFailure: true },
+      );
+    },
+    HANG_TIMEOUT_MS,
+  );
+
+  it("a source with a gap of 80 ms at 2 s: a trim that starts before the gap, and its undo, run nothing new; one that starts after it is extracted on its own, once, and plays at its own time", async () => {
+    const s = source({ gap: { at: 2 * RATE, frames: 3_840 } });
+    await s.open(0, 8);
+    const across = await s.open(1, 5);
+    await s.open(0, 8);
+    expect(s.ffmpeg.outputs).toHaveLength(1);
+    expect(await firstDifference(across, await s.alone(1, 5))).toBeNull();
+    const after = await s.open(4, 6);
+    await s.open(4, 6);
+    expect(s.ffmpeg.outputs).toHaveLength(2);
+    expect(await firstWrong(after, 4 * RATE)).toBeNull();
+  });
+
+  it("a source whose sound changes its sample rate is extracted in two runs: the second failing is an error that leaves nothing behind, and the next ask gets every sample at its own time, on both sides of the change", async () => {
+    const s = source({ change: 2 * RATE, fails: (n) => n === 2 });
+    await expect(s.open(0, 8)).rejects.toThrow(ConformError);
+    expect(s.disk.list(s.folder)).toEqual([]);
+    const placed = await s.open(0, 8);
+    expect(placed.frames).toBe(LENGTH);
+    expect(await firstWrong(placed, 0)).toBeNull();
+    expect(s.disk.list(s.folder)).toEqual(s.extracts());
+  });
+
+  it("a source whose clock counts whole milliseconds: a trim that starts later does not wait for the long run being made, which cannot serve it", async () => {
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    const s = source({ coarse: true, before: (n) => (n === 1 ? held : Promise.resolve()) });
+    const placed = s.open(0, 8);
+    await vi.waitFor(() => expect(s.ffmpeg.outputs).toHaveLength(1));
+    const trimmed = await Promise.race([
+      s.open(2, 5),
+      new Promise<null>((r) => setTimeout(() => r(null), 3_000)),
+    ]);
+    release();
+    await placed;
+    expect(trimmed?.frames).toBe(3 * RATE);
+  });
 
   it("a trim inside the window, then its undo: one run in all, and each reads its own part of the source's sound", async () => {
     const s = source();
@@ -440,8 +585,8 @@ describe("a window inside one already extracted is read from it, with no new run
     expect(await firstWrong(trimmed, 2 * RATE)).toBeNull();
   });
 
-  // Review F7: the longer run may fail on a stretch of the source the trim never reaches, or for being as
-  // long as it is. Its failure is its own window's: the trim waiting on it extracts its own at once.
+  // The longer run may fail on a stretch of the source the trim never reaches, or for being as long as it is.
+  // Its failure is its own window's: the trim waiting on it extracts its own at once.
   it("that run failing half way is an error for its own window only: the trim waiting on it extracts its own window at once, never a window with no sound", async () => {
     let release!: () => void;
     const held = new Promise<void>((r) => (release = r));
@@ -506,8 +651,8 @@ describe("a window inside one already extracted is read from it, with no new run
     expect(await firstWrong(trimmed, 2 * RATE)).toBeNull();
   });
 
-  // Review F2: restored from a backup, or copied by a tool that keeps the write time, a file can come back
-  // with the size and the write time of the one it replaces; its bytes at one end or the other differ.
+  // Restored from a backup, or copied by a tool that keeps the write time, a file can come back with the
+  // size and the write time of the one it replaces; its bytes at one end or the other differ.
   it("a file replaced at the same path with the same size and the same write time: a trim is not read from the old file's extract", async () => {
     const s = source();
     await s.open(0, 8);

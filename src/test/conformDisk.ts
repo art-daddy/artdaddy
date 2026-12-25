@@ -29,15 +29,45 @@ export const wavSample = (frame: number, ch: number): number =>
  *  it is before the trailer: the sizes are still placeholders. Its samples are the ramp's from frame
  *  `first` on: a window that starts `first` frames into a source whose sound is the ramp. */
 export function wavFile(frames: number, finished = true, first = 0): Uint8Array {
+  return wavOf(frames, finished, (f) => first + f);
+}
+
+/** The same, its frame `f` holding the ramp's frame `at(f)`, or silence where that is null. */
+function wavOf(frames: number, finished: boolean, at: (f: number) => number | null): Uint8Array {
   const out = new Uint8Array(DATA_OFFSET + frames * 4);
   out.set(FFMPEG_WAV_HEAD.subarray(0, DATA_OFFSET));
   out.set(u32(finished ? out.length - 8 : 0xffffffff), 4);
   out.set(u32(finished ? frames * 4 : 0xffffffff), DATA_OFFSET - 4);
   const view = new DataView(out.buffer);
-  for (let f = 0; f < frames; f++)
+  for (let f = 0; f < frames; f++) {
+    const from = at(f);
+    if (from === null) continue;
     for (let ch = 0; ch < 2; ch++)
-      view.setInt16(DATA_OFFSET + f * 4 + ch * 2, wavSample(first + f, ch), true);
+      view.setInt16(DATA_OFFSET + f * 4 + ch * 2, wavSample(from, ch), true);
+  }
   return out;
+}
+
+/** The start of a WAV of `size` bytes past 4 GiB as ffmpeg leaves it (`-rf64 auto`): RF64, both its sizes in a
+ *  `ds64` chunk ahead of the others, placeholders where RIFF has them, and its first samples: more in all
+ *  than is read of a header at once. */
+export function rf64Head(size: number): Uint8Array {
+  const DS64 = 36;
+  const at = DATA_OFFSET + DS64;
+  const out = new Uint8Array(at + 4096).fill(0xff, 4, 8);
+  const view = new DataView(out.buffer);
+  out.set([..."RF64"].map((c) => c.charCodeAt(0)));
+  out.set(FFMPEG_WAV_HEAD.subarray(8, 12), 8);
+  out.set(
+    [..."ds64"].map((c) => c.charCodeAt(0)),
+    12,
+  );
+  view.setUint32(16, DS64 - 8, true);
+  view.setBigUint64(20, BigInt(size - 8), true);
+  view.setBigUint64(28, BigInt(size - at), true);
+  view.setBigUint64(36, BigInt(Math.floor((size - at) / 4)), true);
+  out.set(FFMPEG_WAV_HEAD.subarray(12, DATA_OFFSET), 12 + DS64);
+  return out.fill(0xff, at - 4, at);
 }
 
 /** A disk in memory, as far as the conform and the preview's reads need one. A write past the end
@@ -50,6 +80,8 @@ export class MemDisk implements FsLike {
   readonly renames: Array<[string, string]> = [];
   /** Set to make the next rename fail, as a rename the platform refuses does. */
   failNextRename = false;
+  /** Set to refuse a look at a file: at its size, or at its first bytes. */
+  refuses: (look: "stat" | "readHead", path: string) => boolean = () => false;
   private clock = 0;
 
   put(path: string, bytes: Uint8Array, size?: number): void {
@@ -99,9 +131,11 @@ export class MemDisk implements FsLike {
     this.put(path, data);
   }
   async readHead(path: string, maxBytes: number): Promise<Uint8Array> {
+    if (this.refuses("readHead", path)) throw new Error(`EACCES: ${path}`);
     return (await this.readBytes(path)).slice(0, maxBytes);
   }
   async stat(path: string): Promise<{ isDirectory: boolean; size: number; mtimeMs?: number }> {
+    if (this.refuses("stat", path)) throw new Error(`EACCES: ${path}`);
     const f = this.files.get(norm(path));
     if (f) return { isDirectory: false, size: f.size ?? f.bytes.length, mtimeMs: f.mtimeMs };
     if (this.folders.has(norm(path))) return { isDirectory: true, size: 0 };
@@ -140,14 +174,76 @@ export class MemDisk implements FsLike {
 type Phase = "opened" | "half" | "samples" | "done";
 
 /** The window of its source, in seconds, that an ffmpeg run with `args` writes, read as ffmpeg reads
- *  them: an `-ss` before `-i` seeks the input and makes that point 0, one after it drops that much
- *  more, and `-t` is the length. */
+ *  them: an `-ss` before `-i` seeks the input and makes that point 0, one after it, or a filter that
+ *  trims, drops that much more, and the last `-t`, the written file's, is the length. */
 export function readWindow(args: string[]): { from: number; dur: number } {
   let from = 0;
+  let dur = 0;
   args.forEach((arg, i) => {
     if (arg === "-ss") from += Number(args[i + 1]);
+    if (arg === "-t") dur = Number(args[i + 1]);
+    from += Number(/\batrim=start=([\d.]+)/.exec(arg)?.[1] ?? 0);
   });
-  return { from: Math.round(from * 1000) / 1000, dur: Number(args[args.indexOf("-t") + 1]) };
+  return { from: Math.round(from * 1000) / 1000, dur };
+}
+
+/** What ffprobe says of a sound track whose clock counts its samples: its rate and its clock. */
+const TRACK = "48000,1/48000\n";
+/** What the conform's filters print, a number a line, as ffmpeg writes it. */
+const printed = (said: number[]): string =>
+  said.map((n) => `[Eval @ 000001d2] ${n.toFixed(6)}\n`).join("");
+
+/** Sound the bundled ffmpeg does not give every window of a source alike (conformAudio.smoke.e2e.ts has it
+ *  read such files). */
+export interface Uneven {
+  /** A gap in the source's sound from frame `at` on, `frames` long, of up to 0.1 s; below 0, an overlap: the
+   *  sound goes on from that much before `at`. A run that starts before it plays on across it, so all
+   *  the sound after it lies that much early, or late; one that starts after it does not. */
+  gap?: { at: number; frames: number };
+  /** The frame at which the source's sound changes its sample rate. A run that starts before it sets its
+   *  filters up again there and puts its silence before the first sound in a second time, unless it reads
+   *  what a decoder already brought to one format (`-dec`). */
+  change?: number;
+  /** The source's clock counts whole milliseconds, so where a run puts the sound depends on where the run
+   *  starts, by some frames. */
+  coarse?: boolean;
+}
+
+/** What an ffmpeg run with `args` makes of a source of `length` frames of the ramp: the source's frame at
+ *  each of its own (null for silence), how many there are, and what its filters say. */
+function runOver(
+  length: number,
+  { gap, change, coarse }: Uneven,
+  args: string[],
+): { at: (f: number) => number | null; frames: number; said: number[] } {
+  const window = readWindow(args);
+  const first = Math.round(window.from * RATE);
+  const asked = Math.round(window.dur * RATE);
+  const upTo = (frames: number) => Math.max(0, Math.min(asked, frames));
+  if (gap && first < gap.at) {
+    // An overlap the run starts inside has only the rest of it to play twice.
+    const by = Math.max(gap.frames, first - gap.at);
+    const breaks = Math.max(0, gap.at + Math.min(0, gap.frames) - first);
+    return {
+      at: (f) => first + f + (first + f < gap.at ? 0 : by),
+      frames: upTo(length - first - by),
+      said: [0, -1 - Math.floor(breaks / 48)],
+    };
+  }
+  if (gap && first < gap.at + gap.frames) {
+    const late = gap.at + gap.frames - first;
+    return { at: (f) => (f < late ? null : first + f), frames: upTo(length - first), said: [0] };
+  }
+  if (change !== undefined && first < change && !args.includes("-dec")) {
+    const silent = change - first;
+    return {
+      at: (f) => (f < silent ? first + f : f < 2 * silent ? null : first + f - silent),
+      frames: upTo(length - first + silent),
+      said: [0, 0],
+    };
+  }
+  const off = coarse ? ((Math.round(first / 48) * 7919) % 49) - 24 : 0;
+  return { at: (f) => first + f + off, frames: upTo(length - first), said: [0] };
 }
 
 /** ffmpeg as the conform runs it, writing into `disk`: run `n` (from 1) empties its output, writes the
@@ -157,11 +253,11 @@ export function readWindow(args: string[]): { from: number; dur: number } {
  *  `silent`, the source has no sound track: ffmpeg exits as the real one does there (-22, no output)
  *  and ffprobe lists no audio stream; otherwise ffprobe lists one. Without `sourceFrames` every
  *  window's sound is the ramp from its own start; with it, the source's sound is the ramp, that many
- *  frames long, and a window holds the part of it from `-ss` on, cut at the source's end, so two
- *  windows of one source agree wherever they overlap. */
+ *  frames long, and a window holds the part of it from its start on, cut at the source's end, so two
+ *  windows of one source agree wherever they overlap, but for what is Uneven in it. */
 export function ffmpegLike(
   disk: MemDisk,
-  opts: {
+  opts: Uneven & {
     before?: (n: number) => Promise<void>;
     fails?: (n: number) => boolean;
     silent?: boolean;
@@ -201,7 +297,8 @@ export function ffmpegLike(
     async run(program: string, args: string[], signal?: AbortSignal): Promise<CommandResult> {
       if (program === "ffprobe" && args.includes("-select_streams")) {
         runner.probes += 1;
-        return { code: 0, stdout: opts.silent ? "" : "1\n", stderr: "" };
+        const track = opts.coarse ? "48000,1/1000\n" : TRACK;
+        return { code: 0, stdout: opts.silent ? "" : track, stderr: "" };
       }
       if (program !== "ffmpeg") return { code: 1, stdout: "", stderr: `${program}: not here` };
       const out = args[args.length - 1];
@@ -225,16 +322,13 @@ export function ffmpegLike(
         }
         disk.writeAt(out, 4, whole.slice(4, 8));
         disk.writeAt(out, DATA_OFFSET - 4, whole.slice(DATA_OFFSET - 4, DATA_OFFSET));
-        return { code: 0, stdout: "", stderr: "" };
+        return { code: 0, stdout: "", stderr: printed([0]) };
       }
-      const window = readWindow(args);
-      const asked = Math.round(window.dur * RATE);
-      const first = opts.sourceFrames === undefined ? 0 : Math.round(window.from * RATE);
-      const frames =
+      const { at, frames, said } =
         opts.sourceFrames === undefined
-          ? asked
-          : Math.max(0, Math.min(asked, opts.sourceFrames - first));
-      const whole = wavFile(frames, true, first);
+          ? { at: (f: number) => f, frames: Math.round(readWindow(args).dur * RATE), said: [0] }
+          : runOver(opts.sourceFrames, opts, args);
+      const whole = wavOf(frames, true, at);
       const half = DATA_OFFSET + Math.floor((whole.length - DATA_OFFSET) / 8) * 4;
       disk.truncate(out);
       await pass(n, "opened");
@@ -247,10 +341,37 @@ export function ffmpegLike(
       disk.writeAt(out, 4, whole.slice(4, 8));
       disk.writeAt(out, DATA_OFFSET - 4, whole.slice(DATA_OFFSET - 4, DATA_OFFSET));
       await pass(n, "done");
-      return { code: 0, stdout: "", stderr: "" };
+      return { code: 0, stdout: "", stderr: printed(said) };
     },
   };
   return runner;
+}
+
+/** The cache of a project at `/p`, as far as the conform needs it, over nothing but the names of the files
+ *  `written`: for a test whose extract is served without its bytes (virtualWav). */
+export function namedFiles(written = new Set<string>()) {
+  return {
+    written,
+    files: {
+      projectDir: "/p",
+      prepareArtifact: async (rel: string) => `/p/internals/cache/${rel}`,
+      exists: async (path: string) => written.has(path),
+      rename: async (from: string, to: string) => {
+        if (!written.delete(from)) throw new Error(`ENOENT: ${from}`);
+        written.add(to);
+      },
+      remove: async (path: string) => void written.delete(path),
+    },
+    /** ffmpeg over them: each run writes its output, and is noted in `ran`; ffprobe finds a sound track. */
+    ffmpeg: (ran: string[][] = []): CommandRunner => ({
+      async run(program: string, args: string[]) {
+        if (program === "ffprobe") return { code: 0, stdout: TRACK, stderr: "" };
+        ran.push(args);
+        written.add(args[args.length - 1]);
+        return { code: 0, stdout: "", stderr: printed([0]) };
+      },
+    }),
+  };
 }
 
 /** A fetch that serves `disk`'s files at `mem:<path>` as the desktop app's asset protocol does: a

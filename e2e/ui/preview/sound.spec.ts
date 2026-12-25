@@ -482,7 +482,7 @@ test.describe("the preview's sound", () => {
     const fps = fpsOf(doc);
     const [video] = videoClips(doc);
     // The placed clip's sound, extracted before the trim, as the timeline draws it: the trim must read this file and
-    // neither extract its own window nor write this one again (art-daddy/backlog#289, review F8).
+    // neither extract its own window nor write this one again (art-daddy/backlog#289).
     const [placedSound] = audioClips(doc);
     await expect
       .poll(() => waveform(qa.page, String(placedSound.id)), { timeout: 30_000 })
@@ -495,7 +495,7 @@ test.describe("the preview's sound", () => {
     ).toHaveLength(1);
     const [first] = extracted;
     expect(Object.values(previewSoundRuns(qa))).toEqual([1]);
-    const before = await identity(first.path);
+    const asMade = await identity(first.path);
     // Trim the start to 3 s: select the clip, put the playhead at 3 s, press Q (the start to the playhead).
     await qa.page.locator(`[data-track-id] [data-clip-id="${video.id}"]`).click();
     await qa.page.evaluate(() =>
@@ -540,7 +540,7 @@ test.describe("the preview's sound", () => {
       "the trim made a sound file of its own",
     ).toEqual([first.name]);
     expect(await identity(first.path), "the placed clip's sound file was written again").toEqual(
-      before,
+      asMade,
     );
     const [file] = files;
     const judged = await soundJudged(qa);
@@ -549,7 +549,7 @@ test.describe("the preview's sound", () => {
 
     // The sound the engine read: the part of that file from the trimmed start on (21 s). Its name says which window
     // of the source it holds.
-    const named = /_(\d+)_(\d+)\.wav$/.exec(file.name);
+    const named = /_(\d+)_\d+_\d+\.wav$/.exec(file.name);
     expect(named, `a sound file not named by its window: ${file.name}`).toBeTruthy();
     const whole = await readWav(file.path);
     const skip = Math.round(((srcIn * 1000 - Number(named![1])) / 1000) * whole.rate);

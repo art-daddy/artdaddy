@@ -1,28 +1,26 @@
 // A trim, a split and an undo of a clip, on real files (art-daddy/backlog#289). A clip on the timeline plays a window of
 // its source's sound that ffmpeg extracts (conformAudio.ts). Each new window used to be extracted afresh, although its
-// sound was on disk already: on a 3-hour video, 2.2 GB and minutes of ffmpeg for every trim. And each window was
+// sound was on disk already: on a 3-hour video, 2 GB written for every trim. And each window was
 // decoded from its own start, where the decoder drops the first frame it decodes, so the sound of an AAC window played
-// up to 21 ms early, by an amount that moved with where the window started. With 30-second files the shipped ffmpeg
-// makes (AAC at 48 and 44.1 kHz, mono AAC, a variable-frame-rate H.264 video, a video with two sound tracks, Opus, MP3
-// and PCM), a clip placed at 0-30 s, trimmed to 7.25-12.5 s, split at 9.4 s and undone back to 0-30 s:
-//  1. runs ffmpeg once, and leaves one extract on disk;
-//  2. plays the source's sound at each window's own times, to the sample, and the two parts of the split are the
-//     trim's sound cut in two;
-//  3. plays the samples the recipe before review F1 extracted: a source whose sound has no gap sounds as it did;
-//  4. plays, for the trim, the same samples as a project where nothing was extracted before, so a clip sounds the same
-//     whatever was extracted first, and as that recipe extracted it alone. Only for sound at 48 kHz: a window ffmpeg
-//     extracts by itself after a seek lands a fraction of a sample away from its part of a longer extract where the
-//     sound is resampled, and a millisecond away from Opus, while that part is exact, as 2 checks.
-// And every extract holds frame N at N/48000 s after its window's start (review F1): a video whose sound starts 2 s
-// after its picture (a phone's or a screen recording's), one whose sound stops for a second, and a 5.1 file whose six
-// channels each turn over at a time of their own play their sound at its own times, as the export plays it, the same
-// read from a longer extract as extracted alone. And a file put back at its path with the same size and write time is
-// not read from the old file's extract (review F2).
+// up to 21 ms early, by an amount that moved with where the window started.
+//
+// Held to one rule here: the sound of a window is the same whether it is read from an extract made before or extracted
+// where nothing was, sample for sample, or within a frame of 48 kHz where ffmpeg resamples it. With files the shipped
+// ffmpeg makes:
+//  - SOURCES, 30 s of sound in the codecs, rates and containers clips come in: a clip placed, trimmed, split and undone
+//    back to where it was runs ffmpeg once and plays the source's sound at each window's own times;
+//  - UNEVEN, sound with a gap or an overlap of 80 ms, that changes its sample rate, is timed in whole milliseconds or
+//    was cut off: windows drawn by seed, before, on and after that place, each against that window in a project of its
+//    own, and against the export;
+//  - sound that starts late, stops for a while or has six channels plays at its own times, as the export plays it;
+//  - a silence of five minutes is written whole and never held in memory;
+//  - an extract cut short, one made from a file since replaced, and what was known of that file are not relied on.
 //   npx vitest run --config vitest.smoke.config.ts src/preview/conformAudio.smoke.e2e.ts
 import { spawnSync } from "node:child_process";
 import { promises as fsp } from "node:fs";
 import os from "node:os";
 
+import fc from "fast-check";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { shippedSidecar } from "../test/sidecars";
@@ -51,11 +49,13 @@ const STEREO = "0.5*sin(2*PI*(200+60*t)*t)|0.4*sin(2*PI*(1500-30*t)*t)";
 const LEFT = (t: number): number => 0.5 * Math.sin(2 * Math.PI * (200 + 60 * t) * t);
 const MONO = "0.5*sin(2*PI*(300+40*t)*t)";
 const MONO_LEFT = (t: number): number => 0.5 * Math.sin(2 * Math.PI * (300 + 40 * t) * t);
-const tone = (exprs: string, rate: number): string[] => [
+/** Each frame's level is its number, from 1 up to 30,000 and over again: a sample says which moment it is. */
+const COUNT = "(1+mod(n,30000))/32768|-(1+mod(n,30000))/32768";
+const tone = (exprs: string, rate: number, seconds = 30): string[] => [
   "-f",
   "lavfi",
   "-i",
-  `aevalsrc=exprs='${exprs}':s=${rate}:d=30`,
+  `aevalsrc=exprs='${exprs}':s=${rate}:d=${seconds}`,
 ];
 
 interface Source {
@@ -66,29 +66,33 @@ interface Source {
   raw?: boolean;
   /** Its sound's first channel at a time in seconds. */
   left: (t: number) => number;
-  /** Whether a window extracted by itself holds the same samples as its part of a longer extract (4 above). */
-  alone: boolean;
+  /** Its sound is not at 48 kHz: two extracts of it are within a frame of each other, not the same samples. */
+  resampled?: boolean;
+  /** Its times are in whole milliseconds, so after a seek its sound is up to one off: a window that starts later than
+   *  an extract is not read from it. */
+  coarse?: boolean;
 }
+
+/** AAC whose decoder makes no noise of its own up (-aac_pns 0), so that the same sound decodes to the same samples. */
+const AAC = ["-c:a", "aac", "-b:a", "192k", "-aac_pns", "0"];
 
 const SOURCES: Source[] = [
   {
     name: "aac48.m4a",
-    make: [...tone(STEREO, 48_000), "-c:a", "aac", "-b:a", "192k"],
+    make: [...tone(STEREO, 48_000), ...AAC],
     left: LEFT,
-    alone: true,
   },
   {
     name: "aac441.m4a",
-    make: [...tone(STEREO, 44_100), "-c:a", "aac", "-b:a", "192k"],
+    make: [...tone(STEREO, 44_100), ...AAC],
     raw: true,
     left: LEFT,
-    alone: false,
+    resampled: true,
   },
   {
     name: "mono48.m4a",
-    make: [...tone(MONO, 48_000), "-c:a", "aac", "-b:a", "128k"],
+    make: [...tone(MONO, 48_000), ...AAC],
     left: MONO_LEFT,
-    alone: true,
   },
   {
     // A phone's video: the picture's frame rate changes (every frame for 5 s, then every third), the sound's does not.
@@ -97,38 +101,127 @@ const SOURCES: Source[] = [
       ...["-f", "lavfi", "-i", "testsrc2=size=320x240:rate=30:duration=30"],
       ...tone(STEREO, 48_000),
       ...["-vf", "select='not(mod(n\\,3))+lt(t\\,5)'", "-fps_mode", "vfr"],
-      ...["-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-b:a", "192k", "-shortest"],
+      ...["-c:v", "libx264", "-preset", "ultrafast", ...AAC, "-shortest"],
     ],
     left: LEFT,
-    alone: true,
   },
   {
     // The first sound track is the one played; the second is another sound altogether.
     name: "two_tracks.mp4",
     make: [
       ...[...tone(STEREO, 48_000), ...tone("0.3*sin(2*PI*700*t)|0.3*sin(2*PI*900*t)", 48_000)],
-      ...["-map", "0:a", "-map", "1:a", "-c:a", "aac", "-b:a", "192k"],
+      ...["-map", "0:a", "-map", "1:a", ...AAC],
     ],
     left: LEFT,
-    alone: true,
   },
   {
     name: "opus.webm",
     make: [...tone(STEREO, 48_000), "-c:a", "libopus", "-b:a", "128k"],
     left: LEFT,
-    alone: false,
+    coarse: true,
   },
   {
     name: "mp3_441.mp3",
     make: [...tone(STEREO, 44_100), "-c:a", "libmp3lame", "-b:a", "192k"],
     left: LEFT,
-    alone: false,
+    resampled: true,
   },
   {
     name: "pcm48.wav",
     make: [...tone(STEREO, 48_000), "-c:a", "pcm_s16le"],
     left: LEFT,
-    alone: true,
+  },
+];
+
+interface Uneven {
+  name: string;
+  save: (file: string) => Promise<void>;
+  /** The end of the windows asked for, and where its sound is not even, in ms. */
+  endMs: number;
+  near: number;
+  /** A window that starts before this, in ms, is read from the extract of the whole. */
+  readBefore: number;
+  /** The export plays each window sample for sample as the preview does. */
+  asExported?: boolean;
+}
+
+/** PCM sound in pieces of 10 ms, each with its own time: `frames` later from 2 s on, or earlier. */
+const moved = (frames: number): string[] => [
+  ...tone(COUNT, RATE, 6),
+  ...["-af", `asetnsamples=n=480:p=0,asetpts='if(gte(T,2),PTS+${frames},PTS)'`],
+  ...["-c:a", "pcm_s16le"],
+];
+
+const UNEVEN: Uneven[] = [
+  {
+    // ffmpeg closes a gap this short: the sound after it is 80 ms early in an extract of the whole.
+    name: "gap.nut",
+    save: (file) => run([...moved(3840), file]),
+    endMs: 5700,
+    near: 2000,
+    readBefore: 2000,
+    asExported: true,
+  },
+  {
+    name: "overlap.nut",
+    save: (file) => run([...moved(-3840), file]),
+    endMs: 5700,
+    near: 2000,
+    readBefore: 1990,
+    asExported: true,
+  },
+  {
+    // Four packets of AAC lost, 85 ms.
+    name: "gap.mp4",
+    save: async (file) => {
+      const whole = file.replace(/gap\.mp4$/, "whole.m4a");
+      await run([...tone(STEREO, RATE, 6), ...AAC, whole]);
+      const lost = "noise=drop='between(n\\,94\\,97)'";
+      await run(["-i", whole, "-c", "copy", "-bsf:a", lost, file], true);
+    },
+    endMs: 5700,
+    near: 1985,
+    readBefore: 1984,
+  },
+  {
+    // Two recordings joined, 2 s at 48 kHz and 3 s at 44.1 kHz.
+    name: "rate.ts",
+    save: async (file) => {
+      const parts: Uint8Array[] = [];
+      for (const [rate, from, seconds] of [
+        [48_000, 0, 2],
+        [44_100, 2, 3],
+      ]) {
+        const part = `${file}.${rate}`;
+        const sound = tone(STEREO.replace(/t/g, `(t+${from})`), rate, seconds);
+        const at = ["-output_ts_offset", `${from}`, "-muxdelay", "0", "-muxpreload", "0"];
+        await run([...sound, ...AAC, ...at, "-f", "mpegts", part], true);
+        parts.push(await fsp.readFile(part));
+      }
+      await fsp.writeFile(file, Buffer.concat(parts));
+    },
+    endMs: 4900,
+    near: 2000,
+    readBefore: 0,
+  },
+  {
+    // Its times are in whole milliseconds.
+    name: "clock.mkv",
+    save: (file) => run([...tone(STEREO, RATE, 6), ...AAC, file]),
+    endMs: 5700,
+    near: 1000,
+    readBefore: 1,
+  },
+  {
+    // gap.nut, cut off at about 3.6 s.
+    name: "cut.nut",
+    save: async (file) => {
+      await run([...moved(3840), file]);
+      await fsp.truncate(file, Math.round((await fsp.stat(file)).size * 0.6));
+    },
+    endMs: 5700,
+    near: 2000,
+    readBefore: 2000,
   },
 ];
 
@@ -169,26 +262,33 @@ async function serveFiles(url: string, init?: RequestInit): Promise<Response> {
   }
 }
 
-/** `source`, written by the shipped ffmpeg. */
-async function write(source: Pick<Source, "name" | "make" | "raw">): Promise<string> {
-  const dir = joinPath(ROOT, source.name.replace(/\W/g, "_"));
-  await nodeFs.mkdir(dir);
-  const file = joinPath(dir, source.name);
-  const args = ["-y", "-v", "error", ...source.make, file];
-  if (!source.raw) {
-    await ff(args);
-    return file;
-  }
+/** Run the shipped ffmpeg: through the app's runner, or `raw`, with the arguments as they are. */
+async function run(args: string[], raw = false): Promise<void> {
+  const all = ["-y", "-v", "error", ...args];
+  if (!raw) return ff(all);
   const bin = shippedSidecar("ffmpeg");
   expect(bin, "the shipped ffmpeg is staged").toBeTruthy();
-  const r = spawnSync(bin!, args, { encoding: "utf8" });
+  const r = spawnSync(bin!, all, { encoding: "utf8" });
   expect(r.status, r.stderr).toBe(0);
+}
+
+/** A folder of its own for the files called `name`. */
+async function folder(name: string): Promise<string> {
+  const dir = joinPath(ROOT, name.replace(/\W/g, "_"));
+  await nodeFs.mkdir(dir);
+  return dir;
+}
+
+/** `source`, written by the shipped ffmpeg. */
+async function write(source: Pick<Source, "name" | "make" | "raw">): Promise<string> {
+  const file = joinPath(await folder(source.name), source.name);
+  await run([...source.make, file], source.raw);
   return file;
 }
 
 let projects = 0;
-/** A project of its own, with nothing extracted in it yet, and a runner that counts ffmpeg's runs. */
-async function project(file: string) {
+/** A project of its own, with nothing extracted in it yet, whose runs of ffmpeg (by `by`) are counted. */
+async function project(file: string, by: CommandRunner = nodeRunner) {
   const dir = joinPath(ROOT, `project${projects++}`);
   await nodeFs.mkdir(dir);
   await openE2EDoc(dir);
@@ -197,25 +297,31 @@ async function project(file: string) {
   const runner: CommandRunner = {
     run: (program, args, ...rest) => {
       if (program === "ffmpeg") runs += 1;
-      return nodeRunner.run(program, args, ...rest);
+      return by.run(program, args, ...rest);
     },
   };
   const deps = { store: ctx.store, runner };
+  const open = (inSec: number, outSec: number) => openWindowSound(deps, file, inSec, outSec);
+  const extracts = ctx.store.artifactPath("preview");
   return {
     runs: () => runs,
-    /** The samples the preview plays for `[inSec, outSec)` of the source, interleaved left and right. */
-    play: async (inSec: number, outSec: number) =>
-      samplesOf(await openWindowSound(deps, file, inSec, outSec)),
-    /** The extracts on disk. */
-    extracts: async () =>
-      (await fsp.readdir(ctx.store.artifactPath("preview"))).filter((f) =>
-        /^audio_.*\.wav$/.test(f),
-      ),
+    /** How the preview reads the sound of `[inSec, outSec)` of the source. */
+    open,
+    /** The samples it plays for that window, interleaved left and right. */
+    play: async (inSec: number, outSec: number) => samplesOf(await open(inSec, outSec)),
+    /** The files the runs left, extracts and anything else. */
+    left: async () => (await fsp.readdir(extracts)).map((name) => joinPath(extracts, name)),
   };
 }
+type Project = Awaited<ReturnType<typeof project>>;
+
+/** What the preview plays for `[inSec, outSec)` of `file` in a project where nothing was extracted before. */
+const alone = async (file: string, inSec: number, outSec: number): Promise<Int16Array> =>
+  (await project(file)).play(inSec, outSec);
 
 async function samplesOf(got: Extract | null): Promise<Int16Array> {
-  if (got?.kind !== "chunks") throw new Error(`the window is not read in chunks: ${got?.kind}`);
+  if (!got) return new Int16Array(0);
+  if (got.kind !== "chunks") throw new Error(`the window is not read in chunks: ${got.kind}`);
   const parts: Int16Array[] = [];
   for (let k = 0; k < got.reader.chunks; k++) parts.push(await got.reader.read(k));
   const all = new Int16Array(parts.reduce((n, p) => n + p.length, 0));
@@ -239,31 +345,45 @@ function difference(a: Int16Array, b: Int16Array) {
   return { frames: [a.length / 2, b.length / 2], differ, most };
 }
 
-/** By how many frames the first channel of `x`, played from `startS` of its source, is late against the true sound
- *  `left` (early when negative), and whether it is that sound at all: the shift within 1100 frames (past the 1024 of
- *  an AAC frame) at which the two are most alike, over half a second from frame 4096. */
-function shiftFromTrue(x: Int16Array, left: (t: number) => number, startS: number) {
-  const FROM = 4096;
-  const SPAN = 24_000;
-  const REACH = 1100;
-  const truth = Float64Array.from({ length: SPAN + 2 * REACH }, (_, i) =>
-    left(startS + (FROM - REACH + i) / RATE),
-  );
+const SPAN = 24_000;
+const REACH = 1_100;
+/** By how many frames the first channel of `x` is late against the sound whose level at each of its frames `truth`
+ *  gives (early when negative), and whether it is that sound at all: the shift within REACH frames (past the 1024 of
+ *  an AAC frame) at which the two are most alike, over the half second from frame `from` on. */
+function lateness(x: Int16Array, truth: (frame: number) => number, from = 4096) {
+  const y = Float64Array.from({ length: SPAN + 2 * REACH }, (_, i) => truth(from - REACH + i));
   let xx = 0;
-  for (let f = FROM; f < FROM + SPAN; f++) xx += x[f * 2] ** 2;
+  for (let f = from; f < from + SPAN; f++) xx += x[f * 2] ** 2;
   let best = { late: 0, alike: -2 };
   for (let shift = -REACH; shift <= REACH; shift++) {
     let xy = 0;
     let yy = 0;
     for (let f = 0; f < SPAN; f++) {
-      const y = truth[f + REACH - shift];
-      xy += x[(FROM + f) * 2] * y;
-      yy += y * y;
+      const level = y[f + REACH - shift];
+      xy += x[(from + f) * 2] * level;
+      yy += level * level;
     }
     const alike = xy / Math.sqrt(xx * yy);
     if (alike > best.alike) best = { late: shift, alike };
   }
   return { late: best.late, itsSound: best.alike > 0.99 };
+}
+
+/** `x` is the sound `y` is: the same samples; or, given `within`, at most that many frames early or late, from
+ *  frame `head` to its end. */
+function expectSame(x: Int16Array, y: Int16Array, what: string, within = 0, head = REACH): void {
+  const n = y.length / 2;
+  if (within === 0) {
+    expect(difference(x, y), what).toEqual({ frames: [n, n], differ: 0, most: 0 });
+    return;
+  }
+  const long = x.length / 2;
+  expect(Math.abs(long - n), `${what}: ${long} frames of ${n}`).toBeLessThanOrEqual(within);
+  for (const from of [head, n - SPAN - REACH - 1]) {
+    const { late, itsSound } = lateness(x, (f) => y[2 * f], from);
+    expect(itsSound, `${what}: another sound at frame ${from}`).toBe(true);
+    expect(Math.abs(late), `${what}: ${late} frames late at ${from}`).toBeLessThanOrEqual(within);
+  }
 }
 
 let raws = 0;
@@ -285,20 +405,6 @@ const exported = (file: string, inS: number, outS: number): Promise<Int16Array> 
       "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[a]",
     ...["-map", "[a]", "-c:a", "pcm_s16le"],
   ]);
-
-/** What the recipe before review F1 extracted for `[inS, outS)` of `file`: conformAudio.ts's run without IN_STEP. */
-function unpadded(file: string, inS: number, outS: number): Promise<Int16Array> {
-  const fromMs = Math.round(inS * 1000);
-  const seekMs = fromMs - 1000;
-  const intoMs = seekMs > 0 ? 1000 : fromMs;
-  return pcm([
-    ...(seekMs > 0 ? ["-ss", (seekMs / 1000).toFixed(3)] : []),
-    ...["-i", file],
-    ...(intoMs > 0 ? ["-ss", (intoMs / 1000).toFixed(3)] : []),
-    ...["-t", ((Math.round(outS * 1000) - fromMs) / 1000).toFixed(3)],
-    ...["-vn", "-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le"],
-  ]);
-}
 
 /** Frames `at` of `x`, each its left and its right sample. */
 const frames = (x: Int16Array, ...at: number[]): number[][] =>
@@ -323,19 +429,15 @@ const recording = (seconds: number, pts: string): string[] => [
   ...["-c:v", "libx264", "-preset", "ultrafast", "-c:a", "pcm_s16le"],
 ];
 
-type Project = Awaited<ReturnType<typeof project>>;
-
 /** `[inS, outS)` of `file`, read from what `p` extracted before, with no run: the same samples as that window
  *  extracted in a project of its own, and as the export plays. */
 async function inStep(p: Project, file: string, inS: number, outS: number): Promise<Int16Array> {
   const runs = p.runs();
   const reused = await p.play(inS, outS);
   expect(p.runs(), "the window was extracted again").toBe(runs);
-  const alone = await (await project(file)).play(inS, outS);
-  const n = Math.round((outS - inS) * RATE);
-  const same = { frames: [n, n], differ: 0, most: 0 };
-  expect(difference(reused, alone), "against the window extracted alone").toEqual(same);
-  expect(difference(reused, await exported(file, inS, outS)), "against the export").toEqual(same);
+  expect(reused.length / 2).toBe(Math.round((outS - inS) * RATE));
+  expectSame(reused, await alone(file, inS, outS), "against the window extracted alone");
+  expectSame(reused, await exported(file, inS, outS), "against the export");
   return reused;
 }
 
@@ -348,40 +450,102 @@ describe("a trim, a split and an undo read the sound already extracted, at its o
     const [left, right] = [await p.play(7.25, 9.4), await p.play(9.4, 12.5)];
     const undone = await p.play(0, 30);
 
-    // 1. One run, one extract.
-    expect(p.runs()).toBe(1);
-    expect(await p.extracts()).toHaveLength(1);
+    // 1. One run, one extract; where a seek can be a millisecond off, one for each start.
+    const starts = source.coarse ? 3 : 1;
+    expect(p.runs()).toBe(starts);
+    expect(await p.left()).toHaveLength(starts);
 
-    // 2. The source's sound at each window's own times, to the sample.
-    expect(shiftFromTrue(placed, source.left, 0)).toEqual({ late: 0, itsSound: true });
-    expect(shiftFromTrue(trimmed, source.left, 7.25)).toEqual({ late: 0, itsSound: true });
-    const split = new Int16Array(left.length + right.length);
-    split.set(left);
-    split.set(right, left.length);
-    const trim = 5.25 * RATE;
-    expect(difference(split, trimmed)).toEqual({ frames: [trim, trim], differ: 0, most: 0 });
-    expect(difference(undone, placed)).toMatchObject({ differ: 0, most: 0 });
-    expect(undone.length).toBe(placed.length);
+    // 2. The source's sound, at each window's own times.
+    for (const [x, fromS] of [
+      [placed, 0],
+      [trimmed, 7.25],
+      [right, 9.4],
+    ] as const) {
+      const { late, itsSound } = lateness(x, (f) => source.left(fromS + f / RATE));
+      expect(itsSound, `from ${fromS} s: another sound`).toBe(true);
+      expect(Math.abs(late), `from ${fromS} s: ${late} frames late`).toBeLessThanOrEqual(
+        source.coarse ? 48 : 0,
+      );
+    }
 
-    // 3. The samples the recipe before review F1 extracted.
-    const before = await unpadded(file, 0, 30);
-    const all = before.length / 2;
-    expect(difference(placed, before)).toEqual({ frames: [all, all], differ: 0, most: 0 });
+    // 3. The same sound as where nothing was extracted before, in both halves of the split and after the undo.
+    expectSame(trimmed, await alone(file, 7.25, 12.5), "the trim alone", source.resampled ? 1 : 0);
+    expectSame(left, trimmed.subarray(0, left.length), "the left half");
+    if (!source.coarse) expectSame(right, trimmed.subarray(left.length), "the right half");
+    expectSame(undone, placed, "the undo");
 
-    // 4. The same samples where nothing was extracted before, and as that recipe extracted them alone.
-    if (!source.alone) return;
-    const fresh = await project(file);
-    const alone = await fresh.play(7.25, 12.5);
-    expect(fresh.runs()).toBe(1);
-    expect(difference(alone, trimmed)).toEqual({ frames: [trim, trim], differ: 0, most: 0 });
-    const was = await unpadded(file, 7.25, 12.5);
-    expect(difference(alone, was)).toEqual({ frames: [trim, trim], differ: 0, most: 0 });
+    // 4. As the export plays it, up to the rounding of the source's own times. The export seeks to 0, which
+    // costs an Opus file its first packet (20 ms of silence, then the decoder settling): compared after that.
+    expectSame(
+      placed,
+      await exported(file, 0, 30),
+      "the export",
+      source.coarse ? 48 : 1,
+      source.coarse ? 8192 : REACH,
+    );
+  });
+
+  it.each(UNEVEN.map((u) => [u.name, u] as const))(
+    "%s, at windows drawn by seed",
+    async (name, { save, endMs, near, readBefore, asExported }) => {
+      const file = joinPath(await folder(name), name);
+      await save(file);
+      const p = await project(file);
+      const drawn = fc.sample(
+        fc.tuple(
+          fc.oneof(
+            fc.integer({ min: 0, max: endMs - 700 }),
+            fc.integer({ min: near - 2, max: near + 2 }),
+          ),
+          fc.integer({ min: 700, max: 3000 }),
+        ),
+        { seed: 289, numRuns: 10 },
+      );
+      const windows = [...drawn, [0, 3000]].map(([from, length]) => [
+        from,
+        Math.min(endMs, from + length),
+      ]);
+      const play = (from: number, to: number) => p.play(from / 1000, to / 1000);
+
+      // The first is asked for while the whole is still being extracted.
+      const [, first] = await Promise.all([play(0, endMs), play(windows[0][0], windows[0][1])]);
+      for (const [i, [from, to]] of windows.entries()) {
+        const runs = p.runs();
+        const x = i ? await play(from, to) : first;
+        const window = `[${from}, ${to}) ms`;
+        if (from < readBefore) expect(p.runs(), `${window} was extracted again`).toBe(runs);
+        expectSame(x, await alone(file, from / 1000, to / 1000), `${window} alone`);
+        if (!asExported) continue;
+        // The export stops reading at the window's end, so a gap it closed leaves it that much shorter.
+        const out = await exported(file, from / 1000, to / 1000);
+        expect(Math.abs(out.length - x.length) / 2, `${window} exported`).toBeLessThanOrEqual(3840);
+        const n = Math.min(out.length, x.length);
+        expectSame(x.subarray(0, n), out.subarray(0, n), `${window} exported`);
+      }
+      expect((await p.left()).filter((path) => path.includes(".tmp-"))).toEqual([]);
+    },
+  );
+
+  it("sound that changes its sample rate stays at its own times on both sides of the change", async () => {
+    const file = joinPath(await folder("both sides"), "rate.ts");
+    await UNEVEN.find((u) => u.name === "rate.ts")!.save(file);
+    const whole = await (await project(file)).play(0, 4.9);
+    expect(whole.length / 2).toBe(Math.round(4.9 * RATE));
+    for (const [from, to] of [
+      [0.5, 1.5],
+      [2.5, 4],
+    ]) {
+      const part = whole.subarray(from * RATE * 2, to * RATE * 2);
+      expectSame(part, await alone(file, from, to), `[${from}, ${to}) s alone`, 1);
+    }
+    const after = lateness(whole, (f) => LEFT(f / RATE), 3 * RATE);
+    expect(after, "a second after the change").toEqual({ late: 0, itsSound: true });
   });
 });
 
-describe("sound that starts late, stops for a while or has six channels plays at its own times, as the export plays it (art-daddy/backlog#289, review F1)", () => {
+describe("sound that starts late, stops for a while or has six channels plays at its own times, as the export plays it (art-daddy/backlog#289)", () => {
   it("a video whose sound starts 2 s after its picture", async () => {
-    const file = await write({ name: "late.mkv", make: recording(4, "PTS+2/TB") });
+    const file = await write({ name: "late.nut", make: recording(4, "PTS+2/TB") });
     const p = await project(file);
     const whole = await p.play(0, 6);
     expect(whole.length).toBe(6 * RATE * 2);
@@ -392,8 +556,7 @@ describe("sound that starts late, stops for a while or has six channels plays at
       [8192, -8192],
       [16384, -16384],
     ]);
-    const six = { frames: [6 * RATE, 6 * RATE], differ: 0, most: 0 };
-    expect(difference(whole, await exported(file, 0, 6)), "against the export").toEqual(six);
+    expectSame(whole, await exported(file, 0, 6), "against the export");
     // A trim to 3 s, read from that extract: the sound of 3 s, not of 5 s.
     expect(frames(await inStep(p, file, 3, 3.5), 0)).toEqual([[8192, -8192]]);
     const across = await inStep(p, file, 3.75, 4.25);
@@ -405,7 +568,7 @@ describe("sound that starts late, stops for a while or has six channels plays at
   });
 
   it("a video whose sound stops for a second", async () => {
-    const file = await write({ name: "hole.mkv", make: recording(5, "if(gte(T,2),PTS+1/TB,PTS)") });
+    const file = await write({ name: "hole.nut", make: recording(5, "if(gte(T,2),PTS+1/TB,PTS)") });
     const p = await project(file);
     const whole = await p.play(0, 6);
     expect(whole.length).toBe(6 * RATE * 2);
@@ -416,8 +579,7 @@ describe("sound that starts late, stops for a while or has six channels plays at
       [0, 0],
       [16384, -16384],
     ]);
-    const six = { frames: [6 * RATE, 6 * RATE], differ: 0, most: 0 };
-    expect(difference(whole, await exported(file, 0, 6)), "against the export").toEqual(six);
+    expectSame(whole, await exported(file, 0, 6), "against the export");
     // A trim to 2.5 s, in the stop: half a second of silence, then the sound that came back at 3 s.
     const trimmed = await inStep(p, file, 2.5, 3.5);
     expect(frames(trimmed, RATE / 2 - 1, RATE / 2)).toEqual([
@@ -450,24 +612,80 @@ describe("sound that starts late, stops for a while or has six channels plays at
     const [[pl, pr]] = frames(whole, RATE / 2);
     const [[el, er]] = frames(out, RATE / 2);
     expect(Math.abs(pl / el / (pr / er) - 1)).toBeLessThan(0.01);
-    console.info(`5.1 downmix, preview against export: ${(20 * Math.log10(pl / el)).toFixed(2)} dB`);
+    console.info(
+      `5.1 downmix, preview against export: ${(20 * Math.log10(pl / el)).toFixed(2)} dB`,
+    );
     const trimmed = await p.play(2.5, 3.5);
     expect(p.runs()).toBe(1);
-    const alone = await (await project(file)).play(2.5, 3.5);
-    expect(difference(trimmed, alone)).toEqual({ frames: [RATE, RATE], differ: 0, most: 0 });
+    expectSame(trimmed, await alone(file, 2.5, 3.5), "against the window extracted alone");
     expect(changes(trimmed)).toEqual([[RATE / 2], []]);
+  });
+
+  it("a video whose sound starts after five minutes, which are never held in memory", async () => {
+    const file = await write({
+      name: "late5min.nut",
+      make: [
+        ...["-f", "lavfi", "-i", "color=c=black:s=64x64:r=1:d=304", ...tone(COUNT, RATE, 4)],
+        ...["-af", "asetnsamples=n=480:p=0,asetpts='PTS+300/TB'"],
+        ...["-c:v", "libx264", "-preset", "ultrafast", "-c:a", "pcm_s16le"],
+      ],
+    });
+    /** What a window plays, and the most memory a run of ffmpeg took for it, in KiB. */
+    const measured = async (inSec: number, outSec: number) => {
+      let most = 0;
+      const p = await project(file, {
+        run: async (program, args, ...rest) => {
+          if (program !== "ffmpeg") return nodeRunner.run(program, args, ...rest);
+          // -benchmark reports the peak at info level, whatever level the app asks for.
+          const told = args.map((a, i) =>
+            args[i - 1] === "-loglevel" || args[i - 1] === "-v" ? "repeat+info" : a,
+          );
+          const ran = await nodeRunner.run(program, ["-benchmark", ...told], ...rest);
+          most = Math.max(most, Number(/maxrss=(\d+)KiB/.exec(ran.stderr)?.[1]));
+          return ran;
+        },
+      });
+      return { sound: await p.play(inSec, outSec), most };
+    };
+    const inside = await measured(301, 302);
+    const before = await measured(0, 1);
+    const whole = await measured(0, 302);
+    console.info(`most memory, KiB: ${[inside, before, whole].map((m) => m.most).join(", ")}`);
+    // Those five minutes are 56,250 KiB of samples.
+    expect(before.most).toBeLessThan(inside.most + 30_000);
+    expect(whole.most).toBeLessThan(inside.most + 30_000);
+    expect(before.sound.some((v) => v !== 0)).toBe(false);
+    expect(whole.sound.length / 2).toBe(302 * RATE);
+    expect(whole.sound.findIndex((v) => v !== 0) / 2, "the sound's first frame").toBe(300 * RATE);
+    expectSame(whole.sound.subarray(301 * RATE * 2), inside.sound, "a second of the sound");
   });
 });
 
-describe("a file put back at its path with the same size and write time (art-daddy/backlog#289, review F2)", () => {
-  it("is not read from the old file's extract", async () => {
-    const dir = joinPath(ROOT, "replaced");
-    await nodeFs.mkdir(dir);
-    const file = joinPath(dir, "take.wav");
+describe("what was made or known before is not relied on (art-daddy/backlog#289)", () => {
+  it("an extract cut short is made again", async () => {
+    const file = await write({ name: "short.m4a", make: [...tone(STEREO, RATE, 6), ...AAC] });
+    const p = await project(file);
+    await p.play(0, 5.7);
+    const [extract] = await p.left();
+    await fsp.truncate(extract, (await fsp.stat(extract)).size - 4096);
+    expectSame(await p.play(4, 5), await alone(file, 4, 5), "a trim over it");
+    expect(p.runs()).toBe(2);
+  });
+
+  it("a video without sound is silent, and a broken file of its size put in its place is an error", async () => {
+    const black = ["-f", "lavfi", "-i", "color=c=black:s=64x64:r=30:d=2"];
+    const make = [...black, "-c:v", "libx264", "-preset", "ultrafast"];
+    const file = await write({ name: "mute.mp4", make });
+    expect(await (await project(file)).open(0, 2)).toBeNull();
+    await fsp.writeFile(file, new Uint8Array((await fsp.stat(file)).size).fill(1));
+    await expect((await project(file)).open(0, 2)).rejects.toThrow();
+  });
+
+  it("the extract of a file since replaced by one of its size and write time is not read", async () => {
+    const file = joinPath(await folder("replaced"), "take.wav");
     const stamp = new Date(1_700_000_000_000);
     const take = async (level: number) => {
-      const make = tone(`${level}|${level}`, RATE);
-      await ff(["-y", "-v", "error", ...make, "-c:a", "pcm_s16le", file]);
+      await run([...tone(`${level}|${level}`, RATE), "-c:a", "pcm_s16le", file]);
       await fsp.utimes(file, stamp, stamp);
       const { size, mtimeMs } = await fsp.stat(file);
       return { size, mtimeMs };

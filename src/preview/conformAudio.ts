@@ -21,22 +21,22 @@
 // "no sound" is kept only for a source with no sound in it.
 //
 // A trim, a split or an undo gives a clip a new window, and each new window used to be extracted
-// afresh although its sound was already on disk: on a 3-hour video, 2.2 GB and minutes of ffmpeg for
-// every trim (art-daddy/backlog#289). An extract's name now says which source file (its path, size
-// and when it was last written) and which window it holds, so a window that lies inside one on disk,
-// or inside one being made, is read from there and runs no ffmpeg. Only a window that reaches past
-// every extract of its source is extracted, and only that window.
+// afresh although its sound was already on disk: on a 3-hour video, 2 GB of it for every trim
+// (art-daddy/backlog#289). An extract's name now says which source file (its path, size,
+// when it was last written, and its first and last bytes: sourceKey) and which window it holds, so a
+// window that lies inside one on disk, or inside one being made, is read from there and runs no ffmpeg.
 //
-// Reading a window from a longer extract takes frame N of that file to be N/48000 s after its window's
-// start, so every extract is made that way, whatever the source's sound does: a phone or screen
-// recording whose sound starts after its picture, or stops for a while in the middle, gets silence
-// there, as the export gives it (IN_STEP). An extract used to start at the first sound there was and
-// close every hole, so the clip played that sound early, and a trim read from it played another
-// second of the source than the export does (art-daddy/backlog#289, review F1). A file put back at the
-// same path with the same size and write time is told apart by its first and last bytes (sourceKey).
-import { transcode } from "../media/transcode";
-import type { CommandRunner } from "../tools/command";
-import type { ClientToolContext } from "../tools/context";
+// That is right only where the longer extract holds, at every moment, the sound an extract of the window
+// itself would hold there. So every extract is made with its frame N the source's sound N/48000 s after
+// its window's start (inStep), whatever that sound does: it may start after the picture, stop for a
+// while, or change its sample rate. Two things break it. The export closes a gap of up to 0.1 s in a
+// clip's sound, counted from the clip's own start, and the preview does as the export does; so the sound
+// after such a gap lies early in an extract that starts before the gap, and at its own time in one that
+// starts after it. And where a file times its sound in whole milliseconds, two extracts that start at
+// different moments put the same sound up to one apart (soundOf). So each run finds out how far into its
+// window the sound lies where any other extract would have it, the extract's name keeps that, and only a
+// window that starts before that point is read from it (serves). Every other window is extracted on its own.
+import { type CommandRunner, stderrExcerpt } from "../tools/command";
 import { currentProjectSession } from "../tools/coordinator";
 import { shortHash } from "../tools/media";
 import type { ProjectStoreAccess } from "../tools/store";
@@ -45,10 +45,8 @@ import { resolveSourceUrl } from "./resolve";
 import { type Extract, HEAD_BYTES, WavReader, openExtract, wavFinished } from "./wavChunks";
 
 /** The recipe an extract was made by, in its name: bump it when a change to the extraction changes what
- *  an extract holds, so one an older recipe made is never read again. 3: silence where the source's
- *  sound starts late or has a hole (IN_STEP). */
-const CONFORM_REV = 3;
-
+ *  an extract holds, so one an older recipe made is never read again. */
+const CONFORM_REV = 4;
 /** How far before a window's start its run starts decoding. A decoder that starts mid-file drops what
  *  it decodes first (AAC: its first frame, 1024 samples), so a window decoded from its own start lost
  *  those of its first samples that fell in that frame, and its sound played up to 21 ms early, by an
@@ -57,23 +55,91 @@ const CONFORM_REV = 3;
  *  the source's sound at its own times, which a window read from a longer extract relies on. */
 const PRE_ROLL_MS = 1_000;
 
-/** The filter every extract's sound goes through, the export's own first step for a clip's sound
- *  (render.ts): the sound's timestamps say where it lies, not the order it comes in. Where it starts
- *  after the window's start, silence comes first; a hole of 0.1 s or more in it is filled with silence
- *  (a shorter one is closed, as the export closes it). So frame N of an extract is N/48000 s after its
- *  window's start, whatever the source, and so is frame N of a window read from a longer extract.
- *  Where the sound has no such gap it adds nothing to a window. `-ss` before `-i` makes the seek point
- *  0 (the file's start with no seek) and cuts the frames decoded before it there, to the sample, so the
- *  sound starts at 0; where a seek leaves it starting a little later (a decoder drops the first frame
- *  it decodes after a seek, AAC), the silence put there lies in the pre-roll the cut at the window's
- *  start drops. min_comp is lower than the export's 1 ms so that a start under a millisecond late is
- *  padded too: left unpadded, the whole window would play that much early. async=1 only ever adds
- *  silence or drops sound across a gap, it never stretches or squeezes it (that is async above 1), and
- *  the 48 kHz 16-bit conversion is the one converter it replaces, the same one ffmpeg put there before:
- *  at 48 kHz no sample of a window changes; at another rate the conversion now starts at the seek point
- *  rather than at the first frame decoded, which can move a window extracted on its own by a fraction
- *  of a sample. apad would pad only the end; adelay needs the start probed first, and fills no hole. */
-const IN_STEP = "aresample=48000:async=1:min_comp=0.000001:first_pts=0";
+/** The longest gap in a clip's sound the export closes, in seconds: it fills a longer one with silence
+ *  (render.ts, `aresample=async=1`). */
+const CLOSE_S = 0.1;
+/** The same for sound a decoder already brought to one format (extract), where ffmpeg loses a few samples
+ *  at the change of format: a gap of two samples or more is filled, so what follows keeps its time. */
+const CLOSE_ONE_FORMAT_S = 0.00003;
+/** How much sound past a window's end goes through the filters: the gaps closed in a window can bring
+ *  sound forward by CLOSE_S at most, so the window is always filled to its end. */
+const SPARE_MS = 200;
+/** What a run says of a long silence it left seconds out of: those seconds times this, plus the frame of
+ *  the extract they go back in at. */
+const SECONDS_OUT = 1e10;
+
+/** The filters that put a window's sound in step with the window: frame N of what comes out is the sound
+ *  N/48000 s after its start. The window starts `intoMs` after the point the run starts decoding at.
+ *
+ *  The window is cut out first, so nothing before it can move it. Then each piece of its sound gets its
+ *  place: its own, by its timestamps, or right after the sound before it where the gap or the overlap
+ *  between them is at most `closeS`. The resampler does as the export's does: it puts silence where the
+ *  places leave a gap, and drops what overlaps. (min_comp makes it pad a start under a millisecond late
+ *  too: left out, the whole window would play that much early.)
+ *
+ *  The resampler makes the silence of a gap in one piece, in memory: 1.4 GB for an hour. So all but two or
+ *  three seconds of a silence longer than 30 s, or than a hundredth of a long window (so there are never
+ *  more than a hundred), are left out here and put back after (extract).
+ *
+ *  The expression also says what it did, one number a line on stderr (reportOf): 0 when ffmpeg sets the
+ *  filters up; -1 minus the whole ms into the window at which the sound first leaves its own times; and
+ *  the seconds left out of a long silence, with their place (SECONDS_OUT). */
+function inStep(intoMs: number, durMs: number, closeS: number): string {
+  const endMs = durMs + SPARE_MS;
+  const longS = Math.max(30, durMs / 100_000);
+  // Places are in samples from the window's start. The numbered registers keep their values from one
+  // piece of sound to the next. The last evaluation is of the end of the stream, not of a piece.
+  const place = [
+    // 0: where the sound so far ends. 1: where this piece belongs. 2: the gap between them, below 0
+    // for an overlap. 3: whether the piece keeps its own place.
+    `st(1,PTS-round(${intoMs}*SR/1000))`,
+    "st(2,ld(1)-ld(0))",
+    `st(3,not(N)+gt(abs(ld(2)),${closeS}*SR))`,
+    "if(not(N),print(0,16))",
+    // 4: whether the sound has left its own times: at a gap that is closed, or at any overlap.
+    "if(N*not(ld(4))*ld(2)*(not(ld(3))+lt(ld(2),0))," +
+      "st(4,1);print(-1-floor(min(ld(0),ld(1))/SR*1000),16))",
+    // 5: the whole seconds left out of the silence before this piece. 6: all those left out so far.
+    `st(5,if(gt(ld(2),${longS}*SR)*lt(ld(1),${endMs}*SR/1000),floor(ld(2)/SR)-2,0))`,
+    `if(ld(5),print(ld(5)*${SECONDS_OUT}+round(ld(0)*48000/SR)+24000,16))`,
+    "st(6,ld(6)+ld(5)*SR)",
+    // 7: where the piece goes.
+    "st(7,if(ld(3),ld(1),ld(0)))",
+    "st(0,ld(7)+S)",
+    "ld(7)-ld(6)",
+  ].join(";");
+  return (
+    `atrim=start=${seconds(intoMs)}:end=${seconds(intoMs + endMs)},asetpts='${place}',` +
+    `aresample=48000:async=1:min_comp=0.000001:min_hard_comp=${closeS}:first_pts=0`
+  );
+}
+
+/** Milliseconds as ffmpeg takes them. */
+const seconds = (ms: number): string => (ms / 1000).toFixed(3);
+
+/** What a run said of the sound it made (inStep). */
+interface Report {
+  /** How many times ffmpeg set the filters up: again, from nothing, wherever the sound's format changes. */
+  starts: number;
+  /** The long silences seconds were left out of, in order, and the frame each one's go back in at. */
+  out: { seconds: number; at: number }[];
+  /** How many whole ms into the window the sound first leaves its own times, or may have: ffmpeg says
+   *  itself where it takes a jump in the timestamps for an error and removes it. */
+  brokenMs: number;
+}
+
+function reportOf(stderr: string): Report {
+  const said = Array.from(stderr.matchAll(/^\[Eval @ [^\]]*\] (\S+)\s*$/gm), (m) => Number(m[1]));
+  const unknown =
+    said.some(Number.isNaN) || /timestamp discontinuity|invalid dropping/.test(stderr);
+  return {
+    starts: said.filter((n) => n === 0).length,
+    out: said
+      .filter((n) => n >= SECONDS_OUT)
+      .map((n) => ({ seconds: Math.floor(n / SECONDS_OUT), at: n % SECONDS_OUT })),
+    brokenMs: unknown ? 0 : Math.min(Infinity, ...said.filter((n) => n < 0).map((n) => -1 - n)),
+  };
+}
 
 /** A window of a source, in whole milliseconds: what an extract is made of, and what a clip asks for. */
 interface MsWindow {
@@ -81,20 +147,22 @@ interface MsWindow {
   durMs: number;
 }
 
-/** The name of the extract, by this recipe, of the window `w` of the source file `source` names
- *  (sourceKey). The window is in the name, so one look at the folder finds every extract of a source
- *  and what each holds. */
+/** The name, without its ending, of the extracts by this recipe of the window `w` of the source file
+ *  `source` names (sourceKey). The window is in the name, so one look at the folder finds every extract
+ *  of a source and what each holds. */
 const extractName = (source: string, w: MsWindow): string =>
-  `audio_r${CONFORM_REV}_${source}_${w.fromMs}_${w.durMs}.wav`;
-/** The name of an extract by this recipe, and nothing else: one an older recipe made, or a run's
- *  temporary file (transcode), never matches. */
+  `audio_r${CONFORM_REV}_${source}_${w.fromMs}_${w.durMs}`;
+/** The name of a finished extract by this recipe, which ends in how far it is sure (Made), and nothing
+ *  else: one an older recipe made, or a run's temporary file, never matches. */
 const EXTRACT_NAME = new RegExp(
-  `^audio_r${CONFORM_REV}_([0-9a-f]{12})_(\\d{1,12})_(\\d{1,12})\\.wav$`,
+  `^audio_r${CONFORM_REV}_([0-9a-f]{12})_(\\d{1,12})_(\\d{1,12})_(\\d{1,12})\\.wav$`,
 );
 
 /** Whether the window `w` holds all of `ask`. */
 const holds = (w: MsWindow, ask: MsWindow): boolean =>
   w.fromMs <= ask.fromMs && ask.fromMs + ask.durMs <= w.fromMs + w.durMs;
+const sameWindow = (a: MsWindow, b: MsWindow): boolean =>
+  a.fromMs === b.fromMs && a.durMs === b.durMs;
 
 /** How many bytes at each end of a source file name its extracts (sourceKey). */
 const ENDS_BYTES = 64 * 1024;
@@ -160,17 +228,32 @@ export interface WindowSound {
 interface Made {
   wav: string;
   of: MsWindow;
+  /** How many ms from its start on a window read from it may start: up to there it holds what an extract
+   *  of that window would. 0 when only its very own window may be read from it. */
+  sureMs: number;
 }
+
+/** Whether the sound of the window `ask` may be read from the extract `made`: it is of that very window, or
+ *  it holds that window and is sure where it starts. The one rule for reading a window from another's
+ *  extract, whether that is found on disk or waited for. */
+const serves = (made: Made, ask: MsWindow): boolean =>
+  sameWindow(made.of, ask) || (holds(made.of, ask) && ask.fromMs - made.of.fromMs < made.sureMs);
+
+/** What a source file's sound is to an extract (soundOf): there is none; its clock is fine enough that two
+ *  extracts put the same sound within one frame of 48 kHz of each other; or it is too coarse for that, or
+ *  not known. */
+type Sound = "none" | "fine" | "coarse";
 
 /** A run finding or making an extract that holds its window. */
 interface Run extends MsWindow {
   /** The project session and the source file it extracts from: only a run of the same can hold a
    *  window asked for. */
   group: string;
+  /** Known long before the run ends. Never rejects. */
+  sound: Promise<Sound>;
   /** Null when the source has no sound. */
   done: Promise<Made | null>;
 }
-
 /** The runs finding or making an extract, by project session, source file and window. A caller whose
  *  window is the same, or lies inside one being made, waits for that run rather than start a second
  *  ffmpeg; a caller after the project was closed and opened again is in another session, so it never
@@ -202,11 +285,11 @@ export interface ConformDeps {
 }
 
 /** Where the sound of `[inSec, outSec)` of `src` is: an extract on disk that holds that window, and
- *  where in it. An extract of the same source file, made or being made, whose window holds this one
- *  is used as it is, so a trim, a split or an undo inside a window already extracted runs no ffmpeg
- *  (art-daddy/backlog#289); otherwise this window is extracted once and reused after. With `own`,
- *  only an extract of this very window will do, for a reader that cannot read a part of a file. Null
- *  when the span has no audio (a source with no sound track, or an offline file, which a relink
+ *  where in it. An extract of the same source file, made or being made, that this window may be read
+ *  from (serves) is used as it is, so a trim, a split or an undo inside a window already extracted runs
+ *  no ffmpeg (art-daddy/backlog#289); otherwise this window is extracted once and reused after. With
+ *  `own`, only an extract of this very window will do, for a reader that cannot read a part of a file.
+ *  Null when the span has no audio (a source with no sound track, or an offline file, which a relink
  *  retries), which the caller must treat as "nothing to play". The file is handed out only once it
  *  is whole: a caller that asks while it is being made waits for that run. A run that fails, or
  *  that hangs or outlives its project, rejects with a ConformError for every caller of its window,
@@ -227,8 +310,8 @@ export async function conformWindow(
   const ask: MsWindow = { fromMs, durMs: Math.round(Math.max(0, outSec) * 1000) - fromMs };
   if (!(ask.durMs > 0)) return null;
   const source = await sourceKey(deps.store, abs);
-  const wav = await deps.store.prepareArtifact(`preview/${extractName(source, ask)}`);
-  const there = own ? null : await onDisk(deps.store, wav, source, ask);
+  const at = await deps.store.prepareArtifact(`preview/${extractName(source, ask)}`);
+  const there = await onDisk(deps.store, at, source, ask, own);
   if (!live(deps.store)) throw new ConformError("the project was closed");
   if (there) return located(there, ask);
   // Looked up and claimed with no await between, so two callers can never both start a run for one
@@ -237,13 +320,14 @@ export async function conformWindow(
   const group = `${deps.store.projectDir}\u0000${session}\u0000${source}`;
   const id = `${group}\u0000${ask.fromMs}\u0000${ask.durMs}${own ? "\u0000own" : ""}`;
   const start = (): Run => {
+    let sound!: Promise<Sound>;
     const done = guarded(deps.store, abs, ask.durMs / 1000, async (signal, writing) => {
-      // An extract that holds the window may have been finished since the look above.
-      const now = own ? null : await onDisk(deps.store, wav, source, ask);
-      if (now) return now;
-      return (await extract(deps, abs, ask, wav, signal, writing)) ? { wav, of: ask } : null;
+      // An extract the window may be read from may have been finished since the look above.
+      const found = onDisk(deps.store, at, source, ask, own);
+      sound = found.then((made) => (made ? "fine" : soundOf(deps, abs, signal)));
+      return (await found) ?? (await extract(deps, abs, ask, at, sound, signal, writing));
     });
-    const run: Run = { ...ask, group, done };
+    const run: Run = { ...ask, group, sound, done };
     void done
       .catch(() => undefined)
       .finally(() => {
@@ -252,20 +336,20 @@ export async function conformWindow(
     making.set(id, run);
     return run;
   };
-  // A run of a longer window failing is not this window's failure: it may have failed on a part of the
-  // source this window never reaches, or for being as long as it is (too slow, stuck). So this window
-  // is then tried on its own, at once, once (review F7). A run of this very window failing is its
-  // failure, for every caller.
-  for (let retried = false; ; retried = true) {
-    const joined = making.get(id) ?? (own || retried ? undefined : covering(group, ask));
-    const job = joined ?? start();
+  // This window's own run settles it, for every caller. A longer window's may not: this window may start
+  // where that extract is not sure; or that run fails, on a part of the source this window never reaches,
+  // or for being as long as it is (too slow, stuck). Then this window is tried on its own, at once.
+  for (let alone = own; ; alone = true) {
+    const run = making.get(id) ?? (alone ? undefined : covering(group, ask)) ?? start();
     try {
-      const got = await job.done;
-      return got && located(got, ask);
+      // From a source with a coarse clock only a window with the same start is read (extract), so a
+      // later one does not wait for the end of a run that cannot serve it.
+      const later = run.fromMs !== ask.fromMs;
+      if (later && (await Promise.race([run.sound, run.done])) === "coarse") continue;
+      const got = await run.done;
+      if (!got || serves(got, ask)) return got && located(got, ask);
     } catch (e) {
-      const longer =
-        joined !== undefined && (joined.fromMs !== ask.fromMs || joined.durMs !== ask.durMs);
-      if (!longer || retried || !live(deps.store)) throw e;
+      if (sameWindow(run, ask) || !live(deps.store)) throw e;
     }
   }
 }
@@ -285,24 +369,26 @@ function covering(group: string, ask: MsWindow): Run | undefined {
   return best;
 }
 
-/** The shortest whole extract of the source `source` on disk whose window holds `ask` (this very
- *  window's own when it is there: no other that holds it is as short). `wav` is where this window's
- *  own would be, so its folder is where they all are. Null where there is none, or the platform
- *  cannot list a folder. A file a run died in, or that a run is still writing under its temporary
- *  name, is not taken. */
+/** The shortest whole extract of the source `source` on disk that the window `ask` may be read from (this
+ *  very window's own when it is there: no other that holds it is as short), or with `own` this very
+ *  window's only. `at` is where this window's own would be, so its folder is where they all are. Null
+ *  where there is none, or the platform cannot list a folder. A file a run died in, or that a run is
+ *  still writing under its temporary name, is not taken. */
 async function onDisk(
   store: ProjectStoreAccess,
-  wav: string,
+  at: string,
   source: string,
   ask: MsWindow,
+  own: boolean,
 ): Promise<Made | null> {
-  const dir = wav.slice(0, wav.lastIndexOf("/"));
+  const dir = at.slice(0, at.lastIndexOf("/"));
   const found: Made[] = [];
   for (const e of (await store.readDir?.(dir).catch(() => null)) ?? []) {
     const m = e.isDirectory ? null : EXTRACT_NAME.exec(e.name);
     if (!m || m[1] !== source) continue;
-    const of: MsWindow = { fromMs: Number(m[2]), durMs: Number(m[3]) };
-    if (holds(of, ask)) found.push({ wav: `${dir}/${e.name}`, of });
+    const [fromMs, durMs, sureMs] = m.slice(2).map(Number);
+    const made: Made = { wav: `${dir}/${e.name}`, of: { fromMs, durMs }, sureMs };
+    if (own ? sameWindow(made.of, ask) : serves(made, ask)) found.push(made);
   }
   found.sort((a, b) => a.of.durMs - b.of.durMs || a.of.fromMs - b.of.fromMs);
   for (const f of found) if (await whole(store, f.wav)) return f;
@@ -313,10 +399,11 @@ async function onDisk(
 const live = (store: ProjectStoreAccess): boolean => store.sessionLive?.() !== false;
 
 /** `work` watched until it ends. Whichever comes first settles every caller: its end; the file it
- *  writes (`writing` names it) not growing for STALL_MS; its project closing; or the far backstop
- *  of conformDeadlineMs. All but the first also stop it: its signal aborts, so ffmpeg is killed, and
- *  a run that finishes anyway renames nothing into place (transcode). Where the platform cannot
- *  measure a file (no size for the source either), only the backstop judges how long it runs. */
+ *  writes (`writing` names it, anew for each it starts) not growing for STALL_MS; its project closing;
+ *  or the far backstop of conformDeadlineMs. All but the first also stop it: its signal aborts, so
+ *  ffmpeg is killed, and a run that finishes anyway renames nothing into place (extract). Where the
+ *  platform cannot measure a file (no size for the source either), only the backstop judges how long it
+ *  runs. */
 function guarded<T>(
   store: ProjectStoreAccess,
   source: string,
@@ -363,7 +450,12 @@ function guarded<T>(
       clearInterval(watch);
       clearInterval(progress);
     };
-    work(stop.signal, (path) => (output = path)).then(
+    const writing = (path: string): void => {
+      output = path;
+      size = -1;
+      quietSince = Date.now();
+    };
+    work(stop.signal, writing).then(
       (v) => {
         done();
         resolve(v);
@@ -376,86 +468,149 @@ function guarded<T>(
   });
 }
 
+/** What every run writes: 48 kHz, two channels, 16 bits. */
+const STEREO_48K = ["-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le"];
+
+/** Extract the sound of `window` of the source file `abs` into an extract named after `at`. Null when the
+ *  source has no sound.
+ *
+ *  Every step writes a temporary file of its own, and the last one is renamed into place only when every
+ *  step ended cleanly and nothing stopped them, so the file a reader is handed is never one ffmpeg is
+ *  still writing, and a run that fails, dies or was given up on leaves nothing a later call would take
+ *  for a finished extract. */
 async function extract(
   deps: ConformDeps,
   abs: string,
   window: MsWindow,
-  wav: string,
+  at: string,
+  sound: Promise<Sound>,
   signal: AbortSignal,
   writing: (path: string) => void,
-): Promise<string | null> {
-  if (await whole(deps.store, wav)) return wav;
-  // Written to a temporary file of its own and renamed onto `wav` only on a clean exit that was
-  // not stopped (transcode), so the file a reader is handed is never one ffmpeg is still writing,
-  // and a run that fails, dies or was given up on leaves nothing a later call would take for a
-  // finished extract. The temporary file is the run's last argument: its growth is the run's
-  // progress.
-  const runner: CommandRunner = {
-    run: (program, args, ...rest) => {
-      writing(args[args.length - 1]);
-      return deps.runner.run(program, args, ...rest);
-    },
+): Promise<Made | null> {
+  const temps: string[] = [];
+  /** One run of ffmpeg that writes the window's sound: its file, and what it said on stderr. */
+  const step = async (args: string[]): Promise<{ file: string; stderr: string }> => {
+    const file = `${at}.tmp-${Math.random().toString(36).slice(2, 8)}.wav`;
+    temps.push(file);
+    writing(file);
+    // Every line is printed, a repeated one too: the filters' report may hold the same line twice.
+    const said = ["-y", "-hide_banner", "-loglevel", "repeat+warning"];
+    // Past 4 GiB (over six hours) a WAV's header needs RF64's 64-bit sizes.
+    const wav = [...STEREO_48K, "-rf64", "auto", file];
+    const all = [...said, ...args, "-t", seconds(window.durMs), ...wav];
+    return { file, stderr: await ffmpeg(deps, all, file, signal) };
   };
-  // -ss BEFORE -i seeks by index instead of decoding up to the point, so the cost is the window, not
-  // the offset into a long recording. It lands PRE_ROLL_MS early (never at 0: a seek to the start
-  // drops the first frame too), and -ss after -i decodes that stretch and drops it, to the sample.
-  // ffmpeg applies -af before that cut, so the silence IN_STEP adds is cut with the sound it lies
-  // among, by the same timestamps.
-  const seekMs = window.fromMs - PRE_ROLL_MS;
-  const intoMs = seekMs > 0 ? PRE_ROLL_MS : window.fromMs;
-  const made = await transcode(
-    deps.store,
-    runner,
-    wav,
-    [
-      ...(seekMs > 0 ? ["-ss", (seekMs / 1000).toFixed(3)] : []),
-      "-i",
-      abs,
-      ...(intoMs > 0 ? ["-ss", (intoMs / 1000).toFixed(3)] : []),
-      "-t",
-      (window.durMs / 1000).toFixed(3),
-      "-vn",
-      "-af",
-      IN_STEP,
-      "-ac",
-      "2",
-      "-ar",
-      "48000",
-      "-c:a",
-      "pcm_s16le",
-    ],
-    signal,
-  );
-  if (made) return wav;
-  if (signal.aborted) throw signal.reason;
-  // Nothing was put in place. A source with no sound track makes ffmpeg exit non-zero with no
-  // output: that is "no sound". Anything else (a failed run, a rename the platform refused, as
-  // Windows does a file another process holds) is a failure the caller tries again later.
-  if (!(await hasSound(deps, abs))) return null;
-  throw new ConformError("the clip's sound could not be extracted");
-}
-
-/** Whether `abs` has a sound track, asked of the probe placement asks (sourceHasAudio). A probe that
- *  cannot answer counts as yes, so the failure is taken for ffmpeg's, not the media's. */
-async function hasSound(deps: ConformDeps, abs: string): Promise<boolean> {
   try {
-    const { sourceHasAudio } = await import("../timeline/placement");
-    const ctx = { runner: deps.runner, store: deps.store } as unknown as ClientToolContext;
-    return await sourceHasAudio(ctx, abs);
-  } catch {
-    return true;
+    // -ss BEFORE -i seeks by index instead of decoding up to the point, so the cost is the window, not
+    // the offset into a long recording. It lands PRE_ROLL_MS early (never at 0: a seek to the start
+    // drops the first frame too), and the filters cut that stretch off, to the sample.
+    const seekMs = window.fromMs - PRE_ROLL_MS;
+    const intoMs = seekMs > 0 ? PRE_ROLL_MS : window.fromMs;
+    const source = [...(seekMs > 0 ? ["-ss", seconds(seekMs)] : []), "-i", abs, "-vn"];
+    let made = await step([...source, "-af", inStep(intoMs, window.durMs, CLOSE_S)]);
+    let report = reportOf(made.stderr);
+    const oneFormat = report.starts <= 1;
+    if (!oneFormat) {
+      // ffmpeg sets its filters up anew where the sound changes its rate or its channels, and they then
+      // count from nothing again. So the window is made once more from sound already brought to one
+      // format, by a decoder that reads what a first output wrote (-dec): its filters are set up once.
+      await deps.store.remove(made.file).catch(() => undefined);
+      const all = ["-t", seconds(intoMs + window.durMs + SPARE_MS), ...STEREO_48K];
+      const filters = `[dec:0]${inStep(intoMs, window.durMs, CLOSE_ONE_FORMAT_S)}[a]`;
+      made = await step([
+        ...[...source, ...all, "-f", "null", "-"],
+        ...["-dec", "0:0", "-filter_complex", filters, "-map", "[a]"],
+      ]);
+      report = reportOf(made.stderr);
+    }
+    if (report.out.length > 0) {
+      // Each repeats a second of the silence that was left, so only that second is held in memory. Its
+      // timestamps run ahead of its samples, and -t cuts by them, so they are counted anew.
+      const back = report.out.map((o) => `aloop=loop=${o.seconds}:size=48000:start=${o.at}`);
+      made = await step(["-i", made.file, "-af", [...back, "asetpts=N"].join(",")]);
+    }
+    // At least 1: two extracts that start at the same moment decode and place the same sound alike,
+    // whatever its clock and its gaps. Not where its format changes: a window that ends before the change
+    // is made by the first run alone, which closes gaps the second fills.
+    const inTime = (await sound) === "fine" ? report.brokenMs : 0;
+    const sureMs =
+      oneFormat && report.starts === 1 ? Math.min(window.durMs, Math.max(1, inTime)) : 0;
+    const wav = `${at}_${sureMs}.wav`;
+    if (signal.aborted) throw signal.reason;
+    await deps.store.rename(made.file, wav).catch((e) => {
+      console.warn(`[conform] rename failed ${made.file} -> ${wav}: ${String(e)}`);
+      throw new ConformError("the clip's sound could not be put in place");
+    });
+    return { wav, of: window, sureMs };
+  } catch (e) {
+    if (signal.aborted) throw signal.reason;
+    // A source with no sound track makes ffmpeg fail too: that is "no sound". Anything else (a failed
+    // run, a rename the platform refused, as Windows does a file another process holds) is a failure
+    // the caller tries again later.
+    if ((await sound) === "none") return null;
+    throw e;
+  } finally {
+    for (const file of temps) await deps.store.remove(file).catch(() => undefined);
   }
 }
 
-/** Whether `wav` is there and finished. A file an older version wrote in place can be one a run
- *  died in, or one a second run tore; it is made again rather than reused. Where the platform
- *  cannot read a file's head or size, a file that is there is taken as it is. */
+/** Run ffmpeg with `args`, which write `file`: what it said on stderr. Rejects when it was stopped, when it
+ *  failed, or when it left no file. */
+async function ffmpeg(
+  deps: ConformDeps,
+  args: string[],
+  file: string,
+  signal: AbortSignal,
+): Promise<string> {
+  const r = await deps.runner
+    .run("ffmpeg", args, signal)
+    .catch((e) => ({ code: -1, stdout: "", stderr: String(e) }));
+  if (signal.aborted) throw signal.reason;
+  if (r.code === 0 && (await deps.store.exists(file))) return r.stderr;
+  const why = stderrExcerpt(r.stderr, 300);
+  console.warn(`[conform] ffmpeg failed file=${file} code=${r.code} stderr=${why}`);
+  throw new ConformError("the clip's sound could not be extracted");
+}
+
+/** What the sound of `abs` is to an extract, asked of the file itself, anew for every extract: its answer
+ *  turns a failed run into "no sound", so it must be about the file as it is now. A probe that cannot
+ *  answer says "coarse", so that a failure stays one, and nothing is read from an extract that may not
+ *  hold it.
+ *
+ *  A run starts at a whole ms and decodes from up to a second before its window, so two windows' runs round
+ *  the same sound's times differently. With a clock that counts samples, or one of at least 48 kHz, they
+ *  come to within a frame of 48 kHz of each other; at a rate that has no whole number of samples in a ms,
+ *  only from 44.1 kHz up. Matroska and WebM count in whole ms: there two runs can differ by half of one. */
+async function soundOf(deps: ConformDeps, abs: string, signal: AbortSignal): Promise<Sound> {
+  try {
+    const show = ["-show_entries", "stream=sample_rate,time_base", "-of", "csv=p=0"];
+    const args = ["-v", "error", "-select_streams", "a", ...show, abs];
+    const r = await deps.runner.run("ffprobe", args, signal);
+    if (r.code !== 0) return "coarse";
+    const tracks = r.stdout.split(/\r?\n/).filter((line) => line.trim() !== "");
+    if (tracks.length === 0) return "none";
+    const fine = tracks.every((line) => {
+      const [, rate, clock] = (/^([1-9]\d*),1\/(\d+)$/.exec(line.trim()) ?? []).map(Number);
+      const counts = clock >= 48_000 || clock % rate === 0;
+      return counts && (rate >= 44_100 || rate % 1000 === 0);
+    });
+    return fine ? "fine" : "coarse";
+  } catch {
+    return "coarse";
+  }
+}
+
+/** Whether `wav` is there, finished and complete (wavFinished). One a run died in, one cut short since, or
+ *  one whose size or bytes the platform cannot tell is not: its window is extracted again. */
 async function whole(store: ProjectStoreAccess, wav: string): Promise<boolean> {
-  if (!(await store.exists(wav))) return false;
   const size = await store.byteSize?.(wav).catch(() => null);
   const head = await store.readHead?.(wav, HEAD_BYTES).catch(() => null);
-  if (typeof size !== "number" || !head) return true;
-  return wavFinished(head, size);
+  if (typeof size !== "number" || !head) return false;
+  return wavFinished(async (from, to) => {
+    if (to < head.length || head.length >= size) return head.subarray(from, to + 1);
+    const part = await store.readRange?.(wav, from, to + 1 - from).catch(() => null);
+    return part ?? new Uint8Array(0);
+  }, size);
 }
 
 /** The sound of `[inSec, outSec)` of `src`, opened for reading: the one way the preview's readers

@@ -21,6 +21,7 @@ import {
   DATA_OFFSET,
   MemDisk,
   ffmpegLike,
+  namedFiles,
   readWindow,
   serveDisk,
   wavSample,
@@ -33,16 +34,14 @@ const HUGE = 1_840_198_666;
 
 /** A store over a multi-GB source whose files exist once ffmpeg "writes" them. */
 function storeOver(size: number | null) {
-  const written = new Set<string>();
+  const { files, ffmpeg } = namedFiles();
   return {
-    written,
+    ffmpeg,
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     store: {
-      projectDir: "/p",
+      ...files,
       resolveRef: async (r: string) => (r.startsWith("/p/") ? r : `C:/Downloads/${r}.mp4`),
       byteSize: async () => size,
-      prepareArtifact: async (rel: string) => `/p/internals/cache/${rel}`,
-      exists: async (p: string) => written.has(p),
     } as any,
   };
 }
@@ -65,18 +64,8 @@ beforeEach(() => {
 describe("ClipWaveform — bounded by the clip, not the file", () => {
   it("draws from the conformed WINDOW and never fetches the multi-GB source", async () => {
     const ran: string[][] = [];
-    const { store, written } = storeOver(HUGE);
-    setPreviewAudioRunner(
-      async () =>
-        ({
-          run: async (_p: string, args: string[]) => {
-            ran.push(args);
-            written.add(args[args.length - 1]);
-            return { code: 0, stdout: "", stderr: "" };
-          },
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        }) as any,
-    );
+    const { store, ffmpeg } = storeOver(HUGE);
+    setPreviewAudioRunner(async () => ffmpeg(ran));
     // The extract reads as the desktop app serves it, so the one read is not failed and tried again.
     vi.stubGlobal(
       "fetch",
@@ -127,17 +116,8 @@ describe("ClipWaveform — the window's extract is read a piece at a time (art-d
   function extract(seconds: number, sample: (f: number, ch: number) => number) {
     const reads: AssetRead[] = [];
     vi.stubGlobal("fetch", serveLikeTauri(virtualWav(seconds * RATE, sample), reads));
-    const { store, written } = storeOver(HUGE);
-    setPreviewAudioRunner(
-      async () =>
-        ({
-          run: async (_p: string, args: string[]) => {
-            written.add(args[args.length - 1]);
-            return { code: 0, stdout: "", stderr: "" };
-          },
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        }) as any,
-    );
+    const { store, ffmpeg } = storeOver(HUGE);
+    setPreviewAudioRunner(async () => ffmpeg());
     return { reads, store };
   }
 
