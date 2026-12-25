@@ -153,6 +153,8 @@ interface Variant {
   fps?: number;
   /** False when the clip keeps today's `geq`: an opacity before its alpha stage, or a wipe right whose window stays open. */
   masked?: (kind: TransitionKind) => boolean;
+  /** The recording changes size inside the window, so ffmpeg rebuilds its graph there and a run's pictures vary (`meeting`). */
+  reinits?: boolean;
 }
 
 const open = new Set(["wipe-r"]);
@@ -181,6 +183,7 @@ const VARIANTS: Variant[] = [
     name: "a recording that changes size inside the window",
     b: () => media.varying,
     sourceIn: 27,
+    reinits: true,
   },
   { name: "a rotated phone recording on a 9:16 canvas", b: () => media.rotated, canvas: [54, 96] },
   { name: "its own alpha", b: () => media.alpha, masked: () => false },
@@ -194,6 +197,7 @@ interface Shape {
   clip: boolean;
   /** The dip's colour layer took the mask. */
   dip: boolean;
+  reinits: boolean;
 }
 
 /** Two clips on a 96x54 canvas, the second coming in over 12 frames, as the variant says. */
@@ -206,6 +210,7 @@ function shapeOf(kind: TransitionKind, v: Variant): Shape {
     kind,
     clip: v.masked?.(kind) ?? true,
     dip: kind === "dip-to-black" || kind === "dip-to-white",
+    reinits: v.reinits === true,
     timeline: () => {
       // Read when the plan is made: the files are named in beforeAll, after the shapes are.
       const a = fps === 30 ? media : { ...media, a: media.a2997, b: media.b2997 };
@@ -236,6 +241,7 @@ const CARD: Shape = {
   kind: "whip",
   clip: true,
   dip: false,
+  reinits: false,
   timeline: () =>
     ({
       units: "frames",
@@ -336,6 +342,26 @@ function pictures(shape: Shape, arm: "masked" | "today" | "early"): Promise<Pict
   return renders.get(tag)!;
 }
 
+/** When ffmpeg rebuilds its graph for a new frame size, which frames the old graph still held depends on thread timing, so each arm, today's
+ *  `geq` too, gives one of several pictures from run to run (art-daddy/backlog#1080, Linux). Renders both again until a masked run's pictures
+ *  are one of today's runs', and returns that pair, or else the first pair: what the mask drew otherwise never meets. */
+async function meeting(shape: Shape): Promise<readonly [masked: Pictures, today: Pictures]> {
+  const masked = [await pictures(shape, "masked")];
+  const today = [await pictures(shape, "today")];
+  const pair = () => {
+    for (const m of masked)
+      for (const t of today)
+        if (JSON.stringify(m.frames) === JSON.stringify(t.frames)) return [m, t] as const;
+    return null;
+  };
+  const plan = await planOf(shape);
+  for (let again = 1; again <= 8 && !pair(); again++) {
+    masked.push(await render(plan, `${SHAPES.indexOf(shape)}-masked-${again}`));
+    today.push(await render(plan, `${SHAPES.indexOf(shape)}-today-${again}`, todaysText));
+  }
+  return pair() ?? [masked[0], today[0]];
+}
+
 describe("art-daddy/backlog#772 outcome guards: the pictures before the encoder, rendered by the shipped ffmpeg", () => {
   it("a whip costs under half of the processor time today's text costs", async () => {
     // The masks render first, so the first read of the films falls on them.
@@ -353,8 +379,9 @@ describe("art-daddy/backlog#772 outcome guards: the pictures before the encoder,
   it.each(SHAPES.filter((shape) => shape.clip || shape.dip))(
     "$name: the masks give today's pictures, bit for bit, every frame, and they move",
     async (shape) => {
-      const masked = await pictures(shape, "masked");
-      const today = await pictures(shape, "today");
+      const [masked, today] = shape.reinits
+        ? await meeting(shape)
+        : [await pictures(shape, "masked"), await pictures(shape, "today")];
       const lines = masked.frames.flat();
       expect(lines.length).toBeGreaterThanOrEqual(59);
       // ...and the frames move: the films are in them
