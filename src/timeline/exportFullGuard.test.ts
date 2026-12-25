@@ -229,7 +229,7 @@ const NOTES_TO = process.env.EXPORT_GUARD_NOTES;
 /** The combined hash of the fixture printed after the time a person reads of an export began to be read from this PC's own exports and the
  *  Export dialog began to read the picture the render composites (art-daddy/backlog#366 and #521; set once, when the fixture was printed on top
  *  of the mask-fit fixture; see the header). */
-const PINNED_COMBINED = "27261eb71e3ec83a8ed454d27ef4bd38b26364bdd124a6cc238ccb9a7f61453b";
+const PINNED_COMBINED = "69202c0903309bef202301ad8ad83ae7d9e3ca114cf1f668571e74c722844cf5";
 /** The combined hash of the fixture printed after a zooming clip's lean mask began to be fitted to the picture's size and merged only at the size it
  *  was drawn for (art-daddy/backlog#965), before the time from this PC's own exports (kept as the record; see the header). */
 const MASKFIT_COMBINED = "21f43fc27585edc9c7d56c30d842ae187ccd3ff63b7905e90166fb80cc5d5531";

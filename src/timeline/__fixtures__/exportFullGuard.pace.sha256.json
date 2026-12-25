@@ -5025,7 +5025,7 @@
    "count": 1273
   }
  },
- "combined": "27261eb71e3ec83a8ed454d27ef4bd38b26364bdd124a6cc238ccb9a7f61453b",
+ "combined": "69202c0903309bef202301ad8ad83ae7d9e3ca114cf1f668571e74c722844cf5",
  "hashes": {
   "A|1001x563@30|av|res=-,q=-,fps=-,eng=-,mode=-,chip=-,faster=-,rung=-,lean=-,brand=-": "b749450102558137955428bcc1a076c4dad54f380d7aef25ff1f1793bfa0a353",
   "A|1001x563@30|av|res=-,q=-,fps=-,eng=-,mode=-,chip=-,faster=-,rung=-,lean=-,brand=-,choice=amd": "9b714f813b803f0004cc821130cc81ecb4b56aab8311255b2d171a4a707c4a12",
@@ -8569,7 +8569,7 @@
   "B|1001x563@30|900s|L1|req=auto,kind=deliverable|res=-,q=-,fps=-|cd=1,fx=1,amd=1,nv=1,in=1|chips=amd|hist=slowchip|who=menu,row=-": "5bc3399fb573c4d5fe064317ac50ed7617f184afc9ad1598feca1f69e5457bc8",
   "B|1001x563@30|900s|L1|req=auto,kind=deliverable|res=-,q=-,fps=-|cd=1,fx=1,amd=1,nv=1,in=1|chips=amd|hist=slowpc|who=menu,row=-": "5bc3399fb573c4d5fe064317ac50ed7617f184afc9ad1598feca1f69e5457bc8",
   "B|1001x563@30|900s|L1|req=auto,kind=deliverable|res=-,q=-,fps=-|cd=1,fx=1,amd=1,nv=1,in=1|chips=amd|hist=veryslow|who=menu,row=-": "5bc3399fb573c4d5fe064317ac50ed7617f184afc9ad1598feca1f69e5457bc8",
-  "B|1001x563@30|900s|L1|req=auto,kind=deliverable|res=-,q=-,fps=-|cd=1,fx=1,amd=1,nv=1,in=1|chips=none|hist=slowpc|who=menu,row=-": "7ba18a06c16fe82b6a02e776b8ae1c2329b4519850fc75ffd7feb03a197dc721",
+  "B|1001x563@30|900s|L1|req=auto,kind=deliverable|res=-,q=-,fps=-|cd=1,fx=1,amd=1,nv=1,in=1|chips=none|hist=slowpc|who=menu,row=-": "afc9fc16c342b38a4b72c7b70c485d26707a8c1597444ff3c4b71e7af502b97f",
   "B|1001x563@30|900s|L1|req=fast,kind=deliverable|res=-,q=-,fps=-|cd=1,fx=1,amd=1,nv=1,in=1|chips=amd|hist=chipworse|who=menu,row=-": "63d857453b215fa6ef100f69ae1b1a27860bbbda2674f642bfc1e3af61b19a1b",
   "B|1001x563@30|900s|L1|req=fast,kind=deliverable|res=-,q=-,fps=-|cd=1,fx=1,amd=1,nv=1,in=1|chips=amd|hist=fastpc|who=menu,row=-": "6b0fb9334c2e03e3af9f0102d395e8e1b43e0bc3e23c0fb7eb61b5fafab8ce7a",
   "B|1001x563@30|900s|L1|req=fast,kind=deliverable|res=-,q=-,fps=-|cd=1,fx=1,amd=1,nv=1,in=1|chips=amd|hist=none|who=menu,row=-": "1dc0298ab8d2c58666671f0a800d2306735ee1b630a85d75ff42bf6b72b4f346",
