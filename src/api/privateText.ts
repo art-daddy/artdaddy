@@ -16,8 +16,22 @@ const PATH_ENDING = endingPattern(`${FILE_ENDINGS}|${PROGRAM_ENDINGS}`);
 const BARE_ENDING = endingPattern(FILE_ENDINGS);
 const LABELLED_ENDING = new RegExp(`\\.(${FILE_ENDINGS}|${PROGRAM_ENDINGS})$`, "i");
 
+/** The marks that can open a quoted name or path besides ' and ", each with the one that closes it. */
+const MARKS = "`“„‘«‹<{";
+const CLOSER: Record<string, string> = {
+  "'": "'",
+  '"': '"',
+  "`": "`",
+  "“": "”",
+  "„": "“",
+  "‘": "’",
+  "«": "»",
+  "‹": "›",
+  "<": ">",
+  "{": "}",
+};
 /** What may stand before a path that does not begin with a drive. */
-const BEFORE_A_PATH = "(?<![^\\s\"'=(\\[:,>|])";
+const BEFORE_A_PATH = `(?<![^\\s"'${MARKS}=(\\[:;,>|])`;
 const POSIX_ROOTS =
   "Users|home|root|var|tmp|private|Volumes|mnt|media|opt|srv|data|etc|Applications|Library|System|usr|run|storage|sdcard|net|Network|cygdrive";
 
@@ -28,7 +42,7 @@ const PATH_START = new RegExp(
     "file:(?:[\\\\/]+|(?=[A-Za-z](?::|%3A)))(?:[A-Za-z](?:\\\\*:|%3A)(?:[\\\\/]|%5C|%2F)*)?",
     "(?<!\\p{L})[A-Za-z](?:\\\\*:|%3A)(?:[\\\\/]|%5C|%2F)+",
     `${BEFORE_A_PATH}\\\\{2,}(?:\\?\\\\+(?:[A-Za-z]:\\\\+)?)?(?=[\\p{L}\\p{N}_$.-])`,
-    "(?<![^\\s\"'=(\\[,>|])\\/\\/(?:\\?\\/(?:[A-Za-z]:\\/)?)?(?=[\\p{L}\\p{N}_-][^\\s/]*\\/)",
+    `(?<![^\\s"'${MARKS}=(\\[;,>|])\\/\\/(?:\\?\\/(?:[A-Za-z]:\\/)?)?(?=[\\p{L}\\p{N}_-][^\\s/]*\\/)`,
     `${BEFORE_A_PATH}\\/(?!dev\\/)(?=(?:${POSIX_ROOTS})\\/|[^\\s/\\\\'"]+\\/[^\\s/])`,
     `${BEFORE_A_PATH}\\/(?=[^\\s/\\\\'"]+\\.(?:${FILE_ENDINGS})(?!${NAME_CHAR}))`,
     "(?<![\\p{L}\\p{N}])~[\\\\/]",
@@ -39,15 +53,14 @@ const PATH_START = new RegExp(
 );
 
 /** What may follow a file ending where a path really ends there. */
-const AFTER_A_PATH = /^(?:$|\.(?=\s|$|['"])|:(?=\s|$)|['")\]};|>]|,(?=\s|$)| ->| \()/;
+const AFTER_A_PATH = /^(?:$|\.(?=\s|$|['"`”“’»›])|:(?=\s|$)|['"`”“’»›)\]};|>]|,(?=\s|$)| ->| \()/;
 
 /** Where a bare name starts at the latest: what our texts and ffmpeg put before one. */
 const BEFORE_A_NAME = new RegExp(
   [
     ": ",
-    "\\[[^\\]\\n]*[@#][^\\]\\n]*\\] ",
-    '"',
-    "(?<=^|[\\s=(:\\[,])'",
+    // ffmpeg's "[in#0 @ 0x1] " and "[out#0/mp4] ", not a bracket in someone's name.
+    "\\[(?:[^\\]\\n]* @ (?:0x)?[0-9a-f]+|(?:in|out|[vasd](?:ist|ost)|vf|af|fc|dec|enc)#\\d[^\\]\\n]*)\\] ",
     "=",
     " -> ",
     "\\[(?:file|path)\\](?:\\.[a-z0-9]+)?(?:['\":,;]|\\s)",
@@ -62,11 +75,30 @@ const BEFORE_A_NAME = new RegExp(
   "giu",
 );
 
+/** A mark right after a name's ending says which one opened it. The first such mark is taken, so a
+ *  quote inside the name does not cut it short. An apostrophe opens only where a word can begin. */
+const OPENED_BY: Record<string, RegExp> = {
+  "'": /(?<=^|[\s=(:[,])'/u,
+  '"': /"/u,
+  "`": /`/u,
+  "”": /[“„]/u,
+  "“": /„/u,
+  "’": /(?<=^|[\s=(:[,])‘/u,
+  "»": /«/u,
+  "›": /‹/u,
+};
+/** An ending on its own names no file: "must end in .mp4 (got '.mov')". */
+const ENDING_ALONE = /(?:\s|(?<=^|[\s=(:[,])['"`“„‘«‹(=[])$/u;
+
 /** A lead into a name, for a text cut before the name ended. */
 const LEAD_TO_NAME =
   /(?:Error opening (?:input|output)(?: file)? |Could not open (?:file )?|(?:Unable|Failed) to open (?:file )?|Impossible to open |an export to |\buses )/giu;
 
-const QUOTED = "'((?:[^'\\n]|'(?=[\\p{L}\\p{N}]))*)'";
+/** What the text goes on with after a quote that closes a value. An apostrophe or a quote inside a
+ *  name is followed by the rest of the name instead. */
+const GOES_ON =
+  "$|[,;:!?]|\\.(?=\\s|$)|\\s*[)\\]}]|\\s+(?:->|\\(os error\\b|(?:is|was|has|can't|cannot|could|does|failed|not|for|with|as|to|in|which)(?!\\p{L}))";
+const QUOTED = `'((?:[^'\\n]|'(?!${GOES_ON}))*)'`;
 /** Our own texts that quote what the person or the assistant gave: a folder name has no ending. */
 const QUOTED_VALUE = new RegExp(
   `(\\b(?:output_path|output_dir|uses|aborted:) |\\(got )${QUOTED}`,
@@ -76,6 +108,9 @@ const NAMED_VALUE = new RegExp(
   `${QUOTED}(?= (?:in your Downloads folder|could not be (?:drawn|made|decoded|read)))`,
   "gu",
 );
+/** Our own texts that open with the name they are about, which may have no ending: "'x' is offline". */
+const OPENING_VALUE =
+  /(?<=^|: |; )'([^\n]+?)'(?= (?:is|has|was|can't|cannot|could|failed)(?!\p{L}))/gu;
 
 function label(value: string): string {
   const name = value.split(/[\\/]|%5C|%2F/i).pop() ?? "";
@@ -179,7 +214,7 @@ function pathEnd(line: string, start: number, limit: number): number {
     return start + (stop < 0 ? region.length : stop);
   }
   if (/^(?:file:[\\/]*)?[A-Za-z]\\*:|^\\/i.test(region)) {
-    const illegal = region.search(/["<>|]/);
+    const illegal = region.search(/["<|]|(?<!-)>/); // an arrow to the next name stays
     if (illegal >= 0) region = region.slice(0, illegal);
   }
   const endings = [...region.matchAll(PATH_ENDING)].map((m) => ({
@@ -194,11 +229,13 @@ function pathEnd(line: string, start: number, limit: number): number {
     return start + end;
   }
   if (endings.length) return start + endings[endings.length - 1].end;
-  const quote = /['"]/.test(line[start - 1] ?? "") ? line[start - 1] : "";
-  const stops = new RegExp(
-    `:(?=\\s|$)| -> | \\(os error\\b${quote ? `|${quote}(?!${NAME_CHAR})` : ""}`,
-    "gu",
-  );
+  const closer = CLOSER[line[start - 1] ?? ""];
+  let quote = "";
+  if (closer)
+    quote = /['"’]/.test(closer)
+      ? `|${closer}(?=${GOES_ON})`
+      : `|${escapeRegExp(closer)}(?!${NAME_CHAR})`;
+  const stops = new RegExp(`:(?=\\s|$)| -> | \\(os error\\b${quote}`, "gu");
   let end = region.length;
   for (const stop of region.matchAll(stops)) {
     if (/\\|\p{L}\/\p{L}/u.test(region.slice(stop.index + stop[0].length))) continue;
@@ -224,7 +261,7 @@ function scrubPathsIn(line: string): string {
 }
 
 /** A name with no folder before it, which ffmpeg and our own texts both print. */
-function scrubBareNames(line: string): string {
+function scrubBareNames(line: string, cutOpen: boolean): string {
   let out = line;
   let from = 0;
   for (;;) {
@@ -233,13 +270,15 @@ function scrubBareNames(line: string): string {
     if (!found) return out;
     const head = out.slice(0, found.index);
     const end = found.index + found[0].length;
-    // "must end in .mp4" speaks of the ending, not of a file.
-    if (!/[^\s'"(=[]$/u.test(head)) {
+    if (!head || ENDING_ALONE.test(head)) {
       from = end;
       continue;
     }
     let start = 0;
     for (const m of head.matchAll(BEFORE_A_NAME)) start = m.index + m[0].length;
+    // After a cut, with none of our words before it, a quote may sit inside the name: keep none of it.
+    const opened = cutOpen && !start ? null : OPENED_BY[out[end] ?? ""]?.exec(head.slice(start));
+    if (opened) start += opened.index + 1;
     start = head.length - head.slice(start).trimStart().length;
     const stem = head.slice(start);
     if (/\[(?:file|path)\]$/.test(stem) || !/[\p{L}\p{N}]/u.test(stem)) {
@@ -259,7 +298,10 @@ function scrubCutStart(line: string, headWasMidPath: boolean): string {
   const next = first < 0 ? line.length : first;
   const limit = colon < 0 ? next : Math.min(colon, next);
   const chunk = line.slice(0, limit);
-  const separated = /\\|\p{L}\/\p{L}/u.test(chunk);
+  // A digit beside the slash counts when a file's ending shows it is a path, not "#0:0/libx264".
+  const separated =
+    /\\|\p{L}\/\p{L}|^\/[^\s/]{2,}/u.test(chunk) ||
+    (/\p{N}\/\p{L}|\p{L}\/\p{N}/u.test(chunk) && chunk.search(PATH_ENDING) >= 0);
   if (!chunk || (!separated && !headWasMidPath)) return line;
   if (limit === colon) return label(chunk) + line.slice(limit);
   if (!separated && chunk.search(PATH_ENDING) < 0) return line;
@@ -314,8 +356,9 @@ export function scrubPrivateText(text: string): string {
       .replace(QUOTED_VALUE, (all, lead: string, value: string) =>
         /^\.[A-Za-z0-9]{1,8}$/.test(value) ? all : `${lead}'${label(value)}'`,
       )
-      .replace(NAMED_VALUE, (_all, value: string) => `'${label(value)}'`);
-    line = scrubBareNames(line);
+      .replace(NAMED_VALUE, (_all, value: string) => `'${label(value)}'`)
+      .replace(OPENING_VALUE, (_all, value: string) => `'${label(value)}'`);
+    line = scrubBareNames(line, cutOpen);
     midPath = false;
     if (cutShort) {
       line = scrubCutEnd(line);

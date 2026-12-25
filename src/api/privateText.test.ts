@@ -121,6 +121,67 @@ const CASES: ReadonlyArray<readonly [string, string, string]> = [
     "output_path must be an absolute path (got 'Videos\\Mia wedding').",
     "output_path must be an absolute path (got '[path]').",
   ],
+  [
+    "a folder in backticks",
+    "failed to open `/Users/mia/Zqx holiday`: Permission denied",
+    "failed to open `[path]`: Permission denied",
+  ],
+  [
+    "a folder in curly quotes",
+    "could not read “/home/mia/Zqx holiday” now",
+    "could not read “[path]” now",
+  ],
+  [
+    "a folder in angle brackets",
+    "failed to open </home/mia/Zqx holiday>: Permission denied",
+    "failed to open <[path]>: Permission denied",
+  ],
+  [
+    "a folder in braces",
+    "bad input {/Users/mia/Zqx holiday}: Invalid argument",
+    "bad input {[path]}: Invalid argument",
+  ],
+  ["a folder after a semicolon", "failed;/home/mia/Zqx holiday", "failed;[path]"],
+  [
+    "a name that ends in a quote",
+    "Aunt Mia's 'best'.mov: Invalid data found when processing input",
+    "[file].mov: Invalid data found when processing input",
+  ],
+  [
+    "a name with quotes in it",
+    "an export to Aunt Mia 'best' day.mp4 is already queued or running",
+    "an export to [file].mp4 is already queued or running",
+  ],
+  [
+    "a name with double quotes in it",
+    'Error opening output Aunt Mia "best" day.mp4: Permission denied',
+    "Error opening output [file].mp4: Permission denied",
+  ],
+  [
+    "an apostrophe and a space inside a quoted name",
+    "media offline: clip c1 uses 'the kids' 'best'.mov', which is not on disk.",
+    "media offline: clip c1 uses '[file].mov', which is not on disk.",
+  ],
+  [
+    "a quoted name with a quote in it",
+    "Impossible to open 'Aunt Mia 'best'.mp4'",
+    "Impossible to open '[file].mp4'",
+  ],
+  [
+    "a name in curly quotes",
+    "The file “Aunt Mia.mov” couldn’t be opened.",
+    "The file “[file].mov” couldn’t be opened.",
+  ],
+  [
+    "a refused file with no ending",
+    "'Aunt Mia's wedding' has no file extension, so its type can't be told.",
+    "'[path]' has no file extension, so its type can't be told.",
+  ],
+  [
+    "a renamed item with no ending",
+    "Error: 'Mia 'best' day' is offline: its file was moved or deleted.",
+    "Error: '[path]' is offline: its file was moved or deleted.",
+  ],
 ];
 
 const KEPT = [
@@ -206,7 +267,11 @@ const joint = fc.constantFrom(
   " & ",
   "#",
   "🎉",
-  " ",
+  "\u202f", // as macOS names a screen recording
+  " '",
+  "' ",
+  ' "',
+  '" ',
 );
 const namePart = fc
   .tuple(word, fc.array(fc.tuple(joint, word), { maxLength: 3 }))
@@ -230,7 +295,9 @@ const rootedPath = fc
     fc.array(namePart, { minLength: 1, maxLength: 3 }),
     fileName,
   )
-  .map(([[root, sep], folders, name]) => root + [...folders, name].join(sep));
+  .map(([[root, sep], folders, name]) => root + [...folders, name].join(sep))
+  // Windows allows no " in a name.
+  .filter((p) => !(/^(?:[A-Z]:|\\\\|file:\/\/\/[A-Z]:)/.test(p) && p.includes('"')));
 
 const PATH_TEXTS: ReadonlyArray<readonly [(p: string) => string, string]> = [
   [(p) => `Error opening input file ${p}.`, "Error opening input file "],
@@ -241,6 +308,11 @@ const PATH_TEXTS: ReadonlyArray<readonly [(p: string) => string, string]> = [
   [(p) => `ass=f='${p}':fontsdir='/usr/share/fonts'`, ":fontsdir="],
   [(p) => `[concat @ 0x2] Could not open file : ${p}\nConversion failed!`, "Conversion failed!"],
   [(p) => `File "${p}" could not be read (os error 2)`, "could not be read (os error 2)"],
+  [(p) => `failed to open \`${p}\`: Permission denied`, ": Permission denied"],
+  [(p) => `open <${p}>: Invalid argument`, ": Invalid argument"],
+  [(p) => `bad input {${p}}: Invalid argument`, ": Invalid argument"],
+  [(p) => `failed;${p}: Permission denied`, ": Permission denied"],
+  [(p) => `could not read “${p}”: Permission denied`, ": Permission denied"],
 ];
 
 const NAME_TEXTS: ReadonlyArray<readonly [(n: string) => string, string]> = [
@@ -252,6 +324,17 @@ const NAME_TEXTS: ReadonlyArray<readonly [(n: string) => string, string]> = [
 ];
 
 describe("no name survives, the fault's words do", () => {
+  it("and nothing makes the scrubber throw", () => {
+    const marks = "'\"`“”„‘’«»‹›<>{}[]()=:;,|/\\.~%-_ \n\r\t…$^*+?#@&!\uD800";
+    const piece = fc.constantFrom(...marks, "C:", "file:", ".mp4", "/Users/", "Zq", " ... ");
+    fc.assert(
+      fc.property(fc.array(piece, { maxLength: 40 }), (pieces) => {
+        expect(() => sent(pieces.join(""))).not.toThrow();
+      }),
+      { numRuns: 1500 },
+    );
+  });
+
   it("in a full path", () => {
     fc.assert(
       fc.property(rootedPath, fc.constantFrom(...PATH_TEXTS), (path, [text, kept]) => {
@@ -320,7 +403,7 @@ describe("every sender of a report", () => {
     "./exportEvents.ts": "composeBody: scrubPrivateText",
     "./appEvents.ts": "reportAppEvent: scrubPrivateText",
     "./editorEvents.ts":
-      "closed words and numbers; a refused file's name, as the privacy text says",
+      "closed words and numbers; a refused file's name only while IMPORT_NAMES_SHIPPED is on (it is off)",
     "./authEvents.ts": "closed words and ids",
     "./agentEvents.ts": "the agent's calls and replies, names included, as the privacy text says",
     "./feedback.ts": "the person's own upload of the project",
