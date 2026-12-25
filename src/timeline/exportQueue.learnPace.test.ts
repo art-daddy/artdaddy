@@ -20,6 +20,7 @@ import { __setExportConfirmationForTests } from "../lib/confirm";
 import { liveFeedOf, useExportJob } from "../store/exportJob";
 import {
   WORKLOAD,
+  described,
   fresh,
   metaOf,
   startRun,
@@ -28,7 +29,13 @@ import {
   type Report,
 } from "../test/exportRunKit";
 import { __resetFacts3c } from "./exportFacts3c";
-import { keepGoingOnLongExport, listExportRecords } from "./exportQueue";
+import {
+  keepGoingOnLongExport,
+  listExportRecords,
+  submitExport,
+  whenExportTelemetrySettles,
+  whenExportsSettle,
+} from "./exportQueue";
 import {
   EXPORT_SPEED_REVISION,
   FEW_EXPORTS_REACH,
@@ -346,10 +353,11 @@ describe("nor an export past the four-hour question, nor one the PC slept throug
 
 // Round 2's review (art-daddy/backlog#366): the time learned was the wall clock's, so a clock set back two minutes during a three-minute
 // export taught one minute, a clock set forward by less than a sleep taught the jump with it, and an export whose file was still checked
-// when the next one's render began taught the time the two shared. What is learned is the span the monotonic clock measured, only when
-// the wall clock agrees with it (exportTrace.ts `agreedSpanMs`), and only from an export that had the PC to itself.
-describe("nor an export whose clock was set while it ran, nor two exports that shared the PC", () => {
-  it("a clock set back two minutes during a three-minute export teaches nothing: the wall clock alone says one minute", async () => {
+// when the next one's render began taught the time the two shared. What a person reads leaves such a run out, or takes the time the
+// monotonic clock measured (exportOptions.ts `paceSeconds`). What the app decides with keeps every run as it was measured (review of
+// art-daddy/artdaddy#303, round 2, F2).
+describe("a run whose clocks disagree, or that shared the PC, stays in what the app decides with, and a person is not told it", () => {
+  it("a clock set back two minutes during a three-minute export: the app decides with its minute, and a person reads what they read before", async () => {
     const kit = await fresh();
     const before = await nextExport(kit);
     const run = await startRun({ kit, dest: `C:/out/set-back-${++nextDest}.mp4` });
@@ -358,14 +366,19 @@ describe("nor an export whose clock was set while it ran, nor two exports that s
     await run.to(180, steady(180));
     await run.end("finish");
     expect(stateOf(run.id)).toBe("done");
+    await whenExportTelemetrySettles();
 
-    expect(useExportJob.getState().calibrations).toEqual([]);
+    const learned = useExportJob.getState().calibrations;
+    expect(learned).toHaveLength(1);
+    expect(learned[0].elapsedSeconds).toBeGreaterThanOrEqual(55);
+    expect(learned[0].elapsedSeconds).toBeLessThan(65);
+    expect(learned[0].paceSeconds).toBe(0);
     const after = await nextExport(kit);
-    expect(after.decision).toBe(before.decision);
+    expect(after.decision).toBeLessThan(before.decision);
     expect(after.seconds).toBe(before.seconds);
   });
 
-  it("a clock set forward twenty seconds during an export: it is learned at its own time, which no setting of the clock moves", async () => {
+  it("a clock set forward twenty seconds during an export: the app decides with the wall clock's time, and a person reads the time it took", async () => {
     const kit = await fresh();
     const run = await startRun({ kit, dest: `C:/out/set-forward-${++nextDest}.mp4` });
     await run.to(WORK / 2, steady(WORK));
@@ -373,23 +386,73 @@ describe("nor an export whose clock was set while it ran, nor two exports that s
     await run.to(WORK, steady(WORK));
     await run.end("finish");
     expect(stateOf(run.id)).toBe("done");
+    await whenExportTelemetrySettles();
 
     const learned = useExportJob.getState().calibrations;
     expect(learned).toHaveLength(1);
-    expect(learned[0].elapsedSeconds).toBeGreaterThanOrEqual(WORK);
-    expect(learned[0].elapsedSeconds).toBeLessThan(WORK + 5);
-    expect((await nextExport(kit)).decision).toBeLessThan(WORK + 20);
+    expect(learned[0].elapsedSeconds).toBeGreaterThanOrEqual(WORK + 20);
+    expect(learned[0].paceSeconds).toBeGreaterThanOrEqual(WORK);
+    expect(learned[0].paceSeconds).toBeLessThan(WORK + 5);
+    const after = await nextExport(kit);
+    expect(after.decision).toBeGreaterThanOrEqual(WORK + 20);
+    expect(after.seconds).toBeLessThan(WORK + 20);
   });
 
-  it("an export whose file was still checked when the next one's render began: neither is learned, the estimate stays where it was", async () => {
+  it("an export whose file was still checked when the next one's render began: the app decides with both, and a person is told neither", async () => {
     const kit = await fresh();
     const before = await nextExport(kit);
     await sharedRuns(kit);
+    await whenExportTelemetrySettles();
 
-    expect(useExportJob.getState().calibrations).toEqual([]);
+    expect(useExportJob.getState().calibrations.map((row) => row.paceSeconds)).toEqual([0, 0]);
     const after = await nextExport(kit);
-    expect(after.decision).toBe(before.decision);
+    // The first run's time has the second one's render in it, and the app decides with it.
+    expect(after.decision).toBeGreaterThanOrEqual(2 * WORK);
     expect(after.seconds).toBe(before.seconds);
+  });
+
+  it("an MCP export after a run that shared the PC is not asked a long-export question it was not asked before (review of art-daddy/artdaddy#303, round 2, F2)", async () => {
+    const kit = await fresh();
+    const first = await startRun({ kit, dest: `C:/out/first-${++nextDest}.mp4` });
+    await first.to(WORK, steady(WORK));
+    const release = first.holdTheCheck();
+    const settled = first.end("finish");
+    await vi.waitFor(() => expect(stageOf(first.id)).toBe("checking"));
+    const next = await startRun({ kit, dest: `C:/out/next-${++nextDest}.mp4` });
+    await next.to(5, steady(WORK));
+    release();
+    await Promise.all([settled, next.end("fail")]);
+    await whenExportTelemetrySettles();
+
+    // 1100 s of the same project: this PC's one run says about 1123 s of it, which asks nothing. The guess from the video's size,
+    // 1220 s, is over the 20 minutes that ask.
+    const asked: string[] = [];
+    __setExportConfirmationForTests(async (message) => {
+      asked.push(message);
+      return "continue";
+    });
+    const long = { ...WORKLOAD, durationSeconds: 1100 };
+    const dest = `C:/out/long-${++nextDest}.mp4`;
+    const sub = await submitExport(
+      described(kit.store, {
+        destPath: dest,
+        stagePath: `${dest}.part-x`,
+        via: "mcp",
+        workload: long,
+        meta: metaOf({
+          duration_s: 1100,
+          calibration: { ...metaOf().calibration, workload: long },
+        }),
+        run: async () => {
+          throw new Error("nothing to encode");
+        },
+      }),
+    );
+    await whenExportsSettle();
+    expect(asked).toEqual([]);
+    expect(
+      listExportRecords().find((r) => r.job_id === sub.job_id)?.decisionSeconds,
+    ).toBeLessThanOrEqual(1200);
   });
 });
 

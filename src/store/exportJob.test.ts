@@ -7,6 +7,7 @@ import { ENCODER_IDS } from "../timeline/exportEncoder";
 import {
   CALIBRATION_ENGINES,
   EXPORT_SPEED_REVISION,
+  estimateExport,
   estimateExportFromHistory,
   extraMemoryPeaks,
   peakSamples,
@@ -209,6 +210,7 @@ describe("local export calibration records", () => {
       cost: { crossfade: { frames: 90, windowFrames: 30, mp: 2.07 } },
       timing: "watched",
       standstillSeconds: 25,
+      paceSeconds: 12,
       settings: "extra_memory",
       stopped: true,
       elapsedSeconds: 0,
@@ -403,9 +405,9 @@ describe("the cost summary a history record may carry", () => {
       expect(estimateExportFromHistory(...shape, engine, read, "chip-amd").seconds).toBeNull();
   });
 
-  // A list holding the word passed the check of its text and was kept as the list; the family level of the estimate then threw on it
-  // (`startsWith is not a function`), and with it the choice of the encoder.
-  it("drops a record whose quality, engine or encoder is not the word itself, when it is remembered and when it is read back, and every estimate still reads (review of art-daddy/artdaddy#303, F4)", async () => {
+  // A list holding the word passes the check of its text and is kept as the list, as every build kept it, so what the app decides with
+  // reads it as before; the family level of the pace then threw on it (`startsWith is not a function`), and with it the choice of the encoder.
+  it("keeps a record whose quality, engine or encoder is a list holding the word as it was kept before, and every estimate still reads (review of art-daddy/artdaddy#303, F4)", async () => {
     localStorage.clear();
     const notWords = [
       { ...sample, encoder: ["x264-crf"] },
@@ -417,20 +419,23 @@ describe("the cost summary a history record may carry", () => {
       expect(() =>
         useExportJob.getState().rememberCalibration(JSON.parse(JSON.stringify(row))),
       ).not.toThrow();
-    expect(useExportJob.getState().calibrations).toEqual([]);
-    const kept = { ...sample, encoder: "chip-amd" as const, elapsedSeconds: 9 };
-    localStorage.setItem("artdaddy-export-calibration-v4", JSON.stringify([...notWords, kept]));
     vi.resetModules();
     const read = (await import("./exportJob")).useExportJob.getState().calibrations;
-    expect(read).toEqual([kept]);
+    expect(read.map((row) => [row.quality, row.engine, row.encoder])).toEqual([
+      ["medium", "partition-pipes-v1", ["x264-crf"]],
+      ["medium", "partition-pipes-v1", ["chip-amd"]],
+      ["medium", ["partition-pipes-v1"], "x264-crf"],
+      ["medium", "partition-pipes-v1", "x264-crf"],
+    ]);
     // An export of another picture reads every level of the PC's history, the family one included.
     const workload = { ...sample.workload, width: 1280, height: 720 };
     const output = { width: 1280, height: 720, fps: 30 };
     for (const encoder of ENCODER_IDS)
       for (const engine of CALIBRATION_ENGINES)
-        expect(() =>
-          shownEstimate(workload, output, "medium", engine, read, encoder),
-        ).not.toThrow();
+        expect(() => {
+          estimateExport(workload, output, "medium", engine, read, encoder);
+          shownEstimate(workload, output, "medium", engine, read, encoder);
+        }).not.toThrow();
   });
 
   it.each(damaged)(

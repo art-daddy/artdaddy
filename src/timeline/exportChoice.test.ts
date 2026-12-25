@@ -24,6 +24,7 @@ import {
   EXPORT_SPEED_REVISION,
   FEW_EXPORTS,
   deliveredPicture,
+  finalEncoderPolicy,
   promiseLineOf,
   promiseMultipleOf,
   type ExportCalibration,
@@ -540,6 +541,59 @@ describe("what the decision does to the command that runs", () => {
       expect(args, said).toEqual(today.args);
       expect(args, said).not.toContain("veryfast");
     }
+  });
+
+  it("is staging's on a canvas with odd sides or a rate that is not whole, while the Mode row says this PC's time for it (review of art-daddy/artdaddy#303, round 2, F1)", async () => {
+    // The render records the picture it delivered, the canvas made even at a whole rate; the decision reads the project as it is, as
+    // staging did, so it never finds these records. Read as the render records it, their 150 s for 30 s of video would turn x264 to
+    // veryfast.
+    const cases: {
+      canvas: { width: number; height: number; fps: number };
+      delivered: ExportCalibration["output"];
+      engine?: ExportCalibration["engine"];
+    }[] = [
+      {
+        canvas: { width: 1001, height: 563, fps: 30 },
+        delivered: { width: 1002, height: 564, fps: 30 },
+      },
+      {
+        canvas: { width: 1920, height: 1080, fps: 29.97 },
+        delivered: { width: 1920, height: 1080, fps: 29 },
+      },
+      // Over the one-pass size once made even: the render streams it in parts, and records it so.
+      {
+        canvas: { width: 2561, height: 1439, fps: 30 },
+        delivered: { width: 2562, height: 1440, fps: 30 },
+        engine: "partition-pipes-v1",
+      },
+    ];
+    const today = buildRenderCommand(oneClip, "/o.mp4", { quality: "medium" });
+    for (const { canvas, delivered, engine = "file-sequence-v1" } of cases) {
+      const said = `${canvas.width}x${canvas.height} at ${canvas.fps}`;
+      const w = workload({ ...canvas, durationSeconds: 30 });
+      const encoder =
+        engine === "partition-pipes-v1"
+          ? finalEncoderPolicy(delivered, "partition-pipes-v1", "quality").encoder
+          : "x264-crf";
+      const row = { ...sample(encoder, 150, w), output: delivered, engine };
+      const { decision, args } = await argsFor({ workload: w, history: [row, row, row] }, null);
+      expect(decision, said).toMatchObject({
+        mode: "quality",
+        reason: "none",
+        fullSeconds: 150,
+        fullGuessed: false,
+      });
+      expect(decision.faster, said).toBeUndefined();
+      expect(decision.facts.encoder, said).toBe("x264");
+      expect(args, said).toEqual(today.args);
+    }
+  });
+
+  it("tests the chip at the size of the project as staging did, not at the even size the render composites it at (review of art-daddy/artdaddy#303, round 2, F1)", async () => {
+    // 1537 x 1349 is inside the HD class; made even, 1538 x 1350 is over it.
+    const { lookup, asked } = lookupWith(null);
+    await decideExportEncoder(input({ workload: workload({ width: 1537, height: 1349 }) }), lookup);
+    expect(asked.map((ask) => ask.sizeClass)).toEqual(["hd"]);
   });
 });
 
