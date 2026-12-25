@@ -334,13 +334,19 @@ function docReading(projectId: string): DocReading | null {
   return doc ? { docSession: doc.sessionId, epoch: doc.externalTimelineEdits() } : null;
 }
 
-/** Is the timeline now different from the one the model last saw: the one the last kept turn
+/** A turn that put the project before the model: it has a reply, or carries the state the app read for it. A message
+ *  Stop ended before it was sent has neither. */
+function showedProject(turn: Turn): boolean {
+  return turn.parts.length > 0 || Boolean(turn.stateBlock);
+}
+
+/** Is the timeline now different from the one the model last saw: the one the last kept turn that showed it the project
  *  ended on (or began on, if it never recorded an end)? False when there is no such turn. */
 async function changedSinceLastTurn(
   prior: Turn[],
   store: ProjectStoreAccess | null,
 ): Promise<boolean> {
-  const seen = lastKeptTimeline(prior);
+  const seen = lastKeptTimeline(prior.filter(showedProject));
   if (!seen || !store) return false;
   try {
     return !sameTimeline(seen, await loadTimeline(store));
@@ -2098,6 +2104,9 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       // the turn would run against the abandoned project's still-bound host.
       const telemetry = new TurnTelemetry(turn.id, turnLabels(projectId));
       const exec = newExec(host, telemetry);
+      // Stop, or a newer message, ends this turn while it is still being made ready: asked after every wait below, so
+      // that such a turn sends nothing.
+      const halted = () => exec.stopped || exec !== currentExec;
       // The wake for words learns which turn is live now: only its answers can be waited for.
       wakeBeginTurn(exec.wake, exec.token, opts?.system === true);
       // The turn's clock starts here, at the person's Send, so the warm-up below is part of what they waited.
@@ -2135,7 +2144,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         }
         return;
       }
-      if (exec !== currentExec) return; // superseded during warm-up -> run nothing
+      if (halted()) return;
       // Has something other than the agent changed the timeline since the model last saw it?
       // Decided here, right before the first round, and kept on the turn: every later round
       // rebuilds this message from the transcript and must show the model the same words.
@@ -2143,6 +2152,15 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         changedSinceLastTurn(turns, clientOwned ? ed.store : null),
       );
       if (exec !== currentExec) return;
+      // Kept at once: the check above counts this change as told, so a message Stop ends before it is sent still tells
+      // the model, from the history.
+      if (timelineChanged) {
+        set((s) => ({
+          turns: s.turns.map((t) => (t.id === turn.id ? { ...t, timelineChanged: true } : t)),
+        }));
+        persistCurrentSession();
+      }
+      if (exec.stopped) return;
       // The model's first round used to be a read of the project (21 of 22 first turns in the field). The app
       // reads it now, with its own code and no model, and sends it with the message: once per look, so for the
       // first message of a conversation (or one whose history no longer holds a look) and for a message after
@@ -2155,11 +2173,11 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       if (
         !opts?.system &&
         canReadState(host) &&
-        (timelineChanged || !turns.some((t) => !t.undone))
+        (timelineChanged || !turns.some((t) => !t.undone && showedProject(t)))
       ) {
         const before = docReading(projectId);
         stateBlock = await readStateBlock(host, exec.controller.signal);
-        if (exec !== currentExec) return;
+        if (halted()) return;
         // Said with the turn's end, so a read that quietly failed shows in the field, not only a block that was sent.
         exec.telemetry.noteStateRead(stateBlock ? stateBlockForm(stateBlock) : "failed");
         // The read began at `before`: it shows every outside edit made until then, and none after.
@@ -2174,7 +2192,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         const timelineNow = projectStore
           ? await loadTimeline(projectStore).catch(() => null)
           : null;
-        if (exec !== currentExec) return;
+        if (halted()) return;
         sentMentions = mentionsNow(mentions, timelineNow);
       }
       // The model is told which of them are still coming in, so it never says the library is empty while they do. Read ONCE more here, after the last await before
@@ -2187,13 +2205,12 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       // library for "the clip I just attached" (art-daddy/backlog#1043). Taken once, by the person's message, and kept on the turn the same way.
       const notArrived = opts?.system ? null : notArrivedNote(takeNotArrived(projectId));
       const mentionsMoved = sentMentions !== mentions;
-      if (timelineChanged || stateBlock || importingNote || notArrived || mentionsMoved) {
+      if (stateBlock || importingNote || notArrived || mentionsMoved) {
         set((s) => ({
           turns: s.turns.map((t) =>
             t.id === turn.id
               ? {
                   ...t,
-                  ...(timelineChanged ? { timelineChanged: true } : {}),
                   ...(stateBlock ? { stateBlock } : {}),
                   ...(importingNote ? { importNote: importingNote } : {}),
                   ...(notArrived ? { notArrivedNote: notArrived } : {}),
@@ -2685,7 +2702,8 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       // Stop stops everything: a compaction asked for by hand, and the turn, running or waiting for an answer.
       const op = compactOp;
       op?.controller.abort();
-      if (!currentRunner || !currentExec) return;
+      // A turn shown as running has no runner until its first request is made ready (send): Stop ends it all the same.
+      if (!currentExec || (!currentRunner && !get().streaming)) return;
       // Only the compaction was running (the turn before it had ended): the chat is left exactly as it was, with its
       // Continue or Try again still on offer.
       if (op && !get().pending?.length && !currentExec.inflight) return;
