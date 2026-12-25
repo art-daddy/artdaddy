@@ -71,6 +71,7 @@ const REMOVALS: Record<string, { calls: number; names?: true; why: string }> = {
     why: "its own probe output in the work folder, once read or failed",
   },
   "src/media/transcode.ts": { calls: 2, why: "its own output, when the conversion failed" },
+  "src/preview/conformAudio.ts": { calls: 2, why: "a preview sound extract's own temporary files" },
   "src/tools/assScratch.ts": { calls: 1, why: "a caption run's own scratch folder" },
   "src/tools/geminiEncode.ts": { calls: 2, why: "its own temporary and staged encodes" },
   "src/tools/inspect.ts": { calls: 2, why: "its own frame output, failed or already in place" },
