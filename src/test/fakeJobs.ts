@@ -29,6 +29,7 @@ export class FakeJobs implements JobSupervisor {
   private readonly lanes = new Map<string, { running: string | null; queue: string[] }>();
   private readonly changeFns = new Set<(v: JobView) => void>();
   private readonly stdoutFns = new Set<(id: string, chunk: string) => void>();
+  private readonly resumedFns = new Set<() => void>();
   private readonly copies = new Map<string, Promise<void>>();
 
   constructor(readonly launch = "launch-test") {}
@@ -235,6 +236,18 @@ export class FakeJobs implements JobSupervisor {
     };
   }
 
+  onResumed(handler: () => void): () => void {
+    this.resumedFns.add(handler);
+    return () => {
+      this.resumedFns.delete(handler);
+    };
+  }
+
+  /** The app process took back an export that waited for its drive. */
+  resumed(): void {
+    for (const fn of [...this.resumedFns]) fn();
+  }
+
   view(id: string): JobView | undefined {
     const v = this.jobs.get(id);
     return v ? { ...v } : undefined;
@@ -244,5 +257,6 @@ export class FakeJobs implements JobSupervisor {
   pageDied(): void {
     this.changeFns.clear();
     this.stdoutFns.clear();
+    this.resumedFns.clear();
   }
 }

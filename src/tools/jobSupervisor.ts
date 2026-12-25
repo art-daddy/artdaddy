@@ -71,6 +71,8 @@ export interface JobSupervisor {
     onChange: (job: JobView) => void,
     onStdout?: (id: string, chunk: string) => void,
   ): () => void;
+  /** The app process took back exports that waited for their drive: list them again. Returns the unsubscribe. */
+  onResumed?(handler: () => void): () => void;
 }
 
 export interface ExportDelivery {
@@ -145,6 +147,7 @@ class TauriJobSupervisor implements JobSupervisor {
   };
   private readonly changeFns = new Set<(job: JobView) => void>();
   private readonly stdoutFns = new Set<(id: string, chunk: string) => void>();
+  private readonly resumedFns = new Set<() => void>();
   private listening: Promise<void> | null = null;
 
   private async invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
@@ -159,6 +162,9 @@ class TauriJobSupervisor implements JobSupervisor {
       });
       await listen<{ id: string; chunk: string }>("jobs:stdout", (e) => {
         for (const fn of this.stdoutFns) fn(e.payload.id, e.payload.chunk);
+      });
+      await listen("jobs:resumed", () => {
+        for (const fn of this.resumedFns) fn();
       });
     })();
     return this.listening;
@@ -207,6 +213,13 @@ class TauriJobSupervisor implements JobSupervisor {
     return () => {
       this.changeFns.delete(onChange);
       if (onStdout) this.stdoutFns.delete(onStdout);
+    };
+  }
+  onResumed(handler: () => void): () => void {
+    void this.listen();
+    this.resumedFns.add(handler);
+    return () => {
+      this.resumedFns.delete(handler);
     };
   }
 }
