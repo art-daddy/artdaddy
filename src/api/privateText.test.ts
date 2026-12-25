@@ -282,6 +282,34 @@ const CASES: ReadonlyArray<readonly [string, string, string]> = [
     "media offline: clip c1 uses 'Zqa could not open Zqb...",
     "media offline: clip c1 uses '[path]...",
   ],
+  [
+    "a name that is only a number",
+    "Error opening input: 0001.mov",
+    "Error opening input: [file].mov",
+  ],
+  ["a folder a cut went through, with no ending", "...ideos\\Zq holidays", "...[path]"],
+  ["a quoted name cut short that opens the line", "'Zqa holidays and...", "'[path]..."],
+  ["a quoted name with an apostrophe cut short", "value 'Zqa's pics...", "value '[path]..."],
+  [
+    "a lead before a quote, cut short",
+    "Failed to open Zqa holidays 'Zqb...",
+    "Failed to open [path]...",
+  ],
+  [
+    "a cut name that opens with a bracket",
+    "Could not open [Zqa] holidays...",
+    "Could not open [path]...",
+  ],
+  [
+    "a cut name with a bracket inside",
+    "Could not open Zqa holiday [zqb...",
+    "Could not open [path]...",
+  ],
+  [
+    "a folder with no ending before a reason",
+    "Error opening output C:\\Users\\zq\\Zq pics: Permission denied",
+    "Error opening output [path]: Permission denied",
+  ],
 ];
 
 const KEPT = [
