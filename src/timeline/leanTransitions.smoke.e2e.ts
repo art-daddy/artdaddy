@@ -30,6 +30,8 @@ import {
   masksEarly,
   todaysText,
 } from "./__leanTransitions";
+import { noteDecodedFrames } from "./decodedFrames";
+import type { ExportOptions } from "./exportOptions";
 import type { Timeline } from "./model";
 import { buildLeanRenderCommand, graphFromFile, type RenderPlan } from "./render";
 import { TRANSITION_KINDS, type TransitionKind } from "./transition";
@@ -46,6 +48,10 @@ const media = {
   wideB: "",
   b43: "",
   varying: "",
+  tall: "",
+  resizing: "",
+  allWide: "",
+  allTall: "",
   rotated: "",
   alpha: "",
 };
@@ -89,13 +95,26 @@ beforeAll(async () => {
   await make("varying", "varying-wide.mp4", "testsrc2=s=192x108:r=30:d=1,hue=h=120");
   const wide = media.varying;
   await make("varying", "varying-square.mp4", "testsrc2=s=108x108:r=30:d=2,hue=h=240");
-  const list = joinPath(ROOT, "varying.ffconcat");
-  await fsp.writeFile(
-    list,
-    `ffconcat version 1.0\nfile '${wide.replace(/\\/g, "/")}'\nfile '${media.varying.replace(/\\/g, "/")}'\n`,
-  );
-  media.varying = joinPath(ROOT, "varying.mp4");
-  await ff(["-y", "-f", "concat", "-safe", "0", "-i", list, "-c", "copy", media.varying]);
+  const square = media.varying;
+  const joined = async (file: string, first: string, second: string): Promise<string> => {
+    const list = joinPath(ROOT, `${file}.ffconcat`);
+    await fsp.writeFile(
+      list,
+      `ffconcat version 1.0\nfile '${first.replace(/\\/g, "/")}'\nfile '${second.replace(/\\/g, "/")}'\n`,
+    );
+    const out = joinPath(ROOT, file);
+    await ff(["-y", "-f", "concat", "-safe", "0", "-i", list, "-c", "copy", out]);
+    return out;
+  };
+  media.varying = await joined("varying.mp4", wide, square);
+  // art-daddy/backlog#1100: a recording whose size changes in both directions (landscape for a second, then portrait, as a phone
+  // turned during a call), and the two one-size recordings made of the same pieces.
+  await make("tall", "tall.mp4", "testsrc2=s=108x192:r=30:d=2,hue=h=240");
+  media.resizing = await joined("resizing.mp4", wide, media.tall);
+  await make("allWide", "wide2.mp4", "testsrc2=s=192x108:r=30:d=2,hue=h=240");
+  media.allWide = await joined("all-wide.mp4", wide, media.allWide);
+  await make("allTall", "tall1.mp4", "testsrc2=s=108x192:r=30:d=1,hue=h=120");
+  media.allTall = await joined("all-tall.mp4", media.allTall, media.tall);
   // A phone recording: landscape pixels turned a quarter by the file's display matrix, on a 9:16 canvas.
   await make("rotated", "rotated-pixels.mp4", "testsrc2=s=192x108:r=30:d=3,hue=h=120");
   const pixels = media.rotated;
@@ -289,11 +308,12 @@ interface Pictures {
 }
 
 /** Each command's picture just before the encoder: its inputs and graph (read from a file when the command is long, as runRenderPlan stages it),
- *  its first mapped video to framemd5. `edit` changes the graphs' text first. */
+ *  its first mapped video to framemd5. `edit` changes the graphs' text first; `signal` kills a command that hangs. */
 async function render(
   plan: RenderPlan,
   tag: string,
   edit: (text: string) => string = (text) => text,
+  signal?: AbortSignal,
 ): Promise<Pictures> {
   const dir = joinPath(ROOT, tag);
   await fsp.mkdir(dir, { recursive: true });
@@ -318,7 +338,7 @@ async function render(
       if (head.includes(flag)) head[head.indexOf(flag) + 1] = "info";
     const out = joinPath(dir, `${k}.framemd5`);
     const argv = ["-y", "-benchmark", ...head, "-map", args[map + 1], "-f", "framemd5", out];
-    const result = await nodeRunner.run("ffmpeg", argv, undefined, dir);
+    const result = await nodeRunner.run("ffmpeg", argv, signal, dir);
     expect(result.code, result.stderr.slice(-800)).toBe(0);
     const bench = /bench: utime=([\d.]+)s stime=([\d.]+)s/.exec(result.stderr);
     pictures.cpuS += bench ? Number(bench[1]) + Number(bench[2]) : NaN;
@@ -423,5 +443,93 @@ describe("art-daddy/backlog#772 route checks: which graph the plan builds (nothi
       expect(counted(plan, CLIP_MASK, todaysText) + counted(plan, DIP_MASK, todaysText)).toBe(0);
     },
     60_000,
+  );
+});
+
+// art-daddy/backlog#1100: a recording whose picture size changes partway made ffmpeg rebuild the export's whole graph at the change. The rebuild
+// could wait for ever on an earlier clip that had ended, and the pictures after it came out wrong. The export now keeps its first graph
+// (render.ts `takesNewSizes`). It reads each source as the export's load does (decodedFrames.ts), so these plans are the app's.
+describe("art-daddy/backlog#1100: a recording whose picture size changes partway", () => {
+  /** Two clips on the 96x54 canvas, the second from `b`, as the load leaves them; `change` is the output frame that shows its 30th source frame. */
+  const SHAPES_1100 = [
+    { name: "inside a transition", sourceIn: 27, change: 33, kind: "crossfade" },
+    { name: "mid-clip, after an earlier clip", sourceIn: 6, change: 54, kind: null },
+  ];
+  const timelineOf = (b: string, shape: (typeof SHAPES_1100)[number]): Timeline =>
+    ({
+      units: "frames",
+      canvas: { width: 96, height: 54, fps: 30 },
+      tracks: [
+        {
+          id: "v0",
+          kind: "video",
+          z: 0,
+          clips: [
+            clip(media.a, 0, 30, 0),
+            clip(b, 30, 90, shape.sourceIn, {
+              ...(shape.kind ? { transition_in: { kind: shape.kind, duration: 12 } } : {}),
+            }),
+          ],
+        },
+      ],
+    }) as unknown as Timeline;
+  const loaded = async (timeline: Timeline): Promise<Timeline> => {
+    await noteDecodedFrames(
+      {
+        store: { byteSize: async (file: string) => (await fsp.stat(file)).size },
+        runner: nodeRunner,
+      } as unknown as Parameters<typeof noteDecodedFrames>[0],
+      timeline,
+      { deadline: new AbortController().signal, cancel: undefined },
+    );
+    return timeline;
+  };
+  const framesOf = async (
+    timeline: Timeline,
+    engine: ExportOptions["engine"],
+    tag: string,
+  ): Promise<string[]> => {
+    const plan = await buildLeanRenderCommand(
+      { runner: nodeRunner, signal: undefined },
+      timeline,
+      OUT,
+      { engine },
+    );
+    // A command that hangs is killed, and fails.
+    return (await render(plan, tag, undefined, AbortSignal.timeout(30_000))).frames.flat();
+  };
+
+  it.each(
+    SHAPES_1100.flatMap((shape) =>
+      (["file-sequence-v1", "partition-pipes-v1"] as const).map(
+        (engine) => [shape.name, engine, shape] as const,
+      ),
+    ),
+  )(
+    "%s (%s): it finishes with the pictures of one-size recordings, whose own are as before",
+    async (_name, engine, shape) => {
+      const tag = `1100-${shape.change}-${engine}`;
+      const varying = await framesOf(
+        await loaded(timelineOf(media.resizing, shape)),
+        engine,
+        `${tag}-v`,
+      );
+      const wide = await framesOf(
+        await loaded(timelineOf(media.allWide, shape)),
+        engine,
+        `${tag}-w`,
+      );
+      const tall = await framesOf(
+        await loaded(timelineOf(media.allTall, shape)),
+        engine,
+        `${tag}-h`,
+      );
+      expect(tall.length).toBe(90);
+      expect(wide.slice(shape.change)).not.toEqual(tall.slice(shape.change));
+      expect(varying).toEqual([...wide.slice(0, shape.change), ...tall.slice(shape.change)]);
+      // Without the load's facts the builder makes today's graph: a one-size recording's pictures are the same with them.
+      expect(tall).toEqual(await framesOf(timelineOf(media.allTall, shape), engine, `${tag}-t`));
+    },
+    150_000,
   );
 });

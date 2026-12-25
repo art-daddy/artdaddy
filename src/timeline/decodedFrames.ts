@@ -55,7 +55,10 @@ export function parseFrameProbe(stdout: string): DecodedFrameFacts | null {
     const first = Array.isArray(streams) ? streams[0] : null;
     if (!first || typeof first !== "object") return null;
     const stream = first as Record<string, unknown>;
+    const sideData = Array.isArray(stream.side_data_list) ? stream.side_data_list : [];
     return frameFactsOf({
+      rotation: (sideData as Record<string, unknown>[]).find((s) => s?.rotation !== undefined)
+        ?.rotation,
       width: stream.width,
       height: stream.height,
       pixFmt: stream.pix_fmt,
@@ -107,6 +110,8 @@ async function probeFrame(
             "v:0",
             "-show_entries",
             "stream=width,height,pix_fmt,color_range,color_space,color_primaries,color_transfer,chroma_location",
+            "-show_entries",
+            "stream_side_data=rotation",
             "-of",
             "json",
             path,

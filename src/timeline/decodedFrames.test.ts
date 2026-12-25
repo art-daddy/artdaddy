@@ -111,6 +111,19 @@ describe("the decoded frames of an export's sources", () => {
     ).toStrictEqual({ width: 640, height: 360, pixFmt: "yuv420p", chroma: "left" });
   });
 
+  it("reads a source's turn from its display matrix (render.ts keeps a turned file's graph as before)", () => {
+    const probe = (side?: object) =>
+      parseFrameProbe(
+        JSON.stringify({
+          streams: [{ width: 1920, height: 1080, ...(side ? { side_data_list: [side] } : {}) }],
+        }),
+      );
+    // as the shipped ffprobe writes them: a turned file, a mirrored one (rotation 0), one with no matrix
+    expect(probe({ rotation: -90 })?.rotation).toBe(-90);
+    expect(probe({ rotation: 0 })?.rotation).toBe(0);
+    expect(probe()).not.toHaveProperty("rotation");
+  });
+
   it("keeps on the render's copy the colour ffprobe gives when asked as the export asks", async () => {
     const stream = {
       codec_name: "hevc",

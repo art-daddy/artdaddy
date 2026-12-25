@@ -990,6 +990,52 @@ describe("buildRenderCommand", () => {
     ).toEqual(["/cut-2.mp4"]);
   });
 
+  // art-daddy/backlog#1100: ffmpeg rebuilt the graph where a video's picture size changed, and could then wait for ever. Such a video keeps its
+  // first graph only where every filter after it takes the new size (`takesNewSizes`; leanTransitions.smoke.e2e.ts renders it). Elsewhere, and
+  // for a turned or unread file, the command is today's.
+  const zoom = {
+    scale: [
+      { t: 0, v: 1 },
+      { t: 1, v: 1.5 },
+    ],
+  };
+  const HD = { width: 1920, height: 1080, pixFmt: "yuv420p" };
+  it.each([
+    ["fitted inside its box", {}, HD, true],
+    ["turned and faded", { rotate: 10, fade: { in: 5 } }, HD, true],
+    [
+      "stretched, graded and glowing",
+      { fit: "stretch", color: { exposure: 0.2 }, glow: 40 },
+      HD,
+      true,
+    ],
+    ["zooming", { transform: zoom }, HD, true],
+    ["covering its box", { fit: "cover" }, HD, false],
+    ["cropped", { crop: { left: 0.1 } }, HD, false],
+    ["mirrored", { flip: { h: true } }, HD, false],
+    ["flipped upside down", { flip: { v: true } }, HD, false],
+    ["stretched and flipped upside down", { fit: "stretch", flip: { v: true } }, HD, false],
+    ["fitted and graded", { color: { exposure: 0.2 } }, HD, false],
+    ["fitted and glowing", { glow: 40 }, HD, false],
+    ["zooming and turned", { transform: zoom, rotate: 10 }, HD, false],
+    ["zooming and faded", { transform: zoom, fade: { in: 5 } }, HD, false],
+    ["turned by its own display matrix", {}, { ...HD, rotation: -90 }, false],
+    ["not read by the load", {}, null, false],
+  ])("a video %s keeps its first graph when its size changes: %#", (_name, extra, facts, keeps) => {
+    const clip = {
+      media_ref: "/v.mp4",
+      source_in: 0,
+      source_out: 2,
+      timeline_in: 0,
+      timeline_out: 2,
+      ...(facts ? { decoded_frame: facts } : {}),
+      ...extra,
+    };
+    const { args } = buildRenderCommand(tl([clip]), "/o.mp4");
+    const [first] = optionsBeforeEachInput(args);
+    expect(first.options.join(" ").includes("-reinit_filter:v 0")).toBe(keeps);
+  });
+
   // The whole exporter works in seconds. Before this was normalised inside buildRenderCommand, a
   // caller that forgot toSecondsView got a silently 30x-long render plan instead of an error, and
   // the eval oracle's Tier-0 render check had been compiling exactly that plan for every scenario.
