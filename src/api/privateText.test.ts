@@ -137,6 +137,7 @@ const KEPT = [
   "output_dir must be a folder name",
   "request failed: https://api.artdaddy.app/generate/video (502)",
   "at http://tauri.localhost/assets/index-abc.js:1:2345",
+  "request failed: http://ipc.localhost/plugin%3Afs%7Cexists (500)",
 ];
 
 describe("what a report says about a failure", () => {
@@ -192,7 +193,21 @@ describe("what a report says about a failure", () => {
 const word = fc
   .array(fc.constantFrom(..."abcxyz019éßñдж中ا"), { minLength: 1, maxLength: 5 })
   .map((c) => `Zq${c.join("")}`);
-const joint = fc.constantFrom(" ", "'", " (", ") ", "_", "-", ", ", " [", "] ", " & ", "#", "🎉", " ");
+const joint = fc.constantFrom(
+  " ",
+  "'",
+  " (",
+  ") ",
+  "_",
+  "-",
+  ", ",
+  " [",
+  "] ",
+  " & ",
+  "#",
+  "🎉",
+  " ",
+);
 const namePart = fc
   .tuple(word, fc.array(fc.tuple(joint, word), { maxLength: 3 }))
   .map(([first, rest]) => first + rest.map(([j, w]) => j + w).join(""));
@@ -304,7 +319,8 @@ describe("every sender of a report", () => {
   const SENDERS: Record<string, string> = {
     "./exportEvents.ts": "composeBody: scrubPrivateText",
     "./appEvents.ts": "reportAppEvent: scrubPrivateText",
-    "./editorEvents.ts": "closed words and numbers; a refused file's name, as the privacy text says",
+    "./editorEvents.ts":
+      "closed words and numbers; a refused file's name, as the privacy text says",
     "./authEvents.ts": "closed words and ids",
     "./agentEvents.ts": "the agent's calls and replies, names included, as the privacy text says",
     "./feedback.ts": "the person's own upload of the project",

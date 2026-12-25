@@ -135,23 +135,35 @@ function replaceKnownNames(line: string): string {
   return out;
 }
 
+/** Our server, and the app's own pages and commands: a path there is a route. */
+const OUR_HOST = /(?:^|\.)(?:artdaddy\.app|(?:tauri|ipc)\.localhost)(?::\d+)?$/i;
+
 /** A web address keeps its server. Our own server's route stays; anyone else's path can carry names. */
 function scrubUrls(line: string): string {
   return line.replace(
     /\b(?:asset:\/\/|https?:\/\/asset\.localhost\b)[^\s'"<>]*|\b(https?:\/\/([^\s/'"<>()?#]+))([/?#][^\s'"<>()]*)/giu,
     (whole, origin: string | undefined, host: string | undefined, rest: string | undefined) => {
       if (origin === undefined) return "[url]";
-      const ours = /(?:^|\.)(?:artdaddy\.app|tauri\.localhost)(?::\d+)?$/i.test(host!);
-      if (ours) return `${origin}${rest!.split("?")[0]}`;
+      if (OUR_HOST.test(host!)) return `${origin}${rest!.split("?")[0]}`;
       return rest === "/" ? whole : `${origin}/[path]`;
     },
   );
 }
 
-/** A request's address for an error's trail: a file on this PC is not named, and neither is a file
- *  anywhere else. */
+/** A request's address for an error's trail, under the same rule. A file on this PC is not named at all,
+ *  and no address keeps a file's name. */
 export function scrubPrivateUrl(url: string): string {
   if (/^(?:asset:|file:|https?:\/\/asset\.localhost\b)/i.test(url)) return "[url]";
+  if (/^https?:/i.test(url)) {
+    let parsed: URL;
+    try {
+      parsed = new URL(url);
+    } catch {
+      return "[url]";
+    }
+    if (!OUR_HOST.test(parsed.host))
+      return `${parsed.origin}/${parsed.pathname === "/" ? "" : "[path]"}`;
+  }
   return url.replace(
     new RegExp(`[^/?#]*\\.(${FILE_ENDINGS})(?=$|[?#])`, "i"),
     (name, ending: string) =>

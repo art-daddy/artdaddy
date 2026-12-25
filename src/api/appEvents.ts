@@ -169,9 +169,7 @@ export async function reportAppEvent(
           shell: platform.name,
           project_id: snapshot.projectId ?? "",
           ...(snapshot.ok === undefined ? {} : { ok: snapshot.ok }),
-          ...(snapshot.reason
-            ? { reason: scrubPrivateText(snapshot.reason).slice(0, 300) }
-            : {}),
+          ...(snapshot.reason ? { reason: scrubPrivateText(snapshot.reason).slice(0, 300) } : {}),
           ...(snapshot.via ? { via: scrubPrivateText(snapshot.via).slice(0, 30) } : {}),
           ...(snapshot.errorCode ? { error_code: snapshot.errorCode } : {}),
           ...(snapshot.requestId ? { request_id: snapshot.requestId } : {}),
