@@ -4,7 +4,6 @@
 // fs plugin in production, a mock/Node fs in tests. Ports the Python
 // `_resolve_media_ref` + `Library.resolve` logic (src/akaru).
 
-import { hostInfo } from "../platform/host";
 import { type AppCache, appCacheFor } from "./appCache";
 import { currentProjectSession } from "./coordinator";
 import { workRoot } from "./workFolder";
@@ -145,11 +144,17 @@ function baseName(p: string): string {
   return parts[parts.length - 1] ?? "";
 }
 
+/** Windows by the webview's agent, as tools/tauri.ts asks it. Not `platform/host`: the test setup loads this module
+ *  before a test file's mocks apply, and `host` would be loaded, unmocked, along with it. */
+function onWindows(): boolean {
+  return typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent);
+}
+
 /** The folder a write at `path` must make first, or "" where there is none to make (a bare name, or a file right at a
  *  drive's, a share's or the filesystem's root). Windows' rules hold on Windows and for a path spelled its way; Mac and
  *  Linux read `//x/y` as `/x/y`, an ordinary folder, and `\` as part of a name. */
 function parentDir(path: string): string {
-  const windows = hostInfo().os === "windows" || /^([a-z]:|\\\\)/i.test(path);
+  const windows = onWindows() || /^([a-z]:|\\\\)/i.test(path);
   const cut = windows
     ? Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"))
     : path.lastIndexOf("/");
@@ -176,7 +181,7 @@ export function isUnsafeAgentRef(ref: string): boolean {
 /** `path` as a native file dialog takes it. The Windows one refuses forward slashes, and the dialog plugin leaves a
  *  share's leading `//`, so the chooser would start elsewhere. Mac and Linux get the path as it is. */
 export function dialogPath(path: string): string {
-  return hostInfo().os === "windows" ? path.replace(/\//g, "\\") : path;
+  return onWindows() ? path.replace(/\//g, "\\") : path;
 }
 
 /** Join path segments with POSIX separators (accepted by Tauri fs on Windows). */
