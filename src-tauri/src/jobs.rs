@@ -378,6 +378,7 @@ pub struct Supervisor {
   /// What this launch has hashed: each export's sources once before the encode, the bundled worker once (fingerprints.rs).
   fingerprints: Arc<fingerprints::Fingerprints>,
   players: Arc<decoded::Players>,
+  kept_films: Arc<Mutex<KeptFilms>>,
   #[cfg(test)]
   initial_entry_hook: Option<InitialEntryHook>,
   /// Runs while the record of a finished move is written, under the lock of the exports; an error is a failed write.
@@ -1003,6 +1004,34 @@ const STAGED_UNREADABLE: &str = "the finished file could not be checked";
 const DESTINATION_UNREAD: &str = "the destination could not be read";
 /// The partial is gone and the checked film is not at its destination either.
 const NOT_AT_DESTINATION: &str = "the finished file is not at its destination";
+/// Publishing refused for the export's state: these looked at no film, so they say nothing of the last check.
+const NOT_VERIFIED: &str = "export intent is not verified or was cancelled";
+const NOT_PLAYED: &str = "export artifact was not played through since the app was opened";
+
+/// Whether a failed check or move looked at the film and found it wrong, or refused to move it. Every other failure means that the
+/// check could not be made: it says nothing about the film, so nothing is deleted for it and the export stays for the next try.
+fn check_was_made(error: &str) -> bool {
+  error.starts_with("finished-file verification failed:") || error.starts_with(SAVE_FAILED) || error == NOT_AT_DESTINATION || [
+    "export artifact is empty or not a file",
+    "export artifact identity differs",
+    "export dependency changed during rendering",
+    "copied artifact differs from the admitted library source",
+  ].iter().any(|words| error.contains(words))
+}
+
+/// The finished films this launch keeps, by export.
+#[derive(Default)]
+struct KeptFilms {
+  /// Their last check could not be made.
+  unchecked: HashSet<String>,
+  /// An end as "failed" was refused: they wait for another try, which replaces nothing.
+  kept: HashSet<String>,
+}
+
+/// Whether a file at `path` is there but cannot be opened, as one another program holds for a moment. That says nothing about it.
+fn unreadable(path: &Path) -> bool {
+  std::fs::File::open(path).is_err_and(|error| error.kind() != std::io::ErrorKind::NotFound)
+}
 
 /// The system's refusal at `step`, with the system and its error number: `a source file could not be read [windows 32]: ...`. A number
 /// says nothing without its system: 112 is a full disk on Windows and a host that is down on Linux.
@@ -1877,6 +1906,7 @@ impl Supervisor {
       verify_beat: VERIFY_BEAT,
       fingerprints: Arc::default(),
       players: Arc::default(),
+      kept_films: Arc::default(),
       #[cfg(test)]
       initial_entry_hook: None,
       #[cfg(test)]
@@ -2436,7 +2466,22 @@ impl Supervisor {
     Ok(next)
   }
 
+  fn films(&self) -> std::sync::MutexGuard<'_, KeptFilms> { self.kept_films.lock().unwrap_or_else(|error| error.into_inner()) }
+
+  /// Notes how the last check of an export's film ended: one that could not be made keeps the film (`end_delivery`).
+  fn note_check(&self, id: &str, error: Option<&String>) {
+    if error.is_some_and(|error| error == NOT_VERIFIED || error == NOT_PLAYED) { return; }
+    let mut films = self.films();
+    if error.is_some_and(|error| !check_was_made(error)) { films.unchecked.insert(id.to_string()); } else { films.unchecked.remove(id); }
+  }
+
   pub fn verify_delivery(&self, id: &str) -> Result<ExportDelivery, String> {
+    let verified = self.check_staged(id);
+    self.note_check(id, verified.as_ref().err());
+    verified
+  }
+
+  fn check_staged(&self, id: &str) -> Result<ExportDelivery, String> {
     let _busy = self.busy();
     let root = self.journal()?;
     let delivery = self.deliveries.lock().map_err(|error| error.to_string())?.get(id).cloned().ok_or("unknown export intent")?;
@@ -2505,15 +2550,15 @@ impl Supervisor {
     played
   }
 
-  /// Where an export may be published, when it is published in a later launch of the app than the one that admitted it (a
-  /// recovery, after a crash or a quit, possibly days later now that nothing stops an export for its age): `None` for its
-  /// own destination when nothing is there, otherwise a free name beside it. A recovery never replaces anything: whatever
-  /// is at the destination when the app reopens is kept, even the file the person chose to replace, because a newer file
-  /// can have the same size and times. In the launch that admitted it the destination is used as admitted (`None`), as it
-  /// always was.
+  /// Where an export may be published, when it is published later than asked: in a later launch of the app than the one that
+  /// admitted it (a recovery, after a crash or a quit, possibly days later now that nothing stops an export for its age),
+  /// or for a film the app kept for another try. `None` for its own destination when nothing is there, otherwise a free
+  /// name beside it. Such a save never replaces anything: whatever is at the destination is kept, even the file the person
+  /// chose to replace, because a newer file can have the same size and times. Otherwise the destination is used as
+  /// admitted (`None`), as it always was.
   fn recovered_publication_target<'a>(&self, owner: &ExportDelivery, deliveries: impl Iterator<Item = &'a ExportDelivery>)
     -> Result<Option<String>, String> {
-    if self.admitted_now(owner) || nothing_at(Path::new(&owner.dest_path)) { return Ok(None); }
+    if (self.admitted_now(owner) && !self.films().kept.contains(&owner.id)) || nothing_at(Path::new(&owner.dest_path)) { return Ok(None); }
     let taken = deliveries
       .filter(|other| other.id != owner.id && !matches!(other.state.as_str(), "published" | "cancelled" | "failed"))
       .flat_map(|other| [other.dest_path.as_str(), other.stage_path.as_str()])
@@ -2522,18 +2567,24 @@ impl Supervisor {
   }
 
   pub fn publish_delivery(&self, id: &str) -> Result<ExportDelivery, String> {
+    let published = self.save_verified(id);
+    self.note_check(id, published.as_ref().err());
+    published
+  }
+
+  fn save_verified(&self, id: &str) -> Result<ExportDelivery, String> {
     let _busy = self.busy();
     let root = self.journal()?;
     let captured = self.deliveries.lock().map_err(|error| error.to_string())?.get(id).cloned().ok_or("unknown export intent")?;
     self.require_completed_producer(&captured)?;
     if !matches!(captured.state.as_str(), "verified" | "publishing" | "published") {
-      return Err("export intent is not verified or was cancelled".into());
+      return Err(NOT_VERIFIED.into());
     }
     let expected = captured.identity.as_ref().ok_or("export has no verified identity")?;
     let saved = captured.state == "published";
     let checked_stage = !saved && entry_at(Path::new(&captured.stage_path))?;
     if checked_stage {
-      if self.must_play(&captured) { return Err("export artifact was not played through since the app was opened".into()); }
+      if self.must_play(&captured) { return Err(NOT_PLAYED.into()); }
       let stage = Path::new(&captured.stage_path);
       // Held against its list here too: an older version may have verified it without that.
       let actual = finished_identity(Some(STAGED_UNREADABLE), stage, rendered_mp4(&captured), &|| captured.check_execution_clock(now_ms()))
@@ -2561,7 +2612,7 @@ impl Supervisor {
     self.require_completed_producer(delivery)?;
     if delivery.identity.as_ref() != Some(expected) { return Err("export artifact identity differs at publication".into()); }
     if delivery.state == "published" { return Ok(delivery.clone()); }
-    if !matches!(delivery.state.as_str(), "verified" | "publishing") { return Err("export intent is not verified or was cancelled".into()); }
+    if !matches!(delivery.state.as_str(), "verified" | "publishing") { return Err(NOT_VERIFIED.into()); }
     let staged = entry_at(Path::new(&delivery.stage_path))?;
     if staged != checked_stage { return Err("export artifact path changed during publication verification".into()); }
     if checked_stage {
@@ -2601,9 +2652,10 @@ impl Supervisor {
   }
 
   /// Ends an export that was not saved, as "cancelled" or "failed". False when it has ended already, or when its film is at its
-  /// destination: a saved film stays saved. Also false, for "failed", while a finished film cannot be checked: the app is closing, or its
-  /// drive does not answer. That says nothing about the film, which stays for the next look. A stop ("cancelled") still ends it.
-  fn end_delivery(&self, id: &str, state: &str) -> Result<bool, String> {
+  /// destination: a saved film stays saved. Also false, for "failed", when a finished film was not checked: the app is closing, its
+  /// drive does not answer, another program holds it, or the last check of it could not be made (`could_not_check`: the page's own).
+  /// That says nothing about the film, which stays for the next try. A stop ("cancelled") still ends it.
+  fn end_delivery(&self, id: &str, state: &str, could_not_check: bool) -> Result<bool, String> {
     let root = self.journal()?;
     // One lock from the look at the disk to the record of the end: a move at the same moment is either seen here, or finds the export
     // ended. The destination is read under it only when the partial is gone, which no export that is still being saved shows.
@@ -2611,13 +2663,22 @@ impl Supervisor {
     let Some(delivery) = deliveries.get_mut(id) else { return Ok(false) };
     if delivery.state == "published" || delivery.state == "cancelled" { return Ok(false); }
     root.validate_delivery(delivery)?;
-    if matches!(delivery.state.as_str(), "verified" | "publishing") && matches!(landed(delivery), Ok(Landed::Here)) {
+    let there = matches!(delivery.state.as_str(), "verified" | "publishing").then(|| landed(delivery));
+    if matches!(there, Some(Ok(Landed::Here))) {
       self.record_published(root, delivery);
       return Ok(false);
     }
     let finished = delivery.producer_complete && matches!(delivery.source, DeliverySource::Render { .. }) &&
       matches!(delivery.state.as_str(), "prepared" | "verified" | "publishing");
-    if state == "failed" && finished && (self.players.closed() || out_of_reach(Path::new(&delivery.stage_path))) { return Ok(false); }
+    if state == "failed" && finished {
+      let stage = Path::new(&delivery.stage_path);
+      let held = unreadable(stage) || (matches!(there, Some(Err(_))) && unreadable(Path::new(&delivery.dest_path)));
+      let mut films = self.films();
+      if could_not_check || self.players.closed() || out_of_reach(stage) || held || films.unchecked.contains(id) {
+        films.kept.insert(id.to_string());
+        return Ok(false);
+      }
+    }
     let mut next = delivery.clone();
     next.state = state.into();
     persist_delivery(root, &next)?;
@@ -2629,7 +2690,7 @@ impl Supervisor {
     Ok(true)
   }
 
-  pub fn cancel_delivery(&self, id: &str) -> Result<bool, String> { self.end_delivery(id, "cancelled") }
+  pub fn cancel_delivery(&self, id: &str) -> Result<bool, String> { self.end_delivery(id, "cancelled", false) }
 
   pub fn delivery_list(&self) -> Vec<ExportDelivery> {
     self.deliveries.lock().unwrap_or_else(|error| error.into_inner()).values().cloned().collect()
@@ -2708,7 +2769,14 @@ impl Supervisor {
     Ok(())
   }
 
-  pub fn fail_delivery(&self, id: &str) -> Result<bool, String> { self.end_delivery(id, "failed") }
+  pub fn fail_delivery(&self, id: &str) -> Result<bool, String> { self.end_delivery(id, "failed", false) }
+
+  /// The page's end of an export. `unchecked` tells how the page's own check of the film ended: true when it could not be made, false
+  /// when it looked at the film and found it wrong, absent when the page made none.
+  pub fn fail_checked(&self, id: &str, unchecked: Option<bool>) -> Result<bool, String> {
+    if unchecked == Some(false) { self.films().unchecked.remove(id); }
+    self.end_delivery(id, "failed", unchecked == Some(true))
+  }
 
   /// The bundled worker's fingerprint: read and hashed once per launch, and again only when its file's stamp moved
   /// (fingerprints.rs). A spawner with no file of its own is asked every time.
@@ -3897,8 +3965,8 @@ pub async fn jobs_export_intents(jobs: tauri::State<'_, Supervisor>) -> Result<V
 }
 
 #[tauri::command]
-pub async fn jobs_fail_export(jobs: tauri::State<'_, Supervisor>, id: String) -> Result<bool, String> {
-  supervisor_work(jobs.inner().clone(), move |supervisor| supervisor.fail_delivery(&id)).await
+pub async fn jobs_fail_export(jobs: tauri::State<'_, Supervisor>, id: String, unchecked: Option<bool>) -> Result<bool, String> {
+  supervisor_work(jobs.inner().clone(), move |supervisor| supervisor.fail_checked(&id, unchecked)).await
 }
 
 #[tauri::command]

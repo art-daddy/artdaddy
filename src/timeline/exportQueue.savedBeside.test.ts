@@ -38,7 +38,7 @@ it("takes the name the export was saved as beside a file already there, everywhe
   const said = savedBesideNote("final.mp4", "final 2.mp4");
   // Written out, so a change to the words is a change this file sees.
   expect(said).toBe(
-    "A file was already at “final.mp4” when ArtDaddy reopened, so this export was saved beside it as “final 2.mp4”. That file was not touched.",
+    "A file was already at “final.mp4”, so this export was saved beside it as “final 2.mp4”. That file was not touched.",
   );
   const [record] = listExportRecords();
   expect(record).toMatchObject({ state: "done", filename: "final 2.mp4", note: said });

@@ -1559,6 +1559,8 @@ export interface ExportSpec {
    *  its switches are still on (exportRestart.ts `restartSwitchedOn`), whatever its plan's shape: one turned off refuses it at the door (it throws)
    *  and at the hand-over ({@link RestartRefusedError}), and the failure it was started for shows. */
   replan?: () => Promise<ExportSpec | null>;
+  /** What the card says from the start (a start again that goes beside a file at its destination). */
+  note?: string;
   /** Runs the encode. Rejects with a message on failure. `jobId` names the job everywhere: the
    *  ledger, this queue and the supervisor. */
   run: (
@@ -1571,12 +1573,14 @@ export interface ExportSpec {
 /** A background encode failed after producing process diagnostics. Keeping this typed prevents
  *  the queue from flattening stderr into a generic message before it reaches the durable ledger.
  *  `checkFailed`: the page's own check of the finished file found its picture broken (render.ts `validateRendered`), a thing
- *  the page saw, which the one rule for a failure the graphics chip can cause reads ({@link chipFailureOf}). */
+ *  the page saw, which the one rule for a failure the graphics chip can cause reads ({@link chipFailureOf}).
+ *  `checkNotMade`: that check could not be made, which says nothing about the file: the app process keeps it. */
 export class ExportRunError extends Error {
   constructor(
     message: string,
     readonly stderrTail?: string,
     readonly checkFailed?: boolean,
+    readonly checkNotMade?: boolean,
   ) {
     super(message);
     this.name = "ExportRunError";
@@ -2653,6 +2657,7 @@ async function admitExport(
         }
       : {}),
     ...(spec.startAgain ? { canRetry: true as const } : {}),
+    ...(spec.note ? { note: spec.note } : {}),
     startedAt: Date.now(),
   });
   // Its way to start again is there from its first moment: an export that fails at once is offered Try again, and the app's own
@@ -2712,6 +2717,9 @@ interface RunOutcome {
   cancelled: boolean;
   stderrTail?: string;
   checkFailed?: boolean;
+  /** The page's own check of the finished file failed: true when it could not be made (the app process then keeps the film), false
+   *  when the check looked and found the file wrong. */
+  unchecked?: boolean;
   restartRefused?: true;
   warnings: string[];
 }
@@ -2893,6 +2901,8 @@ async function encode(spec: ExportSpec, ledger: Ledger, jobId: string, key: stri
     if (!run.cancelled && e instanceof ExportRunError) run.stderrTail = e.stderrTail;
     if (!run.cancelled && !stalledOut && e instanceof ExportRunError && e.checkFailed === true)
       run.checkFailed = true;
+    if (!run.cancelled && !stalledOut && e instanceof ExportRunError && e.checkNotMade)
+      run.unchecked = true;
     if (!run.cancelled && !stalledOut && e instanceof RestartRefusedError)
       run.restartRefused = true;
   } finally {
@@ -3029,7 +3039,14 @@ async function settle(x: Settle): Promise<void> {
   // Never leave a partial file where a finished export belongs. One that cannot be removed now
   // stays listed, for the next launch to remove.
   if (error && staged) {
-    const failed = await delivery?.fail(x.jobId).catch(() => false);
+    // The page's own check of the film says whether it was made: the app process keeps a film nobody could check.
+    const checked =
+      x.run.unchecked !== undefined && error === x.run.error && !cancelled
+        ? { unchecked: x.run.unchecked }
+        : undefined;
+    const failed = await (
+      checked ? delivery?.fail(x.jobId, checked) : delivery?.fail(x.jobId)
+    )?.catch(() => false);
     const receipt = failed
       ? undefined
       : (await delivery?.list().catch(() => []))?.find((intent) => intent.id === x.jobId);
@@ -3808,12 +3825,14 @@ async function finishAdopted(
       error?: string;
       stderr_tail?: string;
       checkFailed?: boolean;
+      checkNotMade?: boolean;
       warnings?: string[];
     };
     if (!res.ok) {
       run.error = String(res.error ?? "render failed");
       if (typeof res.stderr_tail === "string") run.stderrTail = res.stderr_tail;
       if (res.checkFailed === true) run.checkFailed = true;
+      run.unchecked = res.checkNotMade === true;
     } else {
       try {
         if (!port) throw new Error("export delivery owner is missing");

@@ -80,6 +80,8 @@ impl Drop for Decoder<'_> {
 struct Told {
   /// How it ended: 0 when nothing in the film stopped it.
   code: Option<i32>,
+  /// A track the run asked for is not in the film.
+  lacking: bool,
   pictures: u64,
   /// Where the last picture or piece of sound stands, in millionths of a second; `None` when there was none.
   last: Option<i64>,
@@ -141,13 +143,18 @@ fn decode(ffmpeg: &Path, film: &Path, threads: &str, streams: &[&str], players: 
     let code = ended?.code();
     // The log only: a path or a system's words in a refusal would be read as another cause (api/exportReason.ts).
     if code != Some(0) { log::warn!("ffmpeg stopped with {code:?} in a finished film, after {told:?}: {complaint}"); }
-    Ok(Told { code, ..told })
+    Ok(Told { code, lacking: complaint.contains("matches no streams"), ..told })
   })
 }
 
 fn refused(why: std::fmt::Arguments<'_>) -> String {
   format!("finished-file verification failed: the finished file does not play as planned ({why})")
 }
+
+/// The ways ffmpeg ends that say something of the film: bytes it cannot read as a film (AVERROR_INVALIDDATA, of which Unix keeps the
+/// low byte) and more wrong pictures than its limit. Any other end (a file it could not open, too little memory, a crash, a kill)
+/// says nothing, unless ffmpeg read the film and found a track it was asked for missing (`Told::lacking`).
+const BAD_DATA: [i32; 2] = [if cfg!(windows) { -1_094_995_529 } else { 183 }, 69];
 
 /// What the page wrote into an export's job when it started it (`ExportJobPlan` in src/timeline/render.ts).
 #[derive(Clone, Copy, Debug)]
@@ -194,15 +201,19 @@ impl Plan {
   }
 }
 
-/// Plays a finished film through and refuses one that stops a decoder, or that is not what its export was started to make. `stopped` is
-/// asked all the while: what it says ends the decoder at once, and is the answer.
+/// Plays a finished film through and refuses one that a decoder cannot read through, or that is not what its export was started to
+/// make. A decoder that ended for any other reason did not check the film: that is said as such (`STAGED_UNREADABLE`), so the film
+/// stays for the next look. `stopped` is asked all the while: what it says ends the decoder at once, and is the answer.
 pub(super) fn plays(ffmpeg: &Path, film: &Path, meta: &serde_json::Value, players: &Players, stopped: &dyn Fn() -> Result<(), String>)
   -> Result<(), String> {
   let play = |streams: &[&str]| -> Result<Told, String> {
     let first = decode(ffmpeg, film, "0", streams, players, stopped)?;
     let told = if first.code == Some(0) { first } else { decode(ffmpeg, film, "1", streams, players, stopped)? };
     if told.code == Some(0) { return Ok(told); }
-    Err(refused(format_args!("ffmpeg stopped with {} after {} pictures and {:.1} s", told.code.unwrap_or(-1), told.pictures, told.seconds())))
+    if told.lacking { return Err(refused(format_args!("a track is not in it"))); }
+    let end = format!("ffmpeg stopped with {} after {} pictures and {:.1} s", told.code.unwrap_or(-1), told.pictures, told.seconds());
+    if told.code.is_some_and(|code| BAD_DATA.contains(&code)) { return Err(refused(format_args!("{end}"))); }
+    Err(format!("{}: {end}", super::STAGED_UNREADABLE))
   };
   // Every picture as it is, none doubled or left out for the clock.
   const PICTURES: [&str; 4] = ["-map", "0:v:0", "-fps_mode", "passthrough"];
@@ -227,7 +238,7 @@ mod tests {
 
   #[test]
   fn a_film_is_held_to_its_plan_by_every_picture_and_by_both_ends() {
-    let made = |pictures: u64, seconds: f64| Told { code: Some(0), pictures, last: Some((seconds * 1e6) as i64) };
+    let made = |pictures: u64, seconds: f64| Told { code: Some(0), pictures, last: Some((seconds * 1e6) as i64), ..Default::default() };
     // A length that no whole number of pictures fills ends on the picture that begins inside it.
     for (duration, rate, pictures) in [(1.0, 30.0, 30), (1.01, 30.0, 31), (0.02, 30.0, 1), (10.01, 30000.0 / 1001.0, 300), (600.0, 60.0, 36_000)] {
       let plan = plan(duration, rate);

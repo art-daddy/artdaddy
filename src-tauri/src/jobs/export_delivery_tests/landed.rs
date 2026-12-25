@@ -121,6 +121,53 @@ fn a_file_that_cannot_be_read_is_named_as_the_one_it_is_and_saved_once_it_can() 
   assert_eq!(jobs.publish_delivery(&moved.id).unwrap_err(), NOT_AT_DESTINATION);
 }
 
+#[cfg(windows)]
+#[test]
+fn a_finished_film_another_program_holds_is_kept_until_it_can_be_checked() {
+  let dir = tempfile::tempdir().unwrap();
+  let root = dir.path().join("journal");
+  let staged = stopped_at_its_move(&root, dir.path(), "staged");
+  let jobs = owner(&root);
+  let holder = held(&staged.stage_path);
+  assert!(!jobs.fail_delivery(&staged.id).unwrap(), "a film that cannot be opened is not found wrong");
+  drop(holder);
+  assert_eq!(std::fs::read(&staged.stage_path).unwrap(), FILM);
+  jobs.verify_delivery(&staged.id).unwrap();
+  assert_eq!(jobs.publish_delivery(&staged.id).unwrap().state, "published");
+
+  let moved = stopped_at_its_move(&root.with_file_name("moved"), dir.path(), "moved");
+  std::fs::rename(&moved.stage_path, &moved.dest_path).unwrap();
+  let jobs = owner(&root.with_file_name("moved"));
+  let holder = held(&moved.dest_path);
+  assert!(jobs.publish_delivery(&moved.id).is_err());
+  assert!(!jobs.fail_delivery(&moved.id).unwrap(), "the saved film is not marked failed");
+  drop(holder);
+  assert_eq!(jobs.publish_delivery(&moved.id).unwrap().state, "published");
+
+  // The last check of this one could not be made; the page's own, made later, found it wrong.
+  let jobs = owner(&root.with_file_name("wrong"));
+  let wrong = intent(&jobs, dir.path(), "wrong");
+  render_bytes(&jobs, &wrong, FILM);
+  let holder = held(&wrong.stage_path);
+  assert!(jobs.verify_delivery(&wrong.id).is_err());
+  drop(holder);
+  assert!(!jobs.fail_delivery(&wrong.id).unwrap(), "nobody has looked at it yet");
+  assert!(jobs.fail_checked(&wrong.id, Some(false)).unwrap());
+}
+
+#[test]
+fn a_film_kept_for_another_try_replaces_nothing() {
+  let dir = tempfile::tempdir().unwrap();
+  let jobs = owner(&dir.path().join("journal"));
+  let delivery = verified(&jobs, dir.path(), "kept");
+  assert!(!jobs.fail_checked(&delivery.id, Some(true)).unwrap(), "the page could not check it");
+  std::fs::write(&delivery.dest_path, b"a newer film").unwrap();
+  let saved = jobs.publish_delivery(&delivery.id).unwrap();
+  assert_ne!(saved.dest_path, delivery.dest_path);
+  assert_eq!(std::fs::read(&delivery.dest_path).unwrap(), b"a newer film");
+  assert_eq!(std::fs::read(&saved.dest_path).unwrap(), FILM);
+}
+
 #[test]
 fn a_finished_film_is_given_up_only_when_nothing_is_left_of_it() {
   // Its folder was deleted on a drive that answers: the film is gone, and the export ends.

@@ -104,7 +104,8 @@ export interface ExportDeliveryPort {
   verify(id: string): Promise<ExportDelivery>;
   publish(id: string): Promise<ExportDelivery>;
   cancel(id: string): Promise<boolean>;
-  fail(id: string): Promise<boolean>;
+  /** `unchecked`: how the page's own check of the film ended, when it made one and failed (exportQueue.ts `RunOutcome`). */
+  fail(id: string, options?: { unchecked?: boolean }): Promise<boolean>;
   complete(id: string): Promise<boolean>;
   copy(id: string): Promise<void>;
   list(): Promise<ExportDelivery[]>;
@@ -140,7 +141,11 @@ class TauriJobSupervisor implements JobSupervisor {
     verify: (id) => this.invoke<ExportDelivery>("jobs_verify_export", { id }),
     publish: (id) => this.invoke<ExportDelivery>("jobs_publish_export", { id }),
     cancel: (id) => this.invoke<boolean>("jobs_cancel_export", { id }),
-    fail: (id) => this.invoke<boolean>("jobs_fail_export", { id }),
+    fail: (id, options) =>
+      this.invoke<boolean>("jobs_fail_export", {
+        id,
+        ...(options?.unchecked === undefined ? {} : { unchecked: options.unchecked }),
+      }),
     complete: (id) => this.invoke<boolean>("jobs_complete_export", { id }),
     copy: (id) => this.invoke<void>("jobs_copy_export", { id }),
     list: () => this.invoke<ExportDelivery[]>("jobs_export_intents"),

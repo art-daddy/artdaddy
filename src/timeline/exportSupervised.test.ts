@@ -42,7 +42,7 @@ import {
   whenExportTelemetrySettles,
   whenExportsSettle,
 } from "./exportQueue";
-import { describeLiveStatus } from "./exportWords";
+import { besideRetryNote, describeLiveStatus } from "./exportWords";
 import { addClipsTool } from "./placement";
 import { exportTimelineTool, RENDER_CONTRACT_VERSION } from "./render";
 import { findChip, markChipSuspect, type ChipVerdict } from "./chipTest";
@@ -536,6 +536,41 @@ describe("Try again, from the card, after an export the PC could not fit", () =>
     expect(t.jobs.submitted).toHaveLength(2);
     t.jobs.exit(listExportRecords().at(-1)!.job_id, 0);
     await whenExportsSettle();
+  });
+
+  it("never replaces what is at the destination when a reopened app is asked to try an export again", async () => {
+    const t = await setup();
+    const dest = "C:/Users/test/Downloads/reel.mp4";
+    const { runner } = t.nextPage();
+    const first = (await exportTimelineTool(
+      { output_path: dest },
+      { store: t.store, runner },
+    )) as Any;
+    expect(first.ok, first.error).toBe(true);
+    await flush();
+    pageCrashes(t.jobs);
+    t.jobs.exit(first.job_id, 1, "ffmpeg failed");
+    await t.fs.writeTextFile(dest, "another app's film");
+    await adoptExports({ contextFor: t.nextPage });
+    expect((await whenExportEnds(first.job_id))?.state).toBe("failed");
+    await whenExportsSettle();
+
+    await retryExport(first.job_id, t.nextPage().store);
+    await flush();
+    const again = t.jobs.submitted.at(-1)!;
+    expect(again.id).not.toBe(first.job_id);
+    t.jobs.exit(again.id, 0);
+    const ended = await whenExportEnds(again.id);
+    expect(ended?.state, ended?.error).toBe("done");
+    await whenExportsSettle();
+
+    const beside = "C:/Users/test/Downloads/reel 2.mp4";
+    expect(await t.fs.readTextFile(dest)).toBe("another app's film");
+    expect(await t.fs.readTextFile(beside)).toBe("a whole video");
+    expect(listExportRecords().find((row) => row.job_id === again.id)).toMatchObject({
+      destPath: beside,
+      note: besideRetryNote("reel.mp4", "reel 2.mp4"),
+    });
   });
 
   it("reports an attempt that was turned down before it began, as any refused export is", async () => {
@@ -2895,6 +2930,57 @@ describe("what an export reports about how it ended when the app was not running
       expect(t.jobs.submitted).toHaveLength(1);
       expect(listExportRecords()).toHaveLength(1);
     });
+
+    it.each([
+      { why: "another program holds the file", said: "Permission denied", kept: true },
+      {
+        why: "ffprobe read it and could make nothing of it",
+        said: "moov atom not found",
+        kept: false,
+      },
+    ])(
+      "when the page's check fails because $why, the film is kept: $kept",
+      async ({ said, kept }) => {
+        const t = await setup();
+        madeByTheProcess(t);
+        const port = t.jobs.delivery!;
+        // As the app process answers (jobs.rs end_delivery): a made film whose check could not be made is not given up.
+        const fail = port.fail.bind(port);
+        vi.spyOn(port, "fail").mockImplementation(async (job, options) =>
+          options?.unchecked ? false : fail(job),
+        );
+        const { runner } = t.nextPage();
+        const run = runner.run.bind(runner);
+        let refused = false;
+        vi.spyOn(runner, "run").mockImplementation(async (program, args, signal) => {
+          const file = args.at(-1) ?? "";
+          if (refused || program !== "ffprobe" || !file.endsWith(".partial"))
+            return run(program, args, signal);
+          refused = true;
+          return { code: 1, stdout: "", stderr: `${file}: ${said}` };
+        });
+        const id: string = (await t.exportNow()).job_id;
+        await flush();
+        t.jobs.exit(id, 0);
+        expect((await whenExportEnds(id))?.state).toBe("failed");
+        await whenExportsSettle();
+        expect(partials(t)).toHaveLength(kept ? 1 : 0);
+        expect(!!listExportRecords().find((row) => row.job_id === id)?.kept).toBe(kept);
+        if (!kept) return;
+
+        vi.doMock("../tools/tauri", () => ({ makeTauriContext: () => t.nextPage() }));
+        try {
+          await retryExport(id);
+          const ended = await whenExportEnds(id);
+          expect(ended?.state, ended?.error).toBe("done");
+          await whenExportsSettle();
+        } finally {
+          vi.doUnmock("../tools/tauri");
+        }
+        expect(await t.fs.readTextFile(DEST)).toBe("a whole video");
+        expect(t.jobs.submitted).toHaveLength(1);
+      },
+    );
 
     it("is saved, not failed, when the app process can confirm only later that its move happened", async () => {
       const t = await setup();

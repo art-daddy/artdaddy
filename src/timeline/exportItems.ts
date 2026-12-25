@@ -302,6 +302,8 @@ export interface Retrying {
   frugal?: true;
   restart?: RestartLink;
   clip?: ClipAgain;
+  /** A Try again the person asked for, or the app's own restart of one: a file already at its destination is never replaced. */
+  noReplace?: true;
 }
 
 /** What one call's timeline was loaded as, for its clips' renders. */

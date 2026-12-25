@@ -190,6 +190,40 @@ fn a_stop_and_the_end_of_the_app_end_the_playing_at_once() {
 }
 
 #[test]
+fn a_film_that_cannot_be_checked_is_kept_and_saved_by_a_later_check() {
+  let work = tempfile::tempdir().unwrap();
+  let film = made(work.path(), &[PICTURES, H264, &["-f", "mp4", "film.partial"]]);
+  let dir = tempfile::tempdir().unwrap();
+  let (jobs, delivery) = left(dir.path(), &film, planned(1.0, false), "verified");
+  drop(jobs);
+  // A launch whose ffmpeg cannot be started.
+  let jobs = owner(&dir.path().join("journal"));
+  assert!(jobs.recover_exports().is_empty());
+  let said = jobs.verify_delivery(&delivery.id).map(|_| ()).unwrap_err();
+  assert!(said.starts_with("could not start ffmpeg"), "{said}");
+  assert!(!jobs.fail_delivery(&delivery.id).unwrap(), "a film nobody checked is not given up");
+  assert_eq!(std::fs::read(&delivery.stage_path).unwrap(), film);
+  drop(jobs);
+  let jobs = launch(dir.path());
+  assert!(jobs.recover_exports().is_empty());
+  jobs.verify_delivery(&delivery.id).unwrap();
+  jobs.publish_delivery(&delivery.id).unwrap();
+  assert_eq!(films(dir.path()), ["film 2.mp4", "film.mp4"]);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_decoder_that_cannot_open_the_film_does_not_refuse_it() {
+  use std::os::windows::fs::OpenOptionsExt;
+  let work = tempfile::tempdir().unwrap();
+  made(work.path(), &[PICTURES, H264, &["-f", "mp4", "film.partial"]]);
+  let film = work.path().join("film.partial");
+  let _held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&film).unwrap();
+  let said = crate::jobs::decoded::plays(&bundled(), &film, &planned(1.0, false), &Default::default(), &|| Ok(())).unwrap_err();
+  assert!(said.starts_with(STAGED_UNREADABLE), "{said}");
+}
+
+#[test]
 fn an_export_the_app_was_cut_off_in_ends_as_the_same_film() {
   let work = tempfile::tempdir().unwrap();
   made(work.path(), &[PICTURES, SOUND, H264, AAC, &["-f", "mp4", "footage.mp4"]]);
