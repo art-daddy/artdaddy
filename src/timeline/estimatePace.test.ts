@@ -16,12 +16,13 @@ import {
   EXPORT_SPEED_REVISION,
   FEW_EXPORTS,
   FEW_EXPORTS_REACH,
-  deliveredPicture,
+  compositeSize,
   dialogCalibrationEngine,
   estimateExport,
   estimateForDialog,
   guessExportSeconds,
   learnedHistory,
+  recordedPicture,
   renderedFps,
   shownEstimate,
   type CalibrationEngine,
@@ -554,7 +555,7 @@ describe("the exports 0.31.0 and 0.32.0 saved (art-daddy/backlog#366)", () => {
   });
 });
 
-describe("the picture the Export dialog reads (art-daddy/backlog#521)", () => {
+describe("the picture the Export dialog reads for the time a person reads (art-daddy/backlog#521)", () => {
   const oneClip = [
     { media_ref: "/video.mp4", source_in: 0, source_out: 2, timeline_in: 0, timeline_out: 2 },
   ];
@@ -574,7 +575,7 @@ describe("the picture the Export dialog reads (art-daddy/backlog#521)", () => {
       const timeline = timelineOf(width, height);
       const plan = buildRenderCommand(timeline, "/auto.mp4", { engine: "auto" });
       const workload = summarizeRenderWorkload(timeline);
-      const output = deliveredPicture(workload, { resolution: "source" });
+      const output = recordedPicture(workload, { resolution: "source" });
       const { w, h } = canvasPx(timeline);
       expect({ width: output.width, height: output.height }, label).toEqual({
         width: w,
@@ -584,9 +585,10 @@ describe("the picture the Export dialog reads (art-daddy/backlog#521)", () => {
         width: plan.output.width,
         height: plan.output.height,
       });
-      expect(dialogCalibrationEngine(workload, output, "quality"), label).toBe(
-        plan.selection?.backend,
-      );
+      expect(
+        dialogCalibrationEngine(workload, output, "quality", {}, compositeSize(workload)),
+        label,
+      ).toBe(plan.selection?.backend);
       if (plan.selection?.backend === "partition-pipes-v1") streamed++;
     }
     // 2561 x 1439 composites at 2562 x 1440, over the one-pass size: the planner streams it, and so does the dialog's reading.
@@ -604,11 +606,11 @@ describe("the picture the Export dialog reads (art-daddy/backlog#521)", () => {
           const timeline = timelineOf(width, height);
           const plan = buildRenderCommand(timeline, "/any.mp4", { engine: "auto" });
           const workload = summarizeRenderWorkload(timeline);
-          const output = deliveredPicture(workload, { resolution: "source" });
+          const output = recordedPicture(workload, { resolution: "source" });
           expect(output).toEqual(plan.output);
-          expect(dialogCalibrationEngine(workload, output, "quality")).toBe(
-            plan.selection?.backend,
-          );
+          expect(
+            dialogCalibrationEngine(workload, output, "quality", {}, compositeSize(workload)),
+          ).toBe(plan.selection?.backend);
         },
       ),
       { numRuns: 60 },
@@ -646,9 +648,7 @@ describe("the rate the Export dialog reads (review of art-daddy/artdaddy#303, F6
       const workload = summarizeRenderWorkload(timeline);
       expect(workload.fps, String(fps)).toBe(fps);
       expect(plan.output.fps, String(fps)).toBe(renderedFps(fps));
-      expect(deliveredPicture(workload, { resolution: "source" }), String(fps)).toEqual(
-        plan.output,
-      );
+      expect(recordedPicture(workload, { resolution: "source" }), String(fps)).toEqual(plan.output);
     }
   });
 

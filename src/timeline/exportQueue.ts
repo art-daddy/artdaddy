@@ -216,7 +216,8 @@ const longRunKey = (jobId: string): string => attempts.chainOf(jobId)[0] ?? jobI
  *  failed or been cancelled): whether it is still rendering, and whether another started beside it while it rendered (`inRender`) or
  *  while its file was checked and saved (`afterRender`). Exports render one at a time, but the next one's render starts as soon as the
  *  last one's process is over, while that one's file is still checked (a decode of the whole file) and saved, and a copy runs beside
- *  either. Neither run is then this PC's pace, and the estimate learns neither (art-daddy/backlog#366). */
+ *  either. Neither run's time then says this PC's pace to the person (exportOptions.ts `paceSeconds`); the app decides with it as
+ *  before (art-daddy/backlog#366). */
 const onThePc = new Map<string, { rendering: boolean; inRender: boolean; afterRender: boolean }>();
 
 /** Serializes encodes across every project in the process. */
@@ -1688,11 +1689,13 @@ async function reportSettledExport(
     /** How much of the project had been produced when it ended, 0 to 100 (read only when the held disclosure is on). */
     percentDone?: number;
     /** The run's time, as `elapsedMs` measures it, was the export working: its watch saw it working until the render ended
-     *  (RunWatch.timedWork), the PC did not sleep through the check and the saving after it, and no other export shared the PC with it
-     *  (art-daddy/backlog#366). */
+     *  (RunWatch.timedWork) and the PC did not sleep through the check and the saving after it (art-daddy/backlog#366). */
     timed?: boolean;
-    /** The span of `elapsedMs` by the monotonic clock, which is what the estimate learns: null when the wall clock and the monotonic one
-     *  disagree about it (exportTrace.ts `agreedSpanMs`), absent for an export no watch followed. */
+    /** Another export was on the PC beside this one from its run's start until its file was saved. */
+    overlapped?: boolean;
+    /** The span of `elapsedMs` by the monotonic clock: null when the wall clock and the monotonic one disagree about it (exportTrace.ts
+     *  `agreedSpanMs`), absent for an export no watch followed. Like `overlapped`, it changes only what a person reads of this PC's pace
+     *  (exportOptions.ts `paceSeconds`), never what the app decides with. */
     workMs?: number | null;
   },
 ): Promise<void> {
@@ -1723,24 +1726,32 @@ async function reportSettledExport(
     // and saw working all along, teaches it (`timed`): not one that stood still long enough to be asked about or waited (a
     // shorter standstill with its processes idle), one past the four-hour question or one the PC slept through (the check and
     // the saving included), and not one a later launch finished (`recovered`: its elapsed time spans however long the app was
-    // closed) or a reloaded page took over (no watch saw its run). Nor one another export shared the PC with, nor one whose two clocks
-    // disagree (`workMs`: a clock set back would make it shorter than it was, one set forward longer). What it learns says so (`timing`),
-    // with its longest standstill, when it had one the watch could not call waiting: a later export of its kind can disprove the time that
-    // explains.
+    // closed) or a reloaded page took over (no watch saw its run). What it learns says so (`timing`), with its longest standstill, when
+    // it had one the watch could not call waiting: a later export of its kind can disprove the time that explains. A run another export
+    // shared the PC with, or one whose two clocks disagree, is learned as before, for what the app decides with; what a person reads as
+    // this PC's pace takes none of it, or the time the monotonic clock measured (`paceSeconds`).
     if (
       outcome.status === "done" &&
       !spec.copyOf &&
       !outcome.recovered &&
       outcome.timed === true &&
-      typeof outcome.workMs === "number" &&
       spec.meta?.calibration &&
       size > 0
     ) {
       const queuedMs = native?.started_at ? Math.max(0, native.started_at - native.queued_at) : 0;
       const standstill = spec.story?.longestGapS ?? 0;
+      // Absent where it says nothing `elapsedSeconds` does not: the wall clock was within a second of the monotonic one.
+      const paceMs =
+        outcome.overlapped === true || outcome.workMs === null
+          ? 0
+          : typeof outcome.workMs === "number" &&
+              Math.abs(outcome.elapsedMs - outcome.workMs) >= 1000
+            ? Math.max(0, outcome.workMs - queuedMs)
+            : undefined;
       useExportJob.getState().rememberCalibration({
         ...spec.meta.calibration,
-        elapsedSeconds: Math.max(0, outcome.workMs - queuedMs) / 1000,
+        elapsedSeconds: Math.max(0, outcome.elapsedMs - queuedMs) / 1000,
+        ...(paceMs !== undefined ? { paceSeconds: paceMs / 1000 } : {}),
         finalBytes: size,
         memoryBytes: facts.residentPeakBytes ?? null,
         temporaryBytes: facts.temporaryPeakBytes ?? null,
@@ -2736,8 +2747,8 @@ interface RunOutcome {
 
 async function encode(spec: ExportSpec, ledger: Ledger, jobId: string, key: string): Promise<void> {
   const startedAt = Date.now();
-  // The same moments on both clocks, for what the estimate learns: only a span the wall clock and the monotonic one agree on.
-  const clocks: RunClocks = { start: markClocks() };
+  // The same moment on the monotonic clock too, for what a person reads of this run's time (exportOptions.ts `paceSeconds`).
+  const startMark = markClocks();
   const staged = spec.stagePath !== spec.destPath;
   const signal = controllers.get(jobId)?.signal ?? new AbortController().signal;
   const story = spec.story;
@@ -2750,6 +2761,9 @@ async function encode(spec: ExportSpec, ledger: Ledger, jobId: string, key: stri
   let unfollow: (() => void) | undefined;
   let watchTimer: ReturnType<typeof setInterval> | undefined;
   let begun = false;
+  // When the render ended, however it ended: the held-off honest estimate is taught that (estimateAdmission.ts), and not the file's
+  // check and saving after it.
+  let renderEndedAt: number | undefined;
   // From the render's end to the settling, which the estimate of earlier exports learns as part of the export's time: whether the PC
   // slept through it (art-daddy/backlog#366). Only for a run a watch followed; its timer goes when the export has settled.
   let afterRender: SleepWatch | undefined;
@@ -2759,7 +2773,6 @@ async function encode(spec: ExportSpec, ledger: Ledger, jobId: string, key: stri
   const begin = (): void => {
     if (begun) return;
     begun = true;
-    clocks.ran = markClocks();
     // From here this export shares the PC with whatever else is on it, and they with it.
     const beside = onThePc.size > 0;
     for (const other of onThePc.values()) {
@@ -2833,13 +2846,9 @@ async function encode(spec: ExportSpec, ledger: Ledger, jobId: string, key: stri
   const endWatch = (): void => {
     if (watchTimer !== undefined) clearInterval(watchTimer);
     watchTimer = undefined;
-    if (clocks.renderEnd === undefined) {
-      // When the render ended, however it ended: the held-off honest estimate is taught that (estimateAdmission.ts), and not the
-      // file's check and saving after it.
-      clocks.renderEnd = markClocks();
-      const mine = onThePc.get(jobId);
-      if (mine) mine.rendering = false;
-    }
+    if (renderEndedAt === undefined) renderEndedAt = Date.now();
+    const mine = onThePc.get(jobId);
+    if (mine) mine.rendering = false;
     endHelp3c(jobId);
     if (story?.watch && story.longestGapS === undefined) {
       story.longestGapS = story.watch.finish();
@@ -2950,21 +2959,14 @@ async function encode(spec: ExportSpec, ledger: Ledger, jobId: string, key: stri
       batch: spec.batch,
       run,
       story,
+      renderEndedAt,
       afterRender,
-      clocks,
+      startMark,
     });
   } finally {
     if (afterTimer !== undefined) clearInterval(afterTimer);
     onThePc.delete(jobId);
   }
-}
-
-/** The moments of one run on both clocks ({@link markClocks}): its encode's start (its admission, for an export the app process
- *  holds in its line), its run's start and its render's end, the last two once they have come. */
-interface RunClocks {
-  start: ClockMark;
-  ran?: ClockMark;
-  renderEnd?: ClockMark;
 }
 
 interface Settle {
@@ -2992,11 +2994,13 @@ interface Settle {
   story?: ExportStory;
   /** A later launch of the app is finishing this export; see `finishAdopted`. */
   recovered?: boolean;
+  /** When the render ended (absent for an adopted export, which only knows when it settles). */
+  renderEndedAt?: number;
   /** Watches the PC from the render's end through the check and the saving, which the estimate learns as part of the export's time
    *  (absent for an export no watch followed). */
   afterRender?: SleepWatch;
-  /** The run's moments on both clocks (absent for an adopted export, which no watch followed). */
-  clocks?: RunClocks;
+  /** The export's start on both clocks ({@link markClocks}; absent for an adopted export, which no watch followed). */
+  startMark?: ClockMark;
 }
 
 /** Commit the file, then the project's records. The one path for an export this page ran and for
@@ -3079,7 +3083,7 @@ async function settle(x: Settle): Promise<void> {
     }
   }
   // The file is saved, or the run is over: an export that starts from here does not share the PC with this one. What shared it with
-  // this one is read now, for what the estimate learns of it below.
+  // this one is read now, for what a person is told of this PC's pace below.
   const shared = onThePc.get(x.jobId);
   onThePc.delete(x.jobId);
   // What the app process kept of a failed run (all it printed, its own word on how the encoder ended, and the evidence of the step it
@@ -3123,12 +3127,7 @@ async function settle(x: Settle): Promise<void> {
       : null;
   // What the estimate learns from this run, whatever its end: done, failed or cancelled. A run that stood still while idle is a
   // hang and teaches nothing, whether the app stopped it (no rule does since 2 Dec 2026) or the person stopped it when asked; nor
-  // does any run whose time was not the export working, as its watch saw it (art-daddy/backlog#366). Its time is its render's, from
-  // its run's start to the render's end, as both clocks agree on it: none when they do not (the wall clock was set, or the PC was
-  // suspended), and none when another export shared the PC while it rendered.
-  const renderMs = x.clocks
-    ? agreedSpanMs(x.clocks.ran ?? x.clocks.start, x.clocks.renderEnd ?? markClocks())
-    : null;
+  // does any run whose time was not the export working, as its watch saw it (art-daddy/backlog#366).
   learnFromRun3c({
     jobId: x.jobId,
     ended: error ? (cancelled ? "cancelled" : "failed") : "done",
@@ -3138,9 +3137,12 @@ async function settle(x: Settle): Promise<void> {
     produced: error ? (live ? producedFraction(live) : 0) : 1,
     // The bar of a render made in steps covers its parts only (see producedFraction), so one that stopped part-way cannot say how long the whole takes.
     stepped: typeof live?.steps === "number" && live.steps > 1,
-    runSeconds: renderMs === null ? Number.NaN : renderMs / 1000,
+    runSeconds:
+      ((x.renderEndedAt ?? Date.now()) -
+        (records.find((r) => r.job_id === x.jobId)?.ranAt ?? x.startedAt)) /
+      1000,
     beforeFirstPicture: !!error && cancelled && !(live && live.frame >= 1),
-    timed: x.story?.timedWork === true && renderMs !== null && shared?.inRender !== true,
+    timed: x.story?.timedWork === true,
   });
   if (chipFailure) {
     if (x.meta?.choice?.adapter) markChipSuspect(x.meta.choice.adapter);
@@ -3232,15 +3234,12 @@ async function settle(x: Settle): Promise<void> {
       error: error && !cancelled ? error : "",
       recovered: x.recovered,
       percentDone: error ? (live ? Math.round(producedFraction(live) * 100) : 0) : 100,
-      // The same span on the monotonic clock, for what the estimate learns: none when the two clocks disagree about it.
-      workMs: x.clocks ? agreedSpanMs(x.clocks.start, markClocks()) : null,
-      // Read with the elapsed time above: the watch's word on the render, no sleep of the PC since it ended, and no other export
-      // on the PC beside it from its run's start until its file was saved.
-      timed:
-        x.story?.timedWork === true &&
-        x.afterRender?.slept() === false &&
-        shared?.inRender !== true &&
-        shared?.afterRender !== true,
+      // Read with the elapsed time above: the watch's word on the render, and no sleep of the PC since it ended.
+      timed: x.story?.timedWork === true && x.afterRender?.slept() === false,
+      // Read with them too: whether another export was on the PC beside this one from its run's start until its file was saved, and the
+      // same span on the monotonic clock.
+      overlapped: shared?.inRender === true || shared?.afterRender === true,
+      workMs: x.startMark ? agreedSpanMs(x.startMark, markClocks()) : undefined,
     });
     beacons.add(beacon);
     void beacon.finally(() => beacons.delete(beacon));

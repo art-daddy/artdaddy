@@ -261,6 +261,11 @@ export interface ExportCalibration {
   readonly encoder?: ExportEncoder;
   readonly revision?: number;
   readonly elapsedSeconds: number;
+  /** What its time says of this PC's pace, for the time a person reads, where that is not `elapsedSeconds`: 0 when its run cannot say it
+   *  (another export shared the PC with it, or its wall and monotonic clocks disagreed), else its time by the monotonic clock, where the
+   *  wall clock was a second or more off it. What the app decides by itself reads `elapsedSeconds`, so the correction never changes an export
+   *  by itself (art-daddy/artdaddy#303). Absent: it says its `elapsedSeconds`, as every measurement saved before. */
+  readonly paceSeconds?: number;
   readonly finalBytes: number;
   readonly memoryBytes: number | null;
   readonly temporaryBytes: number | null;
@@ -321,6 +326,15 @@ export function processorPopulationOf(population: CalibrationEngine): Calibratio
 
 /** Whether the estimate reads a measurement's time ({@link ExportCalibration.timing}). */
 const timeCounts = (sample: ExportCalibration): boolean => sample.timing !== "disproved";
+
+/** Whether a measurement's time says this PC's pace to a person: the estimate reads it, its run could say it
+ *  ({@link ExportCalibration.paceSeconds}), and its engine and encoder are words: a record kept with a list holding one
+ *  (exportJob.ts) says no pace, as the reads of the pace ask them for more than equality (review of art-daddy/artdaddy#303, F4). */
+const paceCounts = (sample: ExportCalibration): boolean =>
+  timeCounts(sample) &&
+  sample.paceSeconds !== 0 &&
+  typeof sample.engine === "string" &&
+  typeof (sample.encoder ?? "x264-crf") === "string";
 
 /** Whether a measurement is of the same kind of export: the same picture, layers, rate, quality, population ({@link CalibrationEngine}) and
  *  encoder, under the current speed revision. */
@@ -668,15 +682,16 @@ const onChip = (encoder: ExportEncoder | undefined): boolean =>
  *  guess it took) for any other. Null for a time the estimate does not read (disproved, another speed revision, a stop), a time or a file
  *  that is not a number above 0, and sizes that give no guess. */
 function saidBy(sample: ExportCalibration, work: number, encoder: ExportEncoder): number | null {
-  if (!timeCounts(sample) || sample.revision !== EXPORT_SPEED_REVISION || sample.stopped === true)
+  if (!paceCounts(sample) || sample.revision !== EXPORT_SPEED_REVISION || sample.stopped === true)
     return null;
-  if (!(sample.elapsedSeconds > 0) || !(sample.finalBytes > 0)) return null;
+  const measured = sample.paceSeconds ?? sample.elapsedSeconds;
+  if (!(measured > 0) || !(sample.finalBytes > 0)) return null;
   const own = guessWork(sample.workload, sample.output);
   if (own === null) return null;
   const carry =
     runsExtraThreads(sample.encoder) && !runsExtraThreads(encoder) ? FOUR_THREADS_CARRY : 1;
   const seconds =
-    sample.elapsedSeconds *
+    measured *
     carry *
     (encoderGain(sample.encoder ?? "x264-crf") / encoderGain(encoder)) *
     (work / own);
@@ -689,9 +704,10 @@ function upperMiddle(said: readonly number[]): number {
   return [...said].sort((left, right) => left - right)[Math.floor(said.length / 2)];
 }
 
-/** This PC's exports of the export's own kind whose time counts, as the rule before read them: a segmented export's streamed ones until it
- *  has its own, and for the normal setting on four threads that has not run here, the same export built frugal ({@link frugalEquivalent}).
- *  Only exports of exactly its kind make a time sure ({@link sureOfKind}): what the others say is rough. */
+/** This PC's exports of the export's own kind whose time says its pace ({@link paceCounts}), read as the rule before read them: a segmented
+ *  export's streamed ones until it has its own, and for the normal setting on four threads that has not run here, the same export built
+ *  frugal ({@link frugalEquivalent}). Only exports of exactly its kind make a time sure ({@link sureOfKind}): what the others say is
+ *  rough. */
 function ownKind(
   workload: RenderWorkload,
   output: ExportCalibration["output"],
@@ -701,17 +717,17 @@ function ownKind(
   encoder: ExportEncoder,
 ): ExportCalibration[] {
   const own = matchingCalibrations(workload, output, quality, engine, history, encoder);
-  if (own.some(timeCounts)) return own.filter(timeCounts);
+  if (own.some(paceCounts)) return own.filter(paceCounts);
   if (engine === "segments-v1")
     return ownKind(workload, output, quality, "partition-pipes-v1", history, encoder);
   const frugal = frugalEquivalent(encoder, engine, output);
   return frugal === null
     ? []
-    : matchingCalibrations(workload, output, quality, engine, history, frugal).filter(timeCounts);
+    : matchingCalibrations(workload, output, quality, engine, history, frugal).filter(paceCounts);
 }
 
 /** What this PC's exports of exactly an export's kind ({@link matchingCalibrations}) say it takes ({@link saidBy}), one time for each
- *  whose time the estimate reads. None where the export's sizes give no guess. */
+ *  whose time says this PC's pace. None where the export's sizes give no guess. */
 function saidByOwnKind(
   workload: RenderWorkload,
   output: ExportCalibration["output"],
@@ -797,6 +813,7 @@ function pcCorrectedSeconds(
       said(
         history.filter(
           (sample) =>
+            paceCounts(sample) &&
             onChip(sample.encoder) === onChip(encoder) &&
             inParts(sample.engine) === inParts(engine),
         ),
@@ -1005,8 +1022,8 @@ export interface DialogEstimate {
 }
 
 /** The size the render composites a canvas at: each side cut to a whole number and made even, at least 2 (4:2:0 halves the colour). The
- *  ONE reading of it, so the planner (render.ts `canvasPx`), the Export dialog and the held estimator judge an export on the same picture:
- *  2561 x 1439 composites at 2562 x 1440, which is over the one-pass size (art-daddy/backlog#521). */
+ *  ONE reading of it, for the planner (render.ts `canvasPx`), the route choice (exportRoute.ts) and the time a person reads
+ *  ({@link recordedPicture}): 2561 x 1439 composites at 2562 x 1440, which is over the one-pass size (art-daddy/backlog#521). */
 export function compositeSize(canvas: { width: number; height: number }): {
   width: number;
   height: number;
@@ -1015,24 +1032,32 @@ export function compositeSize(canvas: { width: number; height: number }): {
   return { width: even(canvas.width), height: even(canvas.height) };
 }
 
-/** The picture an export delivers: the project's size as the render composites it ({@link compositeSize}) and the rate the render draws it at
- *  ({@link renderedFps}), after the person's resolution and frame-rate choices. The ONE definition, so the estimate and the encoder choice (the
- *  chip is tested at this size) cannot disagree, and both read the picture an export records (render.ts, its plan's output). A canvas with a
- *  side that is not a number above 0 is read as it is, as before: no export of it is a picture. */
+/** The picture an export delivers: the project's size and rate after the person's resolution and frame-rate choices. The
+ *  ONE definition, so the estimate and the encoder choice (the chip is tested at this size) cannot disagree. Everything the app
+ *  decides by itself reads it; the time a person reads takes the picture the render records ({@link recordedPicture}), so the
+ *  correction never changes an export by itself (art-daddy/artdaddy#303). */
 export function deliveredPicture(
   workload: Pick<RenderWorkload, "width" | "height" | "fps">,
   settings: { resolution?: ExportResolution; fps?: number | null },
 ): ExportCalibration["output"] {
-  const composite =
-    workload.width > 0 && workload.height > 0
-      ? compositeSize(workload)
-      : { width: workload.width, height: workload.height };
-  const resized = outputSize(composite.width, composite.height, settings.resolution);
+  const resized = outputSize(workload.width, workload.height, settings.resolution);
   return {
-    width: resized?.w ?? composite.width,
-    height: resized?.h ?? composite.height,
-    fps: outputFps(renderedFps(workload.fps), settings.fps ?? undefined),
+    width: resized?.w ?? workload.width,
+    height: resized?.h ?? workload.height,
+    fps: outputFps(workload.fps, settings.fps ?? undefined),
   };
+}
+
+/** The picture an export records (render.ts, its plan's output): {@link deliveredPicture} of the canvas as the render composites it
+ *  ({@link compositeSize}) at the rate the render draws it ({@link renderedFps}). Only the time a person reads takes it, so this PC's exports
+ *  of the project are found again where its canvas is odd or its rate not whole (art-daddy/artdaddy#303, F6). A canvas with a side that is
+ *  not a number above 0 is read as it is: no export of it is a picture. */
+export function recordedPicture(
+  workload: Pick<RenderWorkload, "width" | "height" | "fps">,
+  settings: { resolution?: ExportResolution; fps?: number | null },
+): ExportCalibration["output"] {
+  const sides = workload.width > 0 && workload.height > 0 ? compositeSize(workload) : workload;
+  return deliveredPicture({ ...sides, fps: renderedFps(workload.fps) }, settings);
 }
 
 /** The population ({@link CalibrationEngine}) an export's measurements are kept under, as the Export dialog can tell it from the project before a
@@ -1052,9 +1077,12 @@ export function dialogCalibrationEngine(
   output: ExportCalibration["output"],
   mode: ExportMode,
   route: { chip?: ChipMaker | null } = {},
+  /** The canvas whose picture the one-pass size is judged by: the project's, as everything the app decides with reads it, or, for the time a
+   *  person reads, the one the render composites ({@link compositeSize}). */
+  canvas: { width: number; height: number } = workload,
 ): CalibrationEngine {
   const encoder = finalEncoderKind(output, mode, route);
-  const byPicture = exceedsOnePass(workload, compositeSize(workload), encoder);
+  const byPicture = exceedsOnePass(workload, canvas, encoder);
   const bySources = workload.visualClips + workload.audioClips > STREAMED_SOURCE_INPUTS;
   if (byPicture || bySources) {
     const fps = renderedFps(workload.fps);
@@ -1091,7 +1119,7 @@ export function dialogCalibrationEngine(
  *  choice from the project's size and layers and the encoder that will make the file (`exceedsOnePass`); the
  *  two triggers only the built plan knows (more than 32 sources, a very long command) are not visible here and
  *  are left out, except that an export the planner would draw in segments is read from segmented runs
- *  ({@link dialogCalibrationEngine}). */
+ *  ({@link dialogCalibrationEngine}). It is read for the picture the render records ({@link recordedPicture}, {@link compositeSize}). */
 export function estimateForDialog(
   workload: RenderWorkload,
   settings: DialogSettings,
@@ -1100,18 +1128,22 @@ export function estimateForDialog(
    *  streamed final's x264 on the threads before art-daddy/backlog#596, as the switches of the four threads being off build it. */
   route: DialogRoute = {},
 ): DialogEstimate {
-  return dialogEstimateBy(shownEstimate, workload, settings, history, route);
+  const output = recordedPicture(workload, settings);
+  const canvas = compositeSize(workload);
+  return dialogEstimateBy(shownEstimate, workload, { output, canvas }, settings, history, route);
 }
 
 /** The same export's decision estimate ({@link estimateExport}): what the encoder's choice reads (exportChoice.ts), never a line a person
- *  reads. */
+ *  reads. Read as the app has always decided, for the picture of the project as it is ({@link deliveredPicture}). */
 export function decisionForDialog(
   workload: RenderWorkload,
   settings: DialogSettings,
   history: readonly ExportCalibration[],
   route: DialogRoute = {},
 ): DialogEstimate {
-  return dialogEstimateBy(estimateExport, workload, settings, history, route);
+  const output = deliveredPicture(workload, settings);
+  const picture = { output, canvas: workload };
+  return dialogEstimateBy(estimateExport, workload, picture, settings, history, route);
 }
 
 interface DialogSettings {
@@ -1127,15 +1159,17 @@ interface DialogRoute {
   threadsBefore?: boolean;
 }
 
+/** `picture`: the picture the estimate is read for, and the canvas whose size decides the engine ({@link dialogCalibrationEngine}). */
 function dialogEstimateBy(
   read: typeof estimateExport,
   workload: RenderWorkload,
+  picture: { output: ExportCalibration["output"]; canvas: { width: number; height: number } },
   settings: DialogSettings,
   history: readonly ExportCalibration[],
   route: DialogRoute,
 ): DialogEstimate {
-  const output = deliveredPicture(workload, settings);
-  const population = dialogCalibrationEngine(workload, output, settings.mode, route);
+  const { output, canvas } = picture;
+  const population = dialogCalibrationEngine(workload, output, settings.mode, route, canvas);
   const { encoder } = finalEncoderPolicy(output, executionEngineOf(population), settings.mode, {
     chip: route.chip,
     faster: route.faster,

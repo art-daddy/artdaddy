@@ -506,25 +506,4 @@ describe("the honest estimate, held off in this build, learns no stall either on
     await cleanRun(kit);
     expect((await nextExport(kit)).seconds).toBeLessThan(before.seconds);
   });
-
-  it("a clock set back two minutes while the project rendered teaches the pace log nothing: the wall clock alone says two minutes for four", async () => {
-    const kit = await fresh();
-    const run = await startRun({ kit });
-    await run.to(WORK / 2, steady(WORK));
-    vi.setSystemTime(Date.now() - 120_000);
-    await run.to(WORK, steady(WORK));
-    await run.end("finish");
-    expect(stateOf(run.id)).toBe("done");
-
-    expect(localStorage.getItem(PACE_LOG_KEY)).toBeNull();
-  });
-
-  it("of two exports that shared the PC, the pace log learns the render that had it to itself and not the one that ran beside a check", async () => {
-    const kit = await fresh();
-    await sharedRuns(kit);
-
-    // The first one's render ran alone (the second began after it ended); the second one's ran while the first one's file was checked.
-    const log: unknown[] = JSON.parse(localStorage.getItem(PACE_LOG_KEY) ?? "[]");
-    expect(log).toHaveLength(1);
-  });
 });

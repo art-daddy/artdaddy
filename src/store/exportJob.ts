@@ -102,8 +102,6 @@ function calibration(value: unknown): ExportCalibration | null {
       !number(raw.memoryBytes))
   )
     return null;
-  // The quality, the engine and the encoder must each be the word itself: a list holding the word reads as the word once turned into
-  // text, and kept as it is it reached the estimate as no word at all, which threw (review of art-daddy/artdaddy#303, F4).
   if (
     !number(workload.width) ||
     !number(workload.height) ||
@@ -111,13 +109,9 @@ function calibration(value: unknown): ExportCalibration | null {
     !number(workload.durationSeconds) ||
     (!stopped && !number(raw.elapsedSeconds)) ||
     (!stopped && !number(raw.finalBytes)) ||
-    typeof raw.quality !== "string" ||
-    !["high", "medium", "low"].includes(raw.quality) ||
-    typeof raw.engine !== "string" ||
-    !(CALIBRATION_ENGINES as readonly string[]).includes(raw.engine) ||
-    (raw.encoder !== undefined &&
-      (typeof raw.encoder !== "string" ||
-        !(ENCODER_IDS as readonly string[]).includes(raw.encoder)))
+    !["high", "medium", "low"].includes(String(raw.quality)) ||
+    !(CALIBRATION_ENGINES as readonly string[]).includes(String(raw.engine)) ||
+    (raw.encoder !== undefined && !(ENCODER_IDS as readonly string[]).includes(String(raw.encoder)))
   )
     return null;
   const revision = number(raw.revision);
@@ -135,6 +129,8 @@ function calibration(value: unknown): ExportCalibration | null {
     raw.standstillSeconds > 0
       ? raw.standstillSeconds
       : null;
+  // What its time says of this PC's pace (exportOptions.ts): a damaged one is none, so its time says it.
+  const pace = number(raw.paceSeconds);
   return {
     workload: Object.fromEntries(
       keys.map((key) => [key, workload[key]]),
@@ -143,12 +139,15 @@ function calibration(value: unknown): ExportCalibration | null {
     quality: String(raw.quality),
     engine: raw.engine as CalibrationEngine,
     // An encoder that is not named is the processor's normal one (every measurement made before S4 says nothing).
-    encoder: typeof raw.encoder === "string" ? (raw.encoder as ExportEncoder) : "x264-crf",
+    encoder: (ENCODER_IDS as readonly string[]).includes(String(raw.encoder))
+      ? (raw.encoder as ExportEncoder)
+      : "x264-crf",
     ...(revision === null ? {} : { revision }),
     ...(rung === null ? {} : { rung }),
     ...(cost === null ? {} : { cost }),
     ...(timing === null ? {} : { timing }),
     ...(standstill === null ? {} : { standstillSeconds: standstill }),
+    ...(pace === null ? {} : { paceSeconds: pace }),
     ...(settings === null ? {} : { settings }),
     ...(stopped ? { stopped: true as const } : {}),
     elapsedSeconds: Number(raw.elapsedSeconds),
