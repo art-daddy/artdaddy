@@ -23,6 +23,70 @@ import type { Clip, Timeline } from "./model";
 /** The field of a render's clip copy that carries its source's decoded frame (absent: unknown). Never written to the project. */
 export const DECODED_FRAME_FIELD = "decoded_frame";
 
+/** The field of a render's clip copy that says ffmpeg puts no filter of its own in front of its source's frames (absent: it may, or not read).
+ *  Read from the file at every export's load, never cached: a remux can change it and keep the file's size. Never written to the project. */
+export const AS_STORED_FIELD = "decoded_as_stored";
+
+/** What the fresh read asks ffprobe: the side data of the first video stream and of its first decoded frame. */
+export const AS_STORED_ENTRIES =
+  "stream_side_data=side_data_type,rotation:frame=width:frame_side_data=side_data_type,rotation";
+
+/** Whether ffmpeg hands a source's decoded frames to the graph as they are, by the probe of its first stream and first decoded frame: neither
+ *  carries a display matrix, a rotation or a crop. For such a source ffmpeg adds a turn, flip or crop filter of its own, sized at the first
+ *  frame, so it must rebuild the graph where the picture size changes. False where the probe shows no frame. */
+export function parseAsStored(stdout: string): boolean {
+  type Section = { width?: unknown; side_data_list?: Record<string, unknown>[] };
+  try {
+    const { streams, frames } = JSON.parse(stdout) as { streams?: Section[]; frames?: Section[] };
+    const stream = streams?.[0];
+    const frame = frames?.[0];
+    if (!stream || !frame || !(Number(frame.width) > 0)) return false;
+    return [...(stream.side_data_list ?? []), ...(frame.side_data_list ?? [])].every(
+      (side) =>
+        side.rotation === undefined &&
+        !/display ?matrix|crop/i.test(String(side.side_data_type ?? "")),
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** One read of `path` for {@link parseAsStored}, a read of the export's preparation under `stop`: false when it failed, threw, was stopped or
+ *  showed no frame. */
+async function readsAsStored(
+  runner: CommandRunner,
+  path: string,
+  stop: ReadStop,
+): Promise<boolean> {
+  try {
+    const run = await readForExport(
+      stop,
+      (signal) =>
+        runner.run(
+          "ffprobe",
+          [
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-read_intervals",
+            "%+#1",
+            "-show_entries",
+            AS_STORED_ENTRIES,
+            "-of",
+            "json",
+            path,
+          ],
+          signal,
+        ),
+      { ...STOPPED_COMMAND },
+    );
+    return run.code === 0 && parseAsStored(run.stdout);
+  } catch {
+    return false;
+  }
+}
+
 interface Known {
   /** The size of the file the answer describes: a file replaced in place is read again. */
   stamp: string;
@@ -55,10 +119,7 @@ export function parseFrameProbe(stdout: string): DecodedFrameFacts | null {
     const first = Array.isArray(streams) ? streams[0] : null;
     if (!first || typeof first !== "object") return null;
     const stream = first as Record<string, unknown>;
-    const sideData = Array.isArray(stream.side_data_list) ? stream.side_data_list : [];
     return frameFactsOf({
-      rotation: (sideData as Record<string, unknown>[]).find((s) => s?.rotation !== undefined)
-        ?.rotation,
       width: stream.width,
       height: stream.height,
       pixFmt: stream.pix_fmt,
@@ -110,8 +171,6 @@ async function probeFrame(
             "v:0",
             "-show_entries",
             "stream=width,height,pix_fmt,color_range,color_space,color_primaries,color_transfer,chroma_location",
-            "-show_entries",
-            "stream_side_data=rotation",
             "-of",
             "json",
             path,
@@ -164,9 +223,9 @@ export async function readFramesNow(
 }
 
 /** Keeps each video clip's decoded frame on the render's copy of the timeline (`decoded_frame`): one probe a source, three at a time, after the
- *  sources are resolved to paths. A clip whose probe said nothing keeps no field. Every read ends at `stop` (its deadline, which they share,
- *  or the export's Cancel; both required): a source still being read then keeps no field, as one that said nothing, and the export is refused
- *  by whoever cancelled it, not here. */
+ *  sources are resolved to paths, then one fresh read of whether ffmpeg adds a filter of its own to it (`decoded_as_stored`). A clip whose
+ *  probe said nothing keeps no field. Every read ends at `stop` (its deadline, which they share, or the export's Cancel; both required): a
+ *  source still being read then keeps no field, as one that said nothing, and the export is refused by whoever cancelled it, not here. */
 export async function noteDecodedFrames(
   ctx: Pick<ClientToolContext, "store" | "runner">,
   timeline: Timeline,
@@ -191,8 +250,10 @@ export async function noteDecodedFrames(
       if (path === undefined) return;
       // The file's size is read first (the cache's stamp): that wait is a read of the preparation too.
       const facts = await readForExport(stop, () => readDecodedFrame(ctx, path, stop), null);
-      if (facts && !over())
-        for (const clip of byPath.get(path) ?? []) clip[DECODED_FRAME_FIELD] = facts;
+      if (!facts || over()) continue;
+      for (const clip of byPath.get(path) ?? []) clip[DECODED_FRAME_FIELD] = facts;
+      if (!(await readsAsStored(ctx.runner, path, stop)) || over()) continue;
+      for (const clip of byPath.get(path) ?? []) clip[AS_STORED_FIELD] = true;
     }
   };
   await Promise.all(Array.from({ length: Math.min(3, paths.length) }, worker));

@@ -50,6 +50,7 @@ const media = {
   varying: "",
   tall: "",
   resizing: "",
+  flipped: "",
   allWide: "",
   allTall: "",
   rotated: "",
@@ -111,6 +112,26 @@ beforeAll(async () => {
   // turned during a call), and the two one-size recordings made of the same pieces.
   await make("tall", "tall.mp4", "testsrc2=s=108x192:r=30:d=2,hue=h=240");
   media.resizing = await joined("resizing.mp4", wide, media.tall);
+  // The same recording, its picture flipped by a display orientation message in the H.264 frames (nothing on the stream).
+  const flip = async (file: string, out: string): Promise<string> => {
+    const to = joinPath(ROOT, out);
+    await ff([
+      "-y",
+      "-i",
+      file,
+      "-c",
+      "copy",
+      "-bsf:v",
+      "h264_metadata=display_orientation=insert:flip=vertical",
+      to,
+    ]);
+    return to;
+  };
+  media.flipped = await joined(
+    "flipped.mp4",
+    await flip(wide, "flipped-wide.mp4"),
+    await flip(media.tall, "flipped-tall.mp4"),
+  );
   await make("allWide", "wide2.mp4", "testsrc2=s=192x108:r=30:d=2,hue=h=240");
   media.allWide = await joined("all-wide.mp4", wide, media.allWide);
   await make("allTall", "tall1.mp4", "testsrc2=s=108x192:r=30:d=1,hue=h=120");
@@ -529,6 +550,25 @@ describe("art-daddy/backlog#1100: a recording whose picture size changes partway
       expect(varying).toEqual([...wide.slice(0, shape.change), ...tall.slice(shape.change)]);
       // Without the load's facts the builder makes today's graph: a one-size recording's pictures are the same with them.
       expect(tall).toEqual(await framesOf(timelineOf(media.allTall, shape), engine, `${tag}-t`));
+    },
+    150_000,
+  );
+
+  // The review of art-daddy/artdaddy#322: ffmpeg flips such a recording with a filter of its own, sized at the first frame, and it crashed
+  // where the graph was kept.
+  it.each(["file-sequence-v1", "partition-pipes-v1"] as const)(
+    "one that ffmpeg flips itself (%s) keeps today's graph, and finishes",
+    async (engine) => {
+      const single = (): Timeline =>
+        ({
+          units: "frames",
+          canvas: { width: 96, height: 54, fps: 30 },
+          tracks: [{ id: "v0", kind: "video", z: 0, clips: [clip(media.flipped, 0, 80, 0)] }],
+        }) as unknown as Timeline;
+      const flipped = await framesOf(await loaded(single()), engine, `1100-flip-${engine}`);
+      // The render helper maps the graph's picture without the command's own length cut, so it can hold one frame more than the clip.
+      expect(flipped.length).toBeGreaterThanOrEqual(80);
+      expect(flipped).toEqual(await framesOf(single(), engine, `1100-flip-today-${engine}`));
     },
     150_000,
   );

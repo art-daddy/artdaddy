@@ -84,7 +84,12 @@ import {
   withinBudget,
   type DecodedFrameFacts,
 } from "./decoderBudget";
-import { DECODED_FRAME_FIELD, noteDecodedFrames, readFramesNow } from "./decodedFrames";
+import {
+  AS_STORED_FIELD,
+  DECODED_FRAME_FIELD,
+  noteDecodedFrames,
+  readFramesNow,
+} from "./decodedFrames";
 import { resolveExportResources, type ExportResources } from "../platform/host";
 import { chipVideoArgs, sizeClassOf, type ChipMaker, type ModeRequest } from "./exportEncoder";
 import { decideExportEncoder, type ChoiceFacts } from "./exportChoice";
@@ -1219,8 +1224,8 @@ interface Input {
   marginS?: number;
   /** A video's decoded frame in bytes (decoderBudget.ts): what each of its decoder's threads is counted at. */
   frameBytes?: number;
-  /** A video whose probe showed no display matrix: ffmpeg turns none of its frames with filters sized at the first one. */
-  upright?: true;
+  /** A video whose fresh read showed no display matrix, rotation or crop: ffmpeg adds no filter of its own, sized at the first frame. */
+  asStored?: true;
 }
 /** How far a frame window moves one clip's stream: K of its output frames are never produced. */
 interface Shift {
@@ -2369,13 +2374,10 @@ function buildSingleRenderCommandOnce(
             const fitted = fittedPixels(box, ta.sizeW, ta.sizeH, pc.media.crop, facts);
             return { reader, loop: stillLoop(reader, fps, facts, fitted) };
           })()
-        : (() => {
-            const facts = frameFactsOf(clip[DECODED_FRAME_FIELD]);
-            return {
-              frameBytes: decodedFrameBytes(facts),
-              ...(facts && facts.rotation === undefined ? { upright: true as const } : {}),
-            };
-          })()),
+        : {
+            frameBytes: decodedFrameBytes(frameFactsOf(clip[DECODED_FRAME_FIELD])),
+            ...(clip[AS_STORED_FIELD] === true ? { asStored: true as const } : {}),
+          }),
     };
     const span = onCanvasSec(pc);
     if (win) {
@@ -2536,7 +2538,7 @@ function buildSingleRenderCommandOnce(
   const keepsGraph = new Set(
     pass === "audio"
       ? []
-      : vrecs.filter((r) => inputs[r.inputIdx].upright && takesNewSizes(r)).map((r) => r.inputIdx),
+      : vrecs.filter((r) => inputs[r.inputIdx].asStored && takesNewSizes(r)).map((r) => r.inputIdx),
   );
   // Today's count (exportOptions.ts `decoderThreads`), raised to what a share of the ceiling holds for these inputs' decoded frames
   // (decoderBudget.ts), then capped by the rung.

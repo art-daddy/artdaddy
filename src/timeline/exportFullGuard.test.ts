@@ -1865,17 +1865,26 @@ async function runC(
       });
     const plan = (spec?.meta.plan ?? {}) as Any;
     const telemetry = (spec?.meta.telemetry ?? {}) as Any;
-    // art-daddy/backlog#1100: every command that draws the clip keeps its graph when the file's picture size changes partway, and no other
-    // input gets that option. Checked here, for every call of the table, and then taken out of the hashed record (keptGraph.ts), so that the
-    // fixtures hold the rest byte for byte. The clip's sound is read through an input of its own, without it.
+    // art-daddy/backlog#1100: every input the graph draws the clip from keeps it when the file's picture size changes partway, and no other input
+    // gets that option (the clip's sound is read through an input of its own). Checked here, for every call of the table, and then taken out of
+    // the hashed record (keptGraph.ts), so that the fixtures hold the rest byte for byte.
     for (const [index, command] of (spec ? [spec.args, ...(spec.steps ?? [])] : []).entries()) {
+      const at = command.indexOf("-filter_complex");
+      // A graph staged in a file is not on the command line: there the command keeps the graph for one of its reads of the clip.
+      const graph = at < 0 ? null : command[at + 1];
       const reads: boolean[] = [];
-      command.forEach((arg, at) => {
+      let input = -1;
+      command.forEach((arg, i) => {
         if (arg !== "-i") return;
-        const options = command.slice(at > 0 ? command.lastIndexOf("-i", at - 1) + 1 : 0, at);
+        input += 1;
+        const options = command.slice(i > 0 ? command.lastIndexOf("-i", i - 1) + 1 : 0, i);
         const kept = options.includes("-reinit_filter:v");
-        if (command[at + 1].endsWith("a.mp4")) reads.push(kept);
-        else expect(kept, `${row.key}: command ${index}, ${command[at + 1]}`).toBe(false);
+        const clip = command[i + 1].endsWith("a.mp4");
+        if (clip && graph === null) reads.push(kept);
+        else
+          expect(kept, `${row.key}: command ${index}, input ${input} ${command[i + 1]}`).toBe(
+            clip && graph!.includes(`[${input}:v`),
+          );
       });
       if (reads.length && command.includes("-c:v"))
         expect(reads, `${row.key}: command ${index} keeps its graph`).toContain(true);

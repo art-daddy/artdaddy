@@ -5,9 +5,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { CommandRunner } from "../tools/command";
 import {
+  AS_STORED_ENTRIES,
+  AS_STORED_FIELD,
   DECODED_FRAME_FIELD,
   __resetDecodedFrames,
   noteDecodedFrames,
+  parseAsStored,
   parseFrameProbe,
   readDecodedFrame,
   readFramesNow,
@@ -111,19 +114,6 @@ describe("the decoded frames of an export's sources", () => {
     ).toStrictEqual({ width: 640, height: 360, pixFmt: "yuv420p", chroma: "left" });
   });
 
-  it("reads a source's turn from its display matrix (render.ts keeps a turned file's graph as before)", () => {
-    const probe = (side?: object) =>
-      parseFrameProbe(
-        JSON.stringify({
-          streams: [{ width: 1920, height: 1080, ...(side ? { side_data_list: [side] } : {}) }],
-        }),
-      );
-    // as the shipped ffprobe writes them: a turned file, a mirrored one (rotation 0), one with no matrix
-    expect(probe({ rotation: -90 })?.rotation).toBe(-90);
-    expect(probe({ rotation: 0 })?.rotation).toBe(0);
-    expect(probe()).not.toHaveProperty("rotation");
-  });
-
   it("keeps on the render's copy the colour ffprobe gives when asked as the export asks", async () => {
     const stream = {
       codec_name: "hevc",
@@ -167,7 +157,7 @@ describe("the decoded frames of an export's sources", () => {
     });
   });
 
-  it("keeps each video clip's frame on the render's copy, one probe a source, and leaves stills, sound and unreadable sources without one", async () => {
+  it("keeps each video clip's frame on the render's copy, one probe and one fresh read a source, and leaves stills, sound and unreadable sources without one", async () => {
     const { ctx, probed } = pc({
       "/a.mp4": { width: 1920, height: 1080, pix_fmt: "yuv420p" },
       "/b.mov": { width: 3840, height: 2160, pix_fmt: "yuv422p10le" },
@@ -199,7 +189,7 @@ describe("the decoded frames of an export's sources", () => {
     ]);
     expect(p[0]).not.toHaveProperty(DECODED_FRAME_FIELD);
     expect(m[0]).not.toHaveProperty(DECODED_FRAME_FIELD);
-    expect([...probed].sort()).toEqual(["/a.mp4", "/b.mov", "/gone.mp4"]);
+    expect([...probed].sort()).toEqual(["/a.mp4", "/a.mp4", "/b.mov", "/b.mov", "/gone.mp4"]);
   });
 
   it("asks again only when the file has changed, or when it could not be read", async () => {
@@ -235,6 +225,58 @@ describe("the decoded frames of an export's sources", () => {
     } as Any;
     await expect(noteDecodedFrames(ctx, timeline, OPEN_READ)).resolves.toBeUndefined();
     expect(timeline.tracks[0].clips?.[0]).not.toHaveProperty(DECODED_FRAME_FIELD);
+  });
+});
+
+// The review of art-daddy/artdaddy#322: ffmpeg puts a turn, flip or crop filter of its own in front of a source with a display matrix (on the
+// stream or in the frames) or a container crop, sized at the first frame, so only a source read without them may keep its first graph.
+describe("whether ffmpeg hands a source's frames on as stored is read from the file at every export", () => {
+  const probe = (stream: object, frame: object | null = {}) =>
+    JSON.stringify({ streams: [stream], frames: frame ? [{ width: 192, ...frame }] : [] });
+  const side = (side_data_type: string, more: object = {}) => ({
+    side_data_list: [{ side_data_type, ...more }],
+  });
+
+  it.each([
+    ["nothing said", probe({}), true],
+    [
+      "the encoder's own frame data",
+      probe({}, side("H.26[45] User Data Unregistered SEI message")),
+      true,
+    ],
+    ["a turn on the stream", probe(side("Display Matrix", { rotation: -90 })), false],
+    ["a mirrored stream (rotation 0)", probe(side("Display Matrix", { rotation: 0 })), false],
+    ["a flip carried by the frames", probe({}, side("3x3 displaymatrix", { rotation: 0 })), false],
+    ["a crop set by the container", probe(side("Frame Cropping", { crop_top: 8 })), false],
+    ["no frame read", probe({}, null), false],
+    ["no answer", "", false],
+  ])("%s", (_name, stdout, asStored) => {
+    expect(parseAsStored(stdout)).toBe(asStored);
+  });
+
+  it("asks again at every load, whatever the cache holds of a file of the same size", async () => {
+    let turned = false;
+    const runner: CommandRunner = {
+      run: async (_program, args) => ({
+        code: 0,
+        stdout: args.includes(AS_STORED_ENTRIES)
+          ? probe(turned ? side("Display Matrix", { rotation: 0 }) : {})
+          : JSON.stringify({ streams: [{ width: 192, height: 108, pix_fmt: "yuv420p" }] }),
+        stderr: "",
+      }),
+    };
+    const ctx = { store: { byteSize: async () => 4449 } as Any, runner };
+    const load = async () => {
+      const timeline = {
+        canvas: { width: 96, height: 54, fps: 30 },
+        tracks: [{ id: "v", kind: "video", clips: [clip("1", "/linked.mp4")] }],
+      } as Any as Timeline;
+      await noteDecodedFrames(ctx, timeline, OPEN_READ);
+      return timeline.tracks[0].clips![0][AS_STORED_FIELD];
+    };
+    expect(await load()).toBe(true);
+    turned = true;
+    expect(await load()).toBeUndefined();
   });
 });
 

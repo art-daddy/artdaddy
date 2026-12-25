@@ -52,8 +52,6 @@ export interface DecodedFrameFacts {
   readonly primaries?: string;
   readonly transfer?: string;
   readonly chroma?: string;
-  /** The display matrix's rotation in degrees, absent without one: ffmpeg then turns the frames with filters sized at the first frame. */
-  readonly rotation?: number;
 }
 
 /** The colour facts {@link DecodedFrameFacts} may carry. */
@@ -108,14 +106,7 @@ export function frameFactsOf(value: unknown): DecodedFrameFacts | null {
     const said = record[key];
     if (typeof said === "string" && said) colour[key] = said;
   }
-  const { rotation } = record;
-  return {
-    width,
-    height,
-    pixFmt: typeof pixFmt === "string" && pixFmt ? pixFmt : null,
-    ...colour,
-    ...(typeof rotation === "number" && Number.isFinite(rotation) ? { rotation } : {}),
-  };
+  return { width, height, pixFmt: typeof pixFmt === "string" && pixFmt ? pixFmt : null, ...colour };
 }
 
 /** The frame threads each video input of one command may have so that together they hold at most {@link DECODER_SHARE} of `ceilingBytes`:
