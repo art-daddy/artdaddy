@@ -52,6 +52,104 @@ fn a_partial_that_is_gone_proves_no_save_and_its_destination_becomes_free() {
 }
 
 #[test]
+fn a_publish_that_cannot_be_done_says_why_and_keeps_the_film_for_another_try() {
+  let dir = tempfile::tempdir().unwrap();
+  let jobs = owner(&dir.path().join("journal"));
+  let refused = verified(&jobs, dir.path(), "refused");
+  std::fs::create_dir(&refused.dest_path).unwrap();
+  let said = jobs.publish_delivery(&refused.id).unwrap_err();
+  assert!(said.starts_with(SAVE_FAILED), "{said}");
+  assert_eq!(state(&jobs, &refused.id), "verified");
+  assert_eq!(std::fs::read(&refused.stage_path).unwrap(), FILM);
+
+  let gone = verified(&jobs, dir.path(), "gone");
+  std::fs::remove_file(&gone.stage_path).unwrap();
+  assert_eq!(jobs.publish_delivery(&gone.id).unwrap_err(), NOT_AT_DESTINATION);
+
+  let videos = dir.path().join("videos");
+  std::fs::create_dir(&videos).unwrap();
+  let away = verified(&jobs, &videos, "away");
+  std::fs::rename(&videos, dir.path().join("away")).unwrap();
+  let said = jobs.publish_delivery(&away.id).unwrap_err();
+  assert!(said.starts_with(DESTINATION_UNREAD), "{said}");
+  assert_eq!(state(&jobs, &away.id), "verified");
+}
+
+/// Another program holding a file, as a virus scanner or a sync client does: nothing of it can be read meanwhile.
+#[cfg(windows)]
+fn held(path: &str) -> std::fs::File {
+  use std::os::windows::fs::OpenOptionsExt;
+  std::fs::OpenOptions::new().read(true).share_mode(0).open(path).unwrap()
+}
+
+#[cfg(windows)]
+#[test]
+fn a_file_that_cannot_be_read_is_named_as_the_one_it_is_and_saved_once_it_can() {
+  let dir = tempfile::tempdir().unwrap();
+  let root = dir.path().join("journal");
+  let jobs = owner(&root);
+  let delivery = intent(&jobs, dir.path(), "held");
+  render_bytes(&jobs, &delivery, FILM);
+  let partial = format!("{STAGED_UNREADABLE} [windows 32]");
+  let holder = held(&delivery.stage_path);
+  let said = jobs.verify_delivery(&delivery.id).map(|_| ()).unwrap_err();
+  assert!(said.starts_with(&partial), "{said}");
+  drop(holder);
+  jobs.verify_delivery(&delivery.id).unwrap();
+  let holder = held(&delivery.stage_path);
+  let said = jobs.publish_delivery(&delivery.id).map(|_| ()).unwrap_err();
+  assert!(said.starts_with(&partial), "{said}");
+  drop(holder);
+
+  // The retry after the move: the film is at its destination, which cannot be read yet.
+  let moved = stopped_at_its_move(&root.with_file_name("moved"), dir.path(), "moved");
+  std::fs::rename(&moved.stage_path, &moved.dest_path).unwrap();
+  let jobs = owner(&root.with_file_name("moved"));
+  let destination = format!("{DESTINATION_UNREAD} [windows 32]");
+  let holder = held(&moved.dest_path);
+  let said = jobs.publish_delivery(&moved.id).map(|_| ()).unwrap_err();
+  assert!(said.starts_with(&destination), "{said}");
+  assert_eq!(state(&jobs, &moved.id), "publishing", "neither saved nor ended");
+  drop(holder);
+  assert_eq!(jobs.publish_delivery(&moved.id).unwrap().state, "published");
+  // A saved export whose file cannot be read now says the same, not that the file is gone.
+  let holder = held(&moved.dest_path);
+  let said = jobs.publish_delivery(&moved.id).map(|_| ()).unwrap_err();
+  assert!(said.starts_with(&destination), "{said}");
+  drop(holder);
+  std::fs::write(&moved.dest_path, b"an unrelated one").unwrap();
+  assert_eq!(jobs.publish_delivery(&moved.id).unwrap_err(), NOT_AT_DESTINATION);
+}
+
+#[test]
+fn a_finished_film_is_given_up_only_when_nothing_is_left_of_it() {
+  // Its folder was deleted on a drive that answers: the film is gone, and the export ends.
+  let dir = tempfile::tempdir().unwrap();
+  let jobs = owner(&dir.path().join("journal"));
+  let videos = dir.path().join("videos");
+  std::fs::create_dir(&videos).unwrap();
+  let delivery = verified(&jobs, &videos, "deleted");
+  std::fs::remove_dir_all(&videos).unwrap();
+  assert!(jobs.fail_delivery(&delivery.id).unwrap());
+
+  // What a drive that does not answer looks like.
+  let partial = dir.path().join("film.partial");
+  assert!(!out_of_reach(&partial), "nothing of that name on a drive that answers");
+  assert!(!out_of_reach(&videos.join("film.partial")), "nor in a folder that was deleted");
+  std::fs::write(&partial, FILM).unwrap();
+  assert!(!out_of_reach(&partial));
+  let unplugged = if cfg!(windows) {
+    let drive = ('D'..='Z').rev().map(|letter| format!("{letter}:\\")).find(|drive| !Path::new(drive).is_dir()).unwrap();
+    format!("{drive}videos\\film.partial")
+  } else if cfg!(target_os = "macos") {
+    "/Volumes/artdaddy-not-mounted/film.partial".to_string()
+  } else {
+    return;
+  };
+  assert!(out_of_reach(Path::new(&unplugged)), "{unplugged}");
+}
+
+#[test]
 fn a_folder_that_is_away_proves_neither_a_save_nor_a_failure() {
   let dir = tempfile::tempdir().unwrap();
   let root = dir.path().join("journal");

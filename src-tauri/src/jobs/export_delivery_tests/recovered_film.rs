@@ -178,6 +178,8 @@ fn a_stop_and_the_end_of_the_app_end_the_playing_at_once() {
       assert!(jobs.verify_delivery(&delivery.id).is_err());
       continue;
     }
+    // The page's word that it failed, while the app closes, does not give the film up.
+    assert!(!jobs.fail_delivery(&delivery.id).unwrap());
     drop(jobs);
     let jobs = launch(dir.path());
     assert!(jobs.recover_exports().is_empty());

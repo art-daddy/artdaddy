@@ -48,6 +48,9 @@ impl Players {
     for decoder in &running.decoders { let _ = decoder.kill(); }
   }
 
+  /// Whether the app is closing.
+  pub(super) fn closed(&self) -> bool { self.running().closed }
+
   #[cfg(test)]
   pub(super) fn count(&self) -> usize { self.running().decoders.len() }
 }

@@ -993,32 +993,52 @@ fn artifact_identity(path: &Path) -> Result<ArtifactIdentity, String> {
 }
 
 fn artifact_identity_checked(path: &Path, check: &dyn Fn() -> Result<(), String>) -> Result<ArtifactIdentity, String> {
-  finished_identity(path, false, check)
+  finished_identity(None, path, false, check)
 }
 
-/// The identity of a finished export. `mp4` says that the app's own ffmpeg wrote the file as an MP4: the bytes read for the checksum
-/// are then held against the file's own list of pictures and sound on the way (finished.rs), and a file that disagrees is refused.
-fn finished_identity(path: &Path, mp4: bool, check: &dyn Fn() -> Result<(), String>) -> Result<ArtifactIdentity, String> {
+/// What the app was doing with a file when it failed, in the words that open such a failure. The page reads the reason it shows a person
+/// from them (src/api/exportReason.ts): the system's own words are in the PC's language, and do not say which file they are about.
+const SAVE_FAILED: &str = "the finished file could not be saved";
+const STAGED_UNREADABLE: &str = "the finished file could not be checked";
+const DESTINATION_UNREAD: &str = "the destination could not be read";
+/// The partial is gone and the checked film is not at its destination either.
+const NOT_AT_DESTINATION: &str = "the finished file is not at its destination";
+
+/// The system's refusal at `step`, with the system and its error number: `a source file could not be read [windows 32]: ...`. A number
+/// says nothing without its system: 112 is a full disk on Windows and a host that is down on Linux.
+fn step_failed(step: &str, error: &std::io::Error) -> String {
+  match error.raw_os_error() {
+    Some(number) => format!("{step} [{} {number}]: {error}", std::env::consts::OS),
+    None => format!("{step}: {error}"),
+  }
+}
+
+/// The identity of a finished export, read during `step`, which opens every failure of the file itself (what `check` refuses, a stop or a
+/// deadline, keeps its own words). `mp4` says that the app's own ffmpeg wrote the file as an MP4: the bytes read for the checksum are then
+/// held against the file's own list of pictures and sound on the way (finished.rs), and a file that disagrees is refused.
+fn finished_identity(step: Option<&str>, path: &Path, mp4: bool, check: &dyn Fn() -> Result<(), String>) -> Result<ArtifactIdentity, String> {
+  let refused = |error: std::io::Error| step.map_or_else(|| error.to_string(), |step| step_failed(step, &error));
+  let unfit = |words: &str| step.map_or_else(|| words.to_string(), |step| format!("{step}: {words}"));
   check()?;
-  let mut file = std::fs::File::open(path).map_err(|error| error.to_string())?;
-  let before = file.metadata().map_err(|error| error.to_string())?;
-  if !before.is_file() || before.len() == 0 { return Err("export artifact is empty or not a file".into()); }
-  let mut walk = if mp4 { finished::Walk::open(&mut file, before.len(), &|error| error.to_string())? } else { None };
+  let mut file = std::fs::File::open(path).map_err(refused)?;
+  let before = file.metadata().map_err(refused)?;
+  if !before.is_file() || before.len() == 0 { return Err(unfit("export artifact is empty or not a file")); }
+  let mut walk = if mp4 { finished::Walk::open(&mut file, before.len(), &refused)? } else { None };
   let mut hash = Sha256::new();
   let mut buffer = vec![0u8; 1024 * 1024];
   let mut size = 0;
   loop {
     check()?;
-    let count = file.read(&mut buffer).map_err(|error| error.to_string())?;
+    let count = file.read(&mut buffer).map_err(refused)?;
     if count == 0 { break; }
     size += count as u64;
     hash.update(&buffer[..count]);
     if let Some(walk) = &mut walk { walk.feed(&buffer[..count])?; }
   }
-  let after = file.metadata().map_err(|error| error.to_string())?;
+  let after = file.metadata().map_err(refused)?;
   check()?;
   if size != before.len() || size != after.len() || before.modified().ok() != after.modified().ok() {
-    return Err("export artifact changed while hashing".into());
+    return Err(unfit("export artifact changed while hashing"));
   }
   if let Some(walk) = walk { walk.finish()?; }
   Ok(ArtifactIdentity { sha256: format!("{:x}", hash.finalize()), size })
@@ -1040,8 +1060,20 @@ fn entry_at(path: &Path) -> Result<bool, String> {
   match std::fs::symlink_metadata(path) {
     Ok(_) => Ok(true),
     Err(error) if error.kind() == std::io::ErrorKind::NotFound && path.parent().is_some_and(Path::is_dir) => Ok(false),
-    Err(_) => Err("the folder for the finished file could not be used: the destination is unavailable".into()),
+    Err(error) => Err(step_failed(DESTINATION_UNREAD, &error)),
   }
+}
+
+/// Whether the app cannot say now what became of the partial at `path`: looking at it fails, and not because nothing of its name is on a
+/// drive that answers. Such a finished film is not given up (`end_delivery`). A folder deleted on a drive that answers is not out of reach.
+fn out_of_reach(path: &Path) -> bool {
+  std::fs::symlink_metadata(path).is_err_and(|error| error.kind() != std::io::ErrorKind::NotFound || !drive_of(path).is_dir())
+}
+
+/// The drive `path` is on: its root, or on a Mac its volume under /Volumes, whose folder goes away with the drive.
+fn drive_of(path: &Path) -> &Path {
+  path.ancestors().find(|folder| cfg!(target_os = "macos") && folder.parent() == Some(Path::new("/Volumes")))
+    .or_else(|| path.ancestors().last()).unwrap_or(path)
 }
 
 /// What became of the one move of a verified export, from its partial to its destination.
@@ -1058,14 +1090,19 @@ enum Landed {
 /// What really landed at an export's destination. Only the verified file itself proves a save; a partial that is gone proves nothing
 /// (art-daddy/backlog#545). An error when that cannot be seen now, which proves nothing either.
 fn landed(delivery: &ExportDelivery) -> Result<Landed, String> {
-  if entry_at(Path::new(&delivery.stage_path))? { return Ok(Landed::Staged); }
+  // A saved export has no partial to look for.
+  if delivery.state != "published" && entry_at(Path::new(&delivery.stage_path))? { return Ok(Landed::Staged); }
   let destination = Path::new(&delivery.dest_path);
   let Some(verified) = &delivery.identity else { return Ok(Landed::Nowhere) };
+  if !entry_at(destination)? { return Ok(Landed::Nowhere); }
   // A file of another size need not be read.
-  if !entry_at(destination)? || !std::fs::metadata(destination).is_ok_and(|found| found.is_file() && found.len() == verified.size) {
-    return Ok(Landed::Nowhere);
+  match std::fs::metadata(destination) {
+    Ok(found) if found.is_file() && found.len() == verified.size => {}
+    Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(step_failed(DESTINATION_UNREAD, &error)),
+    _ => return Ok(Landed::Nowhere),
   }
-  Ok(if artifact_identity(destination)? == *verified { Landed::Here } else { Landed::Nowhere })
+  let there = finished_identity(Some(DESTINATION_UNREAD), destination, false, &|| Ok(()))?;
+  Ok(if there == *verified { Landed::Here } else { Landed::Nowhere })
 }
 
 const EXPORT_RECEIPT_LIMIT_BYTES: u64 = 8 * 1024 * 1024;
@@ -2419,7 +2456,10 @@ impl Supervisor {
     }
     let mut next = delivery.clone();
     // An encoder that ended with 0 does not say that its bytes arrived (art-daddy/backlog#545): its MP4 is held against its own list.
-    next.identity = Some(finished_identity(Path::new(&delivery.stage_path), rendered_mp4(&delivery), &check)?);
+    let stage = Path::new(&delivery.stage_path);
+    // A drive that went away is named as that, not as a fault of the file on it.
+    let checked = finished_identity(Some(STAGED_UNREADABLE), stage, rendered_mp4(&delivery), &check);
+    next.identity = Some(checked.map_err(|error| entry_at(stage).err().unwrap_or(error))?);
     if kept.is_some() && next.identity.as_ref() != kept { return Err("export artifact identity differs from the verified one".into()); }
     if matches!(delivery.source, DeliverySource::Copy { .. }) {
       let expected = delivery.sources.first().ok_or("copy export has no source identity")?;
@@ -2492,17 +2532,15 @@ impl Supervisor {
     let expected = captured.identity.as_ref().ok_or("export has no verified identity")?;
     let saved = captured.state == "published";
     let checked_stage = !saved && entry_at(Path::new(&captured.stage_path))?;
-    if checked_stage && self.must_play(&captured) { return Err("export artifact was not played through since the app was opened".into()); }
-    if checked_stage || saved {
-      let checked_path = if checked_stage { &captured.stage_path } else { &captured.dest_path };
+    if checked_stage {
+      if self.must_play(&captured) { return Err("export artifact was not played through since the app was opened".into()); }
+      let stage = Path::new(&captured.stage_path);
       // Held against its list here too: an older version may have verified it without that.
-      let actual = finished_identity(Path::new(checked_path), checked_stage && rendered_mp4(&captured), &|| {
-        if checked_stage { captured.check_execution_clock(now_ms())?; }
-        Ok(())
-      })?;
+      let actual = finished_identity(Some(STAGED_UNREADABLE), stage, rendered_mp4(&captured), &|| captured.check_execution_clock(now_ms()))
+        .map_err(|error| entry_at(stage).err().unwrap_or(error))?;
       if actual != *expected { return Err("export artifact identity differs at publication".into()); }
     } else if landed(&captured)? != Landed::Here {
-      return Err("export was interrupted and its finished file is not where it was to be saved; export again".into());
+      return Err(NOT_AT_DESTINATION.into());
     }
     let mut deliveries = self.deliveries.lock().map_err(|error| error.to_string())?;
     // Where the file goes: its destination, or, for a recovery that finds anything there, a free name beside it (decided
@@ -2541,7 +2579,7 @@ impl Supervisor {
           retryable.state = "verified".into();
           persist_delivery(root, &retryable)?;
           *delivery = retryable;
-          return Err(error.to_string());
+          return Err(step_failed(SAVE_FAILED, &error));
         }
       }
     }
@@ -2563,7 +2601,8 @@ impl Supervisor {
   }
 
   /// Ends an export that was not saved, as "cancelled" or "failed". False when it has ended already, or when its film is at its
-  /// destination: a saved film stays saved.
+  /// destination: a saved film stays saved. Also false, for "failed", while a finished film cannot be checked: the app is closing, or its
+  /// drive does not answer. That says nothing about the film, which stays for the next look. A stop ("cancelled") still ends it.
   fn end_delivery(&self, id: &str, state: &str) -> Result<bool, String> {
     let root = self.journal()?;
     // One lock from the look at the disk to the record of the end: a move at the same moment is either seen here, or finds the export
@@ -2576,6 +2615,9 @@ impl Supervisor {
       self.record_published(root, delivery);
       return Ok(false);
     }
+    let finished = delivery.producer_complete && matches!(delivery.source, DeliverySource::Render { .. }) &&
+      matches!(delivery.state.as_str(), "prepared" | "verified" | "publishing");
+    if state == "failed" && finished && (self.players.closed() || out_of_reach(Path::new(&delivery.stage_path))) { return Ok(false); }
     let mut next = delivery.clone();
     next.state = state.into();
     persist_delivery(root, &next)?;
