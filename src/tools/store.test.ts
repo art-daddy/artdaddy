@@ -1,6 +1,7 @@
 import fc from "fast-check";
 import { afterEach, describe, expect, it } from "vitest";
 
+import { onMachine, type Machine } from "../test/machine";
 import {
   clipAbs,
   isProjectDirDead,
@@ -850,7 +851,8 @@ describe("the folder a write makes first is the file's own, however its path is 
     writeProjectText: (s, path) => s.writeProjectText(path, "x"),
   };
 
-  it.each<[string, string, string[]]>([
+  // `//x/y` is a share's root only under Windows' rules: Mac and Linux read it as `/x/y`, an ordinary folder.
+  it.each<[string, string, string[], Machine?]>([
     ["Windows", "C:\\Users\\me\\Desktop\\bundle.zip", ["C:\\Users\\me\\Desktop"]],
     ["both slashes", "C:/Users\\me/out\\bundle.zip", ["C:/Users\\me/out"]],
     ["a network share", "\\\\nas\\media\\out\\bundle.zip", ["\\\\nas\\media\\out"]],
@@ -860,7 +862,16 @@ describe("the folder a write makes first is the file's own, however its path is 
     ["a drive root", "C:\\bundle.zip", []],
     ["a drive root, forward slash", "E:/bundle.zip", []],
     ["a share's root", "\\\\nas\\media\\bundle.zip", []],
-    ["a share's root, forward slashes", "//nas/media/bundle.zip", []],
+    ["a share's root, forward slashes", "//nas/media/bundle.zip", [], "windows"],
+    [
+      "a share's folder, forward slashes",
+      "//nas/media/out/bundle.zip",
+      ["//nas/media/out"],
+      "windows",
+    ],
+    ["a Linux folder spelled with //", "//mnt/Out/bundle.zip", ["//mnt/Out"], "linux"],
+    ["a Linux name with a backslash, under //", "//mnt/Out/a\\b.zip", ["//mnt/Out"], "linux"],
+    ["a Mac folder spelled with //", "//Volumes/Out/bundle.zip", ["//Volumes/Out"], "macos"],
     ["the filesystem's root", "/bundle.zip", []],
     ["a bare name", "bundle.zip", []],
     ["a drive root, doubled slash", "D:\\\\bundle.zip", []],
@@ -871,7 +882,8 @@ describe("the folder a write makes first is the file's own, however its path is 
       "\\\\?\\UNC\\nas\\media\\out\\bundle.zip",
       ["\\\\?\\UNC\\nas\\media\\out"],
     ],
-  ])("%s", async (_where, path, folders) => {
+  ])("%s", async (_where, path, folders, machine) => {
+    if (machine) onMachine(machine);
     for (const [name, write] of Object.entries(writers)) {
       const fs = new FolderFs();
       await write(new ProjectStoreAccess(DIR, fs), path);

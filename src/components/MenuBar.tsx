@@ -28,7 +28,6 @@ import { useProjects } from "../store/projects";
 import { CHIP_ROW_NOTES } from "../timeline/chipRow";
 import { holdExportPreparation } from "../timeline/exportPreparation";
 import { frameAtSeconds } from "../timeline/frames";
-import { displayFolder } from "../timeline/exportQuestions";
 import { summarizeRenderWorkload, type RenderWorkload } from "../timeline/renderPlan";
 import ExportDialog, { type ExportSettings } from "./ExportDialog";
 import { DiscordIcon } from "./DiscordIcon";
@@ -169,12 +168,12 @@ export default function MenuBar() {
     if (!store) return null;
     const { defaultExportStemOf } = await import("../timeline/render");
     const { save } = await import("@tauri-apps/plugin-dialog");
-    const { joinPath } = await import("../tools/store");
+    const { dialogPath, joinPath } = await import("../tools/store");
     const name = `${await defaultExportStemOf(store)}.mp4`;
     const dir = lastExportDir() ?? (await store.downloadDir());
     return await save({
       title: "Export video",
-      defaultPath: dir ? displayFolder(joinPath(dir, name)) : name,
+      defaultPath: dir ? dialogPath(joinPath(dir, name)) : name,
       filters: [{ name: "MP4 video", extensions: ["mp4"] }],
     });
   };

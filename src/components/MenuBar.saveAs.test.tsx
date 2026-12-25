@@ -78,6 +78,7 @@ import { __setExportFlag } from "../api/exportFlags";
 import { useExportJob } from "../store/exportJob";
 import { __resetExportQueue, submitExport, whenExportsSettle } from "../timeline/exportQueue";
 import { plainFailure } from "../timeline/exportWords";
+import { onMachine } from "../test/machine";
 import { ExportMemFs } from "../test/timelineKit";
 import { ProjectStoreAccess } from "../tools/store";
 
@@ -109,6 +110,7 @@ function restartExport() {
 }
 
 beforeEach(() => {
+  onMachine("windows"); // the folders here are Windows ones, unless a case says otherwise
   vi.clearAllMocks();
   localStorage.clear();
   useExportJob.getState().reset();
@@ -217,6 +219,42 @@ describe("Export Video → Save As", () => {
         expect.objectContaining({ defaultPath: "C:\\Users\\test\\Downloads\\Alpha Cut.mp4" }),
       ),
     );
+  });
+
+  it("offers a Linux folder spelled with // as it is, so accepting it exports into that folder", async () => {
+    onMachine("linux");
+    const downloadDir = ed.store.downloadDir;
+    ed.store.downloadDir = async () => "//mnt/Deliverables";
+    // The person accepts what the dialog offers.
+    save.mockImplementation(async (o?: { defaultPath?: string }) => o?.defaultPath ?? null);
+    try {
+      startExport();
+      await waitFor(() =>
+        expect(runTool).toHaveBeenCalledWith(
+          "export",
+          expect.objectContaining({ output_path: "//mnt/Deliverables/Alpha Cut.mp4" }),
+          expect.anything(),
+        ),
+      );
+    } finally {
+      ed.store.downloadDir = downloadDir;
+    }
+  });
+
+  it("starts Save As on a Windows share with backslashes, which is all the Windows dialog takes", async () => {
+    const downloadDir = ed.store.downloadDir;
+    ed.store.downloadDir = async () => "\\\\nas\\media\\Exports";
+    try {
+      startExport();
+      await waitFor(() =>
+        expect(save).toHaveBeenCalledWith(
+          expect.objectContaining({ defaultPath: "\\\\nas\\media\\Exports\\Alpha Cut.mp4" }),
+        ),
+      );
+      await waitFor(() => expect(runTool).toHaveBeenCalled());
+    } finally {
+      ed.store.downloadDir = downloadDir;
+    }
   });
 
   it("reports a save-dialog failure instead of silently exporting somewhere else", async () => {

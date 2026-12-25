@@ -4,6 +4,7 @@
 // fs plugin in production, a mock/Node fs in tests. Ports the Python
 // `_resolve_media_ref` + `Library.resolve` logic (src/akaru).
 
+import { hostInfo } from "../platform/host";
 import { type AppCache, appCacheFor } from "./appCache";
 import { currentProjectSession } from "./coordinator";
 import { workRoot } from "./workFolder";
@@ -145,16 +146,16 @@ function baseName(p: string): string {
 }
 
 /** The folder a write at `path` must make first, or "" where there is none to make (a bare name, or a file right at a
- *  drive's, a share's or the filesystem's root). `\` separates only in a Windows path: in a Mac or Linux path it is part
- *  of a name. */
+ *  drive's, a share's or the filesystem's root). Windows' rules hold on Windows and for a path spelled its way; Mac and
+ *  Linux read `//x/y` as `/x/y`, an ordinary folder, and `\` as part of a name. */
 function parentDir(path: string): string {
-  const posix = path.startsWith("/") && !path.startsWith("//");
-  const cut = posix
-    ? path.lastIndexOf("/")
-    : Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
+  const windows = hostInfo().os === "windows" || /^([a-z]:|\\\\)/i.test(path);
+  const cut = windows
+    ? Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"))
+    : path.lastIndexOf("/");
   if (cut <= 0) return "";
-  const parent = path.slice(0, cut).replace(posix ? /\/+$/ : /[\\/]+$/, "");
-  return WINDOWS_ROOT.test(parent) ? "" : parent;
+  const parent = path.slice(0, cut).replace(windows ? /[\\/]+$/ : /\/+$/, "");
+  return windows && WINDOWS_ROOT.test(parent) ? "" : parent;
 }
 
 /** A drive, a share (`\\server\share`) or the extended spelling of one (`\\?\UNC\server\share`): nothing to make. */
@@ -170,6 +171,12 @@ const WINDOWS_ROOT =
 export function isUnsafeAgentRef(ref: string): boolean {
   const s = (ref ?? "").trim();
   return isAbsolute(s) || s.split(/[\\/]+/).some((seg) => seg === "..");
+}
+
+/** `path` as a native file dialog takes it. The Windows one refuses forward slashes, and the dialog plugin leaves a
+ *  share's leading `//`, so the chooser would start elsewhere. Mac and Linux get the path as it is. */
+export function dialogPath(path: string): string {
+  return hostInfo().os === "windows" ? path.replace(/\//g, "\\") : path;
 }
 
 /** Join path segments with POSIX separators (accepted by Tauri fs on Windows). */
