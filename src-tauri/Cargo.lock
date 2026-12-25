@@ -118,6 +118,7 @@ version = "0.32.2"
 dependencies = [
  "cc",
  "glob",
+ "httparse",
  "keyring",
  "libc",
  "log",

@@ -391,6 +391,17 @@ keeps the address it shipped with, so the server behind it can move without a ne
 no fallback to the hosting provider's own name. A build that sets `VITE_API_BASE_URL`, and the
 **About → Server** setting, still point the app anywhere else.
 
+A sign-in happens in the person's own browser, on `https://artdaddy.app/auth` (`auth-broker/index.html`,
+which the website serves a copy of), and comes back as a one-time code. `desktopAuth.ts` is the one judge
+of what comes back: it takes a code only with the state of the newest press of **Log in**, once, within
+ten minutes, and the code is worth nothing without the PKCE key that never left the app. There are two
+ways back. On Windows and Linux the app waits at a port of its own on this computer while a sign-in is
+open (`src-tauri/src/sign_in_return.rs`) and names it in the page's address as `return_port`; whoever gets
+in there is handed to the judge as the link the page would have opened. The page goes there by itself only
+after a sign-in made on it; for one the browser already had it waits for a press that names the account,
+because anybody can write such an address. The app's link, `artdaddy://auth/callback`, is the other way:
+the only one on macOS, and the one for a page that was given no port.
+
 `usage.ts` also reads two switches from the server's `/usage` reply, each off unless the newest reply
 says exactly so, and each belonging to the server that said it and the account it said it for.
 `identity.ts` numbers who the app acts for; the number moves synchronously when a sign-out starts, a

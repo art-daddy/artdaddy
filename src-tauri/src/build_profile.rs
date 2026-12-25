@@ -99,6 +99,12 @@ impl Profile {
     (!self.production).then(|| data_dir.join(self.data_folder).join("browser-profiles"))
   }
 
+  /// The link that brings this build's browser sign-in back: the one src/api/desktopAuth.ts takes, whatever other schemes
+  /// a lane registers. What comes back through the app's own door is handed over as this link (sign_in_return.rs).
+  pub fn sign_in_link(&self) -> String {
+    format!("{}://auth/callback", if self.production { SHIPPED_LINK_SCHEME } else { DEV_LINK_SCHEME })
+  }
+
   /// What the page is told before it runs: whether this is the shipped app. Its default server and its browser sign-in
   /// follow it (src/api/config.ts, src/api/desktopAuth.ts).
   pub fn page_script(&self) -> String {
@@ -572,6 +578,14 @@ mod tests {
   }
 
   // ---- The browser sign-in page a build may open (`open_desktop_auth`) ----
+
+  #[test]
+  fn a_sign_in_comes_back_as_the_builds_own_link_never_as_the_other_ones() {
+    assert_eq!(resolve(SHIPPED_IDENTIFIER, true).sign_in_link(), "artdaddy://auth/callback");
+    for test_build in [resolve(SHIPPED_IDENTIFIER, false), resolve("com.artdaddy.qa.export", true)] {
+      assert_eq!(test_build.sign_in_link(), "artdaddy-dev://auth/callback");
+    }
+  }
 
   #[test]
   fn the_shipped_app_opens_its_own_sign_in_page_and_nothing_else() {

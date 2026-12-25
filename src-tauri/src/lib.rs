@@ -26,6 +26,9 @@ mod reload_guard;
 mod runtime_health;
 #[cfg(desktop)]
 mod sidecar_run;
+// Where the browser brings a sign-in back to, on this computer only (sign_in_return.rs).
+#[cfg(desktop)]
+mod sign_in_return;
 #[cfg(desktop)]
 mod startup;
 #[cfg(desktop)]
@@ -798,6 +801,7 @@ pub fn run() {
     // The page's own sidecar runs (every tool's ffmpeg/ffprobe/whisper/yt-dlp/browser).
     .plugin(sidecar_run::plugin())
     .manage(StagedUpdate::default())
+    .manage(sign_in_return::Door::default())
     .invoke_handler(tauri::generate_handler![
       trash_path,
       kill_process_tree,
@@ -1001,13 +1005,53 @@ fn host_platform() -> (String, String) {
 /// deep link. A prefix match, not a bare host check, for the same reason as the MCP links above.
 /// A test build opens only its own sign-in page, on this computer, and takes its code back on its
 /// own link (build_profile.rs `may_open_sign_in_page`, art-daddy/backlog#465).
+///
+/// On Windows and Linux the page is also told where the app waits for the code on this computer
+/// (sign_in_return.rs), which spares the person the browser's question about the link. macOS keeps
+/// the link alone: there the system brings the app forward with it, and an app that brings itself
+/// forward may be left behind the browser.
 #[cfg(desktop)]
 #[tauri::command]
-fn open_desktop_auth(app: tauri::AppHandle, url: String) -> Result<(), String> {
+fn open_desktop_auth(
+  app: tauri::AppHandle,
+  door: tauri::State<'_, sign_in_return::Door>,
+  url: String,
+) -> Result<(), String> {
   let profile = build_profile_of(&app);
   if !profile.may_open_sign_in_page(&url) {
     return Err("refused: not the desktop-auth URL".to_string());
   }
+  let url = if cfg!(target_os = "macos") {
+    url
+  } else {
+    let running = app.clone();
+    door.address_for(&url, profile.sign_in_link(), move |link| take_sign_in(&running, link))
+  };
+  let opened = open_sign_in_page(&app, profile, url);
+  if opened.is_err() {
+    door.close();
+  }
+  opened
+}
+
+/// A sign-in that came back through the app's own door goes where one that came back as a link goes:
+/// the page gets the deep-link plugin's own event, and the one judge there decides
+/// (src/api/desktopAuth.ts). Then the app comes forward, as the system does for a link.
+#[cfg(desktop)]
+fn take_sign_in(app: &tauri::AppHandle, link: String) {
+  use tauri::{Emitter, Manager};
+  if let Err(e) = app.emit("deep-link://new-url", vec![link]) {
+    log::warn!("[sign-in] the page could not be told: {e}");
+  }
+  if let Some(window) = app.webview_windows().values().next() {
+    // A minimized window takes no focus.
+    let _ = window.unminimize();
+    let _ = window.set_focus();
+  }
+}
+
+#[cfg(desktop)]
+fn open_sign_in_page(app: &tauri::AppHandle, profile: &build_profile::Profile, url: String) -> Result<(), String> {
   if !profile.is_production() {
     if let Some(file) = std::env::var_os(build_profile::TEST_SIGN_IN_PAGE_FILE) {
       return std::fs::write(file, &url).map_err(|e| e.to_string());
