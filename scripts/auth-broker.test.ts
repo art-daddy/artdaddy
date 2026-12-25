@@ -43,6 +43,8 @@ interface Browser {
   startsAt?: number;
   /** The server's answer to each authorize call in turn; then `authorize`. */
   authorizeInTurn?: Server[];
+  /** How long the server takes to answer it, on the page's clock. */
+  authorizeTakes?: number;
 }
 
 async function runBroker(href: string, signedIn = false, browser: Browser = {}) {
@@ -81,12 +83,17 @@ async function runBroker(href: string, signedIn = false, browser: Browser = {}) 
       pressed.push(fn);
     },
   };
-  const formListeners: Array<{ type: string; fn: (event: { isTrusted: boolean }) => void }> = [];
+  type FormEvent = {
+    isTrusted: boolean;
+    key?: string;
+    target?: { closest(selector: string): object | null };
+  };
+  const formListeners: Array<{ type: string; fn: (event: FormEvent) => void }> = [];
   const form = {
     hidden: false,
     textContent: "",
     classList: { toggle() {} },
-    addEventListener(type: string, fn: (event: { isTrusted: boolean }) => void) {
+    addEventListener(type: string, fn: (event: FormEvent) => void) {
       formListeners.push({ type, fn });
     },
   };
@@ -99,10 +106,11 @@ async function runBroker(href: string, signedIn = false, browser: Browser = {}) 
     ["open", open],
   ]);
 
-  const newSession = () => ({
+  const newSession = (account = "person") => ({
+    id: account,
     getToken: async () => {
       if (tokenFails) throw new Error("no token");
-      return "clerk-token";
+      return account === "person" ? "clerk-token" : `token-of-${account}`;
     },
   });
   const sessionListeners: Array<(state: { session: unknown }) => void> = [];
@@ -119,6 +127,10 @@ async function runBroker(href: string, signedIn = false, browser: Browser = {}) 
     addListener: (fn: (state: { session: unknown }) => void) => {
       sessionListeners.push(fn);
     },
+  };
+  const switchAccount = (account: string) => {
+    clerk.session = newSession(account);
+    clerk.user = { primaryEmailAddress: { emailAddress: `${account}@example.com` } };
   };
   const location = { href, search: new URL(href).search };
   const document = {
@@ -239,6 +251,9 @@ async function runBroker(href: string, signedIn = false, browser: Browser = {}) 
     fetch: async (url: string, init: RequestInit) => {
       fetches.push({ url, init });
       if (url.endsWith("/e")) return { ok: true, status: 204, json: async () => ({}) };
+      if (browser.authorizeTakes) {
+        await new Promise<void>((done) => context.setTimeout(done, browser.authorizeTakes));
+      }
       return replyForAuthorize();
     },
   };
@@ -273,12 +288,22 @@ async function runBroker(href: string, signedIn = false, browser: Browser = {}) 
       now.forEach((fn) => fn());
       await settle();
     },
-    /** A click or a key on the sign-in form. */
-    useForm: (type: "pointerdown" | "keydown" = "pointerdown", isTrusted = true) =>
-      formListeners.filter((one) => one.type === type).forEach((one) => one.fn({ isTrusted })),
+    /** Something done on the sign-in form: sent by default, or a click, a key, a touch of it. */
+    useForm: (
+      type: "submit" | "click" | "keydown" | "pointerdown" = "submit",
+      { isTrusted = true, key = "Enter", on = "button" } = {},
+    ) => {
+      const target = { closest: (selector: string) => (selector === on ? {} : null) };
+      formListeners
+        .filter((one) => one.type === type)
+        .forEach((one) => one.fn({ isTrusted, key, target }));
+    },
+    /** The browser is signed in to another account than before. */
+    switchAccount,
     /** Clerk has a session while the form is on screen: signed in here, or in another tab. */
-    sessionArrives: async () => {
-      clerk.session = newSession();
+    sessionArrives: async (account?: string) => {
+      if (account) switchAccount(account);
+      else clerk.session = newSession();
       sessionListeners.forEach((fn) => fn({ session: clerk.session }));
       await settle();
     },
@@ -629,12 +654,76 @@ describe("the way back through the app's own door", () => {
   }
 
   it("goes there by itself after a sign-in on this tab's own form", async () => {
-    for (const event of ["pointerdown", "keydown"] as const) {
+    // Sent, a button of it pressed (a social sign-in), or Enter.
+    for (const event of ["submit", "click", "keydown"] as const) {
       const page = await runBroker(DOOR_BASE);
       page.useForm(event);
       await page.sessionArrives();
       expect(page.location.href, event).toBe(DOOR);
       expect(page.consent.hidden, event).toBe(true);
+    }
+  });
+
+  it("takes no touch of the form for a sign-in that was sent from it", async () => {
+    const touches = {
+      "a key that only moves the focus": ["keydown", { key: "Tab" }],
+      "a click into a field": ["click", { on: "input" }],
+      "a touch anywhere": ["pointerdown", {}],
+    } as const;
+    for (const [name, [type, options]] of Object.entries(touches)) {
+      const page = await runBroker(DOOR_BASE);
+      page.useForm(type, options);
+      await page.sessionArrives();
+      expect(page.location.href, name).toBe(DOOR_BASE);
+      expect(page.consent.hidden, name).toBe(false);
+    }
+  });
+
+  it("keeps to the app's link when the half hour ends while the server is asked", async () => {
+    const tried = await runBroker(DOOR_BASE, true);
+    await tried.agree();
+    tried.leave();
+    const page = await runBroker(DOOR_BASE, true, {
+      kept: tried.kept,
+      startsAt: HALF_AN_HOUR - 1,
+      authorizeTakes: 10,
+    });
+    await page.advance(10);
+    // No button was shown, because the door was at rest. So it stays with the link.
+    expect(page.consent.hidden).toBe(true);
+    expect(page.location.href).toBe(APP_LINK);
+  });
+
+  it("asks again, by its own name, when another account is signed in at the press", async () => {
+    for (const wait of [0, 30_001]) {
+      const page = await runBroker(DOOR_BASE, true, { email: "asha@example.com" });
+      page.switchAccount("ravi");
+      await page.advance(wait);
+      await page.agree();
+      expect(page.location.href, `after ${wait}`).toBe(DOOR_BASE);
+      expect(page.consent.hidden, `after ${wait}`).toBe(false);
+      expect(page.button.textContent).toBe("Continue as ravi@example.com");
+      await page.agree();
+      expect(page.location.href, `after ${wait}`).toContain(`${DOOR.split("?")[0]}?`);
+      expect(authorizeCalls(page).at(-1)?.init.headers).toMatchObject({
+        authorization: "Bearer token-of-ravi",
+      });
+    }
+  });
+
+  it("asks for a press on a retry for another account than the first, button or not before", async () => {
+    // Behind, so the first try asks with a button; in front, so it goes on without one. Refused both times.
+    for (const unfocused of [true, false]) {
+      const browser: Browser = { unfocused, authorizeInTurn: unfocused ? ["503", "503"] : ["503"] };
+      const page = await runBroker(DOOR_BASE, false, browser);
+      page.useForm("keydown"); // Enter
+      await page.sessionArrives();
+      if (unfocused) await page.agree();
+      browser.unfocused = false;
+      await page.sessionArrives("ravi");
+      expect(page.location.href, `unfocused ${unfocused}`).toBe(DOOR_BASE);
+      expect(page.consent.hidden, `unfocused ${unfocused}`).toBe(false);
+      expect(page.button.textContent).toBe("Continue as ravi@example.com");
     }
   });
 
@@ -678,7 +767,7 @@ describe("the way back through the app's own door", () => {
     const elsewhere = await runBroker(DOOR_BASE);
     await elsewhere.sessionArrives();
     const scripted = await runBroker(DOOR_BASE);
-    scripted.useForm("pointerdown", false);
+    scripted.useForm("submit", { isTrusted: false });
     await scripted.sessionArrives();
     const behind = await signInHere(DOOR_BASE, { unfocused: true });
     for (const [name, page] of Object.entries({ elsewhere, scripted, behind })) {

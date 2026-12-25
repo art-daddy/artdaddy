@@ -903,6 +903,18 @@ pub fn run() {
         use tauri_plugin_deep_link::DeepLinkExt;
         app.deep_link().register_all()?;
       }
+      // A sign-in that comes back as the app's link is over for the door too (sign_in_return.rs).
+      #[cfg(desktop)]
+      {
+        use tauri::Manager;
+        use tauri_plugin_deep_link::DeepLinkExt;
+        let running = app.handle().clone();
+        app.deep_link().on_open_url(move |event| {
+          for link in event.urls() {
+            running.state::<sign_in_return::Door>().came_by_link(link.as_str());
+          }
+        });
+      }
       mcp::init(app.handle());
       Ok(())
     })

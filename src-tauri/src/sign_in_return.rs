@@ -98,6 +98,19 @@ impl Door {
     *lock(&self.waiting) = None;
   }
 
+  /// A sign-in came back as the app's link. When it is the one that is waited for, the door closes; any other link changes
+  /// nothing.
+  pub fn came_by_link(&self, came: &str) {
+    let mut waiting = lock(&self.waiting);
+    let ours = waiting.as_ref().is_some_and(|open| {
+      let query = came.strip_prefix(open.link.as_str()).and_then(|rest| rest.strip_prefix('?'));
+      query.and_then(state_in) == Some(open.state.as_str())
+    });
+    if ours {
+      *waiting = None;
+    }
+  }
+
   fn open(&self, page: &str, link: String, deliver: Deliver, bind: Bind) -> String {
     // Held to the end, so the thread that answers never sees a door between two presses.
     let mut waiting = lock(&self.waiting);
@@ -471,6 +484,22 @@ mod tests {
     app.door.close();
     come_back(port, "the-right-code", &state);
     assert_eq!(app.handed_over(), [""; 0]);
+  }
+
+  #[test]
+  fn a_sign_in_that_came_as_the_link_is_not_waited_for_at_the_door() {
+    let app = App::new();
+    let state = a_state();
+    let port = app.press(&state);
+    // Another press's link and another kind of link change nothing.
+    app.door.came_by_link(&format!("{LINK}?code=a-code&state={}", a_state()));
+    app.door.came_by_link(&format!("artdaddy://billing/return?code=a-code&state={state}"));
+    assert_gets_in(&app, port, &state);
+    let next = a_state();
+    let port = app.press(&next);
+    app.door.came_by_link(&format!("{LINK}?code=the-right-code&state={next}&attempt=aB3_-xYz0129"));
+    come_back(port, "the-right-code", &next);
+    assert_eq!(app.handed_over().len(), 1);
   }
 
   #[test]

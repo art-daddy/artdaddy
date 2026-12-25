@@ -134,7 +134,7 @@
       // This tab: the state of the try it showed the sign-in form for, and a word that only the address the form leads to
       // carries.
       const FORM = "artdaddy.sign_in.form";
-      // This tab: the state of the try whose form the person has clicked or typed in.
+      // This tab: the state of the try whose form the person has sent: submitted, a button of it pressed, or Enter.
       const FORM_USED = "artdaddy.sign_in.form_used";
       // A code that was fetched while the person still looked at the button is used up to this age. Then a fresh one is
       // asked for, so that the link behind the door has most of its time left.
@@ -170,6 +170,8 @@
       const openEl = document.getElementById("open");
       let authorizationInFlight = false;
       let authorizationReported = false;
+      // The account of this page's first code. No other one goes to the door without a press.
+      let firstSession = "";
 
       function showMessage(text, isError) {
         messageEl.textContent = text;
@@ -225,17 +227,21 @@
         }
       }
 
+      // A click into a field, or a key that only moves the focus, sends nothing, and a session that comes after one of those
+      // alone may be another tab's.
       function noteFormUse(state) {
-        const note = (event) => {
-          if (!event.isTrusted) return;
+        const note = () => {
           try {
             sessionStorage.setItem(FORM_USED, state);
           } catch {
             /* the button is shown then */
           }
         };
-        signInEl.addEventListener("pointerdown", note, true);
-        signInEl.addEventListener("keydown", note, true);
+        const on = (type, sends) =>
+          signInEl.addEventListener(type, (event) => event.isTrusted && sends(event) && note(), true);
+        on("submit", () => true);
+        on("click", (event) => Boolean(event.target?.closest?.("button")));
+        on("keydown", (event) => event.key === "Enter");
       }
 
       // Signed in just now, with this tab's form, and in front: then the person knows which app they are signing in to.
@@ -272,7 +278,7 @@
       // browser accepts where it refused the script's own navigation. The code is only worth offering for as long
       // as the server honours it, and `age` is how much of that is gone. All of this holds for the app's door too: the
       // page sees no answer from it either. The app drops the button's link when the door has brought the same one.
-      function handOff(code, state, age) {
+      function handOff(code, state, age, door) {
         // The SAME state the app generated, never a new one — the app checks this matches
         // exactly before it will trust the code. The attempt's name goes back too, so the app reports the try
         // that actually finished even if the person pressed "Log in" a second time.
@@ -282,7 +288,7 @@
         const link = `${DEEP_LINK_PREFIX}?${query}`;
         showMessage("Signed in — returning you to ArtDaddy…");
         report("handoff");
-        window.location.href = doorFor(query, state) || link;
+        window.location.href = (door && doorFor(query, state)) || link;
         setTimeout(() => {
           showMessage("Signed in. ArtDaddy should open by itself. If it didn't, press the button below.");
           openEl.href = link;
@@ -300,40 +306,47 @@
         if (authorizationInFlight) return;
         authorizationInFlight = true;
         signInEl.hidden = true;
+        // The way back and the account are settled here, before the server is asked, and kept to the hand-off: the door
+        // may still give way to the link then, never the other way round, and every code is asked for this session.
+        const door = doorIsUsable(state);
+        let session = clerk.session;
+        firstSession = firstSession || session.id;
         let code = null;
         let age = 0;
         // A browser that was signed in before asks nobody, and at the door the app would not either: with an address that
         // somebody made up, a person's sign-in could go to a door of theirs unseen. So the person says yes first.
-        if (doorIsUsable(state) && !signedInHere(state, fromForm)) {
-          let at = 0;
-          // Asked for meanwhile, so that the press waits for nothing. What went wrong is said beside the button, and the
-          // press asks again.
-          const early = requestCode(clerk, codeChallenge, state).then(
-            (given) => {
-              at = Date.now();
-              return given;
-            },
-            () => null,
-          );
-          await askToContinue(clerk);
+        if (door && !(session.id === firstSession && signedInHere(state, fromForm))) {
+          let early;
+          do {
+            session = clerk.session;
+            // Asked for meanwhile, so that the press waits for nothing. What went wrong is said beside the button, and the
+            // press asks again.
+            early = requestCode(session, codeChallenge, state).then(
+              (given) => ({ code: given, at: Date.now() }),
+              () => ({ code: null, at: 0 }),
+            );
+            await askToContinue(clerk);
+            // The button named one account. Another one since then is asked about by its own name.
+          } while (clerk.session && clerk.session.id !== session.id);
           showMessage("Finishing sign-in…");
-          code = await early;
-          age = Date.now() - at;
+          const given = await early;
+          code = given.code;
+          age = Date.now() - given.at;
         }
         if (!code || age > CODE_FRESH_MS) {
           showMessage("Finishing sign-in…");
-          code = await requestCode(clerk, codeChallenge, state);
+          code = await requestCode(session, codeChallenge, state);
           age = 0;
         }
-        if (code) handOff(code, state, age);
+        if (code) handOff(code, state, age, door);
         else authorizationInFlight = false;
       }
 
       // The one-time code from the server, or null when there is none, with the reason said and reported.
-      async function requestCode(clerk, codeChallenge, state) {
+      async function requestCode(session, codeChallenge, state) {
         let token;
         try {
-          token = await clerk.session.getToken();
+          token = await session.getToken();
         } catch {
           report("authorize", { ok: false, reason: "token" });
           showMessage("Sign-in could not be completed. Please return to the ArtDaddy app and try again.", true);
