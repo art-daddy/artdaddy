@@ -413,7 +413,11 @@ describe("every text the app itself ends an export with", () => {
       .flat()
       .map((text) => text.split("\n", 1)[0].replaceAll("/", " "));
     const texts = ["no space left on device", ...named]
-      .flatMap((name) => ["", "native render failed: ", "native streaming render failed: "].map((opening) => opening + name))
+      .flatMap((name) =>
+        ["", "native render failed: ", "native streaming render failed: "].map(
+          (opening) => opening + name,
+        ),
+      )
       .map((name) => lostOnAMac(`${name}.mp4`));
     expect(texts).toContain(lostOnAMac("native render failed: no space left on device.mp4"));
     expect(texts.filter((text) => reasonOfError(text) !== "source_unavailable")).toEqual([]);

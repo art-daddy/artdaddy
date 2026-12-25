@@ -446,7 +446,10 @@ describe("the system's own words, told by their number where they are not in Eng
   it.each<[string, ExportReasonCode]>([
     [WINDOWS.fullEn, "storage_full"],
     [refused(WINDOWS.fullDe), "storage_full"],
-    [refused("Plus d'espace disponible sur le périphérique (os error 28)", "macos"), "storage_full"],
+    [
+      refused("Plus d'espace disponible sur le périphérique (os error 28)", "macos"),
+      "storage_full",
+    ],
     [refused(WINDOWS.pagingDe), "memory_limit"],
     ["export dependency is unavailable at admission", "source_unavailable"],
   ])("files %j under %s", (text, code) => {
@@ -455,8 +458,7 @@ describe("the system's own words, told by their number where they are not in Eng
 
   it("does not guess which file is meant where no step says it", () => {
     for (const words of [WINDOWS.heldDe, WINDOWS.refusedDe, WINDOWS.fileGoneDe])
-      for (const text of [words, refused(words)])
-        expect(reasonOfError(text), text).toBe("unknown");
+      for (const text of [words, refused(words)]) expect(reasonOfError(text), text).toBe("unknown");
   });
 
   it("reads a program of the app's that could not start as the program's trouble, never as a file of the person's", () => {
