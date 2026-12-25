@@ -5,7 +5,7 @@ import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 
 import { composeBody, MAX_EXPORT_ERROR } from "./exportEvents";
-import { rememberPrivateNames, scrubPrivateText } from "./privateText";
+import { rememberPrivateNames, scrubPrivateText, scrubPrivateUrl } from "./privateText";
 
 const sent = (error: string): string =>
   String(composeBody({ status: "failed", error })?.error ?? "");
@@ -182,6 +182,106 @@ const CASES: ReadonlyArray<readonly [string, string, string]> = [
     "Error: 'Mia 'best' day' is offline: its file was moved or deleted.",
     "Error: '[path]' is offline: its file was moved or deleted.",
   ],
+  [
+    "a folder with a file's ending in its name",
+    "/home/zq/Zq.mov (copy)/Zq b.mp4: Invalid argument",
+    "[file].mp4: Invalid argument",
+  ],
+  [
+    "a name with a file's ending inside it",
+    "/home/zq/Zq.mov Zq day.mp4: Permission denied",
+    "[file].mp4: Permission denied",
+  ],
+  [
+    "a folder name with a colon in it",
+    "failed to read /home/zq/Zq: old/Zq new",
+    "failed to read [path]",
+  ],
+  [
+    "a Windows path before an encoded word",
+    "C:\\Users\\Zq Zq\\Zq.mov: 100%3A done",
+    "[file].mov: 100%3A done",
+  ],
+  [
+    "a percent-encoded path in a sentence",
+    "bad source C%3A%5CUsers%5CZq%20Jones%5CZq.mov given",
+    "bad source [file].mov given",
+  ],
+  [
+    "an encoded macOS path",
+    "open failed for %2FUsers%2Fzq%2FZq%20a.mov",
+    "open failed for [file].mov",
+  ],
+  [
+    "an apostrophe inside a quoted folder",
+    "the folder '/home/zq/Zq's stuff' is not empty",
+    "the folder '[path]' is not empty",
+  ],
+  [
+    "a quoted name in the middle of a sentence",
+    "the file ‘Zq’s holiday.mov’ is locked",
+    "the file ‘[file].mov’ is locked",
+  ],
+  ["a quoted name that opens the line", "‘Zq holiday.mov’ is locked", "‘[file].mov’ is locked"],
+  [
+    "a name after a quote a cut left in it",
+    '... Zqa "Zqb.mov" is locked',
+    '... [file].mov" is locked',
+  ],
+  [
+    "two values our texts quote",
+    "output_path 'Zq a' is not output_dir 'Zq b' in the list",
+    "output_path '[path]' is not output_dir '[path]' in the list",
+  ],
+  [
+    "two items our texts name",
+    "'Zq a' could not be decoded, so 'Zq b' could not be drawn",
+    "'[path]' could not be decoded, so '[path]' could not be drawn",
+  ],
+  [
+    "two items that open statements",
+    "'Zq a' is offline; 'Zq b' was moved",
+    "'[path]' is offline; '[path]' was moved",
+  ],
+  [
+    "another server over plain http",
+    "GET http://media.example.com/Zq/Zq.mov?u=1 failed",
+    "GET http://media.example.com/[path] failed",
+  ],
+  [
+    "a server whose name only starts like ours",
+    "request failed: https://artdaddy.app.zq.example/Zq/Zq.mov",
+    "request failed: https://artdaddy.app.zq.example/[path]",
+  ],
+  [
+    "a path on a line that ends with a cut mark",
+    "C:\\Users\\Zq\\Zq.mov …[12 chars elided]…",
+    "[file].mov …[12 chars elided]…",
+  ],
+  [
+    "a path on a line that starts with a cut mark",
+    "…[12 chars elided]… C:\\Users\\Zq\\a.mov",
+    "…[12 chars elided]… [file].mov",
+  ],
+  [
+    "a name a cut went through, on the line after the mark",
+    "failed to read C:\\Users\\Zq Jo\n…[900 chars elided]…\nnes Zqb: Permission denied",
+    "failed to read [path]\n…[900 chars elided]…\n[path]: Permission denied",
+  ],
+  [
+    "a name an older cut went through",
+    "Error opening input file Zq holi ... Permission denied",
+    "Error opening input file [path] ... Permission denied",
+  ],
+  ["a name cut short", "Could not open Zq holi...", "Could not open [path]..."],
+  ["an output cut short", "Error opening output Zq holi...", "Error opening output [path]..."],
+  ["a failed open cut short", "Failed to open Zq holi...", "Failed to open [path]..."],
+  ["a quoted name cut short", "the file 'Zq holi...", "the file '[path]..."],
+  [
+    "a lead inside a quoted name cut short",
+    "media offline: clip c1 uses 'Zqa could not open Zqb...",
+    "media offline: clip c1 uses '[path]...",
+  ],
 ];
 
 const KEPT = [
@@ -198,7 +298,15 @@ const KEPT = [
   "output_dir must be a folder name",
   "request failed: https://api.artdaddy.app/generate/video (502)",
   "at http://tauri.localhost/assets/index-abc.js:1:2345",
+  "at http://tauri.localhost:1420/assets/index-abc.js:1:2345",
   "request failed: http://ipc.localhost/plugin%3Afs%7Cexists (500)",
+  "see https://example.com/ for help",
+  "Conversion failed while the encoder was ru...",
+  "Could not open ...",
+  "Could not open file: Permission den...",
+  "an export to [pa...",
+  "... Conversion failed: exit code 1",
+  "...",
 ];
 
 describe("what a report says about a failure", () => {
@@ -247,6 +355,104 @@ describe("what a report says about a failure", () => {
   it("takes the names out of the quality field too", () => {
     const body = composeBody({ status: "failed", quality: "C:\\Zq\\a.mp4" });
     expect(body?.quality).toBe("[file].mp4");
+  });
+});
+
+describe("where a name starts and ends", () => {
+  it.each([". ", ": ", ") ", "] ", "} ", "; ", "> ", ", ", " -> ", " (", "' ", '" ', "` ", "” "])(
+    "ends a path at its file ending when %j follows, and keeps what comes after",
+    (after) => {
+      expect(scrubPrivateText(`/home/zq/Zq.mov${after}only .mp4 works`)).toBe(
+        `[file].mov${after}only .mp4 works`,
+      );
+    },
+  );
+
+  it.each([
+    ["'", "'"],
+    ['"', '"'],
+    ["`", "`"],
+    ["“", "”"],
+    ["„", "“"],
+    ["‘", "’"],
+    ["«", "»"],
+    ["‹", "›"],
+    ["<", ">"],
+    ["{", "}"],
+  ])("ends a folder with no ending at the %s%s that closes it", (open, close) => {
+    expect(scrubPrivateText(`the folder ${open}/home/zq/Zq stuff${close} is not empty`)).toBe(
+      `the folder ${open}[path]${close} is not empty`,
+    );
+  });
+
+  it.each([
+    "C:\\Users\\Zq\\Zq stuff",
+    "C\\:/Users/Zq/Zq stuff",
+    "file:///C:/Users/Zq/Zq stuff",
+    "\\\\Zqserver\\share\\Zq stuff",
+  ])("ends %s at a character no Windows name can hold", (folder) => {
+    expect(scrubPrivateText(`copy ${folder}> nul failed`)).toBe("copy [path]> nul failed");
+  });
+
+  it("does not take a name after a label for part of the label", () => {
+    expect(scrubPrivateText("bad source (/home/zq/a.mov) and Zq b.mp4")).not.toContain("Zq");
+  });
+
+  it("looks at both ends of a very long text, and a name either end cuts through does not survive", () => {
+    const path = "/home/zq/Zq holiday/Zq clip.mov";
+    const pad = (n: number) => "ok\n".repeat(Math.ceil(n / 3)).slice(0, n);
+    for (let k = 1; k < path.length; k++) {
+      // The first 20,000 characters end k characters into the path, or the last 20,000 start there.
+      const head = `${pad(20_000 - k - 1)}\n${path}\n${pad(30_000)}`;
+      const tail = `${pad(30_000)}\n${path}\n${pad(20_000 - (path.length - k) - 1)}`;
+      for (const text of [head, tail]) {
+        const out = scrubPrivateText(text);
+        expect(out).not.toMatch(/zq|olid|lip/i);
+        expect(out.length).toBeLessThan(40_100);
+      }
+    }
+  });
+
+  it("finds the project's own names: the longest first, in any case, however they are written", () => {
+    rememberPrivateNames([
+      null,
+      5,
+      "Zqk: cut.mov",
+      "/Users/mia/Zqk final Zqk: cut.mov",
+      "  Zqk: trim.mov  ",
+      "Zqk: a, [b].mov",
+      "Zqk: é.mov",
+      "Zqk\uD800.mov",
+      // None of these is a name of a file: a report keeps the words.
+      "Conversion",
+      "a.c",
+      "moov.atom not found",
+    ]);
+    for (const [text, out] of [
+      ["bad Zqk final Zqk: cut.mov", "bad [file].mov"],
+      ["Zqk: cut.mov and ZQK: CUT.MOV", "[file].mov and [file].mov"],
+      ["x Zqk: trim.mov y", "x [file].mov y"],
+      ["near Zqk\\: a\\, \\[b\\].mov here", "near [file].mov here"],
+      ["near Zqk: e\u0301.mov here", "near [file].mov here"],
+      ["near Zqk\uD800.mov here", "near [file].mov here"],
+      ["Conversion failed: a.c moov.atom not found", "Conversion failed: a.c moov.atom not found"],
+    ]) {
+      expect(scrubPrivateText(text)).toBe(out);
+    }
+  });
+});
+
+describe("the address in an error's trail", () => {
+  it.each([
+    ["file:///C:/Users/Zq/Zq.mov", "[url]"],
+    ["http://[Zq", "[url]"],
+    ["https://other.example/", "https://other.example/"],
+    ["https://other.example/Zq/Zq.mov?u=Zq", "https://other.example/[path]"],
+    ["http://tauri.localhost/Zq%20a.MOV", "http://tauri.localhost/[file].mov"],
+    ["/assets/Zq.mp4?v=2", "/assets/[file].mp4?v=2"],
+    ["/assets/effects.json", "/assets/effects.json"],
+  ])("makes %s safe", (url, safe) => {
+    expect(scrubPrivateUrl(url)).toBe(safe);
   });
 });
 
