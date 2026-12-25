@@ -16,6 +16,9 @@ import { useAuth } from "./auth";
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
 
+/** The words of a file the assistant asked about: still being made until a test says they are ready. */
+const speech = vi.hoisted(() => ({ words: new Promise<{ ok: true }>(() => {}) }));
+
 vi.mock("../tools/host", async () => {
   const { authedFetch } = await import("../api/auth");
   const { apiBase } = await import("../api/config");
@@ -30,6 +33,12 @@ vi.mock("../tools/host", async () => {
       run: async (name: string, _args: unknown, options?: { work?: Work }) => {
         if (name === "video_ask")
           await authedFetch(`${apiBase()}/ai/video`, owned(options?.work, { method: "POST" }));
+        if (name === "inspect_media") {
+          // As the real tool does while a file's words are being made: the assistant is to be woken for them.
+          const { registerPendingWords, wakeTargetOf } = await import("./speechWakeHost");
+          const ctx = { store: { projectDir: "C:/p224" }, ...options } as never;
+          registerPendingWords(wakeTargetOf(ctx, "src-talk", "m_1")!, "m_1", 30, speech.words);
+        }
         return { ok: true };
       },
       store: () => null,
@@ -48,6 +57,8 @@ import { CONTINUE_CAPS } from "../agent/loop";
 import { disposeChatStore, getChatStore, resetHistoryModeSupport } from "./chat";
 import type { Turn } from "./chatTranscript";
 import { useEditor } from "./editor";
+import { __resetJobNotes, SETTLE_WINDOW_MS } from "./jobNotes";
+import { __resetWakeHost } from "./speechWakeHost";
 import { loadClientSession } from "./transcriptFile";
 
 type Part = Record<string, unknown>;
@@ -141,6 +152,8 @@ beforeEach(async () => {
 afterEach(async () => {
   await settle();
   disposeChatStore(PID);
+  __resetWakeHost();
+  __resetJobNotes();
   gate.reset();
   setClerkTokenProvider(null);
   useAuth.setState({ status: "checking", account: null, profile: null, hasStoredSession: false });
@@ -176,11 +189,20 @@ describe("a card that asks before a paid call, when someone else signs in", () =
     await chat().send("cut the first five seconds");
     await settle();
     expect(received).toEqual(["/inference/stream user_b"]);
-    const [owed] = rounds.at(-1).round_input.tool_results;
-    expect(owed).toMatchObject({ call_id: "call_1", result: { ok: false, not_run: true } });
-    expect(owed.result.reason).toMatch(
+    // The model is shown the call with its answer in the chat's history, the once.
+    const answers = rounds
+      .at(-1)
+      .transcript.requests.flatMap((r: Any) => r.response)
+      .filter((p: Any) => p.kind === "tool_result");
+    expect(answers).toHaveLength(1);
+    expect(answers[0]).toMatchObject({
+      call_id: "call_1",
+      model_result: { ok: false, not_run: true },
+    });
+    expect(answers[0].model_result.reason).toMatch(
       /^not approved: another account signed in .*nothing was spent/,
     );
+    expect(rounds.at(-1).round_input.tool_results).toBeUndefined();
   });
 
   it.each([
@@ -206,6 +228,28 @@ describe("a card that asks before a paid call, when someone else signs in", () =
     await settle();
     expect(received).toEqual(["/ai/video user_a (token 2)", "/inference/stream user_a (token 2)"]);
     expect(last().status).toBe("done");
+  });
+});
+
+describe("the wake for words that were not ready, when someone else signed in meanwhile", () => {
+  it("is not sent in their name, and comes once the account that asked has signed in again", async () => {
+    let land!: () => void;
+    speech.words = new Promise((resolve) => (land = () => resolve({ ok: true })));
+    script = [calls("inspect_media"), round({ final_text: "The words are not ready yet." })];
+    await chat().send("what is said in the interview?");
+    await settle();
+    await signsIn("user_b", "confirmed");
+    await chat().send("add a title");
+    await settle();
+    received = [];
+
+    land();
+    await new Promise((resolve) => setTimeout(resolve, SETTLE_WINDOW_MS + 100));
+    expect(received).toEqual([]);
+
+    await signsIn("user_a", "confirmed", 2);
+    await settle();
+    expect(received).toEqual(["/inference/stream user_a (token 2)"]);
   });
 });
 

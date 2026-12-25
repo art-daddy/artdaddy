@@ -43,6 +43,64 @@ const NOT_FOR_AN_ACCOUNT: Record<string, { calls: number; why: string }> = {
 const OTHER_WAYS_OUT =
   /\bnew\s+(?:XMLHttpRequest|WebSocket|EventSource)\b|\bsendBeacon\s*\(|@tauri-apps\/plugin-http/;
 
+/** Every `workNow()` of the app: how many the file has, and why asking as whoever is signed in at that moment is right
+ *  there. Work that waited first goes on as it was asked for (a tool's ctx.work, a record's owner, resumedWork). */
+const ASKED_NOW: Record<string, { calls: number; why: string }> = {
+  "api/agentEvents.ts": { calls: 1, why: "a turn's trace, stamped as the turn starts" },
+  "api/ai.ts": { calls: 1, why: "a paid call whose caller has no work of its own, at the call" },
+  "api/appEvents.ts": { calls: 1, why: "an app event, stamped as it happens" },
+  "api/auth.ts": { calls: 2, why: "an unmarked request at its send, and the check of the session" },
+  "api/editorEvents.ts": { calls: 1, why: "the first edit of a batch held to be sent later" },
+  "api/exportEvents.ts": { calls: 1, why: "a report without an owner, before its first wait" },
+  "api/orders.ts": { calls: 6, why: "the default, which no caller of the app leaves in place" },
+  "api/sessionGate.ts": { calls: 3, why: "its own answers about now" },
+  "api/uploads.ts": { calls: 2, why: "the default, which no caller of the app leaves in place" },
+  "components/MenuBar.tsx": { calls: 1, why: "the press of Export, before the save dialog" },
+  "mcp/bridge.ts": { calls: 1, why: "the first line of an outside agent's call" },
+  "observability/sentry.ts": { calls: 1, why: "an error report, as it is made" },
+  "store/chat.ts": { calls: 3, why: "a press: a prompt, Compact, feedback" },
+  "timeline/render.ts": {
+    calls: 1,
+    why: "an export a person starts; a restart of it keeps theirs",
+  },
+};
+
+/** The functions that take "now" when the work is left out, and where the work goes: the argument's place, or a field
+ *  of the second argument. */
+const TAKES_WORK: Record<string, number | "field"> = {
+  getOrder: 2,
+  orderKnownToServer: 2,
+  waitForOrder: "field",
+  downloadOrderResult: 2,
+  ackOrder: 1,
+  acknowledgeAcceptedOrder: 1,
+  uploadClip: 2,
+  discardUploads: 1,
+  sessionHeld: 0,
+  whenSessionVerified: 1,
+};
+
+/** Every source file a person's build has, by its path under src. */
+async function appSources(): Promise<[string, string][]> {
+  const src = join(__dirname, "..");
+  const walk = (dir: string, out: string[] = []): string[] => {
+    for (const name of readdirSync(dir)) {
+      const p = join(dir, name);
+      if (statSync(p).isDirectory()) walk(p, out);
+      else if (/\.tsx?$/.test(name) && !/\.test\.tsx?$|\.e2e\.ts$/.test(name)) out.push(p);
+    }
+    return out;
+  };
+  const files = walk(src);
+  const read = await readAhead(files);
+  return (
+    files
+      .map((file): [string, string] => [file.slice(src.length + 1).replace(/\\/g, "/"), read(file)])
+      // Test helpers, the scripted eval and the preview's own probes are in no build a person gets.
+      .filter(([rel]) => !/^(?:test|eval)\/|\/__/.test(rel))
+  );
+}
+
 /** How often `text` takes the platform's own `fetch`, to call it or to hand it on. A type and another object's method of
  *  that name do not count. */
 function fetchesIn(file: string, text: string): number {
@@ -60,36 +118,68 @@ function fetchesIn(file: string, text: string): number {
   return calls;
 }
 
+/** The calls of a plain name in `text`. */
+function callsIn(file: string, text: string): { name: string; args: readonly ts.Expression[] }[] {
+  const calls: { name: string; args: readonly ts.Expression[] }[] = [];
+  const visit = (node: ts.Node): void => {
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression))
+      calls.push({ name: node.expression.text, args: node.arguments });
+    ts.forEachChild(node, visit);
+  };
+  visit(ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true));
+  return calls;
+}
+
 describe("the way out for a request of an account", () => {
   it(
     "is accountFetch alone: every other request of the app is listed here with the reason",
     async () => {
-      const src = join(__dirname, "..");
-      const walk = (dir: string, out: string[] = []): string[] => {
-        for (const name of readdirSync(dir)) {
-          const p = join(dir, name);
-          if (statSync(p).isDirectory()) walk(p, out);
-          else if (/\.tsx?$/.test(name) && !/\.test\.tsx?$|\.e2e\.ts$/.test(name)) out.push(p);
-        }
-        return out;
-      };
-      const files = walk(src);
-      const read = await readAhead(files);
       const found: Record<string, number> = {};
-      for (const file of files) {
-        const rel = file.slice(src.length + 1).replace(/\\/g, "/");
-        // Test helpers, the scripted eval and the preview's own probes are in no build a person gets.
-        if (/^(?:test|eval)\/|\/__/.test(rel)) continue;
-        const text = read(file);
+      for (const [rel, text] of await appSources()) {
         const ways =
-          (OTHER_WAYS_OUT.test(text) ? 1 : 0) +
-          (/\bfetch\b/.test(text) ? fetchesIn(file, text) : 0);
+          (OTHER_WAYS_OUT.test(text) ? 1 : 0) + (/\bfetch\b/.test(text) ? fetchesIn(rel, text) : 0);
         if (ways) found[rel] = ways;
       }
       const listed = Object.fromEntries(
         Object.entries(NOT_FOR_AN_ACCOUNT).map(([file, { calls }]) => [file, calls]),
       );
       expect(found).toEqual(listed);
+    },
+    HANG_TIMEOUT_MS,
+  );
+
+  it(
+    "is asked for as whoever is signed in now only where listed, and every later send names whose work it is",
+    async () => {
+      const names = ["workNow", "transferFetch", ...Object.keys(TAKES_WORK)];
+      const anyOfThem = new RegExp(`\\b(?:${names.join("|")})\\b`);
+      const now: Record<string, number> = {};
+      const transfers: string[] = [];
+      const unnamed: string[] = [];
+      for (const [rel, text] of await appSources()) {
+        if (!anyOfThem.test(text)) continue;
+        for (const { name, args } of callsIn(rel, text)) {
+          if (name === "workNow") now[rel] = (now[rel] ?? 0) + 1;
+          if (name === "transferFetch") {
+            transfers.push(rel);
+            if (!args[1]?.getText().startsWith("owned(")) unnamed.push(`${rel}: ${name}`);
+          }
+          const place = Object.hasOwn(TAKES_WORK, name) ? TAKES_WORK[name] : undefined;
+          if (place === undefined) continue;
+          const named =
+            place === "field"
+              ? args[1] !== undefined &&
+                ts.isObjectLiteralExpression(args[1]) &&
+                args[1].properties.some((p) => p.name?.getText() === "work")
+              : args.length > place;
+          if (!named) unnamed.push(`${rel}: ${name}`);
+        }
+      }
+      expect(now).toEqual(
+        Object.fromEntries(Object.entries(ASKED_NOW).map(([file, { calls }]) => [file, calls])),
+      );
+      expect(transfers.sort()).toEqual(["api/orders.ts", "api/uploads.ts"]);
+      expect(unnamed).toEqual([]);
     },
     HANG_TIMEOUT_MS,
   );

@@ -152,7 +152,8 @@ describe("openToolHost", () => {
     const runs = [];
     for (const work of asked) {
       toolCtx = null;
-      runs.push(host.run("library_op", {}, { surface: "mcp", work }));
+      const signal = new AbortController().signal;
+      runs.push(host.run("library_op", {}, { surface: "mcp", signal, work }));
       await vi.waitFor(() => expect(toolCtx).not.toBeNull());
       contexts.push(toolCtx);
     }

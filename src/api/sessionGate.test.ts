@@ -6,7 +6,13 @@ import { __testing as mcp, mcpInstructions } from "../mcp/instructions";
 import { useAuth } from "../store/auth";
 import { nameOn, tokenFor } from "../test/signInKit";
 import { useCompatibility } from "../update/compatibility";
-import { authedFetch, setClerkTokenProvider, setSessionRenewer, verifyAccess } from "./auth";
+import {
+  authedFetch,
+  type Profile,
+  setClerkTokenProvider,
+  setSessionRenewer,
+  verifyAccess,
+} from "./auth";
 import { apiBase } from "./config";
 import { __testing as earlyStart, decideEarlyStart } from "./earlyStart";
 import { fetchWithRetry, SessionExpiredError, SessionRenewalUnavailableError } from "./http";
@@ -296,6 +302,26 @@ describe("once the session is confirmed", () => {
       "/auth/verify user_a",
       "/auth/verify user_b",
       "/inference user_b",
+    ]);
+  });
+
+  // The check that confirms another account clears the last one's name and balance off the screen (store/auth.ts).
+  it("keeps that confirmation when the check clears the last account's name and balance", async () => {
+    const { session, server } = signedInAs(A);
+    server.mockImplementation(async (url) =>
+      url.endsWith("/me") ? new Response(JSON.stringify({ user_id: B })) : yes(),
+    );
+    holdUntilVerified();
+    await confirm();
+    useAuth.setState({ status: "unlocked", account: A, profile: { user_id: A } as Profile });
+    signIn(session, B);
+    void useAuth.getState().verify();
+    const prompt = authedFetch(INFERENCE, { method: "POST" }).catch((e: unknown) => e);
+    expect(await prompt).toMatchObject({ status: 200 });
+    await vi.waitFor(() => expect(useAuth.getState().profile?.user_id).toBe(B));
+    expect(received(server).filter((sent) => sent.startsWith("/auth/verify"))).toEqual([
+      "/auth/verify user_a",
+      "/auth/verify user_b",
     ]);
   });
 

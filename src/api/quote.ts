@@ -7,22 +7,25 @@
 import type { HoldInputs } from "../tools/holdInputs";
 import { authedFetch } from "./auth";
 import { apiBase } from "./config";
-import { owned, type Work } from "./sessionGate";
+import { owned, resumedWork, type Work } from "./sessionGate";
 
 export interface GenerationQuote {
   credits: number;
 }
 
-/** Asked for whoever the call waiting for a yes is for, never for whoever is signed in by the time it is asked. */
+/** Asked for whoever the call waiting for a yes is for, never for whoever is signed in by the time it is asked: after
+ *  that same account has signed in again, under its new sign-in; after another has, not at all. */
 export async function quoteHold(
   inputs: HoldInputs,
   work: Work | undefined,
   signal?: AbortSignal,
 ): Promise<GenerationQuote | null> {
   try {
+    const asker = resumedWork(work);
+    if (asker === null) return null;
     const res = await authedFetch(
       `${apiBase()}/ai/${inputs.proxy}/quote`,
-      owned(work, {
+      owned(asker, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ args: inputs.args }),

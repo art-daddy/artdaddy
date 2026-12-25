@@ -93,26 +93,22 @@ export const useAuth = create<AuthState>((set) => ({
     // Requests held for the confirmation go first, so the profile and the balance read below are not queued behind it.
     sessionSettled(ok ? "verified" : "refused");
     const account = confirmedAccount();
-    // Another account than the one on the screen: its name and its balance go now, whatever becomes of the reads below.
+    // Nobody, or another account than the one on the screen: its name and its balance go now, whatever becomes of the
+    // reads below.
     const shown = useAuth.getState().profile;
-    if (ok && account !== null && shown !== null && shown.user_id !== account) {
-      clearUsage();
-      set({ profile: null, profileFor: null });
-    }
-    set(
-      ok
-        ? { status: "unlocked", account, profileAsked: asked }
-        : { status: "locked", account: null },
-    );
+    const left = !ok || (account !== null && shown !== null && shown.user_id !== account);
+    set({
+      status: ok ? "unlocked" : "locked",
+      account: ok ? account : null,
+      ...(ok ? { profileAsked: asked } : {}),
+      ...(left ? { profile: null, profileFor: null } : {}),
+    });
     // The balance belongs to the identity, so every transition that changes who
     // we are must move it — not just the meter's mount. Signing in mid-session
     // left the readout blank until a reload; a revoked token left the previous
     // account's credits on screen. The profile behind the avatar is the same.
-    if (!ok) {
-      clearUsage();
-      set({ profile: null, profileFor: null });
-      return;
-    }
+    if (left) clearUsage(!ok);
+    if (!ok) return;
     try {
       void refreshUsage();
       const profile = await fetchProfile();

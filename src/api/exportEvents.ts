@@ -13,7 +13,7 @@
 // identity it takes from the body.
 import { apiBase } from "./config";
 import { authedFetch, hasSession } from "./auth";
-import { accountFetch, owned, workOfAccount } from "./sessionGate";
+import { accountFetch, owned, workNow, workOfAccount } from "./sessionGate";
 import {
   lastKnownUser,
   noteFailure,
@@ -342,12 +342,14 @@ async function deliver(report: PendingReport): Promise<Outcome> {
   const user = signedInUser();
   // Another account is signed in on this machine: this report waits for its own.
   if (user && report.owner && user !== report.owner) return "blocked";
+  // With nobody known to have run it, it goes for the sign-in of now: settled here, before the wait for a token.
+  const work = report.owner ? workOfAccount(apiBase(), report.owner) : workNow();
   try {
     // Signed out: there is no account to file the row under and the server would answer 401.
     if (!(await hasSession())) return "blocked";
     const response = await authedFetch(
       `${apiBase()}/telemetry/export`,
-      owned(report.owner ? workOfAccount(apiBase(), report.owner) : undefined, {
+      owned(work, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({

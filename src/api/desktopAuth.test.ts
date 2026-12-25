@@ -732,6 +732,25 @@ describe("a renewal for an editor opened for one account", () => {
     expect(identityEpoch()).not.toBe(askedMeanwhile);
   });
 
+  // A refused renewal forgets the token, and the keychain can then hold a session that another process saved.
+  it("counts another account's saved session as a new sign-in, also once its own token was forgotten", async () => {
+    const kc = keychain("rt-a");
+    fetchMock.mockResolvedValueOnce(renewedAs("user_a"));
+    const { refreshDesktopSession, getAccessToken, getUserId } = await importFresh();
+    const { identityEpoch } = await import("./identity");
+    await refreshDesktopSession();
+    const asked = identityEpoch();
+
+    fetchMock.mockResolvedValueOnce(jsonResponse(401, { error: "revoked" }));
+    await refreshDesktopSession();
+    expect(getAccessToken()).toBeNull();
+    kc.saved = "rt-b";
+    fetchMock.mockResolvedValueOnce(renewedAs("user_b"));
+    await expect(refreshDesktopSession()).resolves.toMatchObject({ status: "refreshed" });
+    expect(getUserId()).toBe("user_b");
+    expect(identityEpoch()).not.toBe(asked);
+  });
+
   it("leaves a token another writer saved meanwhile in the keychain", async () => {
     const kc = keychain("rt-a");
     let answer!: (value: ReturnType<typeof jsonResponse>) => void;

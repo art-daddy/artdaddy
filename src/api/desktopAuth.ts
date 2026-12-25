@@ -142,6 +142,8 @@ function writePending(key: string, p: Pending | null): void {
 }
 
 let accessToken: string | null = null;
+/** The account of the last token this process took, also once that token is forgotten. Undefined before the first. */
+let lastAccount: string | null | undefined;
 /** When the held token arrived, on both of this PC's clocks, and how long it lives. */
 let tokenLife: { wallAt: number; monoAt: number; lifetimeMs: number } | null = null;
 let desiredRefreshToken: string | null = null;
@@ -400,10 +402,12 @@ async function commitTokens(
     // signOutDesktop increments synchronously before joining this queue. If it started while
     // the keychain write was in flight, it owns the final state and will clear this token next.
     if (sessionGeneration !== expectedGeneration) return false;
-    // Another account's token takes the place of the one held: whatever was asked for until this instant was asked for
-    // the account before (src/api/identity.ts), also between a sign-in's code and its token.
-    if (accessToken !== null && accountOf(accessToken) !== accountOf(tokens.access_token))
-      identityChanged();
+    // Another account's token than the last one: whatever was asked for until this instant was asked for the account
+    // before (src/api/identity.ts), also between a sign-in's code and its token, and also when that account's own token
+    // was forgotten meanwhile (a refused renewal), since the keychain can hold a session another process saved.
+    const account = accountOf(tokens.access_token);
+    if (lastAccount !== undefined && lastAccount !== account) identityChanged();
+    lastAccount = account;
     accessToken = tokens.access_token;
     storedSession = true;
     expectedAccount = null;

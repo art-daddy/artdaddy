@@ -62,13 +62,7 @@ import { AUTO_RETRIES, autoRetryWait, type RoundFailure } from "../agent/autoRet
 import { noteTurnError, requestIdOf, turnErrorCode } from "../agent/turnError";
 import { buildReportContext } from "../observability/reportContext";
 import { submitFeedback, type FeedbackKind } from "../api/feedback";
-import {
-  isSomeoneElses,
-  onSessionConfirmed,
-  resumedWork,
-  workNow,
-  type Work,
-} from "../api/sessionGate";
+import { onSessionConfirmed, resumedWork, workNow, type Work } from "../api/sessionGate";
 import { agentEventContext, setAgentContext, type TurnOutcome } from "../api/agentEvents";
 import { askForAttention } from "../lib/attention";
 import { TurnTelemetry } from "./turnTelemetry";
@@ -634,10 +628,8 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         void get().resumeForJobs(jobs);
       },
       // The words of files the assistant was told were not ready are asked, at this moment, whether they may
-      // start a turn now (speechWakeHost.ts); an export or a generation is never asked. Words carry no account of
-      // their own: they are held while the turn that asked for them was for someone who is not signed in now.
-      admit: (job) =>
-        isSomeoneElses(currentExec?.work) ? "hold" : admitWordsWake(dir, get().transcriptId, job),
+      // start a turn now (speechWakeHost.ts); an export or a generation is never asked.
+      admit: (job) => admitWordsWake(dir, get().transcriptId, job),
     });
   }
 
