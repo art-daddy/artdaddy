@@ -781,7 +781,8 @@ async function collectOrder(
   alreadyLanded: ReadonlySet<number>,
 ): Promise<void> {
   const { store } = job;
-  const ready = await waitForOrder(orderId, { work: owner });
+  // Taken over, the submit's answer may never have come (lost, or the app closed on it), so it may still be on its way.
+  const ready = await waitForOrder(orderId, { work: owner, mayStillArrive: true });
   // Waiting costs nothing, but fetching, decoding and writing a result do, in memory: a project that comes back to many finished
   // generations must not do all of them at once, any more than live ones do.
   await acquireSlot();

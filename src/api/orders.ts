@@ -455,6 +455,22 @@ async function askUntilAnswered(
  *  may only have been slow, and an order that appears later would be paid for with nobody waiting for it. */
 export const LOST_SUBMIT_GRACE_MS = 5000;
 
+/** `askUntilAnswered` for an order whose submit may still be on its way to the server: a first "no such order" is no verdict,
+ *  and is believed only when a second ask, a little later, says it again. */
+async function askPastGrace(
+  orderId: string,
+  signal: AbortSignal | undefined,
+  work: Work | undefined,
+): Promise<OrderView> {
+  try {
+    return await askUntilAnswered(orderId, signal, work);
+  } catch (e) {
+    if (!(e instanceof OrderNotFoundError)) throw e;
+  }
+  await orderPolling.sleep(LOST_SUBMIT_GRACE_MS, signal);
+  return askUntilAnswered(orderId, signal, work);
+}
+
 /** Whether the server has this order, asking until it can say. For a submit whose answer was lost: the order exists if the
  *  request got there, and sending it again would be a second attempt at something that may already be running. Not having it is
  *  said only after one more ask, a little later, because the request may still have been on its way. */
@@ -463,15 +479,12 @@ export async function orderKnownToServer(
   signal?: AbortSignal,
   work: Work | undefined = workNow(),
 ): Promise<boolean> {
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      await askUntilAnswered(orderId, signal, work);
-      return true;
-    } catch (e) {
-      if (!(e instanceof OrderNotFoundError)) throw e;
-      if (attempt > 0) return false;
-      await orderPolling.sleep(LOST_SUBMIT_GRACE_MS, signal);
-    }
+  try {
+    await askPastGrace(orderId, signal, work);
+    return true;
+  } catch (e) {
+    if (e instanceof OrderNotFoundError) return false;
+    throw e;
   }
 }
 
@@ -492,15 +505,17 @@ function failedOrder(error: OrderFailure, live: boolean, heardUnder: number): Er
  *  already collected, or `OrderNotFoundError`; throws `OrderWaitSuspended` when this build may no longer ask, and
  *  `OrderOwnerAwayError` when the account it is waited for is not the one signed in. Otherwise it keeps asking: nothing that only
  *  means the server is out of reach ends it. `live` is for the call this run sent (./ai.ts). `work` is whose order it is, by
- *  default whoever is signed in when the wait begins. */
+ *  default whoever is signed in when the wait begins. `mayStillArrive` is for an order the server may never have said it has:
+ *  its first "no such order" is asked again after LOST_SUBMIT_GRACE_MS, as for a lost submit. */
 export async function waitForOrder(
   orderId: string,
-  opts: { signal?: AbortSignal; live?: boolean; work?: Work } = {},
+  opts: { signal?: AbortSignal; live?: boolean; work?: Work; mayStillArrive?: boolean } = {},
 ): Promise<ReadyOrder> {
-  const { signal, live = false, work = workNow() } = opts;
+  const { signal, live = false, work = workNow(), mayStillArrive = false } = opts;
   for (let answers = 0; ; answers += 1) {
     const heardUnder = identityEpoch();
-    const view = await askUntilAnswered(orderId, signal, work);
+    const ask = mayStillArrive && answers === 0 ? askPastGrace : askUntilAnswered;
+    const view = await ask(orderId, signal, work);
     switch (view.state) {
       case "ready":
         return view as ReadyOrder;

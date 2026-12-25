@@ -19,6 +19,7 @@ import { rateLimitConfig, SessionExpiredError } from "../api/http";
 import { identityChanged } from "../api/identity";
 import {
   __resetOrderPolling,
+  LOST_SUBMIT_GRACE_MS,
   orderPolling,
   OrderCollectedError,
   OrderExpiredError,
@@ -395,7 +396,7 @@ describe("how long a generation may take", () => {
     expect((await jobs())[0]).toMatchObject({ status: "done" });
   });
 
-  it("is still limited when the server never got the call and the answer never comes: it asks, hears the server has no such order, and gives up", async () => {
+  it("is still limited when the server never got the call and the answer never comes: it asks, hears the server has no such order, asks again after the grace, and gives up", async () => {
     vi.useFakeTimers();
     server.fault(/^POST \/ai/, 1, "hang");
     await submitImage();
@@ -403,7 +404,8 @@ describe("how long a generation may take", () => {
     await whenGenerationsSettle();
     expect((await jobs())[0]).toMatchObject({ status: "failed" });
     expect((await jobs())[0].error).toMatch(/never came back/);
-    expect(server.calls.filter((c) => c.startsWith("GET /orders"))).toHaveLength(1); // it asked the server once, and the server said no
+    expect(server.calls.filter((c) => c.startsWith("GET /orders"))).toHaveLength(2); // the server said no, twice
+    expect(sleeps).toContain(LOST_SUBMIT_GRACE_MS);
     expect(server.orders.size).toBe(0);
     expect(pendingJobNotes(DIR).map((n) => n.status)).toEqual(["failed"]);
   });
@@ -1037,6 +1039,81 @@ describe("whose generation it is", () => {
       expect(await pendingMediaState(store, media_refs[0])).toBe("ready");
     });
 
+    /** As the app signs out (useAuth.markLocked): the gate refuses the session and the sign-in moves on. */
+    function signOut(): void {
+      setClerkTokenProvider(async () => null);
+      sessionSettled("refused");
+      clearUsage();
+    }
+
+    it.each([
+      ["generate_image", "image", "png", "generate_image"],
+      ["generate_video", "video", "mp4", "generate_video"],
+      ["generate_voiceover", "audio", "wav", "voiceover"],
+      ["generate_music", "audio", "wav", "music"],
+    ])(
+      "gives a %s whose submit's reply was lost as its owner signed out the grace once they are back, and sends it once",
+      async (tool, kind, ext, proxy) => {
+        await signIn(A);
+        const orders = globalThis.fetch;
+        let order = "";
+        let posts = 0;
+        vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+          if (!url.includes("/ai/")) return orders(url, init);
+          posts += 1;
+          order = JSON.parse(String(init?.body)).order_id;
+          signOut();
+          throw new TypeError("Failed to fetch"); // the reply is lost while the server is still taking the call in
+        });
+        orderPolling.sleep = async (ms) => {
+          if (ms === LOST_SUBMIT_GRACE_MS) server.seed(order, proxy, "ready", ANSWERS[proxy]);
+        };
+        const { media_refs } = await submitImage({
+          tool,
+          mediaKind: kind,
+          filename: () => `out.${ext}`,
+          run: (ctx) =>
+            callAiProxy(proxy, { args: {}, media: {}, order_id: ctx.orderId }).then(() => []),
+        });
+        await quiet();
+        expect((await jobs())[0]).toMatchObject({ status: "running", owner: A });
+
+        await signIn(A);
+        await whenGenerationsSettle();
+        expect(posts).toBe(1);
+        expect(asked).toEqual([`poll, ${A}`, `poll, ${A}`, "download, nobody", `confirm, ${A}`]);
+        expect((await jobs())[0]).toMatchObject({ status: "done" });
+        expect(await pendingMediaState(store, media_refs[0])).toBe("ready");
+        expect(server.orders.get(order)?.state).toBe("collected");
+      },
+    );
+
+    it("starts the grace again for a project come back to when its owner signs out in the middle of it", async () => {
+      const ids = await stampedClosedOn({ owner: A, api: apiBase() }); // the server has not taken the call in yet
+      await signIn(A);
+      let graces = 0;
+      orderPolling.sleep = async (ms) => {
+        if (ms !== LOST_SUBMIT_GRACE_MS) return;
+        graces += 1;
+        if (graces === 1) signOut();
+        else server.seed(ID, "generate_image", "ready", ANSWERS.generate_image);
+      };
+      await openProjectJobs(store);
+      await quiet();
+      expect((await jobs())[0]).toMatchObject({ status: "running" });
+
+      await signIn(A);
+      await whenGenerationsSettle();
+      expect(asked).toEqual([
+        `poll, ${A}`,
+        `poll, ${A}`,
+        `poll, ${A}`,
+        "download, nobody",
+        `confirm, ${A}`,
+      ]);
+      expect((await jobs())[0]).toMatchObject({ status: "done", media_refs: ids });
+    });
+
     it("records nothing for a generation asked for under a session the server then refuses", async () => {
       const submitted = submitImage().catch((e: unknown) => e);
       await quiet();
@@ -1271,6 +1348,8 @@ describe("coming back after the app was closed", () => {
     expect(job.error).toMatch(/closed before this finished; it may still have been charged/);
     expect(await pendingMediaState(store, ids[0])).toBe("failed");
     expect(pendingJobNotes(DIR).map((n) => n.status)).toEqual(["failed"]);
+    expect(server.calls.filter((c) => c.startsWith("GET /orders"))).toHaveLength(2);
+    expect(sleeps).toContain(LOST_SUBMIT_GRACE_MS);
   });
 
   it("finishes the bookkeeping, and only that, when the app stopped after the file landed and before it said so", async () => {
