@@ -287,6 +287,11 @@ const CASES: ReadonlyArray<readonly [string, string, string]> = [
     "Error opening input: 0001.mov",
     "Error opening input: [file].mov",
   ],
+  [
+    "a camera file the app does not import",
+    "Error opening input: Zq shoot.braw",
+    "Error opening input: [file].braw",
+  ],
   ["a folder a cut went through, with no ending", "...ideos\\Zq holidays", "...[path]"],
   ["a quoted name cut short that opens the line", "'Zqa holidays and...", "'[path]..."],
   ["a quoted name with an apostrophe cut short", "value 'Zqa's pics...", "value '[path]..."],

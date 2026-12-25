@@ -3,9 +3,19 @@
 // different files, gives the same text, so reports still group. When a name's edge cannot be told, words
 // are lost rather than a name kept.
 
+import { AUDIO_EXTS, IMAGE_EXTS, SUBTITLE_EXTS, VIDEO_EXTS } from "../media/formats";
+
 /** Endings a file of the person's can have. A bare name is known by one of these. */
-const FILE_ENDINGS =
-  "mp4|m4v|mov|mkv|webm|avi|wmv|flv|mpg|mpeg|m2ts|mts|ts|3gp|3g2|ogv|mxf|vob|dv|gif|png|apng|jpg|jpeg|jfif|webp|bmp|tif|tiff|heic|heif|avif|svg|psd|raw|cr2|cr3|nef|arw|dng|exr|ico|mp3|mp2|wav|aac|m4a|m4b|flac|ogg|oga|opus|wma|aif|aiff|amr|caf|ac3|mid|srt|vtt|ass|ssa|sub|ttf|otf|ttc|woff|woff2|cube|3dl|lut|json|xml|txt|csv|log|partial|tmp|temp|zip|edl|fcpxml|otio|aaf|prproj|pdf|doc|docx";
+const FILE_ENDINGS = [
+  ...VIDEO_EXTS,
+  ...IMAGE_EXTS,
+  ...AUDIO_EXTS,
+  ...SUBTITLE_EXTS,
+  // And those of files the app does not import: camera footage, pictures, fonts, projects, documents.
+  ..."wmv|flv|mpg|mpeg|m2ts|mts|ts|3gp|3g2|ogv|mxf|vob|dv|braw|r3d|crm|ari|apng|jfif|psd|raw|cr2|cr3|nef|arw|dng|exr|ico|mp2|m4b|wma|amr|ac3|mid|ass|ssa|sub|ttf|otf|ttc|woff|woff2|cube|3dl|lut|lottie|json|xml|txt|md|csv|log|partial|tmp|temp|zip|edl|fcpxml|otio|aaf|prproj|pdf|doc|docx".split(
+    "|",
+  ),
+].join("|");
 /** Endings that close a path too, but that on their own name a program's library, not a person's file. */
 const PROGRAM_ENDINGS = "exe|dll|so|dylib|bin|dat";
 
