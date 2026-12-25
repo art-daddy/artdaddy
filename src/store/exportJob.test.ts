@@ -414,6 +414,7 @@ describe("the cost summary a history record may carry", () => {
       { ...sample, encoder: ["chip-amd"] },
       { ...sample, engine: ["partition-pipes-v1"] },
       { ...sample, quality: ["medium"] },
+      { ...sample, engine: ["file-sequence-v1"] },
     ];
     for (const row of notWords)
       expect(() =>
@@ -426,7 +427,11 @@ describe("the cost summary a history record may carry", () => {
       ["medium", "partition-pipes-v1", ["chip-amd"]],
       ["medium", ["partition-pipes-v1"], "x264-crf"],
       ["medium", "partition-pipes-v1", "x264-crf"],
+      ["medium", ["file-sequence-v1"], "x264-crf"],
     ]);
+    // A list holding an engine says no pace either: the one-pass list would be taken for a run in parts.
+    const onePass = [sample.workload, sample.output, "medium", "file-sequence-v1"] as const;
+    expect(shownEstimate(...onePass, [read[4]]).basis).toBe("guess");
     // An export of another picture reads every level of the PC's history, the family one included.
     const workload = { ...sample.workload, width: 1280, height: 720 };
     const output = { width: 1280, height: 720, fps: 30 };
