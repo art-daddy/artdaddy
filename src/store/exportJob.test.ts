@@ -783,6 +783,7 @@ describe("the live feed of the running export", () => {
     store.setLiveStage("now", "rendering");
     store.beginChecking("left");
     store.beginChecking("now"); // it has its feed already
+    expect(Object.keys(useExportJob.getState().finishing)).toEqual(["left"]);
     store.update({ fraction: 0.4, frame: 40 });
     const feed = (id: string) => liveFeedOf(useExportJob.getState(), id);
     expect(feed("left")).toMatchObject({ stage: "checking", fraction: null, frame: 0 });

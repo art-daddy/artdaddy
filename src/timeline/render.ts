@@ -5,7 +5,7 @@
 // warning, not rendered yet): keyframes, rotate/crop/flip/glow/blend, color
 // grade, effects, transitions, text clips, audio fade/duck/loop/stretch. These
 // grow toward full parity alongside the WebGL preview.
-import type { ClientToolContext } from "../tools/context";
+import type { ClientToolContext, ExportRouteSlot } from "../tools/context";
 import {
   exportRunner,
   stderrExcerpt,
@@ -6652,6 +6652,19 @@ export async function exportTimelineTool(
   };
 }
 
+/** What {@link retryOf} starts an export again from, as plain data: kept with the job the app process runs, so that a page which takes the export over, in a
+ *  later launch of the app too, can offer Try again as well ({@link retryOfKept}). */
+export interface KeptRequest {
+  readonly args: Args;
+  readonly mode?: ExportMode;
+  readonly route?: ExportRouteSlot;
+  /** The folder the person had chosen for it. */
+  readonly dir?: string;
+  readonly plain?: true;
+  readonly unsegmented?: true;
+  readonly clip?: ClipAgain;
+}
+
 /** How the chat card starts this export again: the same request, on a context that is no longer bound to the
  *  turn that asked (the work outlives it, like the export itself), in the project as it is open now when its
  *  session has changed, with the plan told the rung to start at. It runs through the `export` tool, so the
@@ -6670,13 +6683,22 @@ export function retryOf(
   staysPlain?: true,
   staysUnsegmented?: true,
   clip?: ClipAgain,
-): ExportRetry {
+): ExportRetry & { readonly kept: KeptRequest } {
   const request = { ...args };
   const later = ctx.detach?.() ?? ctx;
   // The Export dialog's pick of Quality or Fast rides on the detached context. A context put together the other way round (the slot added after its `detach` was made)
   // does not have it there, so it is also read from the context the export was asked on: a Try again and the app's own restart start on the route the person chose.
   const route = later.exportRoute ?? ctx.exportRoute;
-  return async (minRung, from, options) => {
+  const kept: KeptRequest = {
+    args: request,
+    ...(later.exportMode ? { mode: later.exportMode } : {}),
+    ...(route ? { route } : {}),
+    ...(placed ? { dir: placed.dir } : {}),
+    ...(staysPlain ? { plain: true as const } : {}),
+    ...(staysUnsegmented ? { unsegmented: true as const } : {}),
+    ...(clip ? { clip } : {}),
+  };
+  const start: ExportRetry = async (minRung, from, options) => {
     const started = Date.now();
     const open = options.store;
     // The session this export was asked in may have ended since (the project was closed and opened again):
@@ -6727,6 +6749,19 @@ export function retryOf(
       ? { ok: false, declined: true }
       : { ok: false, error: String(result.error ?? "the export was refused") };
   };
+  return Object.assign(start, { kept });
+}
+
+/** {@link retryOf} from what was kept of it, on the context of the page that took the export over. */
+export function retryOfKept(kept: KeptRequest, ctx: ClientToolContext): ExportRetry {
+  return retryOf(
+    kept.args,
+    { ...ctx, exportMode: kept.mode, exportRoute: kept.route },
+    kept.dir ? { dir: kept.dir } : undefined,
+    kept.plain,
+    kept.unsegmented,
+    kept.clip,
+  );
 }
 
 /** Queue one rendered deliverable: the whole timeline, or a clip on its own. In the app, ffmpeg
@@ -6774,7 +6809,7 @@ export interface Carried {
   /** Set only for an export that runs as Fast; absent is Quality. Kept on the record and the spec. */
   route?: RouteKind;
   /** How to start the export again (the card's Try again, the app's own restart): the queue registers it as the export is admitted. */
-  startAgain?: ExportRetry;
+  startAgain?: ExportRetry & { readonly kept?: KeptRequest };
 }
 
 /** The population this PC's measurements of a plan's export are kept under and read from (exportOptions.ts `CalibrationEngine`): its
@@ -7252,6 +7287,7 @@ export async function prepareRenderSubmission(
               submittedAt,
               plan,
               telemetry: submittedMeta ?? telemetry,
+              ...(carry?.startAgain?.kept ? { again: carry.startAgain.kept } : {}),
             },
           })
         : pageRunner;

@@ -22,13 +22,18 @@ import { __resetExportFlags, __setExportFlag } from "../api/exportFlags";
 import {
   __resetExportQueue,
   listExportRecords,
+  localDeliveryPort,
   offerExportRetry,
   submitExport,
   whenExportsSettle,
 } from "../timeline/exportQueue";
 import { answerButtons, planQuestions } from "../timeline/exportQuestions";
 import { describeEstimateLine } from "../timeline/estimateWords";
-import { describeExpected, describeExpectedForAssistant } from "../timeline/exportWords";
+import {
+  describeExpected,
+  describeExpectedForAssistant,
+  KEPT_FILM_LINE,
+} from "../timeline/exportWords";
 import { EXPORT_SPEED_REVISION, estimateForDialog } from "../timeline/exportOptions";
 import { __setExportConfirmationForTests } from "../lib/confirm";
 import * as host from "../platform/host";
@@ -679,6 +684,36 @@ describe("ExportCard", () => {
         rung ? { rung } : {},
       );
     const MEMORY = "Error while filtering: Cannot allocate memory";
+
+    it("says a video that is made but could not be checked is kept, and promises no new render", async () => {
+      const jobs = new FakeJobs();
+      const port = (jobs.delivery = localDeliveryPort(store));
+      const list = port.list.bind(port);
+      vi.spyOn(port, "list").mockImplementation(async () =>
+        (await list()).map((record) => ({ ...record, producer_complete: true })),
+      );
+      vi.spyOn(port, "verify").mockRejectedValue(new Error("the drive did not answer"));
+      vi.spyOn(port, "fail").mockResolvedValue(false);
+      const sub = await submitExport({
+        store,
+        supervisor: jobs,
+        dependencies: [],
+        origin: AGENT,
+        destPath: "/out/one.mp4",
+        stagePath: "/out/one.mp4.partial",
+        filename: "one.mp4",
+        run: async () => {
+          await fs.writeTextFile("/out/one.mp4.partial", "encoded one.mp4");
+          return {};
+        },
+      });
+      offerExportRetry(sub.job_id, async () => ({ ok: true }));
+      await whenExportsSettle();
+      render(<ExportCard />);
+      expect(screen.getByText(KEPT_FILM_LINE)).toBeVisible();
+      expect(screen.getByRole("button", { name: "try again one.mp4" })).toBeVisible();
+      expect(screen.queryByText(/Try again uses/)).toBeNull();
+    });
 
     it("offers one click, says what it will do, and the failed row goes once the new export is started", async () => {
       const sub = await failing(MEMORY);

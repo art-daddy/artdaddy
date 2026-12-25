@@ -520,6 +520,8 @@ export interface ExportRecord {
   /** A way to start this export again is offered (see {@link offerExportRetry}): the card shows Try again on it
    *  once it has failed. */
   canRetry?: true;
+  /** Its film was made and is kept, but could not be checked or saved: Try again looks for it again and makes nothing anew. */
+  kept?: true;
   /** Try again was pressed and the new export is being started. */
   retrying?: true;
   /** The app is starting this export again by itself (its attempt ended for lack of memory): what the row says in the
@@ -653,8 +655,8 @@ export type ExportRetry = (
 ) => Promise<{ ok: boolean; error?: string; declined?: boolean }>;
 const retries = new Map<string, ExportRetry>();
 
-/** Offer a way to start this export again if it fails (the card's Try again). Only an export started in this
- *  session has one: a page that adopts an export has none of its settings to start again from. */
+/** Offer a way to start this export again if it fails (the card's Try again). The page that started an export has one from its first
+ *  moment; a page that takes one over has the one kept with its job ({@link finishAdopted}), which a job of an older version lacks. */
 export function offerExportRetry(jobId: string, retry: ExportRetry): void {
   if (!records.some((r) => r.job_id === jobId)) return;
   retries.set(jobId, retry);
@@ -686,6 +688,22 @@ function startsUnsegmented(record: Pick<ExportRecord, "segmented"> | undefined):
   return record?.segmented === true;
 }
 
+/** What starting an export again reads of the plan it ran with: its rung, the rungs its command has, and whether it ran a lean render path or was drawn in
+ *  segments ({@link startsPlain}, {@link startsUnsegmented}). */
+function planOnRecord(
+  meta: ExportSpec["meta"],
+): Pick<ExportRecord, "rung" | "maxRung" | "ladder" | "lean" | "segmented"> {
+  const plan = meta?.plan;
+  const rung = rungOf(plan?.rung);
+  return {
+    ...(rung > 0 ? { rung: rung as 1 | 2 } : {}),
+    ...(plan?.max_rung !== undefined ? { maxRung: rungOf(plan.max_rung) } : {}),
+    ...(plan?.ladder ? { ladder: cleanLadder(plan.ladder) } : {}),
+    ...(plan?.lean?.ran?.length || plan?.lean?.joined ? { lean: true as const } : {}),
+    ...(plan?.lean?.segmented ? { segmented: true as const } : {}),
+  };
+}
+
 /** The rungs Try again may step through on this export: the ones its command really has, and only the normal one
  *  while the switch for rungs is off (nothing gentler is then offered, and nothing is promised). */
 export function ladderOfRecord(record: Pick<ExportRecord, "maxRung" | "ladder">): Ladder {
@@ -713,8 +731,11 @@ export async function retryExport(
   // The card holds the live attempt's id and the assistant the first's: Try again works on the live one.
   const failedId = attempts.current(jobId);
   const record = records.find((r) => r.job_id === failedId);
+  if (!record || record.state !== "failed" || record.retrying) return;
+  // A kept film is not made again, wherever Try again was asked for.
+  if (record.kept) return lookAgain(failedId);
   const retry = retries.get(failedId);
-  if (!record || !retry || record.state !== "failed" || record.retrying) return;
+  if (!retry) return;
   patch(failedId, { retrying: true, note: undefined });
   const failedRung = rungOf(record.rung);
   // A failure only the chip can explain is tried again on the processor, from its normal rung: the processor has rungs
@@ -750,6 +771,18 @@ export async function retryExport(
     retrying: undefined,
     note: result.declined ? undefined : `Could not start again: ${result.error ?? "unknown error"}`,
   });
+}
+
+/** Try again on a kept film: the app process's record of it is taken up again, as after a reload, so it is checked and saved. */
+async function lookAgain(jobId: string): Promise<void> {
+  patch(jobId, { retrying: true, note: undefined });
+  let why = "ArtDaddy no longer holds it";
+  try {
+    if (await adoptExports({ only: jobId })) return;
+  } catch (error) {
+    why = error instanceof Error ? error.message : String(error);
+  }
+  patch(jobId, { retrying: undefined, note: `Could not check it again: ${why}` });
 }
 
 /** The app stopped this export at the ceiling of its no-progress rule: it had been busy and made no picture for 15 to 30
@@ -1606,12 +1639,33 @@ async function registerExportInLibrary(
     await Promise.allSettled([...inflight.values()].map((activity) => activity.task));
 }
 
+/** The exports whose video is made and waits to be checked and saved (the app process's records). A quit neither stops them nor
+ *  waits for them: the next start checks and saves them. */
+export async function finishedFilms(): Promise<Set<string>> {
+  try {
+    const intents = (await (await jobSupervisor())?.delivery?.list()) ?? [];
+    return new Set(
+      intents
+        .filter(
+          (intent) =>
+            intent.producer_complete &&
+            intent.source?.kind !== "copy" &&
+            ["prepared", "verified", "publishing"].includes(intent.state),
+        )
+        .map((intent) => intent.id),
+    );
+  } catch {
+    return new Set();
+  }
+}
+
 /** Whether quitting the app now would end an export (App.tsx asks first when it would): one queued or running, one between an attempt
  *  and the app's own start of the next, one waiting on the person's yes, or one preparing, from the Save As or the tool's call on
- *  (exportPreparation.ts). The export runs from the person's yes to its end, whichever of these it is in. */
-export function exportsInFlight(): boolean {
+ *  (exportPreparation.ts). The export runs from the person's yes to its end, whichever of these it is in. A row in `kept`
+ *  ({@link finishedFilms}) is not counted. */
+export function exportsInFlight(kept: ReadonlySet<string> = new Set()): boolean {
   return (
-    listExports().length > 0 ||
+    listExports().some((row) => !kept.has(attempts.current(row.job_id))) ||
     exportsPreparing() > 0 ||
     restartGaps.size > 0 ||
     awaiting.isWaiting(null)
@@ -1620,11 +1674,13 @@ export function exportsInFlight(): boolean {
 
 /** The quit's Cancel, for every export {@link exportsInFlight} counts: each preparing one stops (its signal), and every other is
  *  cancelled as the person's Cancel would, by the app. Then, once the preparations have let go, whatever one of them had admitted
- *  as it was stopped is cancelled too, and this resolves when every export has settled. Each export is cancelled once. */
+ *  as it was stopped is cancelled too, and this resolves when every such export has settled. Each export is cancelled once; one
+ *  whose video is already made is left to the next start ({@link finishedFilms}). */
 export async function stopExportsForQuit(): Promise<void> {
+  const kept = await finishedFilms();
   const cancelled = new Set<string>();
   const cancel = (id: string): void => {
-    if (cancelled.has(id)) return;
+    if (cancelled.has(id) || kept.has(attempts.current(id))) return;
     cancelled.add(id);
     cancelExport(id, "app");
   };
@@ -1637,7 +1693,9 @@ export async function stopExportsForQuit(): Promise<void> {
   cancelAll();
   await prepared;
   cancelAll();
-  await whenExportsSettle();
+  const stopping = () =>
+    [...inflight].filter(([id]) => !kept.has(id)).map(([, activity]) => activity.task);
+  for (let tasks = stopping(); tasks.length; tasks = stopping()) await Promise.allSettled(tasks);
 }
 
 /** In-flight export metrics. Separate from `inflight` on purpose — see the call site. */
@@ -2578,15 +2636,7 @@ async function admitExport(
     destPath: spec.destPath,
     projectDir: spec.store.projectDir,
     state: queuePosition === 0 ? "running" : "queued",
-    ...(rungOf(spec.meta?.plan?.rung) > 0 ? { rung: rungOf(spec.meta?.plan?.rung) as 1 | 2 } : {}),
-    ...(spec.meta?.plan?.max_rung !== undefined
-      ? { maxRung: rungOf(spec.meta.plan.max_rung) }
-      : {}),
-    ...(spec.meta?.plan?.ladder ? { ladder: cleanLadder(spec.meta.plan.ladder) } : {}),
-    ...(spec.meta?.plan?.lean?.ran?.length || spec.meta?.plan?.lean?.joined
-      ? { lean: true as const }
-      : {}),
-    ...(spec.meta?.plan?.lean?.segmented ? { segmented: true as const } : {}),
+    ...planOnRecord(spec.meta),
     ...(spec.meta?.choice && spec.meta.choice.encoder !== "x264"
       ? { encoder: spec.meta.choice.encoder, reason: spec.meta.choice.reason }
       : {}),
@@ -2929,11 +2979,31 @@ async function settle(x: Settle): Promise<void> {
   // rename, the caller already pointed the encode at the destination and there is nothing to move.
   const staged = x.stagePath !== x.destPath;
   let { error } = x.run;
-  let publishedIdentity: ExportDelivery["identity"] = null;
+  let publishedIdentity = null as ExportDelivery["identity"];
   let publicationPending = false;
+  // The film was made and is whole, but could not be checked or saved: the app process keeps it, and Try again looks for it again.
+  let kept = false;
   let { cancelled, stderrTail } = x.run;
   let warnings = x.run.warnings;
   let besideNote: string | undefined;
+  /** The app process saved the file: the export is that file from here. */
+  const saved = async (published: ExportDelivery): Promise<void> => {
+    publishedIdentity = published.identity;
+    publicationPending = false;
+    await releaseStaging(x.stagePath);
+    // A recovery (a later launch than the one that admitted the export) that found a file at the destination left it as
+    // it was and saved the export beside it (src-tauri jobs.rs `recovered_publication_target`): from here the export is
+    // the file it was saved as, and the person, the assistant and the library are told why its name is not the one asked.
+    const savedAs = published.dest_path.split(/[\\/]/).pop() ?? "";
+    const cut = Math.max(x.destPath.lastIndexOf("/"), x.destPath.lastIndexOf("\\"));
+    const asked = x.destPath.slice(cut + 1);
+    if (savedAs && asked && savedAs !== asked) {
+      besideNote = savedBesideNote(asked, savedAs);
+      x = { ...x, filename: savedAs, destPath: `${x.destPath.slice(0, cut + 1)}${savedAs}` };
+      warnings = [...warnings, besideNote];
+      patch(x.jobId, { filename: x.filename, destPath: x.destPath, note: besideNote });
+    }
+  };
   if (!error && staged) {
     try {
       const port = deliveryPorts.get(x.jobId);
@@ -2951,21 +3021,7 @@ async function settle(x: Settle): Promise<void> {
           throw error;
         published = await port.publish(x.jobId);
       }
-      publishedIdentity = published.identity;
-      publicationPending = false;
-      await releaseStaging(x.stagePath);
-      // A recovery (a later launch than the one that admitted the export) that found a file at the destination left it as
-      // it was and saved the export beside it (src-tauri jobs.rs `recovered_publication_target`): from here the export is
-      // the file it was saved as, and the person, the assistant and the library are told why its name is not the one asked.
-      const savedAs = published.dest_path.split(/[\\/]/).pop() ?? "";
-      const cut = Math.max(x.destPath.lastIndexOf("/"), x.destPath.lastIndexOf("\\"));
-      const asked = x.destPath.slice(cut + 1);
-      if (savedAs && asked && savedAs !== asked) {
-        besideNote = savedBesideNote(asked, savedAs);
-        x = { ...x, filename: savedAs, destPath: `${x.destPath.slice(0, cut + 1)}${savedAs}` };
-        warnings = [...warnings, besideNote];
-        patch(x.jobId, { filename: x.filename, destPath: x.destPath, note: besideNote });
-      }
+      await saved(published);
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
     }
@@ -2977,21 +3033,39 @@ async function settle(x: Settle): Promise<void> {
     const receipt = failed
       ? undefined
       : (await delivery?.list().catch(() => []))?.find((intent) => intent.id === x.jobId);
-    // A Stop ends the check of a finished file, and the check's answer can be here before the Stop's own: the export was stopped, not refused.
-    if (receipt?.state === "cancelled" && !refused && !x.story?.stalledOut) {
-      cancelled = true;
-      error = "export cancelled";
-      stderrTail = undefined;
-    }
-    publicationPending =
-      publicationPending &&
-      !failed &&
-      (!receipt || (receipt.state !== "failed" && receipt.state !== "cancelled"));
-    if (!publicationPending) {
-      await x.store.remove(x.stagePath).then(
-        () => releaseStaging(x.stagePath),
-        () => undefined,
-      );
+    // The app process may say by now that the film is at its destination after all (it could not be read right after the move): the
+    // export is saved when the app process finds it there again.
+    const confirmed =
+      publicationPending && receipt?.state === "published"
+        ? await delivery?.publish(x.jobId).catch(() => undefined)
+        : undefined;
+    if (confirmed) {
+      error = null;
+      await saved(confirmed);
+    } else {
+      // A Stop ends the check of a finished file, and the check's answer can be here before the Stop's own: the export was stopped, not refused.
+      if (receipt?.state === "cancelled" && !refused && !x.story?.stalledOut) {
+        cancelled = true;
+        error = "export cancelled";
+        stderrTail = undefined;
+      }
+      // A film whose encoder finished, which the app process would not give up, was not found bad: it stays for another look.
+      kept =
+        !cancelled &&
+        !x.copyOf &&
+        !!receipt?.producer_complete &&
+        ["prepared", "verified", "publishing"].includes(receipt.state);
+      publicationPending =
+        kept ||
+        (publicationPending &&
+          !failed &&
+          (!receipt || (receipt.state !== "failed" && receipt.state !== "cancelled")));
+      if (!publicationPending) {
+        await x.store.remove(x.stagePath).then(
+          () => releaseStaging(x.stagePath),
+          () => undefined,
+        );
+      }
     }
   }
   // What the app process kept of a failed run (all it printed, its own word on how the encoder ended, and the evidence of the step it
@@ -3002,7 +3076,7 @@ async function settle(x: Settle): Promise<void> {
   // standing still, a chip), and the others are refused with their own word.
   const evidence = error && !cancelled ? await readRunEvidence(x) : null;
   const failedRun =
-    evidence && x.story && retries.has(x.jobId)
+    evidence && x.story && !kept && retries.has(x.jobId)
       ? { ...evidence, freeBytes: await freeBytesNow(x.destPath) }
       : null;
   // From here a page that takes over must not touch the file again.
@@ -3025,7 +3099,7 @@ async function settle(x: Settle): Promise<void> {
   // step's own evidence and the events the page saw (its check of the finished file, its stop for standing still), never the job's
   // whole output (review 187-r3, round 7).
   const chipFailure =
-    error && !cancelled && !refused
+    error && !cancelled && !refused && !kept
       ? chipFailureOf(x.meta?.choice, error, {
           step: evidence?.failedStep,
           engine: x.meta?.calibration?.engine,
@@ -3096,6 +3170,7 @@ async function settle(x: Settle): Promise<void> {
             ...(chipFailure ? { chipFailed: true as const } : {}),
             ...(stderrTail ? { stderrTail } : {}),
             ...(warnings.length ? { warnings } : {}),
+            ...(kept ? { kept: true as const, canRetry: true as const } : {}),
           },
     );
 
@@ -3478,6 +3553,8 @@ interface ExportJobMeta {
   plan?: import("./render").ExportJobPlan;
   copyOf?: string;
   telemetry?: ExportSpec["meta"];
+  /** The request it was asked with, to start it again. */
+  again?: import("./render").KeptRequest;
   scratch?: string | null;
 }
 
@@ -3556,7 +3633,12 @@ async function followProgress(
  *  running is followed, and committed when it ends. Its records, file and project follow-ups end
  *  exactly as if this page had started it (3h part 7). */
 export async function adoptExports(
-  opts: { contextFor?: (projectDir: string) => ClientToolContext; projectId?: string } = {},
+  opts: {
+    contextFor?: (projectDir: string) => ClientToolContext;
+    projectId?: string;
+    /** The one export to take up again ({@link lookAgain}). */
+    only?: string;
+  } = {},
 ): Promise<number> {
   const sup = await jobSupervisor();
   if (!sup) return 0;
@@ -3567,7 +3649,7 @@ export async function adoptExports(
   let adopted = 0;
   for (const v of await sup.list()) {
     const m = exportMeta(v);
-    if (!m) continue;
+    if (!m || (opts.only && v.id !== opts.only)) continue;
     if (opts.projectId && projectKeyOfDir(m.projectDir) !== opts.projectId) continue;
     const active = inflight.get(v.id);
     if (active) {
@@ -3603,6 +3685,15 @@ export async function adoptExports(
         state: v.state === "queued" ? "queued" : "running",
         error: undefined,
         endedAt: undefined,
+        ...(current.kept
+          ? {
+              kept: undefined,
+              canRetry: retries.has(v.id) ? true : undefined,
+              retrying: undefined,
+              stderrTail: undefined,
+              warnings: undefined,
+            }
+          : {}),
       });
     }
     changed();
@@ -3655,6 +3746,10 @@ async function finishAdopted(
     useExportJob.getState().setLiveStage(v.id, "checking");
   }
   const ctx = contextFor(m.projectDir);
+  if (m.again && !retries.has(v.id)) {
+    patch(v.id, planOnRecord(m.telemetry));
+    offerExportRetry(v.id, (await import("./render")).retryOfKept(m.again, ctx));
+  }
   const ledger = await openProjectJobs(ctx.store);
   // The ledger closes a job's record as `interrupted` when the app LAUNCH that owned it is gone, and
   // keeps it `running` when only the page died (the app process still holds the job). So an
@@ -3677,6 +3772,14 @@ async function finishAdopted(
     wasChecked &&
     delivery?.state !== "published" &&
     (await ctx.store.existsSure(m.stagePath).catch(() => true));
+  // Why this page cannot check the file by its plan: it has none, or an older version of the app made it.
+  const unreadable = m.copyOf
+    ? null
+    : m.plan
+      ? (await import("./render")).renderContractError(m.plan)
+      : "unsupported render contract; export again with the current client";
+  // A film whose encoder ended well, which no page had checked: an older plan does not make it bad, and the app process checks it.
+  const unchecked = !wasChecked && ended?.code === 0;
   const run: RunOutcome = { error: null, cancelled: false, warnings: m.plan?.warnings ?? [] };
   if (copyError && !ended?.killed) {
     run.error = copyError;
@@ -3689,21 +3792,15 @@ async function finishAdopted(
     run.error =
       run.stderrTail ||
       `${m.copyOf ? "native library copy" : "native export"} failed (code=${ended.code ?? "unknown"})`;
-  } else if (
-    !m.copyOf &&
-    !waits &&
-    (!m.plan || (await import("./render")).renderContractError(m.plan))
-  ) {
-    run.error = m.plan
-      ? (await import("./render")).renderContractError(m.plan)
-      : "unsupported render contract; export again with the current client";
+  } else if (unreadable && !waits && !unchecked) {
+    run.error = unreadable;
   } else if (wasChecked && !waits) {
     if (m.scratch) await ctx.store.remove(m.scratch).catch(() => undefined);
   } else {
     if (ended.code === 0) useExportJob.getState().beginChecking(v.id);
     const { finishRenderJob } = await import("./render");
     const res = (
-      m.copyOf || waits
+      m.copyOf || waits || (unchecked && unreadable)
         ? { ok: true }
         : await finishRenderJob(ctx, { ...m, plan: m.plan! }, jobResult(ended))
     ) as {

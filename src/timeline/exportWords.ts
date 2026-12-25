@@ -606,6 +606,10 @@ export function canSaveElsewhere(reason: ExportReasonCode): boolean {
 export const SAVE_ELSEWHERE_LINE =
   "Or save it somewhere else: choose a folder and the export starts again there.";
 
+/** What the card says of a film that was made and is kept, but could not be checked or saved (exportQueue.ts `kept`). */
+export const KEPT_FILM_LINE =
+  "The video is made and kept, but couldn't be checked and saved yet. If a drive was disconnected, connect it, then try again: it is not made again.";
+
 const PLAIN: Record<ExportReasonCode, string> = {
   none: "The export finished.",
   source_unavailable:

@@ -84,6 +84,8 @@ export interface ExportDelivery {
   created_at: number;
   followups_done: boolean;
   source?: ExportDeliverySource;
+  /** The encoder ended well: the finished film is whole on the disk, saved or not. */
+  producer_complete?: boolean;
 }
 
 export type ExportDeliverySource =

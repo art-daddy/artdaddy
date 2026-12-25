@@ -26,13 +26,17 @@ import {
   __resetExportQueue,
   adoptExports,
   cancelExport,
+  exportsInFlight,
+  finishedFilms,
   isDestinationReserved,
   listExportOutcomes,
   listExportRecords,
+  listExports,
   localDeliveryPort,
   makerCode,
   manageExportsTool,
   retryExport,
+  stopExportsForQuit,
   submitExport,
   whenExportEnds,
   whenExportTelemetrySettles,
@@ -2578,6 +2582,26 @@ describe("an export outlives a crash of the page", () => {
     expect(await ledgerStatus(t.fs, a.job_id)).toBe("failed");
   });
 
+  it("one that failed while no page was there still offers Try again, which starts the same export anew", async () => {
+    const t = await setup();
+    const a = await t.exportNow("cut");
+    await flush();
+    pageCrashes(t.jobs);
+    t.jobs.exit(a.job_id, 1, "Cannot allocate memory");
+    await adoptExports({ contextFor: t.nextPage });
+    expect(await whenExportEnds(a.job_id)).toMatchObject({ state: "failed", canRetry: true });
+    await whenExportsSettle();
+
+    await retryExport(a.job_id);
+    await flush();
+    expect(t.jobs.submitted).toHaveLength(2);
+    expect(t.jobs.submitted[1].meta.filename).toBe(t.jobs.submitted[0].meta.filename);
+    const again = listExportRecords().at(-1)!.job_id;
+    t.jobs.exit(again, 0);
+    expect((await whenExportEnds(again))?.state).toBe("done");
+    await whenExportsSettle();
+  });
+
   it("one cancelled before the page died reads cancelled, not delivered", async () => {
     const t = await setup();
     const a = await t.exportNow();
@@ -2767,6 +2791,15 @@ describe("what an export reports about how it ended when the app was not running
     const partials = (t: Awaited<ReturnType<typeof setup>>) =>
       [...t.fs.files.keys()].filter((path) => path.endsWith(".partial"));
 
+    /** The app process's records say the encoder finished (jobs.rs `producer_complete`). */
+    function madeByTheProcess(t: Awaited<ReturnType<typeof setup>>) {
+      const port = t.jobs.delivery!;
+      const list = port.list.bind(port);
+      vi.spyOn(port, "list").mockImplementation(async () =>
+        (await list()).map((record) => ({ ...record, producer_complete: true })),
+      );
+    }
+
     /** The app process's check of a film lasts until `open` is called. */
     function slowCheck(t: Awaited<ReturnType<typeof setup>>) {
       const port = t.jobs.delivery!;
@@ -2796,6 +2829,9 @@ describe("what an export reports about how it ended when the app was not running
       const port = t.jobs.delivery!;
       await port.verify(id);
       await appRestarts(t, id, 0);
+      // The new page's store starts with no feed of the old one's.
+      useExportJob.getState().reset();
+      useExportJob.setState({ live: null, finishing: {} });
       const check = slowCheck(t);
       const publish = port.publish.bind(port);
       vi.spyOn(port, "publish").mockImplementation(async (job) => {
@@ -2808,6 +2844,91 @@ describe("what an export reports about how it ended when the app was not running
       );
       return { ...t, id, ...check };
     }
+
+    it("a quit neither stops nor waits for an export whose video is made and being checked", async () => {
+      const t = await setup();
+      const check = slowCheck(t);
+      madeByTheProcess(t);
+      const id: string = (await t.exportNow()).job_id;
+      await flush();
+      t.jobs.exit(id, 0);
+      await check.checking;
+      expect(exportsInFlight(await finishedFilms())).toBe(false);
+      await stopExportsForQuit(); // returns while the check still runs
+      expect(listExports().map((row) => row.job_id)).toEqual([id]);
+      expect(t.jobs.killed).toEqual([]);
+      check.open();
+      expect((await whenExportEnds(id))?.state).toBe("done");
+      await whenExportsSettle();
+      expect(await t.fs.readTextFile(DEST)).toBe("a whole video");
+    });
+
+    it("is kept when the app could not check it, and Try again looks at it again instead of rendering it again", async () => {
+      const t = await setup();
+      madeByTheProcess(t);
+      const port = t.jobs.delivery!;
+      vi.spyOn(port, "verify").mockRejectedValueOnce(new Error("the drive did not answer"));
+      // As the app process answers then (jobs.rs end_delivery): a made film on a drive that does not answer is not given up.
+      vi.spyOn(port, "fail").mockResolvedValueOnce(false);
+      const id: string = (await t.exportNow()).job_id;
+      await flush();
+      t.jobs.exit(id, 0);
+      expect((await whenExportEnds(id))?.state).toBe("failed");
+      await whenExportsSettle();
+      expect(listExportRecords().find((row) => row.job_id === id)).toMatchObject({
+        kept: true,
+        canRetry: true,
+      });
+      expect(partials(t)).toHaveLength(1);
+      expect(t.jobs.committed).toEqual([]);
+
+      vi.doMock("../tools/tauri", () => ({ makeTauriContext: () => t.nextPage() }));
+      try {
+        await retryExport(id);
+        const ended = await whenExportEnds(id);
+        expect(ended?.state, ended?.error).toBe("done");
+        await whenExportsSettle();
+      } finally {
+        vi.doUnmock("../tools/tauri");
+      }
+      expect(await t.fs.readTextFile(DEST)).toBe("a whole video");
+      expect(t.jobs.submitted).toHaveLength(1);
+      expect(listExportRecords()).toHaveLength(1);
+    });
+
+    it("is saved, not failed, when the app process can confirm only later that its move happened", async () => {
+      const t = await setup();
+      const port = t.jobs.delivery!;
+      const publish = port.publish.bind(port);
+      let unread = 2; // the move, and the one retry of it
+      vi.spyOn(port, "publish").mockImplementation(async (job) => {
+        const receipt = await publish(job);
+        if (unread-- > 0) throw new Error("the destination could not be read");
+        return receipt;
+      });
+      const id: string = (await t.exportNow()).job_id;
+      await flush();
+      t.jobs.exit(id, 0);
+      const ended = await whenExportEnds(id);
+      expect(ended?.state, ended?.error).toBe("done");
+      await whenExportsSettle();
+      expect((await t.store.listClips()).filter((clip) => clip.path === DEST)).toHaveLength(1);
+      expect(t.jobs.committed).toEqual([id]);
+    });
+
+    it("is checked by the app and saved when an older version made it and no page had checked it", async () => {
+      const t = await setup();
+      const id: string = (await t.exportNow()).job_id;
+      await flush();
+      await appRestarts(t, id, 0);
+      const plan = t.jobs.submitted[0].meta.plan as { contractVersion: number };
+      plan.contractVersion = RENDER_CONTRACT_VERSION - 1;
+      await adoptExports({ contextFor: t.nextPage });
+      const ended = await whenExportEnds(id);
+      expect(ended?.state, ended?.error).toBe("done");
+      await whenExportsSettle();
+      expect(await t.fs.readTextFile(DEST)).toBe("a whole video");
+    });
 
     it("left by an earlier launch is checked again before it is saved, and the card says so meanwhile", async () => {
       const t = await filmLeft();
@@ -2835,7 +2956,8 @@ describe("what an export reports about how it ended when the app was not running
         expect(ended?.state, ended?.error).toBe("done");
         await whenExportsSettle();
         expect(await t.fs.readTextFile(DEST)).toBe("a whole video");
-        expect(await ledgerStatus(t.fs, t.id)).toBe("done");
+        // The earlier launch's record in the project's job list stays as that launch left it.
+        expect(await ledgerStatus(t.fs, t.id)).toBe("interrupted");
       },
     );
 
@@ -2896,7 +3018,9 @@ describe("what an export reports about how it ended when the app was not running
       expect(ended?.state, ended?.error).toBe("cancelled");
       await whenExportsSettle();
       expect([await t.fs.exists(DEST), partials(t)]).toEqual([false, []]);
-      expect(await ledgerStatus(t.fs, t.id)).toBe("cancelled");
+      expect(await ledgerStatus(t.fs, t.id)).toBe(
+        now.film === "this page's" ? "cancelled" : "interrupted",
+      );
     });
 
     it("leaves alone, when it ends, the dialog of an export started while it was checked", async () => {

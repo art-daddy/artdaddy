@@ -619,32 +619,33 @@ async function exportItemsTool(args: Args, ctx: ClientToolContext | null): Promi
                 return { warnings: [] };
               },
             }
-          : // Nothing carried: a clip on its own has no Try again for the app's own restart to run through, so its final x264 runs the
-            // threads it ran before art-daddy/backlog#596 (render.ts `planned`).
-            await prepareRenderSubmission(ctx, {
-              plan: p.plan,
-              admission: loaded!.admission,
-              destPath: p.path,
-              stagePath: p.stage,
-              filename: p.filename,
-              quality: String(args.quality ?? ""),
-              batch,
-            });
+          : // A rendered clip can be started again on its own, as the whole timeline's export can: by the card's Try again, and by the
+            // app itself when the graphics chip fails it (the clip alone, on the processor, to the same file). It is not `restartable`:
+            // the app does not start it again after a memory stop, so its final x264 runs the threads it ran before
+            // art-daddy/backlog#596 (render.ts `planned`).
+            await prepareRenderSubmission(
+              ctx,
+              {
+                plan: p.plan,
+                admission: loaded!.admission,
+                destPath: p.path,
+                stagePath: p.stage,
+                filename: p.filename,
+                quality: String(args.quality ?? ""),
+                batch,
+              },
+              {
+                startAgain: retryOf(args, ctx, undefined, undefined, undefined, {
+                  clipId: p.clipId,
+                  dir: folder.dir,
+                  filename: p.filename,
+                }),
+              },
+            );
       requests.push({
         ...request,
         ...(typeof args.output_dir === "string" && args.output_dir.trim()
           ? { outputDirectory: folder.dir }
-          : {}),
-        // A rendered clip can be started again on its own, as the whole timeline's export can: by the card's Try again, and by the
-        // app itself when the graphics chip fails it (the clip alone, on the processor, to the same file).
-        ...(p.kind === "clip"
-          ? {
-              startAgain: retryOf(args, ctx, undefined, undefined, undefined, {
-                clipId: p.clipId,
-                dir: folder.dir,
-                filename: p.filename,
-              }),
-            }
           : {}),
       });
     }
