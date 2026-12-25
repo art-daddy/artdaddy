@@ -4,8 +4,9 @@
  * the test films, runs the app's own commands (src/timeline/render.ts builds them) and asks ffmpeg what came out.
  *
  * A maker that was never measured is filled in for this process alone (src/test/asIfMeasured.ts), so what runs is what the
- * change that lets it in would ship. Everything is written under reports/qa/segment-kit in this repository, which git
- * ignores, or to `--out`; nothing is sent anywhere.
+ * change that lets it in would ship. Each run writes into a new folder of its own, under reports/qa/segment-kit in this
+ * repository, which git ignores, or under `--out`, and removes only what it made there. The test films are kept in
+ * reports/qa/segment-kit/media for the next run. Nothing is sent anywhere.
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -229,9 +230,8 @@ async function drawPieces(plan: RenderPlan, dir: string, atOnce: number): Promis
   await ffmpeg(plan.args, { cwd: dir }).done;
 }
 
-/** An empty folder with the files a plan's commands read by name. */
+/** A folder in the run's scratch with the files a plan's commands read by name. */
 async function folderFor(plan: RenderPlan, dir: string): Promise<string> {
-  await fsp.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   await fsp.mkdir(dir, { recursive: true });
   for (const { name, content } of plan.assFiles) await fsp.writeFile(path.join(dir, name), content);
   return dir;
@@ -361,15 +361,14 @@ function recipes({ width, height }: rules.EditSpec): string[][] {
   return [...stills, ...films, music];
 }
 
-/** The films of an edit, made once and kept for the next run. */
+/** The films of an edit, made once and kept for the next run. Each recipe has a folder of its own, so none is emptied. */
 async function filmsOf(spec: rules.EditSpec, version: string): Promise<Films> {
-  const dir = path.join(HOME, "media", spec.name);
   const commands = recipes(spec);
   const recipe = [version, ...commands.map((args) => args.join(" "))].join("\n");
+  const dir = path.join(HOME, "media", `${spec.name}-${createHash("sha256").update(recipe).digest("hex").slice(0, 12)}`);
   const made = path.join(dir, "recipe.txt");
   if ((await fsp.readFile(made, "utf8").catch(() => "")) !== recipe) {
     say(`${spec.name}: making the test films, a few minutes, once`);
-    await fsp.rm(dir, { recursive: true, force: true });
     await fsp.mkdir(dir, { recursive: true });
     for (const args of commands) await ffmpeg(["-y", "-loglevel", "error", ...args], { cwd: dir }).done;
     await fsp.writeFile(made, recipe);
@@ -690,6 +689,20 @@ async function measureEdit(bench: Bench): Promise<rules.EditResult> {
 
 // ---- The run ----
 
+/** A new folder `name` in `parent`, or `name-2` and so on where that is taken: what the run writes and removes is its own. */
+async function newFolder(parent: string, name: string): Promise<string> {
+  await fsp.mkdir(parent, { recursive: true });
+  for (let number = 1; ; number++) {
+    const folder = path.join(parent, number === 1 ? name : `${name}-${number}`);
+    try {
+      await fsp.mkdir(folder);
+      return folder;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+  }
+}
+
 async function save(result: rules.KitResult, out: string): Promise<void> {
   await fsp.writeFile(path.join(out, "result.json"), clean(JSON.stringify(result, null, 2)));
   await fsp.writeFile(path.join(out, "report.txt"), clean(rules.reportText(result)));
@@ -805,8 +818,8 @@ async function main(): Promise<number> {
   if (spoils.length > 0 && !options.trial) throw new Error(`the times would say nothing: ${spoils.join("; ")}`);
 
   const started = new Date().toISOString();
-  const out = chosen ?? path.join(HOME, `${maker}-${started.slice(0, 19).replaceAll(":", "-")}`);
-  for (const folder of [HOME, out]) await fsp.mkdir(folder, { recursive: true });
+  const out = await newFolder(chosen ?? HOME, `${maker}-${started.slice(0, 19).replaceAll(":", "-")}`);
+  await fsp.mkdir(HOME, { recursive: true });
   await enoughRoom([HOME, out], options);
   log = path.join(out, "log.txt");
   const result: rules.KitResult = {

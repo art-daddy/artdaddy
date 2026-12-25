@@ -34,7 +34,7 @@ export interface KitOptions {
   trial: boolean;
   /** The ffmpeg to use; null looks for the one this repository pins, then the installed app's. */
   ffmpeg: string | null;
-  /** Where the results go; null is a new folder under reports/qa/segment-kit. */
+  /** Where the run makes its new folder of results; null is reports/qa/segment-kit. */
   out: string | null;
   /** Keep the exports and the scratch files. */
   keep: boolean;
@@ -91,7 +91,8 @@ From a clone of the repository or an unpacked copy of it (Node 20 or later, no R
   --tier high|medium|low     the export's quality (medium)
   --trial                    short edits; decides nothing
   --ffmpeg <file>            this ffmpeg (its ffprobe beside it), not the one the repository pins
-  --out <folder>             where the results go (reports/qa/segment-kit/<maker>-<time>)
+  --out <folder>             where each run makes a new <maker>-<time> folder of results (reports/qa/segment-kit);
+                             what is in <folder> already stays as it is
   --keep                     keep the exported films and the scratch files
   --help`;
 
