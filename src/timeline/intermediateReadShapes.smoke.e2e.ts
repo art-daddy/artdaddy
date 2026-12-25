@@ -14,7 +14,8 @@
 // (art-daddy/backlog#599): it is exported on the streamed engine chosen by hand, and again under Automatic, which must draw it in one
 // command and deliver the streamed engine's file, byte for byte.
 // For each streamed one the same job is run twice through the supervisor: as the export built it, and with the final's read on ONE
-// thread (the command before #474), and the two delivered files must be byte for byte the same. What each export did (its engine,
+// thread (the command before #474), and the two delivered files must be byte for byte the same, except where x264 on several threads
+// codes the same frames otherwise from one run to the next (art-daddy/backlog#1080, `onlyEncoderNoise`). What each export did (its engine,
 // the producers' slices, the read's threads, the encoder, the files' hashes) is written to a manifest, so the same file run on two
 // builds can be compared build against build (ARTDADDY_QA_READ_SHAPES_OUT names the folder; reports/qa/read-shapes otherwise).
 //   npx vitest run --config vitest.smoke.config.ts src/timeline/intermediateReadShapes.smoke.e2e.ts
@@ -268,19 +269,37 @@ async function likenessOf(a: string, b: string): Promise<Likeness> {
   }
 }
 
+/** One stage's frames or packets, each after the time base its times count in (framemd5's `#tb`), so the same numbers at another rate
+ *  differ. A file without sound has an empty sound stage: the optional map would match nothing and ffmpeg would take the pictures. */
 async function stageLines(file: string, stage: readonly string[]): Promise<string[]> {
-  const r = await nodeRunner.run("ffmpeg", [
+  const run = async (program: "ffmpeg" | "ffprobe", args: string[]) => {
+    const r = await nodeRunner.run(program, args);
+    // Thrown, not listed: the same failure for both files would read as the same stage.
+    if (r.code !== 0)
+      throw new Error(`${program} failed on ${file}: ${r.stderr.trim().split(/\r?\n/).pop()}`);
+    return r.stdout.split(/\r?\n/).filter(Boolean);
+  };
+  const probe = ["-v", "error", "-select_streams", "a", "-show_entries", "stream=index", "-of", "csv=p=0", file]; // prettier-ignore
+  if (stage.includes("0:a:0?") && (await run("ffprobe", probe)).length === 0) return [];
+  const out = await run("ffmpeg", [
     "-v", "error", "-nostdin", "-threads", "1", "-i", file, ...stage, "-f", "framemd5", "-",
   ]); // prettier-ignore
-  if (r.code !== 0) return [`ffmpeg failed: ${r.stderr.trim().split(/\r?\n/).pop()}`];
-  return r.stdout.split(/\r?\n/).filter((line) => line && !line.startsWith("#"));
+  const timeBases = new Map<string, string>();
+  const lines: string[] = [];
+  for (const line of out) {
+    const tb = /^#tb (\d+): (\S+)/.exec(line);
+    if (tb) timeBases.set(tb[1], tb[2]);
+    else if (!line.startsWith("#")) lines.push(`tb ${timeBases.get(line.split(",")[0])}: ${line}`);
+  }
+  return lines;
 }
 
 /** Where two files of one export stop being the same, stage by stage: a picture or the sound differs, or the encoder coded the same
  *  pictures otherwise, or the same pictures and sound were encoded to other bytes, or the same packets were packed otherwise. `where`
  *  says it in words for a failure's message. "The same pictures coded otherwise" is a judgement, not a proof: the two files have the
  *  same frames at the same times, and each differing frame is over SAME_PICTURE_DB like its counterpart and more like it than either
- *  of the other file's neighbours. A wrong picture that close to the right one (a caption a pixel off) would read as the encoder's. */
+ *  of the other file's neighbours. A wrong picture that close to the right one (a caption a pixel off) would read as the encoder's,
+ *  and passes where `onlyEncoderNoise` accepts that. */
 async function whereFilesPart(a: string, b: string): Promise<Parted> {
   const hash = (lines: string[]) => createHash("sha256").update(lines.join("\n")).digest("hex");
   // A picture's line is its stream, timestamps, duration and size, then its checksum: all but the checksum must agree for the two
@@ -328,19 +347,40 @@ async function whereFilesPart(a: string, b: string): Promise<Parted> {
       ? `; ${l.differing} pictures differ, frames ${l.first} to ${l.last}, the least alike frame ${l.lowest.frame} at ` +
         `${db(l.lowest.db)} dB PSNR`
       : "";
+  const alike = sound.counts.some((n) => n > 0)
+    ? "the same pictures and sound"
+    : "the same pictures, neither file has sound";
   const where = !samePictures
     ? `a picture (${why}): the pictures part at ${step(pictures, "frame")}${looks(likeness)}`
     : !sound.same
-      ? `the sound: the same pictures, the sound parts at ${step(sound, "its frame")}`
+      ? `the sound: the same pictures, ${sound.counts.includes(0) ? "one file has no sound" : `the sound parts at ${step(sound, "its frame")}`}`
       : !pictures.same
-        ? `the video encoder's choices: the same pictures and sound, some pictures coded otherwise (each over ${SAME_PICTURE_DB} dB ` +
+        ? `the video encoder's choices: ${alike}, some pictures coded otherwise (each over ${SAME_PICTURE_DB} dB ` +
           `PSNR and nearer its own than a neighbour); the video packets part at ${step(videoPackets, "packet")}${looks(likeness)}`
         : !videoPackets.same
-          ? `the video encoder's bytes: the same pictures and sound, the video packets part at ${step(videoPackets, "packet")}`
+          ? `the video encoder's bytes: ${alike}, the video packets part at ${step(videoPackets, "packet")}`
           : !soundPackets.same
             ? `the sound encoder's bytes: the same pictures, sound and video packets, the sound packets part at ${step(soundPackets, "packet")}`
             : "the packaging: the same packets, packed otherwise";
   return { ...stages, likeness, samePictures, where };
+}
+
+/** Whether two files part only as two runs of one command may when its x264 runs several threads (art-daddy/backlog#1080: the streamed
+ *  final's four threads, seen on an Intel Xeon 8370C): the same pictures at the same times, the same sound and sound packets, and video
+ *  packets coded otherwise. `command` is the one that encoded the files. */
+function onlyEncoderNoise(parted: Parted, command: readonly string[]): boolean {
+  const codec = command.lastIndexOf("-c:v");
+  const threads = command.indexOf("-threads:v", codec);
+  // Without -threads:v x264 chooses its own count, several on any PC that runs this.
+  const severalThreads =
+    command[codec + 1] === "libx264" && (threads < 0 || command[threads + 1] !== "1");
+  return (
+    severalThreads &&
+    parted.samePictures &&
+    parted.sound.same &&
+    parted.soundPackets.same &&
+    !parted.videoPackets.same
+  );
 }
 
 /** Where the final names the intermediate it reads: the index of the decoder thread count before its concat input, or -1. */
@@ -754,7 +794,8 @@ async function judge(
   // two files are compared stage by stage first, so a red run says where they part: a picture, the sound, the encoder's choices for
   // the same pictures, an encoder's bytes of the same pictures and sound, or only the packaging (art-daddy/backlog#1080: one Linux run
   // delivered another file, and nothing said which; it was x264 on four frame threads coding the same pictures otherwise). Both files
-  // are kept beside the manifest, which records the stages, and CI uploads that folder.
+  // are kept beside the manifest, which records the stages, and CI uploads that folder. Where the final is x264 on several threads, a
+  // pair that parts only in the video packets of the same pictures passes (onlyEncoderNoise): x264 may code them otherwise each run.
   expect(reference, `${label}: the one-thread read delivered a file`).not.toBeNull();
   const parted =
     built === reference ? null : await whereFilesPart(got.ran.reference!.file!, got.delivered);
@@ -771,9 +812,10 @@ async function judge(
     parted?.sound.same ?? true,
     `${label}: the sound against the one-thread read's${where}`,
   ).toBe(true);
-  expect(built, `${label}: the file as built against the one-thread read's${where}`).toBe(
-    reference,
-  );
+  if (!(parted && onlyEncoderNoise(parted, final)))
+    expect(built, `${label}: the file as built against the one-thread read's${where}`).toBe(
+      reference,
+    );
   // The read follows what the writers did when the graphics chip encodes: as many threads as the fewest slices any producer cut, one when
   // a part was not sliced. A final the processor (x264) encodes reads on one thread whatever the slices (art-daddy/backlog#474).
   const fewest = slices.length ? Math.min(...slices) : 0;
@@ -881,3 +923,45 @@ async function exportShapeClip(shape: Shape): Promise<{ delivered: string; ran: 
   expect(files, JSON.stringify(res).slice(0, 600)).toHaveLength(1);
   return { delivered: joinPath(out, files[0]), ran, args: { clip_ids: ["<middle clip>"] } };
 }
+
+// What the comparison above passes and refuses, on five-frame 64x64 files made here by the shipped ffmpeg (art-daddy/backlog#1080).
+describe("files that part from the one-thread read's by x264's own noise", () => {
+  const onFourThreads = ["-c:v", "libx264", "-threads:v", "4"];
+  const source = joinPath(ROOT, "replay-source.mkv");
+  beforeAll(async () => {
+    await ff([
+      "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=64x64:r=30,noise=alls=6:allf=t",
+      "-frames:v", "6", "-c:v", "ffv1", source,
+    ]); // prettier-ignore
+  });
+  async function coded(name: string, crf: number, filter = "null", rate = 30): Promise<string> {
+    const out = joinPath(ROOT, `replay-${name}.mp4`);
+    // The input's -r restamps the same frames at that rate.
+    await ff([
+      "-y", "-v", "error", "-r", String(rate), "-i", source, "-vf", filter, "-frames:v", "5",
+      "-c:v", "libx264", "-threads:v", "1", "-crf", String(crf), "-pix_fmt", "yuv420p", out,
+    ]); // prettier-ignore
+    return out;
+  }
+  async function verdict(other: string, command = onFourThreads) {
+    const parted = await whereFilesPart(await coded("built", 18), other);
+    return { passes: onlyEncoderNoise(parted, command), where: parted.where };
+  }
+
+  it("passes the same pictures coded otherwise, without sound, only when x264 runs several threads", async () => {
+    const noise = await coded("noise", 19);
+    const got = await verdict(noise);
+    expect(got.passes, got.where).toBe(true);
+    expect((await verdict(noise, ["-c:v", "libx264", "-threads:v", "1"])).passes).toBe(false);
+  });
+
+  it.each([
+    ["a different picture", "negate=enable='eq(n,2)'", 30, /^a picture \(/],
+    ["a shifted frame", "trim=start_frame=1,setpts=PTS-STARTPTS", 30, /^a picture \(.*previous/],
+    ["the same frames at 60 fps", "null", 60, /^a picture \(they hold other frames/],
+  ])("refuses %s", async (name, filter, rate, where) => {
+    const got = await verdict(await coded(name.replace(/\W+/g, "-"), 18, filter, rate));
+    expect(got.passes, got.where).toBe(false);
+    expect(got.where).toMatch(where);
+  });
+});
