@@ -6,6 +6,11 @@
 // the playhead. Here the two overlap: the one that plays goes on, the one that waits is given the same moments, and it
 // takes over on the tick it has the picture of that very moment. Off screen, where no picture can be missed, it takes
 // over as soon as it has read its index.
+//
+// One file can be on screen in several places, each at another moment of it, and a decoder can wait at one moment only:
+// having the picture of one place says nothing of the others. An original that plays then stays, for it shows them all.
+// A copy that plays goes as soon as the next one has read its index, for it is not to be shown any more: its file was
+// replaced, it cannot be read, or the setting was turned off.
 
 /** What is asked of a decoder here (videoSource.ts `VideoSource`). */
 export interface Decoding {
@@ -17,15 +22,16 @@ export interface Decoding {
 }
 
 export class DecoderSwap<D extends Decoding> {
-  private readonly waiting = new Map<string, { decoder: D; ready: boolean }>();
+  private readonly waiting = new Map<string, { decoder: D; stale: boolean; ready: boolean }>();
 
   /** `takeOver` puts `next` in the place of what plays `source`, and closes what played. */
   constructor(private readonly takeOver: (source: string, next: D) => void) {}
 
-  /** `next` is to take over from what plays `source`, instead of any that waited before it. */
-  wait(source: string, next: D): void {
+  /** `next` is to take over from what plays `source`, instead of any that waited before it. `stale` says that what plays
+   *  is not to be shown any more. */
+  wait(source: string, next: D, stale: boolean): void {
     this.drop(source);
-    const entry = { decoder: next, ready: false };
+    const entry = { decoder: next, stale, ready: false };
     this.waiting.set(source, entry);
     next.whenReady().then(
       () => {
@@ -46,10 +52,20 @@ export class DecoderSwap<D extends Decoding> {
     this.waiting.delete(source);
   }
 
-  /** `source` is on screen at `seconds`. */
-  onScreen(source: string, seconds: number): void {
+  /** Whether one waits at all. */
+  get busy(): boolean {
+    return this.waiting.size > 0;
+  }
+
+  /** `source` is on screen in as many places as there are `moments` (seconds of its file). */
+  onScreen(source: string, moments: readonly number[]): void {
     const entry = this.waiting.get(source);
     if (!entry?.ready) return;
+    const [seconds] = moments;
+    if (moments.some((moment) => moment !== seconds)) {
+      if (entry.stale) this.change(source, entry.decoder);
+      return;
+    }
     entry.decoder.pump(seconds);
     if (entry.decoder.nearestFrame(seconds)) this.change(source, entry.decoder);
   }

@@ -2,7 +2,8 @@
 // the message the runtime gets: when it is given, when it goes, and that the page asks for it nowhere else.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { LIGHTER_ROOT, LighterDisk, putLighterCopy } from "../test/lighterDisk";
+import { LIGHTER_CLOCK, LIGHTER_ROOT, LighterDisk, putLighterCopy } from "../test/lighterDisk";
+import { ProjectDisk } from "../test/projectDisk";
 import { emptyTimeline, type Timeline } from "../timeline/model";
 import { _resetAppCaches } from "../tools/appCache";
 import { ProjectStoreAccess } from "../tools/store";
@@ -34,7 +35,11 @@ const PROJECT = "C:/proj";
 const FILE = `${PROJECT}/library/holiday.mp4`;
 const ORIGINAL = `asset://${FILE}`;
 const ANSWERS = { h264: true, hevc: false };
-const UHD = { w: 3840, h: 2160 };
+const UHD = { w: 3840, h: 2160, clock: LIGHTER_CLOCK };
+/** A video that is not in the project's folder. */
+const LINKED = "C:/Users/me/Videos/holiday.mp4";
+/** When the video was written. */
+const WRITTEN = 1_800_000_000_000;
 
 type Render = Extract<PreviewInbound, { type: "render" }>;
 
@@ -79,17 +84,24 @@ const opened: Array<() => void> = [];
 /** Long enough for everything a message leads to: all of it is on a disk in memory. */
 const settle = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
 
-/** A project with one 4K video the preview plays itself, on `disk`. */
-async function project(disk: LighterDisk, dir = PROJECT) {
-  const file = `${dir}/library/holiday.mp4`;
+/** A project with one 4K video the preview plays itself, on `disk`: a file of its own, or the one at `linked`. */
+async function project(disk: LighterDisk, dir = PROJECT, linked?: string) {
+  const file = linked ?? `${dir}/library/holiday.mp4`;
   disk.put(file, "the original");
+  disk.written.set(ProjectDisk.key(file), WRITTEN);
   disk.put(`${dir}/${webOkRel(file, ANSWERS)}`, "");
   disk.put(
     `${dir}/internals/library.json`,
-    JSON.stringify({ clips: [{ id: "holiday", kind: "video", path: "library/holiday.mp4" }] }),
+    JSON.stringify({
+      clips: [
+        linked
+          ? { id: "holiday", kind: "video", path: linked, external: true }
+          : { id: "holiday", kind: "video", path: "library/holiday.mp4" },
+      ],
+    }),
   );
   const store = new ProjectStoreAccess(dir, disk);
-  return { store, identity: (await store.fileIdentity(file))! };
+  return { store, version: (await store.fileVersion(file))! };
 }
 
 /** The preview of `store`, drawn at `time`. */
@@ -140,8 +152,8 @@ afterEach(() => {
 
 describe("a finished lighter copy", () => {
   it("is not looked for while they are switched off, as the app ships: the message is what it always was", async () => {
-    const { store, identity } = await project(disk);
-    await putLighterCopy(disk, store, identity);
+    const { store, version } = await project(disk);
+    await putLighterCopy(disk, store, version);
     const asked = vi.spyOn(store, "lighterCopies");
     const { last, runtime } = await show(store);
     expect(last()).toMatchObject({ url: ORIGINAL });
@@ -150,10 +162,10 @@ describe("a finished lighter copy", () => {
     expect(grants.map(([path]) => path)).not.toContain(LIGHTER_ROOT);
   });
 
-  it("is what the compositor reads once they are on, with the size of its original and nothing else changed", async () => {
-    const { store, identity } = await project(disk);
+  it("is what the compositor reads once they are on, with the size and the clock of its original and nothing else changed", async () => {
+    const { store, version } = await project(disk);
     disk.put(`${PROJECT}/${posterRel(FILE)}`, "poster");
-    const copy = await putLighterCopy(disk, store, identity);
+    const copy = await putLighterCopy(disk, store, version);
     const before = await show(store);
     setLighterCopies(true);
     await settle();
@@ -168,9 +180,9 @@ describe("a finished lighter copy", () => {
   });
 
   it("is handed to nobody else who asks for the video", async () => {
-    const { store, identity } = await project(disk);
+    const { store, version } = await project(disk);
     disk.put(`${PROJECT}/${posterRel(FILE)}`, "poster");
-    const copy = await putLighterCopy(disk, store, identity);
+    const copy = await putLighterCopy(disk, store, version);
     setLighterCopies(true);
     const { last } = await show(store);
     expect(last().url).toBe(`asset://${copy}`);
@@ -191,12 +203,12 @@ describe("a finished lighter copy", () => {
   });
 
   it("comes by itself when it is finished while the project is open, where the playhead is by then", async () => {
-    const { store, identity } = await project(disk);
+    const { store, version } = await project(disk);
     setLighterCopies(true);
     const { last, seek, runtime } = await show(store, 1);
     expect(last()).toEqual({ url: ORIGINAL, shown: undefined, at: 1 });
     seek(2.5);
-    const copy = await putLighterCopy(disk, store, identity);
+    const copy = await putLighterCopy(disk, store, version);
     expect(runtime.renders).toHaveLength(1);
     announceLighterCopies();
     await settle();
@@ -204,18 +216,18 @@ describe("a finished lighter copy", () => {
   });
 
   it("is found even when it was finished while the answer was on its way", async () => {
-    const { store, identity } = await project(disk);
+    const { store, version } = await project(disk);
     setLighterCopies(true);
     let answer!: () => void;
     const asking = new Promise<void>((resolve) => (answer = resolve));
     // The first look-up finds none, and says so only after the copy has been finished and shown.
-    vi.spyOn(store, "fileIdentity").mockImplementationOnce(async () => {
+    vi.spyOn(store, "fileVersion").mockImplementationOnce(async () => {
       await asking;
       return null;
     });
     const { client, last, runtime } = await show(store);
     expect(runtime.renders).toHaveLength(0);
-    const copy = await putLighterCopy(disk, store, identity);
+    const copy = await putLighterCopy(disk, store, version);
     announceLighterCopies();
     await settle();
     answer();
@@ -227,8 +239,8 @@ describe("a finished lighter copy", () => {
   });
 
   it("goes when they are switched off, and comes back when they are switched on", async () => {
-    const { store, identity } = await project(disk);
-    const copy = await putLighterCopy(disk, store, identity);
+    const { store, version } = await project(disk);
+    const copy = await putLighterCopy(disk, store, version);
     setLighterCopies(true);
     const { last } = await show(store);
     for (const on of [false, true, false]) {
@@ -240,11 +252,11 @@ describe("a finished lighter copy", () => {
   });
 
   it("is not used for a video that plays from its preview copy: that one is as light", async () => {
-    const { store, identity } = await project(disk);
+    const { store, version } = await project(disk);
     await disk.remove(`${PROJECT}/${webOkRel(FILE, ANSWERS)}`);
     disk.put(`${PROJECT}/${webNoRel(FILE, ANSWERS)}`, "");
     disk.put(`${PROJECT}/${proxyRel(FILE)}`, "preview copy");
-    await putLighterCopy(disk, store, identity);
+    await putLighterCopy(disk, store, version);
     setLighterCopies(true);
     const { last } = await show(store);
     expect(last()).toEqual({
@@ -255,33 +267,104 @@ describe("a finished lighter copy", () => {
   });
 
   it("of what the file was before it was changed is never shown", async () => {
-    const { store, identity } = await project(disk);
-    await putLighterCopy(disk, store, identity);
+    const { store, version } = await project(disk);
+    await putLighterCopy(disk, store, version);
     disk.put(FILE, "another film under the same name");
     setLighterCopies(true);
     const { last } = await show(store);
     expect(last()).toMatchObject({ url: ORIGINAL, shown: undefined });
   });
 
-  it.each<[string, (store: ProjectStoreAccess) => void]>([
-    ["the folder cannot be asked for", () => (disk.lighterDir = () => Promise.reject(new Error()))],
-    ["its size cannot be read", (s) => vi.spyOn(s, "byteSize").mockRejectedValue(new Error())],
-  ])("costs nobody their picture when %s", async (_, breaks) => {
-    const { store, identity } = await project(disk);
-    await putLighterCopy(disk, store, identity);
+  it.each<[string, boolean, (store: ProjectStoreAccess, disk: LighterDisk) => void]>([
+    ["is found", true, () => undefined],
+    [
+      "costs nobody their picture when the folder cannot be asked for",
+      false,
+      (_, later) => (later.lighterDir = () => Promise.reject(new Error())),
+    ],
+    [
+      "costs nobody their picture when its size cannot be read",
+      false,
+      (again) => vi.spyOn(again, "byteSize").mockRejectedValue(new Error()),
+    ],
+  ])("in an app that is started again %s", async (_, found, given) => {
+    const { store, version } = await project(disk);
+    const copy = await putLighterCopy(disk, store, version);
+    await (await store.lighterCopies())!.flush();
     _resetAppCaches();
-    const again = new ProjectStoreAccess(PROJECT, disk);
-    breaks(again);
+    const later = disk.restarted();
+    const again = new ProjectStoreAccess(PROJECT, later);
+    given(again, later);
     setLighterCopies(true);
-    const { last } = await show(again);
-    expect(last()).toMatchObject({ url: ORIGINAL });
+    expect((await show(again)).last().url).toBe(found ? `asset://${copy}` : ORIGINAL);
+  });
+});
+
+describe.each([
+  ["of the project's own", FILE, undefined],
+  ["linked from elsewhere", LINKED, LINKED],
+])("the copy of a video %s that is replaced where it lies while it is shown", (_, file, linked) => {
+  // Not `setTimeout`: what the test waits for is a disk in memory.
+  beforeEach(() => void vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] }));
+  afterEach(() => void vi.useRealTimers());
+
+  /** By one as large, in the same second. */
+  const replace = () => {
+    disk.put(file, "the_original");
+    disk.written.set(ProjectDisk.key(file), WRITTEN + 400);
+  };
+  const shown = async () => {
+    const { store, version } = await project(disk, PROJECT, linked);
+    const copy = await putLighterCopy(disk, store, version);
+    setLighterCopies(true);
+    const preview = await show(store);
+    expect(preview.last().url).toBe(`asset://${copy}`);
+    return { ...preview, store, copy };
+  };
+
+  it("goes with the next edit", async () => {
+    const { client, last } = await shown();
+    replace();
+    vi.setSystemTime(Date.now() + 1_000);
+    client.render(timeline(), 0);
+    await settle();
+    expect(last()).toMatchObject({ url: `asset://${file}`, shown: undefined });
+  });
+
+  it("goes by itself when nobody edits, and the copy of what lies there now comes", async () => {
+    const { store, copy, last } = await shown();
+    replace();
+    await vi.advanceTimersByTimeAsync(3_000);
+    await settle();
+    expect(last()).toMatchObject({ url: `asset://${file}`, shown: undefined });
+    const next = await putLighterCopy(disk, store, (await store.fileVersion(file))!);
+    announceLighterCopies();
+    await settle();
+    expect(next).not.toBe(copy);
+    expect(last().url).toBe(`asset://${next}`);
+  });
+
+  it("stays while nobody touches the file, which is not looked at any more once the copy is not shown", async () => {
+    const { client, store, copy, last, runtime } = await shown();
+    const looked = vi.spyOn(store, "fileStamp");
+    await vi.advanceTimersByTimeAsync(9_000);
+    await settle();
+    expect(last().url).toBe(`asset://${copy}`);
+    expect(runtime.renders, "drawn again for nothing").toHaveLength(1);
+    expect(looked).toHaveBeenCalled();
+    client.render({ ...emptyTimeline(), tracks: [] }, 0);
+    await settle();
+    looked.mockClear();
+    await vi.advanceTimersByTimeAsync(9_000);
+    await settle();
+    expect(looked).not.toHaveBeenCalled();
   });
 });
 
 describe("a lighter copy the runtime could not read", () => {
   it("gives way to the original, in every project and for as long as the app runs, and stays on the disk", async () => {
-    const { store, identity } = await project(disk);
-    const copy = await putLighterCopy(disk, store, identity);
+    const { store, version } = await project(disk);
+    const copy = await putLighterCopy(disk, store, version);
     setLighterCopies(true);
     const { last, runtime } = await show(store, 1);
     expect(last().url).toBe(`asset://${copy}`);
@@ -294,7 +377,7 @@ describe("a lighter copy the runtime could not read", () => {
     await settle();
     expect(last().url).toBe(ORIGINAL);
     const other = await project(disk, "C:/other");
-    expect(other.identity, "the same video in another project").toBe(identity);
+    expect(other.version, "the same video in another project").toBe(version);
     expect((await show(other.store)).last().url).toBe("asset://C:/other/library/holiday.mp4");
     expect(await disk.exists(copy)).toBe(true);
   });
@@ -302,8 +385,8 @@ describe("a lighter copy the runtime could not read", () => {
   it("is told to nobody but the switch: it is no failure of the video", async () => {
     const { recordPreview } = await import("../api/editorEvents");
     vi.mocked(recordPreview).mockClear();
-    const { store, identity } = await project(disk);
-    await putLighterCopy(disk, store, identity);
+    const { store, version } = await project(disk);
+    await putLighterCopy(disk, store, version);
     setLighterCopies(true);
     const { last, runtime } = await show(store);
     runtime.say({ type: "lighterFailed", source: "holiday", url: last().url });

@@ -16,6 +16,9 @@ class Decoder implements Decoding {
     this.open = resolve;
     this.fail = reject;
   });
+  constructor() {
+    this.ready.catch(() => undefined); // nobody listens to the one that plays from the start
+  }
   whenReady(): Promise<void> {
     return this.ready;
   }
@@ -46,10 +49,11 @@ function rig() {
     swap,
     all,
     plays: () => playing.get("a")!,
-    wait: () => {
+    /** The next one, for what may play on or for what is not to be shown any more. */
+    wait: (stale = false) => {
       const next = new Decoder();
       all.push(next);
-      swap.wait("a", next);
+      swap.wait("a", next, stale);
       return next;
     },
   };
@@ -60,16 +64,37 @@ describe("a decoder that is to take over", () => {
     const { swap, plays, wait } = rig();
     const first = plays();
     const next = wait();
-    swap.onScreen("a", 1);
+    swap.onScreen("a", [1]);
     expect(next.pumped, "nothing is asked of one that has not read its index").toEqual([]);
     next.open();
     await settle();
-    swap.onScreen("a", 1.1); // asked for the first time: nothing decoded yet
+    swap.onScreen("a", [1.1]); // asked for the first time: nothing decoded yet
     expect([plays() === first, first.closed]).toEqual([true, 0]);
     next.decoded = true;
-    swap.onScreen("a", 1.2);
+    swap.onScreen("a", [1.2]);
     expect([plays() === next, first.closed, next.closed]).toEqual([true, 1, 0]);
     expect(swap.next("a")).toBeUndefined();
+  });
+
+  it("of a file on screen at two moments waits until it is not, unless what plays is not to be shown any more", async () => {
+    const { swap, plays, wait } = rig();
+    const file = plays();
+    const copy = wait();
+    copy.open();
+    copy.decoded = true;
+    await settle();
+    for (const at of [1, 1.1, 1.2]) swap.onScreen("a", [at, at + 3]);
+    expect([plays() === file, file.closed]).toEqual([true, 0]);
+    swap.onScreen("a", [1.3, 1.3]); // the same picture twice: a clip and its mirror image
+    expect([plays() === copy, file.closed]).toEqual([true, 1]);
+
+    const later = wait(true);
+    swap.onScreen("a", [1, 4]);
+    expect(plays(), "it has not read its index").toBe(copy);
+    later.open();
+    await settle();
+    swap.onScreen("a", [1, 4]);
+    expect([plays() === later, copy.closed]).toEqual([true, 1]);
   });
 
   it("does so at once where nothing is on screen, once it has read its index", async () => {
@@ -89,7 +114,7 @@ describe("a decoder that is to take over", () => {
     const next = wait();
     next.fail(new Error("no index"));
     await settle();
-    swap.onScreen("a", 1);
+    swap.onScreen("a", [1]);
     swap.offScreen("a");
     expect([plays() === first, first.closed]).toEqual([true, 0]);
     expect(swap.next("a"), "whoever opened it hears why, and drops it").toBe(next);
@@ -113,26 +138,36 @@ describe("a decoder that is to take over", () => {
 
   it("property: whatever comes in whatever order, the picture on screen is never taken away, and every decoder either plays, waits, or was closed once", async () => {
     const op = fc.oneof(
-      fc.constant({ op: "wait" as const }),
+      fc.record({ op: fc.constant("wait" as const), stale: fc.boolean() }),
       fc.constant({ op: "drop" as const }),
       fc.constant({ op: "hidden" as const }),
       fc.record({
         op: fc.constantFrom("open" as const, "fail" as const, "decode" as const),
         of: fc.nat(),
       }),
-      fc.record({ op: fc.constant("tick" as const), at: fc.nat({ max: 5 }) }),
+      fc.record({
+        op: fc.constant("tick" as const),
+        at: fc.array(fc.nat({ max: 5 }), { minLength: 1, maxLength: 3 }),
+      }),
     );
     await fc.assert(
       fc.asyncProperty(fc.array(op, { maxLength: 40 }), async (ops) => {
         const { swap, all, plays, wait } = rig();
+        const afterStale = new Set<Decoder>();
         for (const o of ops) {
           const before = plays();
-          if (o.op === "wait") wait();
-          else if (o.op === "drop") swap.drop("a");
+          if (o.op === "wait") {
+            const next = wait(o.stale);
+            if (o.stale) afterStale.add(next);
+          } else if (o.op === "drop") swap.drop("a");
           else if (o.op === "hidden") swap.offScreen("a");
           else if (o.op === "tick") {
             swap.onScreen("a", o.at);
-            if (plays() !== before) expect(plays().nearestFrame(o.at)).not.toBeNull();
+            if (plays() !== before)
+              expect(
+                afterStale.has(plays()) || o.at.every((at) => plays().nearestFrame(at)),
+                "a place without its picture",
+              ).toBe(true);
           } else {
             const one = all[o.of % all.length];
             if (o.op === "open") one.open();

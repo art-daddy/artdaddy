@@ -117,9 +117,39 @@ const BUFFER_CAP = 8; // max decoded frames held open at once — MUST stay unde
 // WebCodecs decoder's output-frame pool, else it stalls (preview freezes mid-clip)
 const PUMP_MARGIN = 12; // samples fed past the target to flush the reorder buffer
 const LOOKAHEAD = 4; // frames kept decoded ahead of the on-screen frame during playback
-const INDEX_CHUNK = 1 << 20; // bytes per read while hunting the moov (Tauri caps a range at ~1 MB)
-const INDEX_BUDGET = 64 << 20; // give up looking for an index after this much; a file whose
+export const INDEX_CHUNK = 1 << 20; // bytes per read while hunting the moov (Tauri caps a range at ~1 MB)
+export const INDEX_BUDGET = 64 << 20; // give up looking for an index after this much; a file whose
 // moov never appears is not decodable here anyway, and an unbounded hunt is the bug we are fixing
+
+/** The clock a file's pictures are shown by: its ticks a second, the tick of its first picture, and the one its last
+ *  picture ends at. */
+export interface PictureClock {
+  timescale: number;
+  start: number;
+  end: number;
+}
+
+/** The clock of a file with these samples. */
+export function clockOf(samples: readonly Sample[], timescale: number): PictureClock {
+  const start = samples.reduce((m, s) => Math.min(m, s.cts), Infinity);
+  // A muxer may leave the last sample's duration at 0; it still shows for a frame.
+  const frameTicks = samples.find((s) => s.duration > 0)?.duration ?? 0;
+  const end = samples.reduce(
+    (m, s) => Math.max(m, s.cts + (s.duration > 0 ? s.duration : frameTicks)),
+    -Infinity,
+  );
+  return { timescale, start, end };
+}
+
+/** `samples`, counted by `from`, each at its moment by the clock `to`. */
+function onClock(samples: readonly Sample[], from: PictureClock, to: PictureClock): Sample[] {
+  const rate = to.timescale / from.timescale;
+  return samples.map((s) => ({
+    ...s,
+    cts: to.start + Math.round((s.cts - from.start) * rate),
+    duration: Math.round(s.duration * rate),
+  }));
+}
 
 export class VideoSource {
   private samples: Sample[] = [];
@@ -160,11 +190,14 @@ export class VideoSource {
   /** `onFailure` hears a decoder that stopped with an error (the decoder reports it on its own, long after any call that
    *  could have been given it). A failure to read the file is the rejection of `whenReady()`, with a typed reason.
    *  `onUnreadable` hears a read of the frames that failed or came back short after that, for a caller with another file
-   *  to go on with (a lighter copy, whose original is there). Without it such a frame is not shown, and nothing said. */
+   *  to go on with (a lighter copy, whose original is there). Without it such a frame is not shown, and nothing said.
+   *  `clock` is the original's, for a lighter copy: its pictures are then shown at the original's own ticks, whatever the
+   *  copy counts in, and end where the original's do. */
   constructor(
     private readonly url: string,
     private readonly onFailure?: (reason: PreviewFailure) => void,
     private readonly onUnreadable?: () => void,
+    private readonly clock?: PictureClock,
   ) {
     this.ready = this.load();
   }
@@ -255,15 +288,12 @@ export class VideoSource {
             return;
           }
           this.config = config;
-          this.samples = samples;
-          this.startCts = samples.reduce((m, s) => Math.min(m, s.cts), Infinity);
-          // A muxer may leave the last sample's duration at 0; it still shows for a frame.
-          const frameTicks = samples.find((s) => s.duration > 0)?.duration ?? 0;
-          const endCts = samples.reduce(
-            (m, s) => Math.max(m, s.cts + (s.duration > 0 ? s.duration : frameTicks)),
-            -Infinity,
-          );
-          this.end = (endCts - this.startCts) / this.timescale;
+          const own = clockOf(samples, this.timescale);
+          const clock = this.clock ?? own;
+          this.samples = this.clock ? onClock(samples, own, clock) : samples;
+          this.timescale = clock.timescale;
+          this.startCts = clock.start;
+          this.end = (clock.end - clock.start) / clock.timescale;
           resolve();
         } catch (e) {
           // Anything that went wrong reading the file (a refused range, a dropped connection) is a failure to read it.

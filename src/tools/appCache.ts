@@ -22,6 +22,7 @@
 // The lighter copies of large videos (preview/lighterCopy.ts) are kept by the same class in a second folder beside it,
 // with a budget of their own ({@link lighterCacheFor}): ten gigabytes of pictures would push every transcript out of
 // this one.
+import { _forgetCopyFolders, noteCopyFolder } from "./copyFolders";
 import { shortHash } from "./hash";
 import { atomicWriteText, type FsLike, joinPath } from "./store";
 import { isStale, isTempName } from "./tempNames";
@@ -50,13 +51,19 @@ export class AppCache {
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
   /** Writes to the index and evictions run one at a time. */
   private chain: Promise<unknown> = Promise.resolve();
+  /** What was used at or after this moment was used by this run of the app. */
+  private readonly born: number;
 
   constructor(
     private readonly fs: FsLike,
     readonly root: string,
     private readonly budget: number = APP_CACHE_BUDGET_BYTES,
     private readonly now: () => number = () => Date.now(),
-  ) {}
+    /** Whether an entry this PC refused to delete goes on being counted: it still takes its room. */
+    private readonly countRefused = false,
+  ) {
+    this.born = now();
+  }
 
   /** The entry's place, relative to the root. The hash only spreads keys over file names; the key
    *  itself, kept in the entry, decides what the entry answers. */
@@ -124,6 +131,34 @@ export class AppCache {
   /** Where the entry `rel` lies, whether or not it is there. */
   pathOf(rel: string): string {
     return joinPath(this.root, rel);
+  }
+
+  /** Make room for the entry `rel`, which will take `bytes`, before it is written: the parts of files an earlier run left
+   *  beside it go, then the entries this run of the app has not used, the one used longest ago first. False when that is
+   *  not enough: the budget would be passed, so it is not to be written. Nothing is given up for a file there is no room
+   *  for either way. For a cache with one writer at a time: the part another one is writing would go too. */
+  async makeRoom(rel: string, bytes: number): Promise<boolean> {
+    try {
+      await this.load();
+      return await this.serial(async () => {
+        await this.dropParts(rel.slice(0, rel.indexOf("/")));
+        const usage = this.usage ?? new Map<string, Usage>();
+        const taken = (): number => this.total - (usage.get(rel)?.bytes ?? 0) + bytes;
+        const unused = [...usage]
+          .filter(([other, u]) => other !== rel && u.used < this.born)
+          .sort((a, b) => a[1].used - b[1].used);
+        const least = unused.reduce((n, [, u]) => n - u.bytes, taken());
+        if (least > this.budget) return false;
+        for (const [other] of unused) {
+          if (taken() <= this.budget) break;
+          await this.drop(other);
+        }
+        this.scheduleFlush();
+        return taken() <= this.budget;
+      });
+    } catch {
+      return false;
+    }
   }
 
   /** Where to write the entry `rel`, its folder made. Null when the folder cannot be. */
@@ -219,8 +254,26 @@ export class AppCache {
   }
 
   private async drop(rel: string): Promise<void> {
-    await this.fs.remove?.(joinPath(this.root, rel)).catch(() => undefined);
+    const path = joinPath(this.root, rel);
+    let refused = false;
+    await this.fs.remove?.(path).catch(() => {
+      refused = true;
+    });
+    if (refused && this.countRefused && (await this.fs.exists(path).catch(() => true))) return;
     this.forget(rel);
+  }
+
+  /** Take away what was half written in `namespace`. A part that stays (something still writes it) is counted. */
+  private async dropParts(namespace: string): Promise<void> {
+    const folder = joinPath(this.root, namespace);
+    for (const rel of [...(this.usage?.keys() ?? [])]) if (isTempName(rel)) this.forget(rel);
+    for (const f of (await this.fs.readDir?.(folder).catch(() => [])) ?? []) {
+      if (f.isDirectory || !isTempName(f.name)) continue;
+      const rel = `${namespace}/${f.name}`;
+      const part = await this.fs.stat?.(joinPath(folder, f.name)).catch(() => null);
+      this.account(rel, part?.size ?? 0);
+      await this.drop(rel);
+    }
   }
 
   private forget(rel: string): void {
@@ -317,20 +370,33 @@ const lighterRoots = new WeakMap<FsLike, Promise<string | null>>();
 /** The one cache for the folder `fs` names, or null when this filesystem has no app cache (some
  *  test fakes): then nothing is kept between calls, which is slower and never wrong. */
 export function appCacheFor(fs: FsLike): Promise<AppCache | null> {
-  return cacheIn(fs, cacheRoots, fs.cacheDir?.bind(fs), APP_CACHE_BUDGET_BYTES);
+  return cacheIn(
+    fs,
+    cacheRoots,
+    fs.cacheDir?.bind(fs),
+    (root) => new AppCache(fs, root, APP_CACHE_BUDGET_BYTES),
+  );
 }
 
 /** The one cache of the lighter copies of large videos (preview/lighterCopy.ts), in a folder and with a budget of its
- *  own, or null when this filesystem has no place for them: then the preview plays the originals. */
-export function lighterCacheFor(fs: FsLike): Promise<AppCache | null> {
-  return cacheIn(fs, lighterRoots, fs.lighterDir?.bind(fs), LIGHTER_BUDGET_BYTES);
+ *  own, or null when this filesystem has no place for them: then the preview plays the originals. Asked for only while
+ *  their setting is on; from the first ask no command may read a file in it (copyFolders.ts). */
+export async function lighterCacheFor(fs: FsLike): Promise<AppCache | null> {
+  const cache = await cacheIn(
+    fs,
+    lighterRoots,
+    fs.lighterDir?.bind(fs),
+    (root) => new AppCache(fs, root, LIGHTER_BUDGET_BYTES, undefined, true),
+  );
+  if (cache) noteCopyFolder(cache.root);
+  return cache;
 }
 
 async function cacheIn(
   fs: FsLike,
   roots: WeakMap<FsLike, Promise<string | null>>,
   folder: (() => Promise<string>) | undefined,
-  budget: number,
+  open: (root: string) => AppCache,
 ): Promise<AppCache | null> {
   let root = roots.get(fs);
   if (!root) {
@@ -346,7 +412,7 @@ async function cacheIn(
   if (!dir) return null;
   let cache = caches.get(dir);
   if (!cache) {
-    cache = new AppCache(fs, dir, budget);
+    cache = open(dir);
     caches.set(dir, cache);
   }
   return cache;
@@ -356,4 +422,5 @@ async function cacheIn(
 export function _resetAppCaches(): void {
   for (const c of caches.values()) c.dispose();
   caches.clear();
+  _forgetCopyFolders();
 }

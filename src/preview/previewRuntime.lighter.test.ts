@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { emptyTimeline, type Timeline } from "../timeline/model";
 import { startPreviewRuntime, type PreviewScope } from "./previewRuntime";
 import type { PreviewInbound, PreviewOutbound } from "./protocol";
+import type { PictureClock } from "./videoSource";
 
 interface Picture {
   timestamp: number;
@@ -16,6 +17,7 @@ interface FakeVideo {
   closed: number;
   fail?: (reason: string) => void;
   unreadable?: () => void;
+  clock?: PictureClock;
 }
 const state = vi.hoisted(() => ({
   videos: [] as FakeVideo[],
@@ -53,6 +55,7 @@ vi.mock("./videoSource", () => ({
       readonly url: string,
       readonly fail?: (reason: string) => void,
       readonly unreadable?: () => void,
+      readonly clock?: PictureClock,
     ) {
       this.dims = state.dims[url];
       state.videos.push(this);
@@ -74,30 +77,32 @@ vi.mock("./videoSource", () => ({
 
 const ORIGINAL = "asset://holiday.mp4";
 const COPY = "asset://lighter/holiday.mp4";
+/** The copy of the file that lies there now, after the video was replaced. */
+const NEWER = "asset://lighter/newer.mp4";
 const UHD = { w: 3840, h: 2160 };
+const CLOCK: PictureClock = { timescale: 24000, start: 2002, end: 26026 };
 
-function timeline(): Timeline {
+/** The video on a track for each of `places`, from that frame of it on, each a second shorter than the one below. */
+function timeline(places = [0]): Timeline {
   return {
     ...emptyTimeline(),
     canvas: { width: 1080, height: 1920, fps: 30 },
-    tracks: [
-      {
-        id: "video",
-        kind: "video",
-        z: 0,
-        clips: [
-          {
-            id: "clip",
-            kind: "video",
-            media_ref: "holiday",
-            source_in: 0,
-            source_out: 93,
-            timeline_in: 0,
-            timeline_out: 93,
-          },
-        ],
-      },
-    ],
+    tracks: places.map((from, i) => ({
+      id: `video${i}`,
+      kind: "video",
+      z: i,
+      clips: [
+        {
+          id: `clip${i}`,
+          kind: "video",
+          media_ref: "holiday",
+          source_in: from,
+          source_out: from + 93 - 30 * i,
+          timeline_in: 0,
+          timeline_out: 93 - 30 * i,
+        },
+      ],
+    })),
   };
 }
 
@@ -108,7 +113,7 @@ const tick = async (): Promise<void> => {
   for (let turn = 0; turn < 8; turn++) await Promise.resolve();
 };
 
-function preview() {
+function preview(shown = timeline()) {
   const messages: PreviewOutbound[] = [];
   const scope: PreviewScope = { onmessage: null, postMessage: (m) => messages.push(m) };
   const dispose = startPreviewRuntime(scope);
@@ -117,7 +122,6 @@ function preview() {
     scope.onmessage?.({ data: message } as MessageEvent<PreviewInbound>);
   send({ type: "init", canvas: {} as OffscreenCanvas });
   const { setTexture, render } = state.renderers.at(-1)!;
-  const shown = timeline();
   let at = 0;
   return {
     messages,
@@ -130,7 +134,7 @@ function preview() {
         timeline: shown,
         time,
         urls: { holiday: url },
-        ...(url === COPY ? { lighter: { holiday: UHD } } : {}),
+        ...(url === ORIGINAL ? {} : { lighter: { holiday: { ...UHD, clock: CLOCK } } }),
       });
     },
     seek: (time: number) => {
@@ -153,7 +157,7 @@ beforeEach(() => {
   state.renderers.length = 0;
   state.broken.clear();
   state.slow.clear();
-  state.dims = { [ORIGINAL]: UHD, [COPY]: { w: 1280, h: 720 } };
+  state.dims = { [ORIGINAL]: UHD, [COPY]: { w: 1280, h: 720 }, [NEWER]: { w: 1280, h: 720 } };
 });
 afterEach(() => {
   for (const dispose of disposals.splice(0)) dispose();
@@ -176,6 +180,16 @@ describe("a video decoded from its lighter copy", () => {
     // The renderer is told the size too: a blur or an edge as wide as the original's is, not three times as wide.
     expect(lighter.setTexture.mock.calls.at(-1)![3]).toEqual(UHD);
     expect(original.setTexture.mock.calls.at(-1)).toHaveLength(3);
+  });
+
+  it("counts the copy's pictures by the clock of the original, and an original's by its own", async () => {
+    preview().from(COPY);
+    preview().from(ORIGINAL);
+    await tick();
+    expect(state.videos.map(({ url, clock }) => [url, clock])).toEqual([
+      [COPY, CLOCK],
+      [ORIGINAL, undefined],
+    ]);
   });
 
   it.each([
@@ -208,6 +222,23 @@ describe("a video decoded from its lighter copy", () => {
     expect(new Set(p.said("dims").map((m) => JSON.stringify(m))).size).toBe(1);
   });
 
+  it("keeps the decoder that plays when its file is asked for again before the next had a picture", async () => {
+    const p = preview();
+    p.from(ORIGINAL);
+    await tick();
+    await tick();
+    state.slow.add(COPY);
+    p.from(COPY, 0.5);
+    await tick();
+    p.from(ORIGINAL, 0.5);
+    await tick();
+    expect(state.videos.map(({ url, closed }) => [url, closed])).toEqual([
+      [ORIGINAL, 0],
+      [COPY, 1],
+    ]);
+    expect(p.onScreen()).toEqual({ timestamp: 0.5e6, from: ORIGINAL });
+  });
+
   it("changes under a playhead that stands still, and is drawn again", async () => {
     const p = preview();
     p.from(ORIGINAL, 1);
@@ -219,6 +250,33 @@ describe("a video decoded from its lighter copy", () => {
     await tick();
     expect(p.onScreen()).toEqual({ timestamp: 1e6, from: COPY });
     expect(p.said("rendered").length).toBeGreaterThan(drawn);
+  });
+
+  // One decoder can wait at one moment only.
+  it("keeps its original while two layers show two moments of it, and gives a copy up even then", async () => {
+    const p = preview(timeline([0, 1]));
+    p.from(ORIGINAL, 1);
+    await tick();
+    await tick();
+    p.from(COPY, 1);
+    await tick();
+    await tick();
+    expect(p.open()).toEqual([ORIGINAL, COPY]);
+    expect(p.onScreen()).toMatchObject({ from: ORIGINAL });
+    p.seek(2.5); // the upper one is over
+    await tick();
+    expect(p.onScreen()).toEqual({ timestamp: 2.5e6, from: COPY });
+    expect(p.open()).toEqual([COPY]);
+
+    p.seek(1);
+    await tick();
+    for (const next of [NEWER, ORIGINAL]) {
+      p.from(next, 1);
+      await tick();
+      await tick();
+      expect(p.open()).toEqual([next]);
+      expect(p.onScreen()).toMatchObject({ from: next });
+    }
   });
 
   it("changes behind a playhead that is elsewhere, as soon as the next one can be read", async () => {
@@ -295,6 +353,27 @@ describe("a lighter copy that cannot be read", () => {
     expect(p.onScreen()).toEqual({ timestamp: 0.5e6, from: ORIGINAL });
     expect(p.open()).toEqual([ORIGINAL]);
     expect(p.said("failure")).toEqual([]);
+  });
+
+  it("is not shown any more when the original that is to replace it cannot be read: the person is told of that one", async () => {
+    const p = preview();
+    p.from(COPY);
+    await tick();
+    await tick();
+    state.broken.add(ORIGINAL); // another file lies there now, and it is damaged
+    p.from(ORIGINAL, 0.5);
+    await tick();
+    await tick();
+    p.seek(0.6);
+    await tick();
+    expect(p.onScreen(), "its last picture stays, and no later one comes").toEqual({
+      timestamp: 0,
+      from: COPY,
+    });
+    expect(p.open()).toEqual([]);
+    expect(p.said("failure")).toEqual([
+      { type: "failure", source: "holiday", reason: "other", codec: "avc1" },
+    ]);
   });
 
   it("leaves an original that cannot be read either to be told about as any other is", async () => {

@@ -1,21 +1,22 @@
 // Makes one video's LIGHTER COPY (lighterCopy.ts): its picture at 720 on the shorter side, without sound, in the app's
 // own folder for them. Called by the background lane only (store/lighterLane.ts), one at a time.
 //
-// On screen a copy stands for its original, so one that ends early, or that was made of a file since changed, must never
-// be found. ffmpeg writes it under a temporary name (media/transcode.ts); it gets its own when ffmpeg has ended well; it
-// is checked for being whole; and only then its record is written. Without the record no reader finds it.
+// On screen a copy stands for its original, so one that shows another picture at some moment, or that was made of a file
+// since changed, must never be found. ffmpeg writes it under a temporary name (media/transcode.ts); it gets its own when
+// ffmpeg has ended well; its pictures are held against the original's, one by one (pictureTimes.ts); and only then its
+// record is written. Without the record no reader finds it.
 import { kindOf } from "../media/formats";
 import { transcode } from "../media/transcode";
 import { resolveExportResources } from "../platform/host";
-import type { RenderProgress } from "../timeline/ffmpegProgress";
-import type { CommandRunner } from "../tools/command";
-import { numOrNull, probePath } from "../tools/media";
+import { LIGHTER_BUDGET_BYTES } from "../tools/appCache";
+import { type CommandRunner, copyRunner } from "../tools/command";
+import { probePath } from "../tools/media";
 import { joinPath, type LibraryClip, type ProjectStoreAccess } from "../tools/store";
 import { COPY_PICTURE } from "./copyRecipe";
 import {
   finishedLighterCopy,
   LIGHTER_FOLDER,
-  LIGHTER_FREE_FLOOR_BYTES,
+  LIGHTER_KEEP_FREE_BYTES,
   LIGHTER_SHORT_SIDE,
   lighterKey,
   type LighterRecord,
@@ -23,12 +24,13 @@ import {
   wantsLighterCopy,
 } from "./lighterCopy";
 import { decodeAnswers } from "./nativeDecode";
+import { type PictureTimes, pictureTimes, samePictures } from "./pictureTimes";
 import { webNoRel, webOkRel } from "./proxyPaths";
 
 /** What became of one that was asked for:
  *  - `made` now, or `there` already;
  *  - `not-needed`: this file gets none (too small, not of a kind a copy shows as it is, or played from a copy already);
- *  - `later`: not now (its file is away, nobody has looked at it yet, or the disk is too full);
+ *  - `later`: not now (its file is away, nobody has looked at it yet, or there is no room);
  *  - `stopped` by the caller's signal;
  *  - `failed`. */
 export type LighterOutcome = "made" | "there" | "not-needed" | "later" | "stopped" | "failed";
@@ -41,7 +43,7 @@ export interface LighterResult {
 
 export interface LighterOptions {
   signal: AbortSignal;
-  /** The library's row for the file, when the caller holds it (tools/store.ts `fileIdentity`). */
+  /** The library's row for the file, when the caller holds it (tools/store.ts `fileVersion`). */
   known?: LibraryClip;
   /** The bytes free where `path` is, or null when that cannot be told. */
   freeBytes?: (path: string) => Promise<number | null>;
@@ -62,12 +64,13 @@ export async function makeLighterCopy(
   const abs = await store.resolveRef(source);
   if (!abs) return only("later");
   if (kindOf(abs) !== "video") return only("not-needed");
-  const identity = await store.fileIdentity(abs, known);
   const cache = await store.lighterCopies();
-  if (!identity || !cache) return only("not-needed");
-  const there = await finishedLighterCopy(store, identity);
+  if (!cache) return only("not-needed");
+  const version = await store.fileVersion(abs, known);
+  if (!version) return only("later");
+  const there = await finishedLighterCopy(store, version);
   if (there) return { outcome: "there", bytes: there.record.bytes };
-  const key = lighterKey(identity);
+  const key = lighterKey(version);
   if ((await cache.get(LIGHTER_FOLDER, key)) === NONE) return only("not-needed");
 
   // Only for an original the preview plays itself (mediaProxy.ts marks each video it looked at): one it cannot play has
@@ -85,45 +88,66 @@ export async function makeLighterCopy(
   const video = probe.video as Record<string, unknown> | null;
   if (!video || !wantsLighterCopy(video)) return only("not-needed");
 
-  const rel = lighterRel(identity);
-  const dest = await cache.placeFor(rel);
-  if (!dest) return only("failed");
-  const free = await freeBytes(dest);
-  if (free !== null && free < LIGHTER_FREE_FLOOR_BYTES) return only("later");
-  if (signal.aborted) return only("stopped");
-
-  let last = null as RenderProgress | null;
-  const written = await transcode(store, runner, dest, copyArgs(abs), signal, (p) => {
-    last = p;
-  });
-  if (!written) return only(signal.aborted ? "stopped" : "failed");
-  // From here on it is finished whatever the signal says: what is left takes a moment, and minutes are behind it.
-  const same = (await store.fileIdentity(abs, known)) === identity;
-  if (!same || !isWhole(probe, video, last)) {
-    await cache.discard(rel);
-    // Without ffmpeg's last word (a message lost on its way, tools/tauri.ts) nothing is known of the file itself.
-    if (!same || !last?.done) return only("failed");
-    // ffmpeg ended well and would write the same again: kept in mind, or every opening of the project would spend
-    // those minutes anew.
+  // Kept in mind, or every opening of the project would find it out anew.
+  const never = async (): Promise<LighterResult> => {
     await cache.put(LIGHTER_FOLDER, key, NONE);
     return only("not-needed");
+  };
+  const original = await pictureTimes(store, abs).catch(() => undefined);
+  if (original === undefined) return only("failed");
+  if (original === null) return never();
+
+  const most = mostBytes(original);
+  if (most > LIGHTER_BUDGET_BYTES) return only("not-needed");
+  const rel = lighterRel(version);
+  const dest = await cache.placeFor(rel);
+  if (!dest) return only("failed");
+  const roomy = async (): Promise<boolean> => {
+    const free = await freeBytes(dest).catch(() => null);
+    return free !== null && free >= most + LIGHTER_KEEP_FREE_BYTES;
+  };
+  if (!(await roomy()) || !(await cache.makeRoom(rel, most))) return only("later");
+  if (signal.aborted) return only("stopped");
+
+  const written = await transcode(store, copyRunner(runner), dest, copyArgs(abs, most), signal);
+  if (!written) {
+    if (signal.aborted) return only("stopped");
+    return only((await roomy()) ? "failed" : "later");
+  }
+  // From here on it is finished whatever the signal says: what is left takes a moment, and minutes are behind it.
+  const copy = await pictureTimes(store, dest).catch(() => undefined);
+  if (copy === undefined || (await store.fileVersion(abs, known)) !== version) {
+    await cache.discard(rel);
+    return only("failed");
+  }
+  if (!copy || !samePictures(original, copy)) {
+    // ffmpeg ended well and would write the same again.
+    await cache.discard(rel);
+    return never();
   }
   // Counted before its record is written, so that of the two it is the one used longer ago (lighterCopy.ts).
   const bytes = await cache.adopt(rel);
   if (bytes === null) return only("failed");
-  const record: LighterRecord = { w: Number(video.width), h: Number(video.height), bytes };
+  const { w, h, clock } = original;
+  const record: LighterRecord = { w, h, clock, bytes };
   const kept = await cache.put(LIGHTER_FOLDER, key, record);
   return kept ? { outcome: "made", bytes } : only("failed");
 }
 
-/** Kept in the place of a record, for a file whose copy comes out short. */
+/** Kept in the place of a record, for a file no copy can stand for. */
 const NONE = "none";
+
+/** The most a copy may take, which ffmpeg is held to and room is made for: its picture at 8 megabits a second for as long
+ *  as the original's lasts, the index of its frames, and a little for one of a few seconds. */
+function mostBytes({ clock }: PictureTimes): number {
+  return Math.ceil(((clock.end - clock.start) / clock.timescale) * 1_050_000) + 4_000_000;
+}
 
 /** The shorter side comes down to LIGHTER_SHORT_SIDE and the other follows, both even. ffmpeg has turned the picture
  *  upright by then, so a phone's portrait video is 720 wide. */
 const SCALE = `scale='if(gt(iw,ih),-2,min(${LIGHTER_SHORT_SIDE},iw))':'if(gt(iw,ih),min(${LIGHTER_SHORT_SIDE},ih),-2)'`;
 
-function copyArgs(abs: string): string[] {
+function copyArgs(abs: string, most: number): string[] {
   return [
     "-i",
     abs,
@@ -133,6 +157,12 @@ function copyArgs(abs: string): string[] {
     "-vf",
     SCALE,
     ...COPY_PICTURE,
+    "-maxrate",
+    "8M",
+    "-bufsize",
+    "16M",
+    "-fs",
+    String(most),
     // Every frame at its own moment, none added or dropped, however unevenly they come (a phone's): what the copy shows
     // at any time is what the original shows then.
     "-fps_mode",
@@ -142,25 +172,4 @@ function copyArgs(abs: string): string[] {
     "-movflags",
     "+faststart",
   ];
-}
-
-/** Whether ffmpeg wrote every frame the file holds, or where the file does not say how many, a picture as long as its
- *  own. It can end well with less:
- *   - a recording cut off in the middle;
- *   - a video trimmed by its edit list (a phone's trim). ffmpeg leaves out what is trimmed away, and the preview, which
- *     reads the frames themselves, does not: at any moment such a copy would show another picture than its original.
- *  Where the file says neither, there is nothing to check by. */
-function isWhole(
-  probe: Record<string, unknown>,
-  video: Record<string, unknown>,
-  last: RenderProgress | null,
-): boolean {
-  const frames = numOrNull(video.nb_frames);
-  if (frames !== null) return !!last && last.frame >= frames - 2;
-  // The file's own length stands in for its video's only where there is no sound, which may be the longer one.
-  const seconds =
-    numOrNull(video.duration_s) ?? (probe.has_audio ? null : numOrNull(probe.duration_s));
-  if (seconds === null) return true;
-  const fps = numOrNull(video.avg_fps) || numOrNull(video.fps) || 0;
-  return !!last && last.outMs / 1000 >= seconds - Math.max(0.5, fps > 0 ? 5 / fps : 0);
 }

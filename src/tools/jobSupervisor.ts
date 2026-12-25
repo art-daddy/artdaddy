@@ -6,8 +6,9 @@
 // records); the supervisor only runs the process, in order, and remembers how it ended.
 import type { CommandResult, CommandRunner } from "./command";
 import type { AssFile } from "./assScratch";
+import { listedFiles, refuseCopyPaths, refuseCopyReads } from "./copyFolders";
 import { windowsBlocked } from "./helperBlocked";
-import { refuseNamedLighterCopy } from "../preview/lighterCopy";
+import { copiesStopped, copyInTheWay, holdCopiesBack } from "./workGate";
 
 export type JobState = "queued" | "running" | "exited";
 
@@ -125,16 +126,16 @@ export function jobResult(job: JobView): CommandResult {
 
 class TauriJobSupervisor implements JobSupervisor {
   // A job's own command goes through `launchSpec` (tauri.ts), which refuses one that would read a lighter copy of a
-  // video (preview/lighterCopy.ts). What an export hands over beside it (its graph and lists, the files it is made of,
-  // the command of its sound) is held to the same rule here.
+  // video (copyFolders.ts). The files an export names beside it (in its lists, as what it is made of, in the command of
+  // its sound) are held to the same rule here.
   readonly delivery: ExportDeliveryPort = {
     protocol: () => this.invoke<number>("jobs_export_protocol"),
     stageScratch: async (id, files, fonts) => {
-      refuseNamedLighterCopy(...files.flatMap((f) => [f.name, f.content]), ...fonts);
+      refuseCopyPaths([...files.flatMap((f) => listedFiles(f.content)), ...fonts]);
       return this.invoke<string>("jobs_stage_render_scratch", { id, files, fonts });
     },
     prepare: async (id, projectDir, stagePath, destPath, source) => {
-      refuseNamedLighterCopy(JSON.stringify([stagePath, destPath, source]));
+      refuseCopyPaths(source.kind === "copy" ? [source.path] : source.paths);
       return this.invoke<ExportDelivery>("jobs_prepare_export", {
         id,
         projectDir,
@@ -154,6 +155,8 @@ class TauriJobSupervisor implements JobSupervisor {
   private readonly changeFns = new Set<(job: JobView) => void>();
   private readonly stdoutFns = new Set<(id: string, chunk: string) => void>();
   private listening: Promise<void> | null = null;
+  /** By job, what lets lighter copies be made again: none is while a job this page handed over waits or runs. */
+  private readonly holding = new Map<string, () => void>();
 
   private async invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
     const { invoke } = await import("@tauri-apps/api/core");
@@ -163,6 +166,7 @@ class TauriJobSupervisor implements JobSupervisor {
     this.listening ??= (async () => {
       const { listen } = await import("@tauri-apps/api/event");
       await listen<JobView>("jobs:changed", (e) => {
+        if (e.payload.state === "exited") this.over(e.payload.id);
         for (const fn of this.changeFns) fn(e.payload);
       });
       await listen<{ id: string; chunk: string }>("jobs:stdout", (e) => {
@@ -171,24 +175,37 @@ class TauriJobSupervisor implements JobSupervisor {
     })();
     return this.listening;
   }
+  private over(id: string): void {
+    this.holding.get(id)?.();
+    this.holding.delete(id);
+  }
   async submit(spec: JobSpec, handOver?: () => boolean): Promise<number> {
-    refuseNamedLighterCopy(JSON.stringify(spec.meta));
-    await this.listen(); // before the job exists, so its first change cannot be missed
-    // Started by the app's rules for the program, as the page's own runner starts it: ffmpeg's, and
-    // whisper-cli's DLL folder as its working directory, without which it never loads on Windows.
-    const { launchSpec } = await import("./tauri");
-    const launch = await launchSpec(spec.program, spec.args, spec.cwd);
-    const steps = spec.steps
-      ? await Promise.all(
-          spec.steps.map(async (args) => (await launchSpec(spec.program, args, spec.cwd)).args),
-        )
-      : undefined;
-    const { invoke } = await import("@tauri-apps/api/core");
-    // The last wait is behind: what `handOver` answers now is what the app process is handed.
-    if (handOver && !handOver()) throw new HandOverRefused();
-    return invoke<number>(steps?.length ? "jobs_submit_sequence" : "jobs_submit", {
-      spec: { ...spec, ...launch, ...(steps ? { steps } : {}) },
-    });
+    const sound = spec.meta.renderAudio as { args?: unknown } | undefined;
+    if (Array.isArray(sound?.args)) refuseCopyReads("ffmpeg", sound.args, spec.cwd);
+    this.over(spec.id); // handed over before: it holds them back once
+    this.holding.set(spec.id, holdCopiesBack());
+    try {
+      await this.listen(); // before the job exists, so its first change cannot be missed
+      // Started by the app's rules for the program, as the page's own runner starts it: ffmpeg's, and
+      // whisper-cli's DLL folder as its working directory, without which it never loads on Windows.
+      const { launchSpec } = await import("./tauri");
+      const launch = await launchSpec(spec.program, spec.args, spec.cwd);
+      const steps = spec.steps
+        ? await Promise.all(
+            spec.steps.map(async (args) => (await launchSpec(spec.program, args, spec.cwd)).args),
+          )
+        : undefined;
+      if (copyInTheWay()) await copiesStopped();
+      const { invoke } = await import("@tauri-apps/api/core");
+      // The last wait is behind: what `handOver` answers now is what the app process is handed.
+      if (handOver && !handOver()) throw new HandOverRefused();
+      return await invoke<number>(steps?.length ? "jobs_submit_sequence" : "jobs_submit", {
+        spec: { ...spec, ...launch, ...(steps ? { steps } : {}) },
+      });
+    } catch (error) {
+      this.over(spec.id);
+      throw error;
+    }
   }
   kill(id: string): Promise<boolean> {
     return this.invoke<boolean>("jobs_kill", { id });
@@ -201,6 +218,7 @@ class TauriJobSupervisor implements JobSupervisor {
     return this.invoke<boolean>("jobs_commit", { id });
   }
   forget(id: string): Promise<boolean> {
+    this.over(id);
     return this.invoke<boolean>("jobs_forget", { id });
   }
   launchId(): Promise<string> {

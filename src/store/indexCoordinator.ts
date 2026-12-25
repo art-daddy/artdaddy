@@ -74,6 +74,7 @@ import { kindOf } from "../media/formats";
 import { isAppleDoubleName } from "../media/appleDouble";
 import { isMarkedUnusable, isPermanentMediaFailure, markUnusable } from "../tools/unusableMedia";
 import { reportAppError } from "../api/appEvents";
+import { lookedLike } from "../preview/lighterCopy";
 import type { LighterResult } from "../preview/lighterMaker";
 import { useSpeechJobs } from "./speechJobs";
 import {
@@ -332,6 +333,10 @@ export class IndexCoordinator {
   private readonly lighter = new LighterLane({
     needed: () => this.proxyRunning || this.proxyQ.length > 0,
     make: (source, signal) => this.makeLighter(source, signal),
+    look: async (source) => {
+      const abs = await this.store.resolveRef(source);
+      return abs ? lookedLike(this.store, abs) : null;
+    },
   });
   private readonly unregister: () => void;
   private readonly unregisterRetry: () => void;

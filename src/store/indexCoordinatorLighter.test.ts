@@ -44,8 +44,11 @@ const LIBRARY = [
   { id: "still", path: "library/still.png" },
   { id: "unplaced", path: "library/unplaced.mp4" },
 ];
+/** What a file looks like when it was written after the others. */
+const stamps = new Map<string, { size: number; mtimeMs: number }>();
 const store: Any = {
   projectDir: "C:/p",
+  fileStamp: async (path: string) => stamps.get(path) ?? { size: 1, mtimeMs: 1 },
   listClips: async () => LIBRARY,
   readClips: async () => LIBRARY,
   resolveRef: async (r: string) => `C:/p/${r}`,
@@ -97,6 +100,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   for (const c of open.splice(0)) c.dispose();
+  stamps.clear();
   _resetLighterSwitch();
   __resetWorkGate();
   localStorage.clear();
@@ -128,6 +132,24 @@ describe("the project's lighter copies", () => {
     expect(made()).toEqual([]);
     setLighterCopies(true);
     await until(() => expect(made()).toEqual(["library/a.mp4", "library/b.mov"]));
+  });
+
+  it("are made again of a video that was replaced where it lies, at an edit a few seconds later", async () => {
+    const c = project();
+    await c.sweep(timeline, 0);
+    await until(() => expect(made()).toEqual(["library/a.mp4", "library/b.mov"]));
+    await quiet();
+    stamps.set("C:/p/library/b.mov", { size: 1, mtimeMs: 2 });
+    const now = Date.now;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now() + 3_000);
+    try {
+      await c.sweep(timeline, 0);
+      await until(() => expect(made()).toHaveLength(3));
+      await quiet();
+      expect(made().slice(2)).toEqual(["library/b.mov"]);
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it("come after the copies the preview cannot do without, and stop for one that comes later", async () => {
@@ -167,6 +189,33 @@ describe("the project's lighter copies", () => {
     await until(() => expect(made()).toEqual(["library/a.mp4", "library/a.mp4"]));
     c.dispose();
     expect(makeLighterCopy.mock.calls[1][3].signal.aborted, "it stops with its project").toBe(true);
+  });
+
+  // A copy that failed is made again at a later edit, alone: no transcription or measurement comes with it that
+  // would stop the lighter copy by itself.
+  it("stop for a copy that is made again, as soon as it begins", async () => {
+    processImportedMedia.mockImplementation(async (...args: unknown[]) => {
+      if (args[2] === "library/unplaced.mp4") throw new Error("the drive did not answer");
+      return false;
+    });
+    makeLighterCopy.mockImplementation(
+      (_store: Any, _runner: Any, _source: string, { signal }: { signal: AbortSignal }) =>
+        new Promise<LighterResult>((resolve) =>
+          signal.addEventListener("abort", () => resolve({ outcome: "stopped", bytes: 0 })),
+        ),
+    );
+    const c = project();
+    await c.sweep(timeline, 0);
+    await until(() => expect(made()).toEqual(["library/a.mp4"]));
+    const { signal } = makeLighterCopy.mock.calls[0][3];
+    expect(signal.aborted).toBe(false);
+
+    processImportedMedia.mockImplementation(async (...args: unknown[]) => {
+      (args[5] as { onCopy: () => void }).onCopy();
+      return true;
+    });
+    await c.sweep(timeline, 0);
+    await until(() => expect(signal.aborted).toBe(true));
   });
 
   it("are not made where no program can run (the web build)", async () => {

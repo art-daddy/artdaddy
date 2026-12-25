@@ -598,6 +598,15 @@ export class ProjectStoreAccess {
     return row ? `media:${row.id}:${st.size}:${written}` : `file:${s}:${st.size}:${written}`;
   }
 
+  /** WHICH version of the file `abs` is there now: {@link fileIdentity} and the exact time it was last written, for the
+   *  app's own media too. For what must never outlive the bytes it was made from (a lighter copy, preview/lighterCopy.ts):
+   *  a second is time enough to replace a file by one as large. Null when that cannot be said. */
+  async fileVersion(abs: string, known?: LibraryClip): Promise<string | null> {
+    const written = (await this.fileStamp(normSep((abs ?? "").trim())))?.mtimeMs ?? null;
+    const identity = written === null ? null : await this.fileIdentity(abs, known);
+    return identity && `${identity}:${written}`;
+  }
+
   /** The app-wide cache this store's filesystem names, or null where there is none. */
   appCache(): Promise<AppCache | null> {
     return appCacheFor(this.fs);

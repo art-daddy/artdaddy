@@ -18,6 +18,7 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 
 import {
   startedForBackground,
+  startedForCopy,
   startedForExport,
   startedForLook,
   type CommandResult,
@@ -26,9 +27,10 @@ import {
 import type { ClientToolContext } from "./context";
 import { ffmpegPolicy } from "./ffmpegPolicy";
 import { windowsBlocked } from "./helperBlocked";
-import { refuseLighterCopy } from "../preview/lighterCopy";
+import { refuseCopyReads } from "./copyFolders";
 import { BROWSER_BIN, packagedSidecarName, resolveSidecar } from "./sidecar";
 import { type DirEntry, type FsLike, ProjectStoreAccess } from "./store";
+import { copiesStopped, copyInTheWay, holdCopiesBack } from "./workGate";
 
 /** A run as the app's runner (`sidecar_run`, src-tauri/src/sidecar_run.rs) takes it. */
 interface SidecarSpec {
@@ -74,14 +76,33 @@ export class TauriCommandRunner implements CommandRunner {
     const lookWork = !exportWork && startedForLook();
     // Work nobody waits on (command.ts `launchForBackground`) runs below normal priority (background.rs).
     const backgroundWork = !exportWork && !lookWork && startedForBackground();
+    // The making of a lighter copy (command.ts `copyRunner`) gives way to every other process but a probe, a short read
+    // of a file's head that it makes itself too.
+    const copyWork = startedForCopy();
     if (signal?.aborted) return { code: -1, stdout: "", stderr: "cancelled" };
+    const letCopiesGo = copyWork || program === "ffprobe" ? null : holdCopiesBack();
     try {
+      if (letCopiesGo && copyInTheWay()) {
+        await copiesStopped(signal);
+        if (signal?.aborted) return { code: -1, stdout: "", stderr: "cancelled" };
+      }
       const spec = await this.build(program, args, cwd);
-      return await runInApp(spec, program, signal, onStdout, exportWork, lookWork, backgroundWork);
+      return await runInApp(
+        spec,
+        program,
+        signal,
+        onStdout,
+        exportWork,
+        lookWork,
+        backgroundWork,
+        copyWork,
+      );
     } catch (e) {
       // Never throw: surface a spawn failure as a structured result so the tool
       // returns a readable error instead of rejecting with a raw exception.
       return { code: -1, stdout: "", stderr: `command failed to run (${program}): ${String(e)}` };
+    } finally {
+      letCopiesGo?.();
     }
   }
 
@@ -101,13 +122,13 @@ export class TauriCommandRunner implements CommandRunner {
  *  runner, and a job of the app process (jobSupervisor.ts). Here and nowhere else, so no producer
  *  has to remember them: ffmpeg's (ffmpegPolicy.ts: no banner, and AAC is always encoded at
  *  48 kHz), whisper-cli's working directory, and that no command reads a lighter copy of a video,
- *  which is a picture for the screen only (preview/lighterCopy.ts): such a command never starts. */
+ *  which is a picture for the screen only (copyFolders.ts): such a command never starts. */
 export async function launchSpec(
   program: string,
   args: string[],
   cwd?: string | null,
 ): Promise<{ args: string[]; cwd: string | null }> {
-  refuseLighterCopy(program, args);
+  refuseCopyReads(program, args, cwd);
   return { args: ffmpegPolicy(program, args), cwd: await sidecarCwd(program, cwd) };
 }
 
@@ -162,7 +183,11 @@ async function dllDirUsable(dir: string): Promise<boolean> {
  *  The process's output stays in the app until it ends and comes back as this run's one
  *  result. With `onStdout`, stdout also arrives as it is written, coalesced by the app to a few
  *  messages a second however fast the process writes: the plugin's per-chunk events overflowed
- *  the page thread's queue, which lost runs' exits and froze the app's IPC (2026-10-07). */
+ *  the page thread's queue, which lost runs' exits and froze the app's IPC (2026-10-07).
+ *
+ *  A Stop answers at once and leaves the process to end by itself, except for `copyWork`: what
+ *  stopped that run starts when it resolves, so it resolves when its process has ended, and it never
+ *  starts one after a Stop that came while its launch was prepared, which no listener hears. */
 function runInApp(
   spec: SidecarSpec,
   program: string,
@@ -171,7 +196,11 @@ function runInApp(
   exportWork = false,
   lookWork = false,
   backgroundWork = false,
+  copyWork = false,
 ): Promise<CommandResult> {
+  const cancelled: CommandResult = { code: -1, stdout: "", stderr: "cancelled" };
+  const copyStopped = (): boolean => copyWork && signal?.aborted === true;
+  if (copyStopped()) return Promise.resolve(cancelled);
   const runId = newRunId();
   return new Promise<CommandResult>((resolve) => {
     let settled = false;
@@ -190,7 +219,7 @@ function runInApp(
       invoke("sidecar_kill", { runId }).catch((e: unknown) => {
         console.error(`[shell] could not kill ${program} on Stop — it keeps running:`, e);
       });
-      finish({ code: -1, stdout: "", stderr: "cancelled" });
+      if (!copyWork) finish(cancelled);
     };
     const channel = new Channel<string>();
     channel.onmessage = (chunk) => {
@@ -222,6 +251,7 @@ function runInApp(
       .then((o) => {
         // The process has ended: from here a Stop has nothing left to stop.
         signal?.removeEventListener("abort", onAbort);
+        if (copyStopped()) return finish(cancelled);
         const ran = { code: o.code ?? -1, stdout: o.stdout, stderr: o.stderr };
         // Ended by Windows' code integrity before it printed a word: told as a start Windows refused is (helperBlocked.ts).
         const result = windowsBlocked(program, ran) ?? ran;
@@ -232,6 +262,7 @@ function runInApp(
         setTimeout(() => finish(result), PROGRESS_GRACE_MS);
       })
       .catch((e: unknown) => {
+        if (copyStopped()) return finish(cancelled);
         // The app could not start it. When Windows would not let it (Smart App Control or another app control policy),
         // the person and the agent are told it is ArtDaddy's own helper, not their file (art-daddy/backlog#757); the
         // rule reads the refusal in the app's own words for a start it could not make, as the speech engine's does.

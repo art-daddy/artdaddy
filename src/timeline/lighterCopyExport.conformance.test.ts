@@ -8,7 +8,6 @@ import { __setExportFlag, type ExportFlagName } from "../api/exportFlags";
 import { __setExportConfirmationForTests } from "../lib/confirm";
 import { highH264DecodesCorrectly } from "../preview/h264Support";
 import { hevcDecodesCorrectly, hevcRefused } from "../preview/hevcSupport";
-import { namesLighterCopy } from "../preview/lighterCopy";
 import { _resetLighterSwitch, setLighterCopies } from "../preview/lighterSwitch";
 import { webOkRel } from "../preview/proxyPaths";
 import {
@@ -126,7 +125,7 @@ async function withLighterCopy(t: ExportRig) {
   const { store } = t.nextPage();
   await fs.writeTextFile(VIDEO, "the original");
   await fs.writeTextFile(`${DIR}/${webOkRel(VIDEO, ANSWERS)}`, "");
-  const copy = await putLighterCopy(fs, store, (await store.fileIdentity(VIDEO))!);
+  const copy = await putLighterCopy(fs, store, (await store.fileVersion(VIDEO))!);
   setLighterCopies(true);
   return {
     copy,
@@ -292,8 +291,10 @@ describe("with a lighter copy on screen, an export reads the original", () => {
     for (const job of jobs) expect(JSON.stringify(job)).toContain(VIDEO);
     expect(handed.length).toBeGreaterThan(0);
     const written = [...t.fs.files].filter(([path]) => !path.startsWith(LIGHTER_ROOT));
+    const inCopies = (one: unknown): boolean =>
+      JSON.stringify(one).replace(/\\+/g, "/").includes(LIGHTER_ROOT);
     const all: unknown[] = [...jobs, ...handed, ...written];
-    expect(all.filter((one) => namesLighterCopy(JSON.stringify(one)))).toEqual([]);
+    expect(all.filter(inCopies)).toEqual([]);
     expect(await shown(), "the copy is gone from the screen").toBe(`asset://${copy}`);
   });
 });

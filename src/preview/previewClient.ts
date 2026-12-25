@@ -6,10 +6,17 @@
 // so we never re-clone a 300-clip timeline across the worker boundary per frame.
 import { loadBundledFonts } from "./fonts";
 import { setAssetDims } from "./assetDims";
-import type { PreviewEndpoint, PreviewInbound, PreviewOutbound, StillAnimation } from "./protocol";
+import type {
+  LighterShown,
+  PreviewEndpoint,
+  PreviewInbound,
+  PreviewOutbound,
+  StillAnimation,
+} from "./protocol";
 import { timelineSources } from "./protocol";
 import { lighterCopiesOn, onLighterCopiesChanged } from "./lighterSwitch";
 import {
+  checkLighterPictures,
   lighterPictureFailed,
   resolveLighterPicture,
   resolvePosterUrl,
@@ -58,6 +65,9 @@ export interface PreviewClientDeps {
   /** The clock, in milliseconds, behind those times. Tests inject a fake. */
   now?: () => number;
 }
+
+/** How often the files whose lighter copies are on screen are looked at: one can be replaced while nobody edits. */
+const CHECK_LIGHTER_MS = 3_000;
 
 /** A stretch where the picture stood still shorter than this is the ordinary catching up after a seek, not worth a record. */
 const MIN_STALL_MS = 1_000;
@@ -326,16 +336,28 @@ export function createPreviewClient(
   }
 
   /** Where a source's picture is decoded from: its file, or with the switch on the lighter copy of it (lighterCopy.ts),
-   *  which then comes with the size the file is shown at. */
+   *  which then comes with how the file is shown. */
   async function pictureOf(
     s: ProjectStoreAccess,
     src: string,
-  ): Promise<{ url: string | null; shown?: { w: number; h: number } }> {
+  ): Promise<{ url: string | null; shown?: LighterShown }> {
     const url = await resolve(s, src);
     if (!url || !lighterCopiesOn()) return { url };
     const find = deps.resolveLighter ?? resolveLighterPicture;
     const copy = await find(s, src, url).catch(() => null);
-    return copy ? { url: copy.url, shown: { w: copy.w, h: copy.h } } : { url };
+    return copy ? { url: copy.url, shown: { w: copy.w, h: copy.h, clock: copy.clock } } : { url };
+  }
+
+  /** Runs only while a lighter copy is on the timeline that was drawn last. */
+  let lighterCheck: ReturnType<typeof setInterval> | null = null;
+  function checkLighter(shown: boolean): void {
+    if (shown === (lighterCheck !== null)) return;
+    if (lighterCheck !== null) clearInterval(lighterCheck);
+    lighterCheck = shown
+      ? setInterval(() => {
+          if (store) void checkLighterPictures(store);
+        }, CHECK_LIGHTER_MS)
+      : null;
   }
 
   async function resolveAndRender(timeline: Timeline): Promise<void> {
@@ -345,7 +367,7 @@ export function createPreviewClient(
     const urls: Record<string, string> = {};
     const posters: Record<string, string> = {};
     const animations: Record<string, StillAnimation> = {};
-    const lighter: Record<string, { w: number; h: number }> = {};
+    const lighter: Record<string, LighterShown> = {};
     const kinds = new Map<string, string | null>();
     const s = store;
     if (s) {
@@ -378,6 +400,7 @@ export function createPreviewClient(
     const drawn = withStillKinds(timeline, (ref) => kinds.get(ref) ?? null);
     // The clock for the first picture starts when video was first asked for, which is the render that carries it.
     if (videoAskedAt === null && hasVideo(drawn)) videoAskedAt = asked;
+    checkLighter(!disposed && !failed && Object.keys(lighter).length > 0);
     post({
       type: "render",
       timeline: drawn,
@@ -426,6 +449,7 @@ export function createPreviewClient(
       if (store !== next) {
         token++;
         lastTimeline = null;
+        checkLighter(false);
         // What was said about this project stays with it; the next one starts its own first-picture clock.
         resetForProject();
       }
@@ -447,6 +471,7 @@ export function createPreviewClient(
       endStandStill();
       disposed = true;
       unlisten();
+      checkLighter(false);
       token++; // strand any in-flight resolve
       if (probeTimer !== null) clearTimeout(probeTimer);
       retireQueued();

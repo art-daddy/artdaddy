@@ -1,6 +1,12 @@
 import { loadImage } from "./loader";
 import { DecoderSwap } from "./decoderSwap";
-import type { PreviewEndpoint, PreviewInbound, PreviewOutbound, StillAnimation } from "./protocol";
+import type {
+  LighterShown,
+  PreviewEndpoint,
+  PreviewInbound,
+  PreviewOutbound,
+  StillAnimation,
+} from "./protocol";
 import { previewFailureOf } from "./previewFailure";
 import type { PreviewFailure } from "../api/editorEvents";
 import { PreviewRenderer } from "./renderer";
@@ -63,8 +69,8 @@ export function startPreviewRuntime(scope: PreviewScope): () => void {
   let urls: Record<string, string> = {};
   let posters: Record<string, string> = {};
   let animations: Record<string, StillAnimation> = {};
-  /** The sources whose `urls` entry is a lighter copy, each with the size its original is shown at (protocol.ts). */
-  let lighter: Record<string, { w: number; h: number }> = {};
+  /** The sources whose `urls` entry is a lighter copy, each with how its original is shown (protocol.ts). */
+  let lighter: Record<string, LighterShown> = {};
   /** What each decoder reads: its address and, for a lighter copy, the size its picture is shown at. */
   const reads = new WeakMap<VideoSource, { url: string; shown?: { w: number; h: number } }>();
   /** The decoders that take over from what plays when a video changes between its file and its lighter copy. */
@@ -229,9 +235,10 @@ export function startPreviewRuntime(scope: PreviewScope): () => void {
           url,
           () => refuse(source, url, video),
           () => refuse(source, url, video),
+          shown.clock,
         )
       : new VideoSource(url, (reason) => reportFailure(source, reason, video.codecFamily));
-    reads.set(video, { url, ...(shown ? { shown } : {}) });
+    reads.set(video, { url, ...(shown ? { shown: { w: shown.w, h: shown.h } } : {}) });
     void video
       .whenReady()
       .then(() => {
@@ -241,7 +248,12 @@ export function startPreviewRuntime(scope: PreviewScope): () => void {
         if (!holds(source, video)) return;
         if (shown) return refuse(source, url, video);
         console.warn(`[preview] video not decodable (needs an H.264 proxy?): ${source}`, error);
-        if (swap.next(source) === video) swap.drop(source);
+        if (swap.next(source) === video) {
+          swap.drop(source);
+          // The copy it was to replace may be of a file that is gone: what it drew last stays, and nothing new of it.
+          videos.get(source)?.close();
+          videos.delete(source);
+        }
         failed.add(source);
         reportFailure(source, previewFailureOf(error), video.codecFamily);
       });
@@ -276,7 +288,9 @@ export function startPreviewRuntime(scope: PreviewScope): () => void {
     if (!read) return false;
     // Back to what still plays, because the one that waited is not wanted after all: nothing to open again.
     if (read.url === url) swap.drop(source);
-    else if (read.shown || lighter[source]) swap.wait(source, open(source, url));
+    // A copy that plays and is asked for no more is not to be shown any more, whatever comes after it.
+    else if (read.shown || lighter[source])
+      swap.wait(source, open(source, url), read.shown !== undefined);
     else return false;
     return true;
   }
@@ -353,6 +367,13 @@ export function startPreviewRuntime(scope: PreviewScope): () => void {
     lastTime = at;
     lastTimeline = drawn;
     const scene = buildScene(drawn, at, dims);
+    if (swap.busy) {
+      const moments = new Map<string, number[]>();
+      for (const layer of scene.layers)
+        if (layer.kind === "video")
+          moments.set(layer.source, [...(moments.get(layer.source) ?? []), layer.sourceTime ?? 0]);
+      for (const [source, places] of moments) swap.onScreen(source, places);
+    }
     const visible = new Set<string>();
     let starving = false;
     const fps = canvasFps(drawn);
@@ -363,7 +384,6 @@ export function startPreviewRuntime(scope: PreviewScope): () => void {
         continue;
       }
       if (layer.kind !== "video") continue;
-      if (!visible.has(layer.source)) swap.onScreen(layer.source, layer.sourceTime ?? 0);
       visible.add(layer.source);
       const video = videos.get(layer.source);
       if (!video) {

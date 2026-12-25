@@ -14,7 +14,7 @@ export const LIGHTER_COPIES_KEY = "artdaddy-lighter-copies-v1";
 let on: boolean | null = null;
 let revision = 0;
 const listeners = new Set<() => void>();
-/** The files (by identity) whose copy could not be read: they keep their original until the app starts again. */
+/** The files (by version) whose copy could not be read: they keep their original until the app starts again. */
 const givenUp = new Set<string>();
 
 function readSwitch(): boolean {
@@ -66,14 +66,14 @@ export function announceLighterCopies(): void {
     }
 }
 
-/** The copy of the file `identity` could not be read: it is not asked for again in this run of the app, so a copy that
- *  fails every time is neither shown nor made over and over. The file stays; the next run looks at it again. */
-export function giveUpLighterCopy(identity: string): void {
-  givenUp.add(identity);
+/** The copy of a file in this `version` could not be read: it is not asked for again in this run of the app, so a copy
+ *  that fails every time is neither shown nor made over and over. The file stays; the next run looks at it again. */
+export function giveUpLighterCopy(version: string): void {
+  givenUp.add(version);
 }
 
-export function lighterCopyGivenUp(identity: string): boolean {
-  return givenUp.has(identity);
+export function lighterCopyGivenUp(version: string): boolean {
+  return givenUp.has(version);
 }
 
 /** Tests only: as a new run of the app finds it. */
