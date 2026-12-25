@@ -216,13 +216,15 @@ const GATEWAY_FAILURES = new Set([502, 503, 504]);
  *  the round's answer, so nothing has been shown to the person; after it, nothing here ever repeats a request. The retry
  *  sends the same request: a round that had in fact started on the server is asked for again, which is the exposure the
  *  owner accepted for not making the person retype. A Stop is never retried. The second answer is handed back whatever
- *  it is. `onWait` hears "reconnecting" from the pause until that answer arrives. */
+ *  it is. `onWait` hears "reconnecting" from the pause until that answer arrives. `onLost` hears, before that pause, that
+ *  the server may have the first try, whatever it answers to the next. */
 export async function fetchRound(
   url: string,
   init: RequestInit,
   signal?: AbortSignal,
   onWait?: (wait: RoundWait | null) => void,
   onReach?: (reached: boolean) => void,
+  onLost?: () => void,
 ): Promise<Response> {
   try {
     const res = await fetchRetryingBusy(url, init, signal, onWait, onReach);
@@ -232,6 +234,7 @@ export async function fetchRound(
     // `fetch` reports every network failure as a TypeError; an abort is a DOMException, and is not one.
     if (signal?.aborted || !(e instanceof TypeError)) throw e;
   }
+  onLost?.();
   onWait?.("reconnecting");
   try {
     await sleep(RECONNECT_DELAY_MS, signal);

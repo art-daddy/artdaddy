@@ -1235,7 +1235,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       }
       // Until a round of the turn reaches the model, its message has not: the request says how far it got, and Stop reads
       // it to keep a message that never got there out of what the model is given next.
-      const carrying = exec.unsent;
+      let carrying = exec.unsent;
       const reached = (did: boolean) => {
         if (carrying && !exec.controller.signal.aborted) exec.unsent = !did;
       };
@@ -1276,6 +1276,10 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
           },
           timing: (timing) => exec.telemetry.noteServerTiming(timing),
           reached,
+          // The server may have that try: no refusal of a later one takes the message back.
+          lost: () => {
+            carrying = false;
+          },
         },
       );
       // A refusal made before any model call, known to cost nothing, never gave the model the message. A reply that

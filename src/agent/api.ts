@@ -231,6 +231,9 @@ export interface RoundObserver {
   /** Whether the request has gone to the model, so far: false before it is sent and after the server refused it without
    *  running it, true from each send. A Stop while it is false leaves the message unsent. */
   reached?: (reached: boolean) => void;
+  /** A try got no answer from the server (the connection dropped, or a gateway failed): the server may have the
+   *  request, and no later refusal changes that. */
+  lost?: () => void;
 }
 
 /** Run ONE model round, streamed. Deltas are presentation; the returned DTO is the
@@ -283,7 +286,7 @@ async function streamRound(
     },
     // The server's typed busy answers (account_busy, server_busy) mean nothing ran: wait them out, bounded. A connection
     // that never answered, or a 502/503/504, is tried once more (http.ts fetchRound); nothing after the first byte is.
-    (u, init) => fetchRound(u, init, signal, observer?.wait, observer?.reached),
+    (u, init) => fetchRound(u, init, signal, observer?.wait, observer?.reached, observer?.lost),
   );
   observer?.head?.();
   noteServerAnswered();

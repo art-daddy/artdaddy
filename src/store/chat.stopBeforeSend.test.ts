@@ -64,6 +64,7 @@ import { INTERNAL_DIR, joinPath, ProjectStoreAccess } from "../tools/store";
 import { disposeChatStore, getChatStore, resetHistoryModeSupport } from "./chat";
 import { chatHistory, requestsForCompaction } from "./chatTranscript";
 import { useEditor } from "./editor";
+import { useLiveWait } from "./liveWait";
 import { noteNotArrived, resetNotArrived } from "./notArrived";
 import { loadClientSession, persistSessionSoon } from "./transcriptFile";
 
@@ -626,5 +627,85 @@ describe("a message Stop ended before it was sent", () => {
     await chat().stop();
     await send("and now?");
     expect(carries(h.bodies.at(-1), "cut the silences")).toBe(true);
+  });
+});
+
+// The real transport against a stubbed server: only the transport knows whether the server may have the request.
+describe("a Stop while the transport tries a request again", () => {
+  const answer = (result: object) =>
+    new Response(`event: result\ndata: ${JSON.stringify(result)}\n\n`, {
+      headers: { "Content-Type": "text/event-stream" },
+    });
+  const ok = () => answer({ kind: "text", final_text: "ok", usage: {}, history_mode: "client" });
+  const lostReply = (): Response => {
+    throw new TypeError("Failed to fetch");
+  };
+  const gatewayTimeout = () => new Response("gateway timeout", { status: 504 });
+  const busy = () =>
+    new Response(JSON.stringify({ detail: { error: "account_busy", retry_after_s: 30 } }), {
+      status: 429,
+    });
+  const tooLongForFree = () =>
+    answer({
+      kind: "error",
+      error_code: "context_too_long",
+      error: "too long",
+      final_text: "",
+      pending_calls: [],
+      finish_reason: "",
+      usage: { credits: 0 },
+      provider_snapshot: {},
+      history_mode: "client",
+    });
+
+  afterEach(() => vi.unstubAllGlobals());
+
+  it.each([
+    { when: "its reply was lost and the retry met a busy server", replies: [lostReply, busy] },
+    {
+      when: "a gateway timed out and the retry met a busy server",
+      replies: [gatewayTimeout, busy],
+    },
+    {
+      when: "its reply was lost and the retry was refused for free",
+      replies: [lostReply, tooLongForFree],
+    },
+    { when: "its reply was lost and the retry had not gone yet", replies: [lostReply] },
+    { when: "only a busy server answered", replies: [busy], unsent: true },
+  ])("after $when, the model keeps the message unless the server cannot have it", async (row) => {
+    await send("hi");
+    const real = await vi.importActual<typeof import("../agent/api")>("../agent/api");
+    (inferRoundStreaming as Any).mockImplementation(real.inferRoundStreaming);
+    const sent: unknown[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: string, init: RequestInit) => {
+        sent.push(JSON.parse(String(init.body)));
+        return (row.replies[sent.length - 1] ?? ok)();
+      }),
+    );
+    let compacting = false;
+    const compaction = held();
+    if (row.replies.includes(tooLongForFree))
+      (compactConversation as Any).mockImplementationOnce(async () => {
+        compacting = true;
+        await compaction.promise;
+        throw stoppedError();
+      });
+    const stopped = chat().send("cut the silences");
+    await vi.waitFor(
+      () => {
+        const waiting = compacting || useLiveWait.getState().round?.note;
+        expect(sent.length === row.replies.length && waiting).toBeTruthy();
+      },
+      { timeout: 4_000, interval: 10 },
+    );
+    await chat().stop();
+    compaction.open();
+    await stopped;
+    await settle();
+    await send("and now?");
+    expect(sent).toHaveLength(row.replies.length + 1);
+    expect(carries(sent.at(-1), "cut the silences")).toBe(!row.unsent);
   });
 });
