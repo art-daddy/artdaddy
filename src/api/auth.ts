@@ -236,10 +236,7 @@ export interface ExportPolicy {
 
 /** What `userId`'s exports carry, asked for `work` (an export's own, which can have waited in the queue) or, for what is
  *  on the screen, for whoever is signed in now. Null for no answer, and for one about anyone else. */
-export async function fetchExportPolicy(
-  userId: string,
-  work?: Work,
-): Promise<ExportPolicy | null> {
+export async function fetchExportPolicy(userId: string, work?: Work): Promise<ExportPolicy | null> {
   if (!userId || !clerkTokenProvider) return null;
   const base = apiBase();
   const revision = authRevision;

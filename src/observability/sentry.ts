@@ -26,7 +26,10 @@ let named: Person | null = null;
 let identity: Person | null = null;
 let offAuth: (() => void) | null = null;
 /** A report that waits for its sign-in to be confirmed: the sign-in it was made under, and what lets it go. */
-type Waiting = { work: Work | undefined; settle: (outcome: Person | "unnamed" | "dropped") => void };
+type Waiting = {
+  work: Work | undefined;
+  settle: (outcome: Person | "unnamed" | "dropped") => void;
+};
 const pendingErrors = new Set<Waiting>();
 
 // The active project/transcript/model ids — set once per turn. Kept independent
