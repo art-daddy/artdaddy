@@ -605,6 +605,17 @@ describe.each(SERVICES)("keeping the plan, at a service that compares %s", (know
     expect(switchOnScreen()).toMatchObject({ plan: "max", scheduled_plan: null });
   });
 
+  it("withdraws a switch the service has no name for when that is the one on screen", async () => {
+    const { server, s, look, switchOnScreen } = await open("max", knows);
+    server.account = { ...server.account, scheduled: UNNAMED };
+    await look();
+    const onScreen = switchOnScreen();
+    expect(onScreen).toMatchObject({ scheduled_plan: null });
+    await s().keepPlan();
+    expect(sentToKeep(server)).toEqual([{ seen: onScreen }]);
+    expect(server.account.scheduled).toBeNull();
+  });
+
   it("sends nothing when no switch is set any more, or when the account cannot be read", async () => {
     const undone = await withSwitch(HAPPENINGS["the switch was undone"]);
     await undone.s().keepPlan();

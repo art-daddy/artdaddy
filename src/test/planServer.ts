@@ -444,7 +444,9 @@ export class FakePlanServer {
     if (scheduled === null) return refuse(409, "billing_no_scheduled_change");
     const compared = this.knows === "the account" && seen !== undefined;
     const same =
-      seen?.plan === plan && seen.scheduled_plan === scheduled && seen.scheduled_at === renewsAt;
+      seen?.plan === plan &&
+      seen.scheduled_plan === (scheduled === UNNAMED ? null : scheduled) &&
+      seen.scheduled_at === renewsAt;
     if (compared && !same) return refuse(409, "billing_change_stale");
     this.withdrawn.push({ plan, scheduled_plan: scheduled, scheduled_at: renewsAt });
     this.account = { ...this.account, scheduled: null };
