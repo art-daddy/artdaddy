@@ -654,18 +654,29 @@ describe("the question sent beside a sign-in", () => {
     expect(transport).toHaveBeenCalledTimes(1);
   });
 
-  it("never answered, ends at the check's own fifteen seconds, and is cancelled", async () => {
-    vi.useFakeTimers();
-    const { pending } = hold();
-    askBesideSignIn();
-    const checking = check();
-    await vi.advanceTimersByTimeAsync(15_000);
-    await checking;
-    expect(gate().status).toBe("unverified");
-    expect(gate().error).toMatch(/timed out/);
-    expect(pending[0].init?.signal?.aborted).toBe(true);
-    expect(vi.getTimerCount()).toBe(0);
-  });
+  it.each([
+    ["is never answered", 15_000, true],
+    ["fails after ten seconds", 10_000, false],
+  ])(
+    "still out when the check runs and then %s, is asked again with the whole fifteen seconds",
+    async (_case, after, silent) => {
+      vi.useFakeTimers();
+      const { pending } = hold();
+      askBesideSignIn();
+      const checking = check();
+      await vi.advanceTimersByTimeAsync(after);
+      if (!silent) pending[0].fail(new TypeError("Failed to fetch"));
+      await vi.advanceTimersByTimeAsync(14_999);
+      expect(pending).toHaveLength(2);
+      expect(gate().status).toBe("checking");
+      await vi.advanceTimersByTimeAsync(1);
+      await checking;
+      expect(gate().status).toBe("unverified");
+      expect(gate().error).toMatch(/timed out/);
+      expect(pending.map((request) => request.init?.signal?.aborted)).toEqual([silent, true]);
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
 });
 
 describe("a paid request", () => {

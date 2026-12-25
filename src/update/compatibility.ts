@@ -112,6 +112,26 @@ async function askService(service: string, signal: AbortSignal): Promise<Service
   return response.json();
 }
 
+/** One question to the service with its own whole time to answer, counted from when it leaves: waiting for an earlier
+ *  question takes none of it. */
+async function askInTime(service: string): Promise<ServiceAnswer> {
+  const controller = new AbortController();
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      askService(service, controller.signal),
+      new Promise<never>((_, reject) => {
+        timeout = setTimeout(() => {
+          controller.abort();
+          reject(new Error("The compatibility check timed out. Check your connection and retry."));
+        }, ANSWER_WITHIN_MS);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 interface EarlyQuestion {
   readonly answer: Promise<ServiceAnswer | null>;
   readonly epoch: number;
@@ -123,15 +143,13 @@ let earlyQuestion: EarlyQuestion | null = null;
  *  then for the other. It decides nothing: the answer is only kept for the next `check`, which runs once the session has
  *  settled, as always, and which asks for itself when this one failed or anything it was asked under has changed. */
 export function askBesideSignIn(): void {
-  const controller = new AbortController();
   const asked: EarlyQuestion = {
-    answer: askService(apiBase(), controller.signal).catch(() => null),
+    answer: askInTime(apiBase()).catch(() => null),
     epoch,
     identity: identityEpoch(),
   };
   earlyQuestion = asked;
   setTimeout(() => {
-    controller.abort();
     if (earlyQuestion === asked) earlyQuestion = null;
   }, ANSWER_WITHIN_MS);
 }
@@ -155,25 +173,12 @@ export const useCompatibility = create<CompatibilityState>((set) => ({
     const service = apiBase();
     const cacheKey = key();
     const alreadyAllowed = useCompatibility.getState().status === "allowed";
-    const controller = new AbortController();
-    let timeout: ReturnType<typeof setTimeout> | undefined;
     let started = false;
     set({ status: "checking", error: null });
     try {
       beginCheck(cacheKey, alreadyAllowed);
       started = true;
-      const ask = () => askService(service, controller.signal);
-      const result = await Promise.race([
-        early === null ? ask() : early.then((answer) => answer ?? ask()),
-        new Promise<never>((_, reject) => {
-          timeout = setTimeout(() => {
-            controller.abort();
-            reject(
-              new Error("The compatibility check timed out. Check your connection and retry."),
-            );
-          }, ANSWER_WITHIN_MS);
-        }),
-      ]);
+      const result = (early === null ? null : await early) ?? (await askInTime(service));
       if (
         result.catalog_id !== catalogIdentity() ||
         typeof result.supported !== "boolean" ||
@@ -197,7 +202,6 @@ export const useCompatibility = create<CompatibilityState>((set) => ({
         error: error instanceof Error ? error.message : "Couldn't verify this build.",
       });
     } finally {
-      if (timeout !== undefined) clearTimeout(timeout);
       if (started) finishCheck(cacheKey);
     }
   },

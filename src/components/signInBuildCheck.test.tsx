@@ -225,6 +225,42 @@ describe("right after a sign-in", () => {
     expect(editor()).toBeInTheDocument();
   });
 
+  it("opens after a stalled early check if the service can answer a fresh request", async () => {
+    await openTheApp();
+    let sessionAnswered = false;
+    vi.stubGlobal("fetch", (url: string, init: RequestInit = {}) => {
+      const path = new URL(url).pathname;
+      if (path === SESSION)
+        return new Promise<Response>((resolve) => {
+          setTimeout(() => {
+            sessionAnswered = true;
+            resolve(sessionIsGood());
+          }, 250);
+        });
+      if (path !== BUILD) return Promise.resolve(new Response(null, { status: 404 }));
+      return new Promise<Response>((resolve, reject) => {
+        // Only the request already out stalls. A new one reaches the service and takes a second.
+        const reply = sessionAnswered ? setTimeout(() => resolve(build(true)), 1_000) : undefined;
+        init.signal?.addEventListener(
+          "abort",
+          () => {
+            clearTimeout(reply);
+            reject(new DOMException("request aborted", "AbortError"));
+          },
+          { once: true },
+        );
+      });
+    });
+    await comeBackSignedIn();
+    await act(() => vi.advanceTimersByTimeAsync(250));
+    expect(useAuth.getState().status).toBe("unlocked");
+    await act(() => vi.advanceTimersByTimeAsync(17_000));
+    expect(
+      editor(),
+      screen.queryByRole("alert")?.textContent ?? "the editor did not open",
+    ).toBeInTheDocument();
+  });
+
   it("an app that is already open asks nothing about its build when another sign-in completes", async () => {
     mocks.savedSession = true;
     await openTheApp();
