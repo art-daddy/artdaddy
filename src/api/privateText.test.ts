@@ -310,6 +310,12 @@ const CASES: ReadonlyArray<readonly [string, string, string]> = [
     "Error opening output C:\\Users\\zq\\Zq pics: Permission denied",
     "Error opening output [path]: Permission denied",
   ],
+  [
+    "a percent-encoded folder before the fault's words",
+    "%2FUsers%2Fzq%2FZq-pics was not found",
+    "[path] was not found",
+  ],
+  ["a cut name with a year's apostrophe", "value 'Zqa '90s mix...", "value '[path]..."],
 ];
 
 const KEPT = [
