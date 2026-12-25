@@ -16,7 +16,7 @@ import { isContinuePrompt } from "../agent/cutReply";
 import type { RoundInput, ToolResultItem } from "../agent/types";
 import type { Mention } from "../timeline/mentions";
 import type { Timeline } from "../timeline/model";
-import { JOB_WAKE_LEAD } from "./jobNotes";
+import { JOB_WAKE_CARRY_ON, JOB_WAKE_LEAD } from "./jobNotes";
 
 export type TurnStatus = "streaming" | "awaiting" | "done" | "error" | "interrupted";
 
@@ -45,6 +45,9 @@ export interface Turn {
   /** What the app told the model about files the person tried to attach or import that did not come through, when this
    *  message was sent (agent/importNote.ts `notArrivedNote`, art-daddy/backlog#1043). */
   notArrivedNote?: string;
+  /** Stop ended the turn before its message reached the model: the chat still shows it, the model is not given its words
+   *  (forModel). */
+  unsent?: boolean;
 }
 
 /** A chat's last Restore Checkpoint, kept until its next message so one click can undo it. It is the
@@ -175,6 +178,7 @@ export function mapRequests(reqs: TranscriptRequest[]): Turn[] {
     ...(r.message?.state_block ? { stateBlock: r.message.state_block } : {}),
     ...(r.message?.import_note ? { importNote: r.message.import_note } : {}),
     ...(r.message?.not_arrived_note ? { notArrivedNote: r.message.not_arrived_note } : {}),
+    ...(r.message?.unsent ? { unsent: true } : {}),
     // The app wrote this message (a finished job's note): said only by the mark the app saved with it when it wrote it,
     // never guessed from the words, which a person may type too. A file saved before the mark existed reads as the
     // person's: their words are never taken from the model on a guess.
@@ -222,6 +226,7 @@ export function buildRequests(turns: Turn[]): TranscriptRequest[] {
       ...(t.notArrivedNote ? { not_arrived_note: t.notArrivedNote } : {}),
       // Saved so a reopened chat still knows the app wrote it: a summary must never quote it as the person's words.
       ...(t.system ? { from_app: true as const } : {}),
+      ...(t.unsent ? { unsent: true as const } : {}),
     },
     response: t.parts.filter((p) => !p.partial),
     checkpoint: {
@@ -247,8 +252,37 @@ export function buildRequests(turns: Turn[]): TranscriptRequest[] {
  *    (readNow): a refusal for credits names the way out for the billing state now. */
 export function requestsForHistory(turns: Turn[]): TranscriptRequest[] {
   const view = historyView(turns);
-  if (!view.lead && view.turns === turns) return historyRequests(turns);
-  return [...(view.lead ? [view.lead] : []), ...historyRequests(view.turns)];
+  const shown = forModel(view.turns);
+  if (!view.lead && shown === turns) return historyRequests(turns);
+  return [...(view.lead ? [view.lead] : []), ...historyRequests(shown)];
+}
+
+/** The turns as the model is given them. A message Stop ended before it reached the model is one the person took back,
+ *  so its words are left out. What happened anyway stays: the files it brought, and, for a finished job's note, what
+ *  finished, without the line telling the agent to carry on. */
+export function forModel(turns: Turn[]): Turn[] {
+  if (!turns.some((t) => t.unsent)) return turns;
+  return turns.flatMap((t) => {
+    if (!t.unsent) return [t];
+    const finished =
+      t.system && t.userText.startsWith(JOB_WAKE_LEAD)
+        ? t.userText.split(`\n\n${JOB_WAKE_CARRY_ON}`)[0]
+        : "";
+    if (!finished && !t.attachments.length) return [];
+    const { id, attachments, checkpoint, undone } = t;
+    return [
+      {
+        id,
+        userText: finished,
+        attachments,
+        system: true,
+        parts: [],
+        status: "done" as const,
+        checkpoint,
+        undone,
+      },
+    ];
+  });
 }
 
 function historyRequests(turns: Turn[]): TranscriptRequest[] {
@@ -305,7 +339,7 @@ function historyRequestsAsSaved(turns: Turn[]): TranscriptRequest[] {
 export function requestsForCompaction(turns: Turn[], keepFrom: string): CompactionRequest[] {
   const view = historyView(turns);
   const at = view.turns.findIndex((t) => t.id === keepFrom);
-  const earlier = (at < 0 ? [] : view.turns.slice(0, at)).filter((t) => !t.undone);
+  const earlier = forModel((at < 0 ? [] : view.turns.slice(0, at)).filter((t) => !t.undone));
   const lead: CompactionRequest[] = view.lead
     ? [{ ...view.lead, message: { ...view.lead.message, from_app: true } }]
     : [];
@@ -352,8 +386,10 @@ export function chatHistory(turns: Turn[]): ChatHistoryEntry[] {
     };
     const push = (e: Omit<ChatHistoryEntry, "n" | "turn_id">) =>
       out.push({ n: out.length + 1, turn_id: turn.id, ...e, ...flags });
-    const said = turn.system ? wordedNow(turn.userText) : turn.userText;
-    if (said) push({ role: turn.system ? "app" : "user", text: said });
+    // A message Stop ended before it was sent reads as the model is given it (forModel): without its words.
+    const [sent] = forModel([turn]);
+    const said = !sent ? "" : turn.system ? wordedNow(sent.userText) : sent.userText;
+    if (said || (sent && turn.unsent)) push({ role: turn.system ? "app" : "user", text: said });
     for (const part of turn.parts) {
       if (part.partial) continue;
       const tool = typeof part.name === "string" ? part.name : undefined;
@@ -443,8 +479,9 @@ export function transcriptForRound(
     return requests.every((r, i) => r === base.requests[i]) ? base : { requests };
   }
   const exclude = new Set((roundInput.tool_results ?? []).map((t) => t.call_id));
-  const requests = buildRequests(turns).map((r, i) => {
-    if (i < turns.length - 1) return r;
+  const seen = forModel(turns);
+  const requests = buildRequests(seen).map((r, i) => {
+    if (i < seen.length - 1) return r;
     const parts = (r.response ?? []).filter(
       (p) =>
         !(

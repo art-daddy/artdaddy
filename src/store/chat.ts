@@ -97,6 +97,7 @@ import {
   type RestoreRecord,
   mapRequests,
   buildRequests,
+  forModel,
   inputReadNow,
   lastKeptTimeline,
   leavesRestoreOpen,
@@ -121,8 +122,14 @@ import { DEFAULT_EFFORT, DEFAULT_MODEL } from "./chatControls";
 import { undoFlags, localSession } from "./chatSession";
 import { chatDraft, dropChatDraft, editChatDraft, switchChatDraft } from "./composer";
 import { projectConfig } from "./projectConfig";
-import { JOB_WAKE_LEAD, registerJobSink, unregisterJobSink, type SettledJob } from "./jobNotes";
-import { takeNotArrived } from "./notArrived";
+import {
+  JOB_WAKE_CARRY_ON,
+  JOB_WAKE_LEAD,
+  registerJobSink,
+  unregisterJobSink,
+  type SettledJob,
+} from "./jobNotes";
+import { noteNotArrived, takeNotArrived } from "./notArrived";
 import type { ChatKey } from "./speechWake";
 import {
   admitWordsWake,
@@ -334,10 +341,10 @@ function docReading(projectId: string): DocReading | null {
   return doc ? { docSession: doc.sessionId, epoch: doc.externalTimelineEdits() } : null;
 }
 
-/** A turn that put the project before the model: it has a reply, or carries the state the app read for it. A message
- *  Stop ended before it was sent has neither. */
+/** A turn that put the project before the model: it has a reply, or carries the state the app read for it. Never a
+ *  message Stop ended before it was sent, which may still hold a compaction's part. */
 function showedProject(turn: Turn): boolean {
-  return turn.parts.length > 0 || Boolean(turn.stateBlock);
+  return !turn.unsent && (turn.parts.length > 0 || Boolean(turn.stateBlock));
 }
 
 /** Is the timeline now different from the one the model last saw: the one the last kept turn that showed it the project
@@ -377,17 +384,12 @@ function wakeText(jobs: readonly SettledJob[]): string {
     return `- ${j.label} ${j.kind === "words" ? "are" : "is"} ready${suffix}`;
   });
   if (jobs.every((j) => j.kind === "words" && j.status === "done"))
-    return [
-      JOB_WAKE_LEAD,
-      ...lines,
-      "",
-      "Continue what you were doing if there is more to do.",
-    ].join("\n");
+    return [JOB_WAKE_LEAD, ...lines, "", JOB_WAKE_CARRY_ON].join("\n");
   return [
     JOB_WAKE_LEAD,
     ...lines,
     "",
-    "Continue what you were doing if there is more to do. If a job failed, say so and offer a",
+    `${JOB_WAKE_CARRY_ON} If a job failed, say so and offer a`,
     "way forward instead of silently retrying anything that costs money.",
   ].join("\n");
 }
@@ -431,6 +433,10 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       request: { trigger: "manual" | "retry"; focus?: string } | null;
       autoOff: boolean;
     };
+    /** Whether the turn's message has yet to reach the model: Stop keeps one that never did out of what it reads next. */
+    unsent: boolean;
+    /** Gives back what the message counted as told, for Stop to run when it never reached the model. */
+    takeBack: (() => void) | null;
   }
   let currentRunner: ClientTurnRunner | null = null;
   let currentExec: TurnExecution | null = null;
@@ -502,6 +508,8 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       telemetry,
       wake: wakeChatKey(),
       compaction: { request: null, autoOff: false },
+      unsent: true,
+      takeBack: null,
     };
     set({ execToken: currentExec.token }); // surface the live execution for the origin fence
     return currentExec;
@@ -1225,6 +1233,14 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         stopped.name = "AbortError";
         throw stopped;
       }
+      // Until a round of the turn reaches the model, its message has not: the request says how far it got, and Stop reads
+      // it to keep a message that never got there out of what the model is given next.
+      const carrying = exec.unsent;
+      const reached = (did: boolean) => {
+        if (carrying && !exec.controller.signal.aborted) exec.unsent = !did;
+      };
+      reached(true);
+      let streamed = false;
       if (!superseded()) useLiveWait.getState().roundSent();
       // The pictures this request carries: this round's own (until the server has said it rebuilds the model's
       // input from the transcript) and the history's.
@@ -1236,6 +1252,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         // Deltas are live presentation only. They go through the SAME supersede
         // guard as every other event, so a stale turn cannot paint into the new one.
         (d) => {
+          streamed = true;
           exec.telemetry.timer.roundDelta();
           if (superseded()) return;
           useLiveWait.getState().roundWriting();
@@ -1258,8 +1275,13 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
             exec.telemetry.timer.roundHead();
           },
           timing: (timing) => exec.telemetry.noteServerTiming(timing),
+          reached,
         },
       );
+      // A refusal made before any model call, known to cost nothing, never gave the model the message. A reply that
+      // had begun did.
+      const cost = refusalCost(dto);
+      if (!streamed && dto.kind === "error" && !cost.ran && cost.credits === 0) reached(false);
       // Learn the mode from a real answer only: an error round may come from a path that
       // never got as far as choosing one, and must not demote this model to the chain.
       const modelKey = String(body.model ?? "");
@@ -1288,12 +1310,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         // What a round that ran cost: about what a summary of the chat costs. A refusal before any model call cost
         // nothing and says nothing about that.
         const credits = (dto.usage as { credits?: unknown } | undefined)?.credits;
-        if (
-          typeof credits === "number" &&
-          Number.isFinite(credits) &&
-          credits >= 0 &&
-          refusalCost(dto).ran
-        )
+        if (typeof credits === "number" && Number.isFinite(credits) && credits >= 0 && cost.ran)
           set({ roundCredits: credits });
       }
       return dto;
@@ -2148,19 +2165,11 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       // Has something other than the agent changed the timeline since the model last saw it?
       // Decided here, right before the first round, and kept on the turn: every later round
       // rebuilds this message from the transcript and must show the model the same words.
-      const timelineChanged = await awareness.atTurnStart(docReading(projectId), () =>
+      const startDoc = docReading(projectId);
+      const timelineChanged = await awareness.atTurnStart(startDoc, () =>
         changedSinceLastTurn(turns, clientOwned ? ed.store : null),
       );
-      if (exec !== currentExec) return;
-      // Kept at once: the check above counts this change as told, so a message Stop ends before it is sent still tells
-      // the model, from the history.
-      if (timelineChanged) {
-        set((s) => ({
-          turns: s.turns.map((t) => (t.id === turn.id ? { ...t, timelineChanged: true } : t)),
-        }));
-        persistCurrentSession();
-      }
-      if (exec.stopped) return;
+      if (halted()) return;
       // The model's first round used to be a read of the project (21 of 22 first turns in the field). The app
       // reads it now, with its own code and no model, and sends it with the message: once per look, so for the
       // first message of a conversation (or one whose history no longer holds a look) and for a message after
@@ -2170,18 +2179,18 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       // lands or starts around that moment must be in the block or in the note, never in neither.
       const importingBefore = opts?.system ? [] : importingFor(host.store());
       let stateBlock: string | null = null;
+      // Where the state read began: it shows every outside edit made until then, and none after.
+      let readAt: DocReading | null = null;
       if (
         !opts?.system &&
         canReadState(host) &&
         (timelineChanged || !turns.some((t) => !t.undone && showedProject(t)))
       ) {
-        const before = docReading(projectId);
+        readAt = docReading(projectId);
         stateBlock = await readStateBlock(host, exec.controller.signal);
         if (halted()) return;
         // Said with the turn's end, so a read that quietly failed shows in the field, not only a block that was sent.
         exec.telemetry.noteStateRead(stateBlock ? stateBlockForm(stateBlock) : "failed");
-        // The read began at `before`: it shows every outside edit made until then, and none after.
-        if (stateBlock && before) awareness.sawWholeTimeline(before);
       }
       // A mention names a clip, never a frame range (art-daddy/backlog#1044): its frames are where the clip was when it was mentioned, and the person may have
       // moved, trimmed or deleted it before sending. So the mentions are read against the timeline as it is now and kept on the turn, like the state block: every
@@ -2203,14 +2212,16 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         : importNote(mergeImporting(importingBefore, importingFor(host.store())));
       // And which files the person tried to attach or import since their last message did not come through, by name, so the agent never takes one already in the
       // library for "the clip I just attached" (art-daddy/backlog#1043). Taken once, by the person's message, and kept on the turn the same way.
-      const notArrived = opts?.system ? null : notArrivedNote(takeNotArrived(projectId));
+      const missed = opts?.system ? [] : takeNotArrived(projectId);
+      const notArrived = notArrivedNote(missed);
       const mentionsMoved = sentMentions !== mentions;
-      if (stateBlock || importingNote || notArrived || mentionsMoved) {
+      if (timelineChanged || stateBlock || importingNote || notArrived || mentionsMoved) {
         set((s) => ({
           turns: s.turns.map((t) =>
             t.id === turn.id
               ? {
                   ...t,
+                  ...(timelineChanged ? { timelineChanged: true } : {}),
                   ...(stateBlock ? { stateBlock } : {}),
                   ...(importingNote ? { importNote: importingNote } : {}),
                   ...(notArrived ? { notArrivedNote: notArrived } : {}),
@@ -2221,7 +2232,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         }));
         persistCurrentSession();
       }
-      const base = { requests: buildRequests(turns) as unknown[] };
+      const base = { requests: buildRequests(forModel(turns)) as unknown[] };
       // A previous turn that was stopped mid-batch still owes the provider an output for
       // every call it issued; hand that debt to this turn or the request is refused. The
       // runner only knows about THIS session, so the transcript covers the crash case.
@@ -2229,6 +2240,12 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       carriedDebt = [];
       const seen = new Set(owed.map((o) => o.call_id));
       const carried = [...owed, ...unansweredCalls(turns).filter((o) => !seen.has(o.call_id))];
+      // The message goes now: what it tells the model counts as seen, until Stop finds it never got there.
+      const unshow = awareness.shown(startDoc, stateBlock ? readAt : null);
+      exec.takeBack = () => {
+        unshow();
+        noteNotArrived(projectId, missed);
+      };
       currentRunner = new ClientTurnRunner(buildLoopDeps(base, exec));
       await runTurn(exec, () =>
         currentRunner!.start(
@@ -2714,6 +2731,14 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       // (Azure previous_response_id) expecting tool outputs, so the NEXT message
       // must rebuild context from the transcript instead of resuming a broken
       // chain (otherwise the model restarts and loses the conversation).
+      // A message that never reached the model leaves it nothing but the chat's record: the words are left out of what
+      // it reads next (forModel), what the app read for it is dropped, and what it counted as told is told again.
+      const status = get().turns.at(-1)?.status;
+      const unsent = currentExec.unsent && (status === "streaming" || status === "awaiting");
+      if (unsent) {
+        currentExec.takeBack?.();
+        currentExec.takeBack = null;
+      }
       finishTurn(
         (s) => ({
           streaming: false,
@@ -2721,9 +2746,18 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
           canContinue: false,
           canRetry: false,
           providerSnapshot: null,
-          turns: withLast(s.turns, (t) =>
-            t.status === "streaming" || t.status === "awaiting" ? { ...t, status: "done" } : t,
-          ),
+          turns: withLast(s.turns, (t) => {
+            if (t.status !== "streaming" && t.status !== "awaiting") return t;
+            if (!unsent) return { ...t, status: "done" };
+            const {
+              stateBlock: _s,
+              timelineChanged: _t,
+              importNote: _i,
+              notArrivedNote: _n,
+              ...kept
+            } = t;
+            return { ...kept, status: "done", unsent: true };
+          }),
         }),
         { outcome: "stopped" },
       );

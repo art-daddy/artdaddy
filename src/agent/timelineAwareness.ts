@@ -25,18 +25,33 @@ export class TimelineAwareness {
     this.readFrom = null;
   }
 
-  /** A new message is about to be sent. `changedSinceLastTurn` is asked only when this session has
-   *  no baseline yet; it compares the timeline now with the one the last kept turn ended on. */
+  /** A new message is starting: whether the timeline changed since what the model last saw.
+   *  `changedSinceLastTurn` is asked only when this session has no baseline yet; it compares the
+   *  timeline now with the one the last kept turn ended on. Records nothing: {@link shown} does,
+   *  once the message is sent. */
   async atTurnStart(
     doc: DocReading | null,
     changedSinceLastTurn: () => Promise<boolean>,
   ): Promise<boolean> {
     if (!doc) return false;
     const inSession = this.seen !== null && this.seen.docSession === doc.docSession;
-    const changed = inSession ? doc.epoch > this.seen!.epoch : await changedSinceLastTurn();
-    this.seen = doc;
-    this.readFrom = null;
-    return changed;
+    return inSession ? doc.epoch > this.seen!.epoch : changedSinceLastTurn();
+  }
+
+  /** The message is being sent: the model gets what changed up to `doc`, and the whole timeline as
+   *  of `readFrom` when the message carries a read of it. Returns how to take that back, for a
+   *  message that then never reaches the model. */
+  shown(doc: DocReading | null, readFrom: DocReading | null = null): () => void {
+    const before = { seen: this.seen, readFrom: this.readFrom };
+    if (doc) {
+      this.seen = doc;
+      this.readFrom = null;
+      if (readFrom) this.sawWholeTimeline(readFrom);
+    }
+    return () => {
+      this.seen = before.seen;
+      this.readFrom = before.readFrom;
+    };
   }
 
   /** The agent read the whole timeline, and the read began at `doc`. */
