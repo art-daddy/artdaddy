@@ -8,17 +8,17 @@ person sees in Help > Connect an AI Agent (MCP)…, what Windows says about the 
 python <wiki>/scripts/dispatch.py slot real-app --item <item> -- node --experimental-websocket e2e/desktop/mcp/run.mjs [filter]
 ```
 
-| Scenario | What a person does | Checked on |
-| --- | --- | --- |
-| `door-opens-at-launch` | starts the app | the port belongs to the app's process; the time to the door |
-| `panel-says-on` | opens the panel from Help, and from the start screen's link | the words: on, the address, only this machine, nobody yet |
-| `agent-connects` | connects an agent (as Claude Code), which lists the tools and calls a free one | the panel's line for that program at each step |
-| `cost-text` | (the agent reads what it is told) | the cost section of `initialize`, and each paid tool's own description |
-| `switch-off-and-on` | turns the server off, then on | the port let go and taken again; an agent refused, then carrying on |
-| `switch-remembered` | turns it off and quits; starts again | the app keeps it off until turned on |
-| `agent-across-restart` | restarts the app with an agent connected (hub journey 3) | the old session answered; named again once it says hello |
-| `port-taken-by-another-program` | starts the app while another program holds the port | the panel names the holder and what to do; the switch brings it back |
-| `port-freed-while-starting` | restarts while the old copy still holds the port | the new copy takes it by itself |
+| Scenario                        | What a person does                                                             | Checked on                                                             |
+| ------------------------------- | ------------------------------------------------------------------------------ | ---------------------------------------------------------------------- |
+| `door-opens-at-launch`          | starts the app                                                                 | the port belongs to the app's process; the time to the door            |
+| `panel-says-on`                 | opens the panel from Help, and from the start screen's link                    | the words: on, the address, only this machine, nobody yet              |
+| `agent-connects`                | connects an agent (as Claude Code), which lists the tools and calls a free one | the panel's line for that program at each step                         |
+| `cost-text`                     | (the agent reads what it is told)                                              | the cost section of `initialize`, and each paid tool's own description |
+| `switch-off-and-on`             | turns the server off, then on                                                  | the port let go and taken again; an agent refused, then carrying on    |
+| `switch-remembered`             | turns it off and quits; starts again                                           | the app keeps it off until turned on                                   |
+| `agent-across-restart`          | restarts the app with an agent connected (hub journey 3)                       | the old session answered; named again once it says hello               |
+| `port-taken-by-another-program` | starts the app while another program holds the port                            | the panel names the holder and what to do; the switch brings it back   |
+| `port-freed-while-starting`     | restarts while the old copy still holds the port                               | the new copy takes it by itself                                        |
 
 Rules it keeps (the qa skill): it runs nothing if anything else holds port 19787 when it starts, and every MCP request
 waits until Windows says the port belongs to this run's app. Only free tools are called (`manage_project` current and
@@ -51,17 +51,17 @@ canvas), both with their types, so a number saved as text fails.
 python <wiki>/scripts/dispatch.py slot real-app --item <item> -- node --experimental-websocket e2e/desktop/mcp/numberText.mjs [filter] [--label L] [--hold <stop file>]
 ```
 
-| Scenario | The calls | Checked on |
-| --- | --- | --- |
-| `size-json-text` | `size` as the JSON text of `{width, height}` (with `fps: "null"`, as sent), of 1080x1350 without spaces, of a preset, of `"1280x720"` | the canvas in both files |
-| `size-null-text` | `size: "null"` with `fps: 24`; `size: "null"` alone | the canvas kept, 24 fps, the clip rescaled; alone, the words `size: null` gets |
-| `number-text` | `size: {width: "1920", height: "1080"}`, `fps: "24"`, keyframes `{t: "30", v: "0.25"}`; a time `"0.25"` | numbers in both files and in the keyframes; the fraction refused |
-| `manage-project-fps-text` | `manage_project` create with `fps: "25"` (the bridge answers it, not the registry) | the new project's canvas |
-| `not-a-number-text` | `fps` `"24fps"`, `"abc"`, `""`, `"999"`; `size` `{width: "1920px", height: "1080px"}`, `"abc"`, `""` | the canvas kept; each answer recorded |
-| `one-side-units` | `size: {width: "1920px", height: "1080"}` | the canvas not half-applied (an expected failure while the bug stands) |
-| `object-size` | an object, `"1920x1080"`, a preset object | the canvas |
-| `still-refused` | a negative width, a width past 8192 (as a number, in JSON text, as text), JSON text cut short, a list | refused in plain words; nothing moved |
-| `manage-project-fps-out-of-range` | `manage_project` create with `fps` `"-24"` and -24 | the frame rate saved (an expected failure while the bug stands) |
+| Scenario                          | The calls                                                                                                                             | Checked on                                                                     |
+| --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| `size-json-text`                  | `size` as the JSON text of `{width, height}` (with `fps: "null"`, as sent), of 1080x1350 without spaces, of a preset, of `"1280x720"` | the canvas in both files                                                       |
+| `size-null-text`                  | `size: "null"` with `fps: 24`; `size: "null"` alone                                                                                   | the canvas kept, 24 fps, the clip rescaled; alone, the words `size: null` gets |
+| `number-text`                     | `size: {width: "1920", height: "1080"}`, `fps: "24"`, keyframes `{t: "30", v: "0.25"}`; a time `"0.25"`                               | numbers in both files and in the keyframes; the fraction refused               |
+| `manage-project-fps-text`         | `manage_project` create with `fps: "25"` (the bridge answers it, not the registry)                                                    | the new project's canvas                                                       |
+| `not-a-number-text`               | `fps` `"24fps"`, `"abc"`, `""`, `"999"`; `size` `{width: "1920px", height: "1080px"}`, `"abc"`, `""`                                  | the canvas kept; each answer recorded                                          |
+| `one-side-units`                  | `size: {width: "1920px", height: "1080"}`                                                                                             | the canvas not half-applied (an expected failure while the bug stands)         |
+| `object-size`                     | an object, `"1920x1080"`, a preset object                                                                                             | the canvas                                                                     |
+| `still-refused`                   | a negative width, a width past 8192 (as a number, in JSON text, as text), JSON text cut short, a list                                 | refused in plain words; nothing moved                                          |
+| `manage-project-fps-out-of-range` | `manage_project` create with `fps` `"-24"` and -24                                                                                    | the frame rate saved (an expected failure while the bug stands)                |
 
 `--hold <file>` keeps the app up after the scenarios with two fresh projects (their ids in `<run>/hold.json`) for an
 outside agent to work on, until that file exists, then keeps what the agent left in them (recorded, not judged: read the
@@ -89,16 +89,16 @@ The project starts in the app's projects folder (a drive path and nothing else: 
 Project As… moves it into a folder named `QA paths [it's], a;b=c ü日本` (Windows' own dialog, answered by
 `../export/nativeDialog.ps1`), with inputs linked from a folder named the same way and one tone copied in as bytes.
 
-| Scenario | The calls | Checked on |
-| --- | --- | --- |
-| `plain-silences`, `plain-beat-analysis` | in the projects folder: silences into `{out}`; the field's failing astats call, and its retry with `file='{out}'` | the text `read_file` returns and the file in the project's folder |
-| `save-as-special-folder` | File > Save Project As… into the special folder | the project list, where the app resolves the project, the library there |
-| `special-silences`, `special-ebur128`, `special-loudnorm`, `special-mix-difference`, `special-blackdetect`, `copied-input-amovie` | measurements into `{out}` (one output named with the special characters, graphs ending in a label, an input read by `amovie`) | as above, in the special folder |
-| `special-subtitles`, `special-ass`, `special-amovie` | `subtitles={in1}` with a linked .srt; .srt to .ass by run_ffmpeg, then `ass={in1}` on that `output_ref`; `-f lavfi -i amovie={in0}` | the media_ref filed in `library.json`, the text in the frame's pixels, the length |
-| `error-no-such-filter`, `error-amerge`, `error-unparseable-graph` | a filter that does not exist; the field's amerge null test; a graph cut short | the reply names ffmpeg's cause, shows `{in0}`/`{out}`, and holds no banner, drive path, account name or folder name |
-| `plain-transcode`, `time-colons`, `ratio-16-9`, `expression-filter` | commands with no file in a filter, colons of the agent's own | the decoded video and sound, shape and length; with `--baseline`, the same as the earlier run's |
-| `crop-image`, `clip-video-withdrawn` | a frame by run_ffmpeg, then `crop_image`; `clip_video` (withdrawn) | the crop's pixels against the source's; the door refuses `clip_video` by name |
-| `other-drive` (with `--other-drive`) | inputs linked from a free drive letter mapped with `subst` (removed at the end), read by `amovie` and `subtitles` | as above |
+| Scenario                                                                                                                          | The calls                                                                                                                           | Checked on                                                                                                          |
+| --------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `plain-silences`, `plain-beat-analysis`                                                                                           | in the projects folder: silences into `{out}`; the field's failing astats call, and its retry with `file='{out}'`                   | the text `read_file` returns and the file in the project's folder                                                   |
+| `save-as-special-folder`                                                                                                          | File > Save Project As… into the special folder                                                                                     | the project list, where the app resolves the project, the library there                                             |
+| `special-silences`, `special-ebur128`, `special-loudnorm`, `special-mix-difference`, `special-blackdetect`, `copied-input-amovie` | measurements into `{out}` (one output named with the special characters, graphs ending in a label, an input read by `amovie`)       | as above, in the special folder                                                                                     |
+| `special-subtitles`, `special-ass`, `special-amovie`                                                                              | `subtitles={in1}` with a linked .srt; .srt to .ass by run_ffmpeg, then `ass={in1}` on that `output_ref`; `-f lavfi -i amovie={in0}` | the media_ref filed in `library.json`, the text in the frame's pixels, the length                                   |
+| `error-no-such-filter`, `error-amerge`, `error-unparseable-graph`                                                                 | a filter that does not exist; the field's amerge null test; a graph cut short                                                       | the reply names ffmpeg's cause, shows `{in0}`/`{out}`, and holds no banner, drive path, account name or folder name |
+| `plain-transcode`, `time-colons`, `ratio-16-9`, `expression-filter`                                                               | commands with no file in a filter, colons of the agent's own                                                                        | the decoded video and sound, shape and length; with `--baseline`, the same as the earlier run's                     |
+| `crop-image`, `clip-video-withdrawn`                                                                                              | a frame by run_ffmpeg, then `crop_image`; `clip_video` (withdrawn)                                                                  | the crop's pixels against the source's; the door refuses `clip_video` by name                                       |
+| `other-drive` (with `--other-drive`)                                                                                              | inputs linked from a free drive letter mapped with `subst` (removed at the end), read by `amovie` and `subtitles`                   | as above                                                                                                            |
 
 To see the bug, run it once with the four files the fix changed put back to `staging` (`git checkout origin/staging --
 src/tools/media.ts src/tools/command.ts src/tools/ffmpegPolicy.ts src/tools/tauri.ts`, then `git checkout HEAD --` the
@@ -116,25 +116,26 @@ art-daddy/backlog#320 and art-daddy/artdaddy#93: the call is answered at once wi
 confirmation in the ArtDaddy window."; the question stays open with no time limit whatever the outside program does
 with its call; the taskbar flashes; `manage_exports` follows it under that job id. The lane made the check ask by
 rewriting the PC's free memory on its way to the page (`../export/journey.mjs` `pcSays`). Since art-daddy/artdaddy#217
-the app never asks about, stops or refuses an export for the PC's free memory, and a space question needs a learned
-temporary-space figure this PC does not have (`../export/scenarios/07-prompts.mjs`, `NO_SPACE_QUESTION`), so the
-journey of a question has no way in: its rows are retired (art-daddy/backlog#795; the file's header names each and
-why), and `short-memory` checks that a PC short of memory is not asked about. The lane builds the app under its own
-identity (`com.artdaddy.qa.mcpconfirm`, window "ArtDaddy QA (test): MCP export confirm") and answers its API with the
-generation lane's stand-in (`../generation/standIn.mjs`, nothing reaches a model or a vendor). The outside agent is a
-plain JSON-RPC client in the file (its own request ids, its own give-up timer, `notifications/cancelled`), calling only
-`export` and `manage_exports`.
+the app never asks about, stops or refuses an export for the PC's free memory, and a space question then needed a
+learned temporary-space figure this PC does not have, so the journey of a question had no way in: its rows are retired
+(art-daddy/backlog#795; the file's header names each and why), and `short-memory` checks that a PC short of memory is
+not asked about. Since art-daddy/backlog#86 the learned size of the file is enough for a space question
+(`../export/scenarios/07-prompts.mjs` brings it on), so the retired rows could come back that way. The lane builds the
+app under its own identity (`com.artdaddy.qa.mcpconfirm`, window "ArtDaddy QA (test): MCP export confirm") and answers
+its API with the generation lane's stand-in (`../generation/standIn.mjs`, nothing reaches a model or a vendor). The
+outside agent is a plain JSON-RPC client in the file (its own request ids, its own give-up timer,
+`notifications/cancelled`), calling only `export` and `manage_exports`.
 
 ```
 python <wiki>/scripts/dispatch.py slot real-app --item <item> -- node --experimental-websocket e2e/desktop/mcp/exportConfirm.mjs [filter] [--label L]
 ```
 
-| Scenario | What happens | Checked on |
-| --- | --- | --- |
-| `calibrate` | the person exports once from File > Export Video (setup, so this PC's estimate does not call the edit slow) | the file |
-| `no-question` | the agent exports when nothing needs asking | the reply as before (kept normalised in the report, to compare builds), no question, `done`, the file |
-| `cancel-during-check` | the agent sends `notifications/cancelled` while the check is still measuring (its answer held over CDP) | the call answered cancelled, no question, nothing encoded or written, nothing listed as running |
-| `short-memory` | the agent exports while the PC reads 50 MB free (the figure that made the check ask before art-daddy/artdaddy#217) | the rewrite reached the page, the reply as when nothing needs asking (`exporting` or `queued`, a job id, nothing about a question), no question in the window, `done`, the file |
+| Scenario              | What happens                                                                                                       | Checked on                                                                                                                                                                      |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `calibrate`           | the person exports once from File > Export Video (setup, so this PC's estimate does not call the edit slow)        | the file                                                                                                                                                                        |
+| `no-question`         | the agent exports when nothing needs asking                                                                        | the reply as before (kept normalised in the report, to compare builds), no question, `done`, the file                                                                           |
+| `cancel-during-check` | the agent sends `notifications/cancelled` while the check is still measuring (its answer held over CDP)            | the call answered cancelled, no question, nothing encoded or written, nothing listed as running                                                                                 |
+| `short-memory`        | the agent exports while the PC reads 50 MB free (the figure that made the check ask before art-daddy/artdaddy#217) | the rewrite reached the page, the reply as when nothing needs asking (`exporting` or `queued`, a job id, nothing about a question), no question in the window, `done`, the file |
 
 On a build before art-daddy/artdaddy#217, `short-memory` fails: the check asks. The report says which export door the
 page served (`build.pageHasFix`). When another program holds port 19787 (an eval batch's host, the owner's app),

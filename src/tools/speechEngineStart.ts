@@ -7,7 +7,9 @@
 // codes the app knew, so each was taken for a failure of the file: three tries per file, a report per try, and no
 // word of the block. What decides it now is a rule, not a list of codes.
 //
-// No imports: the test setup resets the session's count between cases without loading anything else.
+// Its one import has no imports of its own: the test setup resets the session's count between cases without loading
+// anything else.
+import { endedByCodeIntegrity, OS_ERROR, refusedByPolicy } from "../lib/appControl";
 
 /** What a launch of the engine ended as, as far as these rules read it. */
 export interface EngineExit {
@@ -19,11 +21,6 @@ export interface EngineExit {
 /** A Windows NTSTATUS error, 0xC0000000 to 0xC0FFFFFF, as the signed number a process reports. */
 const NTSTATUS_ERROR_FIRST = 0xc0000000 - 2 ** 32;
 const NTSTATUS_ERROR_LAST = 0xc0ffffff - 2 ** 32;
-
-/** Windows' system integrity statuses, 0xC0E90000 to 0xC0E9FFFF (0xC0E90002 is
- *  STATUS_SYSTEM_INTEGRITY_POLICY_VIOLATION): its code integrity would not load the program or a file it loads. */
-const SYSTEM_INTEGRITY_FIRST = 0xc0e90000 - 2 ** 32;
-const SYSTEM_INTEGRITY_LAST = 0xc0e9ffff - 2 ** 32;
 
 /** The app's own words when it could not create the process at all: the job supervisor's (jobs.rs) and the page's
  *  when it could not hand the job over (runAsJob), "could not start <program>: <the system's reason>". They are all
@@ -66,26 +63,14 @@ export function engineCouldNotStart(run: EngineExit): boolean {
   return (run.code !== null && SHELL_COULD_NOT_RUN.has(run.code)) || isWindowsError(run.code);
 }
 
-/** The system's error number in a refused start ("... (os error 4551)"): read by number, because the words are in
- *  the PC's own language. */
-const OS_ERROR = /\(os error (\d+)\)/;
-/** The same refusals in English, for a start whose words carry no number. */
-const POLICY_WORDS =
-  /application control|smart app control|integrity policy|blocked by group policy/i;
-
 /** The engine could not start because Windows would not let it: its code integrity, Smart App Control or another
- *  app control policy refused the program or a file it loads. A refused start names it by its Win32 error: 4550 to
- *  4599 are the system integrity errors (4551 is "An Application Control policy has blocked this file"), 1260 is a
- *  program blocked by group policy. What the person can do about it is not what they can do about a broken install,
- *  so it is told apart. */
+ *  app control policy refused the program or a file it loads (lib/appControl.ts says how each names itself). What the
+ *  person can do about it is not what they can do about a broken install, so it is told apart. */
 export function engineBlockedByWindows(run: EngineExit): boolean {
   if (!engineCouldNotStart(run)) return false;
-  if (run.code !== null && run.code >= SYSTEM_INTEGRITY_FIRST && run.code <= SYSTEM_INTEGRITY_LAST)
-    return true;
+  if (endedByCodeIntegrity(run.code)) return true;
   // Only the app's own words for a start the system refused say why; the loader's line never names a Windows policy.
-  if (!REFUSED_START.test(run.stderr)) return false;
-  const os = Number(OS_ERROR.exec(run.stderr)?.[1]);
-  return (os >= 4550 && os <= 4599) || os === 1260 || POLICY_WORDS.test(run.stderr);
+  return REFUSED_START.test(run.stderr) && refusedByPolicy(run.stderr);
 }
 
 /** How a launch that could not start ended, in a few words that carry no path and no file name: what the app shows

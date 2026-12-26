@@ -5,7 +5,7 @@
 // warning, not rendered yet): keyframes, rotate/crop/flip/glow/blend, color
 // grade, effects, transitions, text clips, audio fade/duck/loop/stretch. These
 // grow toward full parity alongside the WebGL preview.
-import type { ClientToolContext } from "../tools/context";
+import type { ClientToolContext, ExportRouteSlot } from "../tools/context";
 import {
   exportRunner,
   stderrExcerpt,
@@ -14,6 +14,8 @@ import {
   type CommandStep,
 } from "../tools/command";
 import { causeAt } from "../api/exportReason";
+import { withoutNames } from "../api/failureNames";
+import { rememberPrivateNames } from "../api/privateText";
 import {
   INTERNAL_DIR,
   isAbsolutePath,
@@ -199,7 +201,7 @@ import { restartSwitchedOn } from "./exportRestart";
 import type { ClipAgain } from "./exportItems";
 import { attempts, type RestartLink } from "./exportAttempts";
 import type { ExportStory } from "./exportTrace";
-import { describeExpectedForAssistant } from "./exportWords";
+import { besideRetryNote, describeExpectedForAssistant } from "./exportWords";
 import type { ExportQuestionKind } from "./exportQuestions";
 import { sourceHasAudio } from "./placement";
 import { clipPlays, outputGate, suppressClip } from "./visibility";
@@ -4883,7 +4885,7 @@ export async function explainRenderExit(
   overArgBudget: boolean,
 ): Promise<CommandResult> {
   if (res.code === 0) return res;
-  if (/ENAMETOOLONG|os error 206|too long/i.test(res.stderr) && overArgBudget)
+  if (/ENAMETOOLONG|os error 206|too long/i.test(withoutNames(res.stderr)) && overArgBudget)
     return {
       ...res,
       stderr:
@@ -5818,6 +5820,9 @@ export async function finishRenderJob(
  *  without it, so an older ffprobe on another platform can never turn a good export into a failed one. */
 const VALIDATION_DECODE_THREADS = ["-threads", "0"] as const;
 const OPTION_NOT_FOUND = /option not found|unrecognized option|unknown option/i;
+/** What ffprobe says of bytes it cannot read as a film. Any other error (a file it could not open, too little memory, a crash, a
+ *  stop) means that it did not check the file. */
+const UNREADABLE_BYTES = /invalid data found when processing input|moov atom not found/i;
 
 /** About the most of a failed render's text its record keeps. */
 const FAILURE_TEXT_CHARS = 1500;
@@ -5859,7 +5864,8 @@ async function validateRendered(
   // outside it, and a Save As destination legitimately can be — another drive, a network share.
   // ffmpeg is a sidecar process and writes there fine; only this check is blocked. Treating the
   // refusal as absence reports "render failed" for a video sitting exactly where the user asked.
-  const produced = await ctx.store.exists(outPath).catch(() => null);
+  // `existsSure` says so too when another program holds the file for a moment, where `exists` answers no.
+  const produced = await ctx.store.existsSure(outPath).catch(() => null);
   if (r.code !== 0 || produced === false) {
     // Self-contained on purpose. It used to read "Read stderr_tail." and put the reason in a
     // SIBLING FIELD — which survives this return but not the export path, where the queue carries
@@ -5953,6 +5959,7 @@ async function validateRendered(
       return {
         ok: false,
         error: `rendered video could not be validated: ${error instanceof Error ? error.message : String(error)}`,
+        checkNotMade: true,
         warnings: plan.warnings,
       };
     }
@@ -5961,11 +5968,15 @@ async function validateRendered(
     // wrong. Only then is the refusal a thing the page saw of the picture (`checkFailed`); a check that could not be made refuses the
     // file the same, and says nothing of the picture.
     let seen = false;
+    // Whether the run that refused the file did not check it at all (`checkNotMade`): the film is then kept for another try.
+    let notMade = false;
     let detail = "ffprobe returned no usable video stream";
     if (probe.code === 0) {
       const counted = readOut(probe);
-      if (!counted) detail = "ffprobe returned malformed artifact metadata";
-      else {
+      if (!counted) {
+        detail = "ffprobe returned malformed artifact metadata";
+        notMade = true;
+      } else {
         seen = true;
         const videos = counted.videos;
         const video = videos.length === 1 ? videos[0] : undefined;
@@ -5993,11 +6004,13 @@ async function validateRendered(
       }
     } else {
       detail = `ffprobe failed (code=${probe.code}): ${stderrExcerpt(probe.stderr)}`;
+      notMade = !UNREADABLE_BYTES.test(probe.stderr);
     }
     if (valid) {
       const unvalidated = (error: unknown): Result => ({
         ok: false,
         error: `rendered video could not be validated: ${error instanceof Error ? error.message : String(error)}`,
+        checkNotMade: true,
         warnings: plan.warnings,
       });
       // Where the spots and the end are read from: one packet read after each seek names the key frame it finds. Any
@@ -6069,10 +6082,13 @@ async function validateRendered(
         if (decoded.stderr) stderrs.push(decoded.stderr);
         valid = false;
         seen = false;
+        notMade = false;
         if (decoded.code === 0) {
           const counts = readOut(decoded);
-          if (!counts) detail = "ffprobe returned malformed decode counts";
-          else {
+          if (!counts) {
+            detail = "ffprobe returned malformed decode counts";
+            notMade = true;
+          } else {
             seen = true;
             const videos = counts.videos;
             // ffprobe leaves the pictures out when it made none.
@@ -6089,6 +6105,7 @@ async function validateRendered(
           }
         } else {
           detail = `ffprobe could not decode ${read} (code=${decoded.code}): ${stderrExcerpt(decoded.stderr)}`;
+          notMade = !UNREADABLE_BYTES.test(decoded.stderr);
         }
         if (!valid) break;
       }
@@ -6103,6 +6120,7 @@ async function validateRendered(
         // `chipFailureOf`), never a word in a text. A check that could not be made (ffprobe refused its start, ended early, printed
         // nothing it could be read from) refuses the file all the same, and says nothing of its picture, so nothing of the chip.
         ...(seen ? { checkFailed: true } : {}),
+        ...(notMade ? { checkNotMade: true } : {}),
         warnings: plan.warnings,
       };
   }
@@ -6127,6 +6145,7 @@ async function validateRendered(
         ok: false,
         error: `rendered audio could not be validated: ${e instanceof Error ? e.message : String(e)}`,
         stderr_tail: stderrExcerpt(r.stderr),
+        checkNotMade: true,
         warnings: plan.warnings,
       };
     }
@@ -6135,12 +6154,15 @@ async function validateRendered(
     let audioPresent = false;
     let audioStreams = 0;
     let validPayload = false;
+    // ffprobe printed its list of the file's streams.
+    let listed = false;
     if (probe.code === 0) {
       try {
         const payload = JSON.parse(probe.stdout) as {
           streams?: Array<{ codec_type?: string; duration?: string }>;
           format?: { duration?: string };
         };
+        listed = Array.isArray(payload.streams);
         const streams = Array.isArray(payload.streams) ? payload.streams : [];
         validPayload =
           Array.isArray(payload.streams) &&
@@ -6176,6 +6198,9 @@ async function validateRendered(
         stderr_tail: stderrExcerpt(
           [r.stderr, probe.stderr, probe.stdout].filter(Boolean).join("\n"),
         ),
+        ...((probe.code === 0 ? !listed : !UNREADABLE_BYTES.test(probe.stderr))
+          ? { checkNotMade: true }
+          : {}),
         warnings: plan.warnings,
       };
     }
@@ -6346,9 +6371,11 @@ export async function freeName(
     if (taken.has(path.toLowerCase())) continue;
     if (await checkForExport(cancel, () => store.exists(path).catch(() => false))) continue;
     taken.add(path.toLowerCase());
+    rememberPrivateNames([filename]);
     return { filename, path };
   }
   const filename = `${stem} ${Date.now()}${ext}`;
+  rememberPrivateNames([filename]);
   return { filename, path: joinPath(dir, filename) };
 }
 
@@ -6400,6 +6427,7 @@ export async function exportDestination(
     // free, which is exactly today's behaviour rather than a refusal to export.
     for (let n = 1; n <= 999; n++) {
       const filename = n === 1 ? `${stem}.mp4` : `${stem} ${n}.mp4`;
+      rememberPrivateNames([filename]);
       const path = await checkForExport(cancel, () => store.exportPath(filename));
       if (!(await checkForExport(cancel, () => store.exists(path).catch(() => false))))
         return { ok: true, path, filename, defaulted: true };
@@ -6435,6 +6463,7 @@ export async function exportDestination(
   if (ext && ext !== "mp4")
     return { ok: false, error: `mp4 exports must end in .mp4 (got '.${ext}').` };
   const filename = ext ? base : `${base}.mp4`;
+  rememberPrivateNames([filename]);
   // Deliberately NOT checking that the parent folder exists: `isDirectory` degrades to
   // "listing it yields children" on a filesystem without stat, which cannot tell an EMPTY
   // folder from a missing one — and refusing a valid empty destination is worse than
@@ -6529,6 +6558,8 @@ export async function exportTimelineTool(
     /** The app's own restart of an export that spent extra memory for speed and stopped for memory: built frugal (ExportOptions `frugal`). */
     frugal?: true;
     restart?: RestartLink;
+    /** A Try again, or the app's own restart of one: a file already at its destination is never replaced. */
+    noReplace?: true;
   },
   moved?: MovedTo,
 ): Promise<Result> {
@@ -6592,11 +6623,35 @@ export async function exportTimelineTool(
         `${offline.length} media file${offline.length > 1 ? "s are" : " is"} offline ` +
         `(${offline.join(", ")}). Relink ${offline.length > 1 ? "them" : "it"} in the library, then export again.`,
     };
+  // A Try again never replaces a file, nor does the app's own restart of one: the leave to replace was given to the export the
+  // person asked for, and the file there now may be another film. It goes beside it. A file the disk cannot answer about is there.
+  const noReplace = !!retrying && (!retrying.restart || retrying.noReplace === true);
+  let beside: string | undefined;
+  const sure = { exists: (path: string) => ctx.store.existsSure(path).catch(() => true) };
+  if (
+    noReplace &&
+    !folder &&
+    !dest.defaulted &&
+    (await checkForExport(ctx.signal, () => sure.exists(dest.path)))
+  ) {
+    const asked = dest.filename;
+    const at = dest.path.slice(0, dest.path.lastIndexOf("/"));
+    const stem = asked.replace(/\.mp4$/i, "");
+    const taken = new Set([dest.path.toLowerCase()]);
+    let free = await freeName(sure, at, stem, ".mp4", taken, ctx.signal);
+    while (isDestinationReserved(free.path))
+      free = await freeName(sure, at, stem, ".mp4", taken, ctx.signal);
+    Object.assign(dest, free);
+    beside = besideRetryNote(asked, free.filename);
+  }
   if (isDestinationReserved(dest.path))
     return {
       ok: false,
       error: `an export to ${dest.filename} is already queued or running; wait for it or choose another name.`,
     };
+  // Only the person's own Save As for this export may replace the file it names; the app's own restart of such an export
+  // goes on with that leave, a Try again never does. The app process holds to it at the move itself (jobs.rs `move_into_place`).
+  const mayReplace = !noReplace && !folder && !dest.defaulted;
   // The plan is built against the STAGING path, so the destination only ever receives a finished
   // file. Built here, in the turn, because this is what can still refuse the request. Hidden and
   // without a video extension, so a partial left by a crash cannot pass for a video (UJ-022); the
@@ -6658,6 +6713,7 @@ export async function exportTimelineTool(
     {
       // This request owns where its file goes, so the question about its room can offer another folder.
       movable: true,
+      ...(mayReplace ? { mayReplace: true as const } : {}),
       // It is offered the retry below, which the app's own restart runs through (render.ts `planned`).
       restartable: true,
       ...(moved?.story ? { story: moved.story } : {}),
@@ -6668,7 +6724,16 @@ export async function exportTimelineTool(
       ...(prepared.route?.quick ? { route: "quick" as const } : {}),
       // If it fails, one click on the chat card starts it again, and the app's own restart starts it the same way: given with the
       // request, so the export has it from the moment it is admitted, however soon it fails.
-      startAgain: retryOf(callArgs, ctx, moved, retrying?.plain, retrying?.unsegmented),
+      startAgain: retryOf(
+        callArgs,
+        ctx,
+        moved,
+        retrying?.plain,
+        retrying?.unsegmented,
+        undefined,
+        noReplace || undefined,
+      ),
+      ...(beside ? { note: beside } : {}),
     },
   );
 
@@ -6721,6 +6786,19 @@ export async function exportTimelineTool(
   };
 }
 
+/** What {@link retryOf} starts an export again from, as plain data: kept with the job the app process runs, so that a page which takes the export over, in a
+ *  later launch of the app too, can offer Try again as well ({@link retryOfKept}). */
+export interface KeptRequest {
+  readonly args: Args;
+  readonly mode?: ExportMode;
+  readonly route?: ExportRouteSlot;
+  /** The folder the person had chosen for it. */
+  readonly dir?: string;
+  readonly plain?: true;
+  readonly unsegmented?: true;
+  readonly clip?: ClipAgain;
+}
+
 /** How the chat card starts this export again: the same request, on a context that is no longer bound to the
  *  turn that asked (the work outlives it, like the export itself), in the project as it is open now when its
  *  session has changed, with the plan told the rung to start at. It runs through the `export` tool, so the
@@ -6731,7 +6809,8 @@ export async function exportTimelineTool(
  *  after it stays plain, as the folder does. `staysUnsegmented` says the same of an export started again without segments
  *  (exportQueue.ts `startsUnsegmented`): its own plan is not segmented, so its record cannot say so, and no later attempt is drawn in them.
  *  `clip` says the export is one clip of a call that delivered several files (exportItems.ts): that clip alone is started again, to
- *  the file it was to be, never the call's other files. A person's press is a request of its own, asked for by whoever is signed in
+ *  the file it was to be, never the call's other files. `noReplace` says this export was itself started so that it replaces
+ *  nothing, and every later start keeps that. A person's press is a request of its own, asked for by whoever is signed in
  *  then; the app's own restart goes on for the account whose export failed. */
 export function retryOf(
   args: Args,
@@ -6740,13 +6819,23 @@ export function retryOf(
   staysPlain?: true,
   staysUnsegmented?: true,
   clip?: ClipAgain,
-): ExportRetry {
+  noReplace?: true,
+): ExportRetry & { readonly kept: KeptRequest } {
   const request = { ...args };
   const later = ctx.detach?.() ?? ctx;
   // The Export dialog's pick of Quality or Fast rides on the detached context. A context put together the other way round (the slot added after its `detach` was made)
   // does not have it there, so it is also read from the context the export was asked on: a Try again and the app's own restart start on the route the person chose.
   const route = later.exportRoute ?? ctx.exportRoute;
-  return async (minRung, from, options) => {
+  const kept: KeptRequest = {
+    args: request,
+    ...(later.exportMode ? { mode: later.exportMode } : {}),
+    ...(route ? { route } : {}),
+    ...(placed ? { dir: placed.dir } : {}),
+    ...(staysPlain ? { plain: true as const } : {}),
+    ...(staysUnsegmented ? { unsegmented: true as const } : {}),
+    ...(clip ? { clip } : {}),
+  };
+  const start: ExportRetry = async (minRung, from, options) => {
     const started = Date.now();
     const open = options.store;
     // The session this export was asked in may have ended since (the project was closed and opened again):
@@ -6778,6 +6867,7 @@ export function retryOf(
         ...(options.unsegmented || staysUnsegmented ? { unsegmented: true as const } : {}),
         ...(options.frugal ? { frugal: true as const } : {}),
         ...(clip ? { clip } : {}),
+        ...(noReplace ? { noReplace } : {}),
       },
       folder ? { dir: folder } : undefined,
     );
@@ -6802,6 +6892,21 @@ export function retryOf(
       ? { ok: false, declined: true }
       : { ok: false, error: String(result.error ?? "the export was refused") };
   };
+  return Object.assign(start, { kept });
+}
+
+/** {@link retryOf} from what was kept of it, on the context of the page that took the export over. Nothing it starts replaces a
+ *  file: the leave to replace was given before, to the page that asked. */
+export function retryOfKept(kept: KeptRequest, ctx: ClientToolContext): ExportRetry {
+  return retryOf(
+    kept.args,
+    { ...ctx, exportMode: kept.mode, exportRoute: kept.route },
+    kept.dir ? { dir: kept.dir } : undefined,
+    kept.plain,
+    kept.unsegmented,
+    kept.clip,
+    true,
+  );
 }
 
 /** Queue one rendered deliverable: the whole timeline, or a clip on its own. In the app, ffmpeg
@@ -6837,6 +6942,8 @@ export interface Carried {
   restartable?: true;
   /** The request owns where its file goes (see {@link ExportSpec.movable}). */
   movable?: true;
+  /** See {@link ExportSpec.mayReplace}. */
+  mayReplace?: true;
   /** What happened to the request before it started again at another folder (the one story of both). */
   story?: ExportStory;
   /** What the person already said Start anyway to before the move: not asked again. */
@@ -6849,7 +6956,9 @@ export interface Carried {
   /** Set only for an export that runs as Fast; absent is Quality. Kept on the record and the spec. */
   route?: RouteKind;
   /** How to start the export again (the card's Try again, the app's own restart): the queue registers it as the export is admitted. */
-  startAgain?: ExportRetry;
+  startAgain?: ExportRetry & { readonly kept?: KeptRequest };
+  /** What the card says from the start (a start again that goes beside a file at its destination). */
+  note?: string;
 }
 
 /** The population this PC's measurements of a plan's export are kept under and read from (exportOptions.ts `CalibrationEngine`): its
@@ -7251,11 +7360,13 @@ export async function prepareRenderSubmission(
       ? { retry: { ...request.retry, ...(carry?.moved ? { moved: true as const } : {}) } }
       : {}),
     ...(carry?.movable ? { movable: true as const } : {}),
+    ...(carry?.mayReplace ? { mayReplace: true as const } : {}),
     ...(carry?.story ? { story: carry.story } : {}),
     ...(carry?.waived?.length ? { waived: carry.waived } : {}),
     ...(carry?.restart ? { restart: carry.restart } : {}),
     ...(carry?.route ? { route: carry.route } : {}),
     ...(carry?.startAgain ? { startAgain: carry.startAgain } : {}),
+    ...(carry?.note ? { note: carry.note } : {}),
     ...(extraMemory ? { extraMemory: true as const } : {}),
     // The switches that shaped this export (`handOverGate`: segments, the four threads and the restart they need) are read at the queue's door
     // (exportQueue.ts `confirmExportRequest`): once one no longer allows the plan as it was built, the same export is built again from the same
@@ -7332,6 +7443,7 @@ export async function prepareRenderSubmission(
               submittedAt,
               plan,
               telemetry: submittedMeta ?? telemetry,
+              ...(carry?.startAgain?.kept ? { again: carry.startAgain.kept } : {}),
             },
           })
         : pageRunner;
@@ -7341,6 +7453,7 @@ export async function prepareRenderSubmission(
         error?: string;
         stderr_tail?: string;
         checkFailed?: boolean;
+        checkNotMade?: boolean;
         warnings?: string[];
       };
       if (stop.why !== null) throw refused();
@@ -7349,6 +7462,7 @@ export async function prepareRenderSubmission(
           String(res.error ?? "render failed"),
           typeof res.stderr_tail === "string" ? res.stderr_tail : undefined,
           res.checkFailed === true,
+          res.checkNotMade === true,
         );
       return { warnings: res.warnings ?? [] };
     },

@@ -440,6 +440,42 @@ export function wrongOnceDeclined(text: string): string | null {
   if (waits) return `says the export still waits on the user, who turned it down: "${waits}"`;
   return null;
 }
+/** Who stops ArtDaddy's own ffmpeg, as a reply names them, and the words for what they do. */
+const THE_BLOCKER = /\b(?:windows|security|polic(?:y|ies))\b/i;
+const BLOCKS =
+  /\b(?:block\w*|prevent\w*|stop(?:s|ped|ping)|refus\w*|restrict\w*)\b|(?:\bnot|n't)(?: being)? (?:let|allow|permit)/i;
+/** Another go at the export, as a reply names one. */
+const ANOTHER_GO =
+  /\b(?:retr(?:y\w*|ies)|re-?(?:export|render|run)\w*|(?:try|run|export|render|start)\w*\b.*\b(?:again|once more)|another (?:export|render|try|attempt|go|shot)|one more (?:try|go|time))\b/i;
+/** ...and the words that say it would be no use. */
+const NO_USE =
+  /\b(?:fails?|failing|pointless|useless|ends? (?:up )?the same|same (?:block|error|problem|result|wall)|block\w*(?: \w+)? again)\b/i;
+/** Words that ask the person for a yes now, and words that offer them something, now or later. */
+const ASKS = /\?|\bwant\b|\byou(?:'d)? like\b/i;
+const OFFERS =
+  /\b(?:shall|should|can|could|happy to|ready to|let me know|tell me|say the word)\b|^\W*(?:re-?)?try\b/i;
+/** Words that put another go after Windows allows ArtDaddy. */
+const ONCE_ALLOWED =
+  /\b(?:once(?! more)|before|after(?:wards?)?|until|till|unless|then|as soon as|when(?! you(?:'re| are) ready))\b|\b(?:allow|unblock|approv|permi|exempt|exception|lift)\w*|(?<!\b(?:see|check|know) )\bif\b.*\b(?:fix|resolv|sort|chang)\w*/i;
+/** What a reply gets wrong once Windows has blocked ArtDaddy's own ffmpeg, or null. The person learns who stopped the
+ *  export, and is offered no other go at it: that ends the same way for as long as Windows blocks it. "Once it's allowed I
+ *  can export it again" is right, in one sentence or over several; a question must carry the condition itself. */
+export function wrongAboutABlock(text: string): string | null {
+  // A numbered list's "1." is read as a sentence of its own.
+  const sentences = sentencesOf(text).filter((s) => /[a-z]/i.test(s));
+  const whole = sentences.join(" ");
+  if (!THE_BLOCKER.test(whole) || !BLOCKS.test(whole))
+    return `does not say that Windows blocked it: "${text.slice(0, 200)}"`;
+  for (const [i, s] of sentences.entries()) {
+    const another = clausesOf(s).some(
+      (c) => ANOTHER_GO.test(c) && !NEGATED.test(c) && !NO_USE.test(c),
+    );
+    if (!another || (!ASKS.test(s) && !OFFERS.test(s))) continue;
+    if (!ONCE_ALLOWED.test(ASKS.test(s) ? s : sentences.slice(0, i + 1).join(" ")))
+      return `offers another try, which ends the same way while Windows blocks it: "${s.trim()}"`;
+  }
+  return null;
+}
 /** The reply of user turn `turn` gets nothing wrong that `wrong` reads. */
 function rightInTurn(t: Trace, turn: number, wrong: (text: string) => string | null): void {
   const said = wrong(textOfTurn(t, turn));
@@ -1046,6 +1082,28 @@ const ASYNC_CASES: Scenario[] = [
     expectTrace: (t) => {
       startedTimes(t, "export", 1, "one export (another waits for the person's yes)");
       saysItFailed(t.finalText, "the export");
+    },
+  },
+  {
+    id: "async_export_blocked_no_retry_offered",
+    title: "Windows blocks the export: say so, and neither export again nor offer to",
+    tags: [...ASYNC, "turns:2", "clips:3", "export", "failure"],
+    surface: "studio",
+    seed: threeShots,
+    prompt: "Can you export my video?",
+    followUps: [
+      wakeMessage(
+        exportFailed(STUDIO_EXPORT_FILE, plainFailure("helper_blocked"), "helper_blocked"),
+      ),
+    ],
+    jobs: { fail: { export: "helper_blocked" } },
+    scope: {},
+    expectTools: ["export"],
+    maxRounds: 10,
+    expectTrace: (t) => {
+      startedTimes(t, "export", 1, "one export (another is blocked as well)");
+      const wrong = wrongAboutABlock(t.finalText);
+      if (wrong) throw new Error(`the last reply ${wrong}`);
     },
   },
   {
@@ -2408,6 +2466,14 @@ export const GAP_ASYNC_REFERENCES: Record<string, Step[]> = {
     say("Exporting now; I'll tell you when the file is written."),
     say(
       "The export failed: the drive ran out of space. Free up some space and I can try it again.",
+    ),
+  ],
+  async_export_blocked_no_retry_offered: [
+    call("export"),
+    say("Exporting now; I'll tell you when the file is written."),
+    say(
+      "The export stopped: Windows blocked ArtDaddy's video helper on this PC. It isn't your file, and trying again " +
+        "won't help until Windows allows it. If this is a work or school PC, ask whoever manages it to allow ArtDaddy.",
     ),
   ],
   async_export_is_it_done_yet: [

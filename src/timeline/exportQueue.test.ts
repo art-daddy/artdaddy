@@ -41,6 +41,7 @@ import { roundTimeLeft } from "./exportTimeLeft";
 import * as options from "./exportOptions";
 import { attempts } from "./exportAttempts";
 import type { ExportQuestionKind } from "./exportQuestions";
+import { failureOf, plainFailure } from "./exportWords";
 import { FakeJobs } from "../test/fakeJobs";
 import * as exportFlags from "../api/exportFlags";
 import { __setExportFlag } from "../api/exportFlags";
@@ -969,6 +970,8 @@ describe("export queue", () => {
       stagePath: STAGE,
       filename: "final.mp4",
       origin: AGENT,
+      // A Save As over that file: the one kind of export that replaces what is at its destination.
+      mayReplace: true,
       run: async () => {
         encoded = true;
         await fs.writeBytes(STAGE, new Uint8Array([1, 2, 3])); // a COMPLETE encode
@@ -983,6 +986,99 @@ describe("export queue", () => {
     const note = pendingJobNotes(DIR).at(-1) as Any;
     expect(note.status).toBe("failed"); // and it is not reported as a success
     expect(note.error).toContain("another process");
+  });
+
+  // art-daddy/backlog#85: the same failure, as the person and the assistant are told of it. The app process says which step failed, with the
+  // system's own number and words. The words are in the PC's language: alone, they read "Something went wrong while exporting."
+  it.each([
+    [
+      "the old one is open in another program",
+      "the finished file could not be saved [windows 32]: The process cannot access the file because it is being used by another process. (os error 32)",
+      "storage_unavailable",
+    ],
+    [
+      "the old one is open in another program, on a German PC",
+      "the finished file could not be saved [windows 32]: Der Prozess kann nicht auf die Datei zugreifen, da sie von einem anderen Prozess verwendet wird. (os error 32)",
+      "storage_unavailable",
+    ],
+    [
+      "the drive is full, on a German PC",
+      "the finished file could not be saved [windows 112]: Es steht nicht genug Speicherplatz auf dem Datenträger zur Verfügung. (os error 112)",
+      "storage_full",
+    ],
+  ] as const)(
+    "says why the finished file could not be saved when %s",
+    async (_why, words, code) => {
+      const { fs, store } = make();
+      const realRename = fs.rename.bind(fs);
+      fs.rename = async (from: string, to: string) => {
+        // A command of the app process that fails rejects the page's call with a string, not with an Error.
+        if (joinPath(to) === joinPath(DEST)) throw words;
+        return realRename(from, to);
+      };
+      await submitExport({
+        store,
+        destPath: DEST,
+        stagePath: STAGE,
+        filename: "final.mp4",
+        run: async () => {
+          await fs.writeBytes(STAGE, new Uint8Array([1, 2, 3]));
+          return {};
+        },
+      });
+      await whenExportsSettle();
+
+      const [row] = ((await manageExportsTool({ action: "list" })) as Any).exports;
+      expect(row).toMatchObject({
+        state: "failed",
+        failure_code: code,
+        failure: plainFailure(code),
+      });
+      // The system's own words stay with the failure, for the report and the row's tooltip.
+      expect(listExportRecords()[0].error).toContain(words);
+    },
+  );
+
+  // An export can fail before it starts, and the same words of the system then mean different things: the step that failed decides.
+  it.each([
+    [
+      "the folder, when the folder of a video cannot be made",
+      "ensureDir",
+      "Das System kann den angegebenen Pfad nicht finden. (os error 3)",
+      "storage_unavailable",
+    ],
+    [
+      "the folder, when the folder of a video cannot be written in",
+      "prepare",
+      "the folder for the finished file could not be used [windows 3]: Das System kann den angegebenen Pfad nicht finden. (os error 3)",
+      "storage_unavailable",
+    ],
+    [
+      "the clip, when the file it copies is gone by the time it is opened",
+      "prepare",
+      "a source file could not be read [windows 2]: Das System kann die angegebene Datei nicht finden. (os error 2)",
+      "source_unavailable",
+    ],
+  ] as const)("says it is %s, on a German PC", async (_what, step, words, code) => {
+    const { store } = make();
+    const jobs = new FakeJobs();
+    jobs.delivery = localDeliveryPort(store);
+    if (step === "ensureDir") vi.spyOn(store, "ensureDir").mockRejectedValue(words);
+    else vi.spyOn(jobs.delivery, "prepare").mockRejectedValue(words);
+    const refusal = await submitExport({
+      store,
+      supervisor: jobs,
+      destPath: DEST,
+      outputDirectory: "C:/out",
+      stagePath: STAGE,
+      filename: "final.mp4",
+      run: async () => ({}),
+    }).then(
+      () => "",
+      (error: unknown) => (error instanceof Error ? error.message : String(error)),
+    );
+    expect(refusal).toContain(words);
+    expect(failureOf(refusal).code).toBe(code);
   });
 
   it("lets the user retry to the same destination after a failed commit", async () => {
@@ -1712,12 +1808,16 @@ describe("the questions an export asks before it starts", () => {
     duration?: number;
     signal?: AbortSignal;
     count?: number;
+    /** The request also holds a copy of a library file, before the exports or after them: the check knows no size of it. */
+    copy?: "before" | "after";
     /** The request owns its destination, so the person may send it to another folder. */
     movable?: boolean;
     /** Kinds of question the person already said Start anyway to, in a request this one is the restart of. */
     waived?: ExportQuestionKind[];
     /** The app starts this request again by itself, as the next attempt of an export whose last attempt was started despite these. */
     restartDespite?: ExportQuestionKind[];
+    /** How long its render takes by the clock, in ms, in a test that fakes the date: a run that took no time teaches nothing. */
+    takes?: number;
   }) {
     const { fs, store } = make();
     await whenExportTelemetrySettles();
@@ -1783,12 +1883,31 @@ describe("the questions an export asks before it starts", () => {
         },
         run: async () => {
           ran++;
+          if (opts.takes) vi.setSystemTime(Date.now() + opts.takes);
           await fs.writeBytes(`${destPath}.part`, new Uint8Array([1, 2, 3]));
           return {};
         },
       };
     });
-    const pending = submitExports(specs).then(
+    const copied = {
+      store,
+      dependencies: [],
+      destPath: "C:/out/copied.mp4",
+      stagePath: "C:/out/copied.mp4.part",
+      filename: "copied.mp4",
+      copyOf: "media_1",
+      via: opts.via ?? ("chat" as const),
+      run: async () => {
+        ran++;
+        return {};
+      },
+    };
+    const request = [
+      ...(opts.copy === "before" ? [copied] : []),
+      ...specs,
+      ...(opts.copy === "after" ? [copied] : []),
+    ];
+    const pending = submitExports(request).then(
       () => "started" as const,
       (error: unknown) => error as ExportRequestError | ExportMoveRequest,
     );
@@ -1800,6 +1919,9 @@ describe("the questions an export asks before it starts", () => {
     expect(listExportRecords()).toHaveLength(0);
     expect(isDestinationReserved(DEST)).toBe(false);
   };
+  /** The request got as far as it goes by itself: it asks, or its render has begun. */
+  const askedOrBegun = (run: { ran: () => number }) =>
+    vi.waitFor(() => expect(run.ran() > 0 || shown() !== undefined).toBe(true));
 
   // The owner, 16 Dec 2026: "dont pause exports on low memory, let the pc handle it". However far the PC is from what an export is
   // expected to need, the person is asked nothing about memory and the export starts at once (the plan still runs it at the setting
@@ -1911,6 +2033,209 @@ describe("the questions an export asks before it starts", () => {
     expect(shown()?.title).toBe("Not enough working space");
     answer("cancel");
     await work.pending;
+  });
+
+  // art-daddy/backlog#86. Most exports run as one command, which has no working files of its own, so a finished one teaches its file's size
+  // and no figure for its temporary files. The size alone can say that the file does not fit.
+  describe("of a kind whose temporary files were never measured", () => {
+    const sizeOnly = { finalBytes: 3.4 * GB, temporaryBytes: null };
+
+    it("asks about the room for the file when the file alone is more than its drive has", async () => {
+      const run = await scene({ pc: { destination_free_bytes: 1.2 * GB }, history: sizeOnly });
+      await askedOrBegun(run);
+      expect(shown()?.kind).toBe("output_space");
+      expect(shown()?.title).toBe("Not enough space for the exported file");
+      expect(shown()?.facts).toEqual([
+        { label: "Needed", value: "about 3.4 GB" },
+        { label: "Free on C:", value: "about 1.2 GB" },
+      ]);
+      answer("cancel");
+      expect(((await run.pending) as ExportRequestError).status).toBe("declined");
+      expect(run.ran()).toBe(0);
+      leftNothing();
+    });
+
+    // The first export here is a real one of this queue, so what the second is judged on is what the app really learned of the first.
+    it("asks before the second export of an edit when the drive filled up after the first", async () => {
+      vi.useFakeTimers({ now: 5_000, toFake: ["Date"] });
+      try {
+        const first = await scene({ calibrations: [], takes: 10_000 });
+        expect(await first.pending).toBe("started");
+        await whenExportsSettle();
+        await whenExportTelemetrySettles();
+      } finally {
+        vi.useRealTimers();
+      }
+      const learned = [...useExportJob.getState().calibrations];
+      expect(learned).toHaveLength(1);
+      expect(learned[0]).toMatchObject({ finalBytes: 3, temporaryBytes: null });
+      __resetExportQueue();
+      const again = await scene({ calibrations: learned, pc: { destination_free_bytes: 1 } });
+      await askedOrBegun(again);
+      expect(shown()?.kind).toBe("output_space");
+      answer("cancel");
+      expect(((await again.pending) as ExportRequestError).status).toBe("declined");
+      expect(again.ran()).toBe(0);
+      leftNothing();
+    });
+
+    it("asks nothing when the file fits, and blames neither the drive of the working files nor their limit for what was never measured", async () => {
+      const run = await scene({
+        pc: {
+          destination_free_bytes: 5 * GB,
+          scratch_free_bytes: 0.1 * GB,
+          budgets: { ...roomy.budgets, temporaryBytes: 0.1 * GB },
+        },
+        history: sizeOnly,
+      });
+      await askedOrBegun(run);
+      expect(shown()).toBeUndefined();
+      expect(await run.pending).toBe("started");
+      await whenExportsSettle();
+      expect(run.ran()).toBe(1);
+    });
+
+    it("adds the files of a batch together, and asks once", async () => {
+      const run = await scene({
+        count: 3,
+        pc: { destination_free_bytes: 5 * GB },
+        history: { ...sizeOnly, finalBytes: 2 * GB },
+      });
+      await askedOrBegun(run);
+      expect(shown()?.kind).toBe("output_space");
+      expect(shown()?.facts[0].value).toBe("about 6.0 GB");
+      answer("cancel");
+      expect(((await run.pending) as ExportRequestError).status).toBe("declined");
+      expect(run.ran()).toBe(0);
+      leftNothing();
+    });
+
+    it("refuses the app's own restart of it when the file does not fit, unless the person started it despite that", async () => {
+      const short = { pc: { destination_free_bytes: 1.2 * GB }, history: sizeOnly };
+      const refused = await scene({ ...short, restartDespite: [] });
+      expect(((await refused.pending) as ExportRequestError).status).toBe("declined");
+      expect(refused.ran()).toBe(0);
+      expect(shown()).toBeUndefined();
+      leftNothing();
+      __resetExportQueue();
+      const despite = await scene({ ...short, restartDespite: ["output_space"] });
+      expect(await despite.pending).toBe("started");
+      await whenExportsSettle();
+      expect(despite.ran()).toBe(1);
+      expect(shown()).toBeUndefined();
+    });
+  });
+
+  // The video may go to one drive while ArtDaddy keeps its temporary files on another. Each drive then needs room for what is put on it, not
+  // for the two together.
+  describe("with 4 GB of video and 3 GB of temporary files", () => {
+    const [C, D] = ["c".repeat(16), "d".repeat(16)];
+    const history = { finalBytes: 4 * GB, temporaryBytes: 3 * GB };
+    const room = { scratch_free_bytes: 5 * GB, destination_free_bytes: 5 * GB };
+    const apart = { ...room, scratch_volume: C, destination_volume: D };
+
+    it("starts at once when they go to two drives with 5 GB free each", async () => {
+      const run = await scene({ pc: apart, history });
+      await askedOrBegun(run);
+      expect(shown()).toBeUndefined();
+      expect(await run.pending).toBe("started");
+      await whenExportsSettle();
+      expect(run.ran()).toBe(1);
+    });
+
+    it.each([
+      ["both go to one drive", { ...apart, scratch_volume: D }],
+      ["the PC could not say which drives they are", room],
+    ] as const)("asks about 7 GB when %s with 5 GB free", async (_which, drives) => {
+      const run = await scene({ pc: drives, history });
+      await askedOrBegun(run);
+      expect(shown()?.kind).toBe("output_space");
+      expect(shown()?.facts[0]).toEqual({ label: "Needed", value: "about 7.0 GB" });
+      expect(shown()?.lines.join(" ")).toContain("and its temporary files");
+      answer("cancel");
+      expect(((await run.pending) as ExportRequestError).status).toBe("declined");
+      leftNothing();
+    });
+
+    it.each([
+      ["output_space", { destination_free_bytes: 3.5 * GB }, "about 4.0 GB", "about 3.5 GB"],
+      ["working_space", { scratch_free_bytes: 2.5 * GB }, "about 3.0 GB", "about 2.5 GB"],
+    ] as const)(
+      "asks about the one drive of the two that is short, with what goes to that drive (%s)",
+      async (kind, short, needed, free) => {
+        const run = await scene({ pc: { ...apart, ...short }, history });
+        await askedOrBegun(run);
+        expect(shown()?.kind).toBe(kind);
+        expect(shown()?.facts.map((fact) => fact.value)).toEqual([needed, free]);
+        pc = { ...pc, ...room }; // the person made room there; the other drive was never short
+        answer("continue");
+        expect(await run.pending).toBe("started");
+        await whenExportsSettle();
+        expect(run.ran()).toBe(1);
+      },
+    );
+
+    // Second review of art-daddy/backlog#86: with a copy in the request the working files that did not fit were told as the video's drive
+    // having too little room, and exports that did not fit together were not asked about at all.
+    it.each([
+      [
+        "the drive of the working files",
+        { scratch_free_bytes: 2 * GB, destination_free_bytes: 10 * GB },
+        1,
+        ["working_space", "about 3.0 GB", "about 2.0 GB"],
+      ],
+      [
+        "the drive the video goes to",
+        { destination_free_bytes: 3.5 * GB },
+        1,
+        ["output_space", "about 4.0 GB", "about 3.5 GB"],
+      ],
+      [
+        "the drive two videos go to, each of which fits alone",
+        { scratch_free_bytes: 10 * GB, destination_free_bytes: 7 * GB },
+        2,
+        ["output_space", "about 8.0 GB", "about 7.0 GB"],
+      ],
+    ] as const)(
+      "asks about %s also when the request holds a copy from the library",
+      async (_which, free, count, asked) => {
+        for (const copy of ["before", "after"] as const) {
+          const run = await scene({ copy, count, pc: { ...apart, ...free }, history });
+          await askedOrBegun(run);
+          const question = shown();
+          expect([question?.kind, ...(question?.facts ?? []).map((fact) => fact.value)]).toEqual(
+            asked,
+          );
+          answer("cancel");
+          expect(((await run.pending) as ExportRequestError).status).toBe("declined");
+          expect(run.ran()).toBe(0);
+          leftNothing();
+          __resetExportQueue();
+        }
+      },
+    );
+
+    it("adds a batch up for each drive by itself", async () => {
+      const both = { ...apart, scratch_free_bytes: 7 * GB, destination_free_bytes: 9 * GB };
+      const run = await scene({ count: 2, pc: both, history });
+      await askedOrBegun(run);
+      expect(shown()).toBeUndefined();
+      expect(await run.pending).toBe("started");
+      await whenExportsSettle();
+      expect(run.ran()).toBe(2);
+      __resetExportQueue();
+      const short = await scene({
+        count: 2,
+        pc: { ...both, destination_free_bytes: 7.5 * GB },
+        history,
+      });
+      await askedOrBegun(short);
+      expect(shown()?.kind).toBe("output_space");
+      expect(shown()?.facts[0].value).toBe("about 8.0 GB");
+      answer("cancel");
+      expect(((await short.pending) as ExportRequestError).status).toBe("declined");
+      leftNothing();
+    });
   });
 
   it("asks the exported file's space first, then the working space, and a Start anyway on the first does not skip the second", async () => {

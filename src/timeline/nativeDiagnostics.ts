@@ -17,6 +17,7 @@
 //   native render failed: <why>
 import type { ExportLimit } from "../api/exportVocabulary";
 import { MEMORY_REFUSED, causeOf } from "../api/exportReason";
+import { withoutNames } from "../api/failureNames";
 
 /** How an export's worker ended, as the app process that owns it saw it (stream.rs `EncoderEnd`): `faulted` a crash of its own,
  *  `failed` an error before anything else was stopped (or the app process ended it after the run was stopped for its own end),
@@ -113,11 +114,11 @@ export function mibBand(bytes: number | undefined): number | undefined {
 }
 
 /** Which limit ended an export, read from the failure text's cause (`causeOf`: the app process's own account of the
- *  failure that happened first, when the text has one). Only the explicit words of a limit count: the resident summary line
- *  and the "output write boundary refused completion" line are printed for EVERY failed run (they are consequences, not
- *  causes), so neither says anything here. */
+ *  failure that happened first, when the text has one) without the names of files in it. Only the explicit words of a limit
+ *  count: the resident summary line and the "output write boundary refused completion" line are printed for EVERY failed run
+ *  (they are consequences, not causes), so neither says anything here. */
 export function limitThatFired(error: string, facts: NativeRunFacts): ExportLimit | undefined {
-  const text = causeOf(error).toLowerCase();
+  const text = causeOf(withoutNames(error)).toLowerCase();
   if (!text) return undefined;
   // The app's own stop for keeping the PC usable names itself; nothing else in the text outranks it.
   if (/memory floor crossed/.test(text)) return "pc_floor";
@@ -128,7 +129,7 @@ export function limitThatFired(error: string, facts: NativeRunFacts): ExportLimi
     )
   )
     return "scratch";
-  if (/execution deadline|deadline expired/.test(text)) return "clock";
+  if (/execution.*expired|deadline expired/.test(text)) return "clock";
   // ffmpeg's own words for a memory request the system refused. When the job stayed under its commit cap
   // that is the machine itself; when it had reached the cap, it is the cap.
   if (MEMORY_REFUSED.test(text)) {

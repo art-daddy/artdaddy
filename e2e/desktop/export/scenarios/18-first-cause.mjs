@@ -120,13 +120,6 @@ const CHIP_SET_ASIDE = "set aside for a day";
 const MEMORY_QUESTION = "Not enough free memory";
 /** The graphics chips' encoders (the app's CHIP_MAKERS): a final encoder of these that ends may be taken for the chip's failure. */
 const CHIP_ENCODER = /^h264_(?:amf|nvenc|qsv)\b/;
-/** Reported today when a clip's file goes missing part-way, on Windows: the reason and the person's words do not say that a clip could
- *  not be read. The app's account says "producer 2 could not start: The system cannot find the file specified. (os error 2)", and
- *  neither that nor the line the page adds after it ("media offline: clip ... is not on disk") is what exportReason.ts reads as a
- *  missing source. Seen with art-daddy/artdaddy#188 (2a48c374, 14 Dec) and without it (client staging 089060f9 on the QA machine,
- *  15 Dec: the same words and reason while the file was missing, and Show details naming it), so it is older than that change. */
-const SOURCE_GONE_BUG =
-  "Exports: a clip whose file goes missing during an export is reported as 'Something went wrong', not as clips that couldn't be read";
 const MiB = 2 ** 20;
 const GiB = 2 ** 30;
 
@@ -392,13 +385,17 @@ async function watchedExport(
       // The question the app asked before #217 when the PC's free memory looked short (src/timeline/exportQuestions.ts): answered
       // Cancel and the export given up, so a build that still asks reads as asked, not as an export that never ended.
       const memoryQuestion = await t.d
-        .eval(`document.querySelector('[aria-label="${MEMORY_QUESTION}"]')?.innerText?.replace(/\\s+/g, ' ').trim() ?? null`)
+        .eval(
+          `document.querySelector('[aria-label="${MEMORY_QUESTION}"]')?.innerText?.replace(/\\s+/g, ' ').trim() ?? null`,
+        )
         .catch(() => null);
       if (memoryQuestion) {
         asked = memoryQuestion;
         t.note(`the app asked: ${memoryQuestion.slice(0, 300)}`);
         await t.shot("asked-memory").catch(() => {});
-        await t.d.clickText("Cancel", { sel: `[aria-label="${MEMORY_QUESTION}"] button` }).catch(() => {});
+        await t.d
+          .clickText("Cancel", { sel: `[aria-label="${MEMORY_QUESTION}"] button` })
+          .catch(() => {});
         break;
       }
       for (const pr of procs) {
@@ -594,14 +591,23 @@ async function smallPc(t) {
   }
   const others = foreignEncoders(t.pid);
   if (others.length) {
-    t.notRun(`another export runs on this PC (${others.map((x) => x.pid).join(", ")}): the squeeze would take its memory too`);
+    t.notRun(
+      `another export runs on this PC (${others.map((x) => x.pid).join(", ")}): the squeeze would take its memory too`,
+    );
     return null;
   }
   await project(t);
   const free = os.freemem();
   const floor = pcFloor(total, Math.floor(free * 0.9));
   const below = Math.max(floor - 128 * MiB, 256 * MiB);
-  return { below, mib: { freeMiB: Math.round(free / MiB), oldFloorMiB: Math.round(floor / MiB), belowMiB: Math.round(below / MiB) } };
+  return {
+    below,
+    mib: {
+      freeMiB: Math.round(free / MiB),
+      oldFloorMiB: Math.round(floor / MiB),
+      belowMiB: Math.round(below / MiB),
+    },
+  };
 }
 
 /** `body(squeezed)` with the PC's free memory taken under the old line before it starts and held there until it ends (or the app ends). */
@@ -962,8 +968,7 @@ export const scenarios = [
       // The export goes on until the part that reads the missing file starts (a quarter of the way on the QA machine, where the
       // first part takes longest): no 60 s limit here.
       failedLikeThis(t, "a clip's file went missing", run, after, { withinMs: null });
-      t.knownBug(
-        SOURCE_GONE_BUG,
+      t.check(
         "the reason is the plain sentence about clips that couldn't be read",
         run.error === SAYS.source,
         run.error ?? "",
@@ -981,8 +986,7 @@ export const scenarios = [
         (run.details ?? "").slice(-400),
       );
       judgeNoKnockOn(t, "the app's account", run.account);
-      t.knownBug(
-        SOURCE_GONE_BUG,
+      t.check(
         "the report's reason is source_unavailable",
         after.report?.reason_code === "source_unavailable",
         after.report?.reason_code ?? "none",
@@ -994,8 +998,7 @@ export const scenarios = [
         ),
         after.report?.error ?? "none",
       );
-      t.knownBug(
-        SOURCE_GONE_BUG,
+      t.check(
         "the assistant is told the failure code source_unavailable",
         after.assistant?.failure_code === "source_unavailable",
         JSON.stringify(after.assistant ?? null).slice(0, 300),
@@ -1211,20 +1214,38 @@ export const scenarios = [
         endMs: 2_400_000,
         // After the first quarter: an out-of-memory failure before it makes the app start the export again on a gentler setting
         // (src/timeline/exportRestart.ts), which is not what this looks at.
-        when: ({ percent, procs }) => percent >= 27 && ["final", "producer"].every((role) => procs.some((x) => x.role === role)),
+        when: ({ percent, procs }) =>
+          percent >= 27 &&
+          ["final", "producer"].every((role) => procs.some((x) => x.role === role)),
         act: async ({ procs }) => {
           const final = procs.find((x) => x.role === "final");
           const ended = endWithCode(final.pid, OUT_OF_MEMORY);
-          return { did: "ended the final encoder with 0xC0000017 (STATUS_NO_MEMORY)", pid: final.pid, ended };
+          return {
+            did: "ended the final encoder with 0xC0000017 (STATUS_NO_MEMORY)",
+            pid: final.pid,
+            ended,
+          };
         },
       });
       const after = await afterwards(t, run);
       t.time("export.first-cause.memory-oom.to-failed", run.acted?.msBeforeEnd ?? 0);
-      t.check("the final encoder was ended with the out-of-memory code", run.acted?.ended === true, JSON.stringify(run.acted));
+      t.check(
+        "the final encoder was ended with the out-of-memory code",
+        run.acted?.ended === true,
+        JSON.stringify(run.acted),
+      );
       t.check("no memory question was asked", !run.asked, run.asked ?? "");
       failedLikeThis(t, "the final encoder ran out of memory", run, after);
-      t.check("the reason is the plain sentence about the PC's memory", run.error === SAYS.memory, run.error ?? "");
-      t.check("the app's account names the out-of-memory exit", /0xc0000017/i.test(run.account ?? ""), run.account ?? "none");
+      t.check(
+        "the reason is the plain sentence about the PC's memory",
+        run.error === SAYS.memory,
+        run.error ?? "",
+      );
+      t.check(
+        "the app's account names the out-of-memory exit",
+        /0xc0000017/i.test(run.account ?? ""),
+        run.account ?? "none",
+      );
       judgeNoKnockOn(t, "the app's account", run.account);
       t.check(
         "after the first quarter, the app does not start it again by itself",
@@ -1234,7 +1255,11 @@ export const scenarios = [
       t.check(
         "the report files memory_limit",
         after.report?.reason_code === "memory_limit",
-        JSON.stringify({ reason: after.report?.reason_code, limit: after.report?.limit, error: after.report?.error }).slice(0, 300),
+        JSON.stringify({
+          reason: after.report?.reason_code,
+          limit: after.report?.limit,
+          error: after.report?.error,
+        }).slice(0, 300),
       );
       t.check(
         "the assistant is told the failure code memory_limit",
@@ -1268,9 +1293,13 @@ export const scenarios = [
       underTheOldLine(t, async () => {
         const file = path.join(outDir(t), "memory held.mp4");
         const run = await watchedExport(t, file, { endMs: 5_400_000 });
-        t.time("export.first-cause.memory-held.save-to-done", run.saveToEndMs, { encoder: run.finalEncoder });
+        t.time("export.first-cause.memory-held.save-to-done", run.saveToEndMs, {
+          encoder: run.finalEncoder,
+        });
         if (shared.normal)
-          t.note(`the same export with the PC's memory free took ${Math.round(shared.normal.saveToEndMs / 1000)} s in this run`);
+          t.note(
+            `the same export with the PC's memory free took ${Math.round(shared.normal.saveToEndMs / 1000)} s in this run`,
+          );
         await wholeExport(t, run, "memory-held");
       }),
   },
@@ -1289,7 +1318,10 @@ export const scenarios = [
         when: partWay(["final"]),
         act: async () => {
           squeezed = holdUnder({ targetPid: t.pid, below: line.below, maxMs: 60_000 });
-          return { did: "took the PC's free memory under the old line for a minute, then gave it back", ...line.mib };
+          return {
+            did: "took the PC's free memory under the old line for a minute, then gave it back",
+            ...line.mib,
+          };
         },
       });
       squeezed?.stop();
@@ -1300,8 +1332,16 @@ export const scenarios = [
         held?.underAtMs !== null && held?.underAtMs !== undefined,
         JSON.stringify({ below: held?.below, end: held?.end }),
       );
-      t.check("the export was still running when the squeeze ended", !!held?.end && held.end.why === "time", held?.end?.why ?? "no end");
-      t.check("the app did not start it again by itself", !run.restart, JSON.stringify(run.restart ?? null));
+      t.check(
+        "the export was still running when the squeeze ended",
+        !!held?.end && held.end.why === "time",
+        held?.end?.why ?? "no end",
+      );
+      t.check(
+        "the app did not start it again by itself",
+        !run.restart,
+        JSON.stringify(run.restart ?? null),
+      );
       await wholeExport(t, run, "memory-dip");
     },
   },

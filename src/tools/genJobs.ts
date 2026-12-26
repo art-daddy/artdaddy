@@ -540,7 +540,8 @@ function chargeOf(orderId: string, failed?: unknown, accepted = false): number |
 function keepRunning(job: JobInfo, e: unknown): void {
   if (isSomeoneElses(orderOwner(job))) return;
   const why = e instanceof Error ? e.message : String(e);
-  reportAppError(`generation_left_running: ${job.tool}: ${why}`.slice(0, 300));
+  // Not cut here: the report takes names out first, then cuts.
+  reportAppError(`generation_left_running: ${job.tool}: ${why}`);
 }
 
 /** What ends a job once the server has taken its order: the server's verdict, or a result that holds no usable file. */

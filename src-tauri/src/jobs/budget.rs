@@ -1,6 +1,7 @@
 use std::process::Command;
 use shared_child::SharedChild;
 use std::sync::Arc;
+use super::system_error;
 
 // An export is held to no memory limit of the app's own and is never stopped because the PC is low on memory (the owner,
 // 16 Dec 2026: "dont pause exports on low memory, let the pc handle it. remove any stops."). Windows, macOS and Linux page and
@@ -154,27 +155,27 @@ mod platform {
   /// Every step before the resume happens before its first instruction. `job_refused` names what a refused join means.
   fn admit(child: &SharedChild, job: &OwnedHandle, job_refused: &str, what: &str) -> Result<(), Refusal> {
     let process = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_SET_INFORMATION, 0, child.id()) };
-    if process.is_null() { return Err(std::io::Error::last_os_error().to_string().into()); }
+    if process.is_null() { return Err(system_error(&std::io::Error::last_os_error()).into()); }
     let process = unsafe { OwnedHandle::from_raw_handle(process) };
     if unsafe { AssignProcessToJobObject(job.as_raw_handle(), process.as_raw_handle()) } == 0 {
       let error = std::io::Error::last_os_error();
-      return Err(Refusal { full: error.raw_os_error() == Some(ERROR_NOT_ENOUGH_QUOTA as i32), text: format!("{job_refused}: {error}") });
+      return Err(Refusal { full: error.raw_os_error() == Some(ERROR_NOT_ENOUGH_QUOTA as i32), text: format!("{job_refused}: {}", system_error(&error)) });
     }
     // Before its first instruction runs, so no part of the work is done on the covered window's slow clocks.
     if let Err(error) = run_at_full_speed(&process) {
       log::warn!("{what} {} keeps the window's speed: Windows refused to run it at full speed: {error}", child.id());
     }
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
-    if snapshot == INVALID_HANDLE_VALUE { return Err(std::io::Error::last_os_error().to_string().into()); }
+    if snapshot == INVALID_HANDLE_VALUE { return Err(system_error(&std::io::Error::last_os_error()).into()); }
     let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
     let mut entry = THREADENTRY32 { dwSize: std::mem::size_of::<THREADENTRY32>() as u32, ..Default::default() };
     let mut present = unsafe { Thread32First(snapshot.as_raw_handle(), &mut entry) } != 0;
     while present {
       if entry.th32OwnerProcessID == child.id() {
         let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
-        if thread.is_null() { return Err(std::io::Error::last_os_error().to_string().into()); }
+        if thread.is_null() { return Err(system_error(&std::io::Error::last_os_error()).into()); }
         let thread = unsafe { OwnedHandle::from_raw_handle(thread) };
-        if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX { return Err(std::io::Error::last_os_error().to_string().into()); }
+        if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX { return Err(system_error(&std::io::Error::last_os_error()).into()); }
         return Ok(());
       }
       present = unsafe { Thread32Next(snapshot.as_raw_handle(), &mut entry) } != 0;
@@ -189,13 +190,13 @@ mod platform {
     static JOB: std::sync::OnceLock<Result<OwnedHandle, String>> = std::sync::OnceLock::new();
     JOB.get_or_init(|| {
       let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-      if job.is_null() { return Err(std::io::Error::last_os_error().to_string()); }
+      if job.is_null() { return Err(system_error(&std::io::Error::last_os_error())); }
       let job = unsafe { OwnedHandle::from_raw_handle(job) };
       let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
       limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
       if unsafe { SetInformationJobObject(job.as_raw_handle(), JobObjectExtendedLimitInformation,
         (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(), std::mem::size_of_val(&limits) as u32) } == 0 {
-        return Err(std::io::Error::last_os_error().to_string());
+        return Err(system_error(&std::io::Error::last_os_error()));
       }
       Ok(job)
     }).as_ref().map_err(Clone::clone)
@@ -208,7 +209,7 @@ mod platform {
   pub(crate) fn spawn_for_export(command: &mut Command) -> Result<SharedChild, String> {
     let job = export_job()?;
     command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
-    let child = SharedChild::spawn(command).map_err(|error| error.to_string())?;
+    let child = SharedChild::spawn(command).map_err(|error| system_error(&error))?;
     if let Err(refusal) = admit(&child, job, "could not tie the export's process to the app", "export process") {
       let _ = child.kill();
       let _ = child.wait();
@@ -231,14 +232,14 @@ mod platform {
     /// memory limit: Windows gives an export's processes what it gives any program.
     pub fn new() -> Result<Self, String> {
       let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-      if job.is_null() { return Err(std::io::Error::last_os_error().to_string()); }
+      if job.is_null() { return Err(system_error(&std::io::Error::last_os_error())); }
       let job = unsafe { OwnedHandle::from_raw_handle(job) };
       let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
       limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
       limits.BasicLimitInformation.ActiveProcessLimit = 3;
       if unsafe { SetInformationJobObject(job.as_raw_handle(), JobObjectExtendedLimitInformation,
         (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(), std::mem::size_of_val(&limits) as u32) } == 0 {
-        return Err(std::io::Error::last_os_error().to_string());
+        return Err(system_error(&std::io::Error::last_os_error()));
       }
       Ok(Self { job })
     }
@@ -258,7 +259,7 @@ mod platform {
       loop {
         let held = before(command)?;
         command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
-        let child = SharedChild::spawn(command).map_err(|error| error.to_string())?;
+        let child = SharedChild::spawn(command).map_err(|error| system_error(&error))?;
         let refusal = match admit(&child, &self.job, "could not tie the render worker to the export's job", "render worker") {
           Ok(()) => return Ok((child, held)),
           Err(refusal) => refusal,
@@ -313,7 +314,7 @@ mod platform {
     pub fn spawn<T>(&self, command: &mut Command, mut before: impl FnMut(&mut Command) -> Result<T, String>)
       -> Result<(SharedChild, T), String> {
       let held = before(command)?;
-      let child = SharedChild::spawn(command).map_err(|error| error.to_string())?;
+      let child = SharedChild::spawn(command).map_err(|error| system_error(&error))?;
       Ok((child, held))
     }
     pub fn commit_accounting(&self) -> Result<(usize, usize), String> {

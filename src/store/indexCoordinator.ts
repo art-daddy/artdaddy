@@ -74,6 +74,7 @@ import { kindOf } from "../media/formats";
 import { isAppleDoubleName } from "../media/appleDouble";
 import { isMarkedUnusable, isPermanentMediaFailure, markUnusable } from "../tools/unusableMedia";
 import { reportAppError } from "../api/appEvents";
+import { scrubPrivateText } from "../api/privateText";
 import { lookedLike } from "../preview/lighterCopy";
 import type { LighterResult } from "../preview/lighterMaker";
 import { useSpeechJobs } from "./speechJobs";
@@ -696,7 +697,9 @@ export class IndexCoordinator {
     const never = isPermanentMediaFailure(err);
     if (never) this.markNeverReadable(pass, source);
     else if (tried < MAX_ATTEMPTS) this.seen.delete(key); // a later sweep may try again
-    reportAppError(`index ${pass} failed (attempt ${tried}): ${String(err).slice(-160)}`);
+    reportAppError(
+      `index ${pass} failed (attempt ${tried}): ${scrubPrivateText(String(err)).slice(-160)}`,
+    );
     if (pass === "transcript" && job)
       this.showFailure(key, job, err, tried, !never && tried < MAX_ATTEMPTS);
   }
@@ -1586,8 +1589,9 @@ export class IndexCoordinator {
       this.engineDown = true;
       this.droppedByEngine.push(...this.txQ.splice(0));
       this.stopReads();
+      // Names are taken out before the cut: a path cut at its front no longer reads as one.
       reportAppError(
-        `speech engine unavailable, transcription disabled: ${String(err).slice(-160)}`,
+        `speech engine unavailable, transcription disabled: ${scrubPrivateText(String(err)).slice(-160)}`,
       );
     }
     this.showEngineFailure(err);

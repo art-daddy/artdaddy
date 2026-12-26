@@ -58,6 +58,7 @@ vi.mock("@tauri-apps/plugin-fs", () => ({
 }));
 
 import { createToolRegistry } from ".";
+import { reasonOfError } from "../api/exportReason";
 import { useProjectNotice } from "../store/projectNotice";
 import { FakeJobs } from "../test/fakeJobs";
 import { ExportMemFs, resetTestDocuments, seededCtx } from "../test/timelineKit";
@@ -73,11 +74,12 @@ import { TauriCommandRunner } from "./tauri";
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
 
-/** Windows' words for error 4551 on an English PC, and on the German and Hungarian PCs of the field rows. */
+/** Windows' words for error 4551 on an English PC, and on the German and Hungarian PCs of the field rows, as the app
+ *  process hands them over: the system and its number in front (jobs.rs `system_error`). */
 const BLOCKED: Record<string, string> = {
-  en: "An Application Control policy has blocked this file. (os error 4551)",
-  de: "Eine Anwendungssteuerungsrichtlinie hat diese Datei blockiert. (os error 4551)",
-  hu: "Egy alkalmazásvezérlési házirend letiltotta ezt a fájlt. (os error 4551)",
+  en: "[windows 4551] An Application Control policy has blocked this file. (os error 4551)",
+  de: "[windows 4551] Eine Anwendungssteuerungsrichtlinie hat diese Datei blockiert. (os error 4551)",
+  hu: "[windows 4551] Egy alkalmazásvezérlési házirend letiltotta ezt a fájlt. (os error 4551)",
 };
 /** Any of Windows' own words for the refusal, in any of those languages: none may reach a reply. */
 const WINDOWS_WORDS = /Application Control|Anwendungssteuerung|alkalmazásvezérlési|spawn failed/i;
@@ -287,10 +289,19 @@ describe("what Windows did not block keeps its own words", () => {
   });
 
   it.each([
-    ["a helper that is not there", "The system cannot find the file specified. (os error 2)"],
-    ["access denied", "Access is denied. (os error 5)"],
-    ["not a program Windows can run", "%1 is not a valid Win32 application. (os error 193)"],
-    ["a command line too long", "The filename or extension is too long. (os error 206)"],
+    [
+      "a helper that is not there",
+      "[windows 2] The system cannot find the file specified. (os error 2)",
+    ],
+    ["access denied", "[windows 5] Access is denied. (os error 5)"],
+    [
+      "not a program Windows can run",
+      "[windows 193] %1 is not a valid Win32 application. (os error 193)",
+    ],
+    [
+      "a command line too long",
+      "[windows 206] The filename or extension is too long. (os error 206)",
+    ],
     ["the app's own refusal", "'artdaddy-ffprobe' is not a bundled program"],
   ])(
     "a start refused for another reason (%s) is handed on as it always was",
@@ -399,13 +410,20 @@ describe("the runner: every helper the app starts", () => {
         useProjectNotice.setState({ message: null });
         __resetHelperBlocked();
         // Windows' words of one refusal, with the number of another: the number decides.
-        app.state.answer = () => ({ refused: blocked.replace("4551", String(os)) });
+        const refused = blocked.replaceAll("4551", String(os));
+        app.state.answer = () => ({ refused });
         const r = await new TauriCommandRunner().run("ffprobe", []);
         const isBlock = (os >= 4550 && os <= 4599) || os === 1260;
         expect(r.stderr.startsWith("Windows blocked ArtDaddy's own video helper")).toBe(isBlock);
         expect(notice() !== null).toBe(isBlock);
         expect(reports().length).toBe(isBlock ? 1 : 0);
         if (isBlock) expect(r.stderr).toContain(`(os error ${os})`);
+        // An export that ends on that refusal is told as blocked exactly then, in the page's words or in the app process's own.
+        for (const words of [r.stderr, `could not start ffmpeg: ${refused}`])
+          expect(
+            reasonOfError(`ffmpeg render failed (code=-1): ${words}`) === "helper_blocked",
+            words,
+          ).toBe(isBlock);
       }),
       { numRuns: 300 },
     );
@@ -457,6 +475,10 @@ describe("the app's jobs", () => {
       blockedReply("ffmpeg", { code: -1, stdout: "", stderr: refusedJob("ffmpeg") }),
     );
     expect(r.stderr).not.toMatch(WINDOWS_WORDS);
+    // The card and the assistant read why the export failed off that text (art-daddy/backlog#792).
+    expect(reasonOfError(`ffmpeg render failed (code=${r.code}): ${r.stderr}`)).toBe(
+      "helper_blocked",
+    );
     expect(notice()).toBe(blockedNotice("ffmpeg"));
     expect(reports()).toEqual(["helper_blocked: ffmpeg (start refused, os error 4551)"]);
   });

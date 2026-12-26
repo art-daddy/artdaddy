@@ -22,13 +22,18 @@ import { __resetExportFlags, __setExportFlag } from "../api/exportFlags";
 import {
   __resetExportQueue,
   listExportRecords,
+  localDeliveryPort,
   offerExportRetry,
   submitExport,
   whenExportsSettle,
 } from "../timeline/exportQueue";
 import { answerButtons, planQuestions } from "../timeline/exportQuestions";
 import { describeEstimateLine } from "../timeline/estimateWords";
-import { describeExpected, describeExpectedForAssistant } from "../timeline/exportWords";
+import {
+  describeExpected,
+  describeExpectedForAssistant,
+  KEPT_FILM_LINE,
+} from "../timeline/exportWords";
 import { EXPORT_SPEED_REVISION, estimateForDialog } from "../timeline/exportOptions";
 import { __setExportConfirmationForTests } from "../lib/confirm";
 import * as host from "../platform/host";
@@ -685,6 +690,36 @@ describe("ExportCard", () => {
       );
     const MEMORY = "Error while filtering: Cannot allocate memory";
 
+    it("says a video that is made but could not be checked is kept, and promises no new render", async () => {
+      const jobs = new FakeJobs();
+      const port = (jobs.delivery = localDeliveryPort(store));
+      const list = port.list.bind(port);
+      vi.spyOn(port, "list").mockImplementation(async () =>
+        (await list()).map((record) => ({ ...record, producer_complete: true })),
+      );
+      vi.spyOn(port, "verify").mockRejectedValue(new Error("the drive did not answer"));
+      vi.spyOn(port, "fail").mockResolvedValue(false);
+      const sub = await submitExport({
+        store,
+        supervisor: jobs,
+        dependencies: [],
+        origin: AGENT,
+        destPath: "/out/one.mp4",
+        stagePath: "/out/one.mp4.partial",
+        filename: "one.mp4",
+        run: async () => {
+          await fs.writeTextFile("/out/one.mp4.partial", "encoded one.mp4");
+          return {};
+        },
+      });
+      offerExportRetry(sub.job_id, async () => ({ ok: true }));
+      await whenExportsSettle();
+      render(<ExportCard />);
+      expect(screen.getByText(KEPT_FILM_LINE)).toBeVisible();
+      expect(screen.getByRole("button", { name: "try again one.mp4" })).toBeVisible();
+      expect(screen.queryByText(/Try again uses/)).toBeNull();
+    });
+
     it("offers one click, says what it will do, and the failed row goes once the new export is started", async () => {
       const sub = await failing(MEMORY);
       const asked: number[] = [];
@@ -784,7 +819,12 @@ describe("ExportCard", () => {
       beforeEach(() => picker.pickFolder.mockReset());
 
       it("is offered after a failure about the place the file was going, with a line that says what it does", async () => {
-        for (const error of ["ENOSPC: no space left on device", "Permission denied"]) {
+        for (const error of [
+          "ENOSPC: no space left on device",
+          "Permission denied",
+          // the old one is open in a player on a German PC (art-daddy/backlog#85): what the app process says of it
+          "the finished file could not be saved [windows 32]: Der Prozess kann nicht auf die Datei zugreifen, da sie von einem anderen Prozess verwendet wird. (os error 32)",
+        ]) {
           __resetExportQueue();
           const sub = await failing(error);
           offerExportRetry(sub.job_id, async () => ({ ok: true }));
@@ -937,6 +977,27 @@ describe("ExportCard", () => {
       expect(screen.getByText("Export stopped")).toBeVisible();
       expect(screen.queryByRole("button", { name: "try again one.mp4" })).toBeNull();
       expect(screen.queryByText(/Try again uses/)).toBeNull();
+    });
+
+    // art-daddy/backlog#792: while Windows will not let the app's own ffmpeg run, every export on that PC ends the same way.
+    it("is not offered after Windows blocked the app's own video helper, though that export could be started again: the card says why instead", async () => {
+      const sub = await failing(
+        "ffmpeg render failed (code=-1): could not start ffmpeg: Eine Anwendungssteuerungsrichtlinie hat diese Datei blockiert. (os error 4551)",
+      );
+      offerExportRetry(sub.job_id, async () => ({ ok: true }));
+      await whenExportsSettle();
+      expect(listExportRecords()[0].canRetry, "something could start it again").toBe(true);
+      render(<ExportCard />);
+      const said = screen.getByTestId("export-card-failure");
+      expect(said).toBeVisible();
+      expect(said).toHaveTextContent(/^Windows blocked ArtDaddy's video helper on this PC/);
+      expect(said).toHaveTextContent(/trying again will not help/);
+      expect(screen.queryByRole("button", { name: "try again one.mp4" })).toBeNull();
+      expect(screen.queryByText(/^Try again/)).toBeNull();
+      expect(screen.queryByRole("button", { name: "save one.mp4 somewhere else" })).toBeNull();
+      // it stays until the person has read it
+      fireEvent.click(screen.getByRole("button", { name: "dismiss one.mp4" }));
+      expect(screen.queryByText("Export stopped")).toBeNull();
     });
 
     it("says it is starting and cannot be pressed twice while the new export is being started", async () => {

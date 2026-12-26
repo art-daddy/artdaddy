@@ -111,7 +111,9 @@ async function project(name: string): Promise<ClientToolContext> {
 }
 
 /** Export once for nothing but what it teaches the app about this project (how big its file is), so the next export
- *  of it can be judged against a drive's room. Written to its own folder, which the later checks never look at. */
+ *  of it can be judged against a drive's room. Written to its own folder, which the later checks never look at.
+ *  What it teaches is used as it is: such an export runs as one command and measures no temporary space, on a
+ *  person's PC as here, and its file's size alone must be enough to ask about the room (art-daddy/backlog#86). */
 async function learnSize(ctx: ClientToolContext): Promise<void> {
   const warm = joinPath(ROOT, "warmup");
   await fsp.mkdir(warm, { recursive: true });
@@ -125,12 +127,9 @@ async function learnSize(ctx: ClientToolContext): Promise<void> {
   // What the export taught the app is written once its report is, after the file is in place.
   await whenExportsSettle();
   await whenExportTelemetrySettles();
-  const known = useExportJob.getState().calibrations;
-  expect(known.length).toBeGreaterThan(0);
-  // A native run reports its temporary space; this one has no native process, so it is none.
-  useExportJob.setState({
-    calibrations: known.map((sample) => ({ ...sample, temporaryBytes: 0 })),
-  });
+  const learned = useExportJob.getState().calibrations.at(-1);
+  expect(learned?.finalBytes).toBeGreaterThan(0);
+  expect(learned?.temporaryBytes).toBeNull();
   __resetExportQueue();
 }
 

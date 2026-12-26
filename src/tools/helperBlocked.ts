@@ -7,6 +7,7 @@
 // applies that rule, unchanged, to how every other start of a helper ended, at the doors a helper is started by: the
 // page's runs (tauri.ts) and the app's jobs (jobSupervisor.ts `runAsJob`). No tool has to remember it.
 import { reportAppError } from "../api/appEvents";
+import { BLOCKED_OPENING } from "../lib/appControl";
 import { useProjectNotice } from "../store/projectNotice";
 import type { CommandResult } from "./command";
 import { BROWSER_BIN } from "./sidecar";
@@ -40,7 +41,7 @@ export function blockedNotice(program: string): string {
  *  carries the number, never Windows' words in the PC's language. */
 export function blockedReply(program: string, run: CommandResult): string {
   const how = howEngineEnded(run).replace(/^start refused(?:, )?/, "");
-  return `Windows blocked ArtDaddy's own ${helperOf(program).name} on this PC${how ? ` (${how})` : ""}, not the file: do not retry, and do not ask for another copy of it.`;
+  return `${BLOCKED_OPENING}${helperOf(program).name} on this PC${how ? ` (${how})` : ""}, not the file: do not retry, and do not ask for another copy of it.`;
 }
 
 /** The app_error line, in a category of its own: the program and how its start ended (an os error number, an exit
