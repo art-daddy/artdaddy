@@ -25,7 +25,8 @@
 //    withdrawn, or none.
 //  * "Waiting for payment" ends only when a read of the account SHOWS what the page was opened to buy (the plan, or
 //    more top-up credits), never because a link was opened or came back, or because something else in the account
-//    changed: the return link and a window focus only ask for a fresh read.
+//    changed: the return link and a window focus only ask for a fresh read. A top-up spent before it is read shows no
+//    more credits, so its own checkout is asked too: paid ends the wait, without claiming what the read does not show.
 import { create } from "zustand";
 
 import { readSubscriptionWith, refreshUsage } from "../api/usage";
@@ -84,7 +85,7 @@ export interface BillingDeps {
 
 export interface WaitingFor {
   since: number;
-  /** What the payment page was opened to buy; only a read of the account that shows it ends the wait. A top-up is shown
+  /** What the payment page was opened to buy; a read of the account that shows it ends the wait. A top-up is shown
    *  by more top-up credits than `topupOver`, the fewest read since the page opened (a purchase only adds to them,
    *  spending only takes away); null until the account has been read. */
   buys: { plan: string } | { topupOver: number | null };
@@ -148,6 +149,9 @@ export function signatureOf(state: BillingState): string {
 }
 
 const topupOf = (state: BillingState): number => state.wallet?.topup ?? 0;
+
+const toppingUp = (waiting: WaitingFor | null): boolean =>
+  waiting !== null && "topupOver" in waiting.buys;
 
 /** Whether a read of the account shows what a payment page was opened to buy. */
 function shows(state: BillingState, buys: WaitingFor["buys"]): boolean {
@@ -259,11 +263,13 @@ interface Work {
   mine: number;
 }
 
-/** A checkout whose payment page was opened, waited for: once the account changes, its outcome is asked for. */
+/** A checkout whose payment page was opened, waited for: its outcome is asked for once the account shows it, and, for a
+ *  top-up, after each read that does not. */
 interface Awaiting {
   key: string;
   id: string;
   account: string;
+  asking?: boolean;
 }
 
 export function createBillingStore(deps: BillingDeps) {
@@ -394,6 +400,8 @@ export function createBillingStore(deps: BillingDeps) {
         const waitedFor = awaiting;
         awaiting = null;
         void confirmEnded(w, waitedFor);
+      } else if (!landed && awaiting !== null && toppingUp(waiting)) {
+        void askPaid(w, awaiting);
       }
       if (changed) deps.onChanged(); // the balance shown elsewhere follows, but only when something moved
     };
@@ -417,6 +425,26 @@ export function createBillingStore(deps: BillingDeps) {
     const rereadLater = async (w: Work): Promise<BillingState | null> => {
       await deps.wait(LOOKED_SINCE_MS);
       return reread(w);
+    };
+
+    /** Ask the checkout a top-up is waited for whether it was paid. Once it was, the account is read again, late enough
+     *  for the server to have booked it: that read ends the wait itself when it shows the credits. */
+    const askPaid = async (w: Work, a: Awaiting): Promise<void> => {
+      if (a.asking) return;
+      a.asking = true;
+      try {
+        const view = await fresh(w, deps.api.checkout(w.grant, a.id));
+        if (view.payment_status !== "succeeded") return;
+        ended(w, a);
+        if ((await rereadLater(w)) === null) return;
+        if (awaiting !== a || !toppingUp(get().waiting)) return; // over already, or waiting for something else
+        awaiting = null;
+        set({ waiting: null, notice: "Your payment went through." });
+      } catch {
+        /* the next read asks again */
+      } finally {
+        a.asking = false;
+      }
     };
 
     /** The plan list again, beside a read of the account, while it is on screen: its prices are part of what a question
@@ -469,17 +497,23 @@ export function createBillingStore(deps: BillingDeps) {
       return { since: deps.now(), buys };
     };
 
-    /** Open a payment page and wait for the account to show what it buys (`plan`, or top-up credits: null). False when
-     *  it did not open, or when the work ended while the browser was being asked (then nothing is written). */
-    const openAndWait = async (w: Work, url: string, plan: string | null): Promise<boolean> => {
+    /** Open a payment page and wait for the account to show what it buys (`plan`, or top-up credits: null). When it does
+     *  not open, or the work ended while the browser was being asked, nothing is waited for. `a` is the checkout that
+     *  page pays for, when it is one. */
+    const openAndWait = async (
+      w: Work,
+      url: string,
+      plan: string | null,
+      a?: Awaiting,
+    ): Promise<void> => {
       const opened = await deps.openLink(url, w.grant);
-      if (!live(w)) return false;
+      if (!live(w)) return;
       if (!opened) {
         set({ error: "We couldn't open your browser. Please try again." });
-        return false;
+        return;
       }
+      if (a) awaiting = a; // before the wait shows: a read may ask this checkout about it at once
       set({ waiting: waitFor(plan) });
-      return true;
     };
 
     /** What to do with the checkout a request answered with: open its payment page, or say why not. */
@@ -509,15 +543,15 @@ export function createBillingStore(deps: BillingDeps) {
       }
       if (view.payment_status === "processing") {
         // On its way: the id stays (if it fails, the same page lets the person pay again).
+        awaiting = a;
         set({
           notice: "Your payment is being processed. This page updates as soon as it lands.",
           waiting: waitFor(plan),
         });
-        awaiting = a;
         return;
       }
       // Opened or not, the id stays until the server says how this purchase ended: a retry gets this same checkout.
-      if (await openAndWait(w, view.checkout_url, plan)) awaiting = a;
+      await openAndWait(w, view.checkout_url, plan, a);
     };
 
     const checkout = async (

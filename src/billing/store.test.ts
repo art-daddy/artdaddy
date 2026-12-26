@@ -561,6 +561,66 @@ describe("a payment landing", () => {
     expect(h.s()).toMatchObject(paid);
   });
 
+  const paidFor = (id: string): CheckoutView => ({
+    ...TOPUP_READY,
+    request_id: id,
+    payment_id: "pay_1",
+    payment_status: "succeeded",
+  });
+  const topup = (held: BillingState, credits: number): BillingState => ({
+    ...held,
+    wallet: { ...held.wallet!, topup: credits },
+  });
+  const wentThrough = { waiting: null, notice: "Your payment went through." };
+
+  it("a paid top-up that was spent before it was read ends the wait (art-daddy/backlog#1141)", async () => {
+    const held = stateOf("state_scheduled_downgrade"); // 3500 top-up credits
+    const h = await loaded(held);
+    h.api.createCheckout.mockResolvedValueOnce(TOPUP_READY);
+    await h.s().buyTopup(10);
+    const [id] = h.idsSent();
+    h.api.checkout.mockResolvedValue(paidFor(id));
+
+    await reading(h, topup(held, 3300)); // 1000 bought and 1200 spent since the page opened
+    await vi.waitFor(() => expect(h.s()).toMatchObject(wentThrough));
+    expect(h.api.checkout.mock.calls).toEqual([[h.grant, id]]);
+    expect(h.api.refresh).toHaveBeenCalledTimes(2); // read again after the server said it was paid
+    await h.s().buyTopup(10);
+    expect(h.idsSent()[1]).not.toBe(id); // paid: the next one is a new purchase
+  });
+
+  it("a top-up paid a moment before it is booked is announced by the read that follows", async () => {
+    const held = stateOf("state_scheduled_downgrade");
+    const h = await loaded(held);
+    h.api.createCheckout.mockResolvedValueOnce(TOPUP_READY);
+    await h.s().buyTopup(10);
+    h.api.checkout.mockResolvedValue(paidFor(h.idsSent()[0]));
+    h.api.refresh.mockResolvedValue(topup(held, 4500));
+    h.api.refresh.mockResolvedValueOnce(held); // the payment is in, its credits not yet
+
+    await h.s().refresh({ force: true });
+    await vi.waitFor(() => expect(h.s()).toMatchObject(paid));
+    expect(h.s().state?.wallet?.topup).toBe(4500);
+  });
+
+  it("a top-up's late answer does not end a wait for something else", async () => {
+    const held = stateOf("state_pending_upgrade");
+    const h = await loaded(held);
+    h.api.createCheckout.mockResolvedValueOnce(TOPUP_READY);
+    await h.s().buyTopup(10);
+    const answer = deferred<CheckoutView>();
+    h.api.checkout.mockReturnValueOnce(answer.promise);
+    await reading(h, held);
+    expect(h.api.checkout).toHaveBeenCalledTimes(1);
+
+    h.s().stopWaiting();
+    await h.s().continueUpgrade();
+    answer.resolve(paidFor(h.idsSent()[0]));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(h.s().waiting?.buys).toHaveProperty("plan");
+    expect(h.s().notice).toBeNull();
+  });
+
   it("a payment link that lapses is not a payment (art-daddy/backlog#1141)", async () => {
     const open = stateOf("state_pending_upgrade");
     const h = await loaded(open);
