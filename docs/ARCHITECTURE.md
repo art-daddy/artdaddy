@@ -250,6 +250,11 @@ constraint).
   `protocol.ts` is the message contract. When the web view takes the graphics context
   away, nothing is drawn or reported as drawn until it is back; `previewRuntime.ts` then
   gives the renderer every picture again.
+- **Pictures**: textures keep straight alpha, which the shader multiplies in once
+  (`straightBitmap.ts`). A video layer shows the export's picture of the moment, for a
+  short while the last one (`lastPicture.ts`), or else the poster or nothing; its decoder
+  is fed only as far as it keeps pictures back (`heldFrames.ts`). What each first picture
+  waited for goes to the app's log on this PC (`firstPictureLog.ts`).
 - **Playback**: `transport.ts` + `usePlayback.ts` (the clock / play-head),
   `audioEngine.ts` (WebAudio mix with per-clip volume/fade; the video clip's
   embedded track is muted to avoid double audio).

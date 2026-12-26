@@ -517,8 +517,7 @@ export function startPreviewRuntime(scope: PreviewScope): () => void {
       const last = uploaded.get(layer.source);
       if (frame && (!last || last.replaced || last.timestamp !== frame.timestamp)) {
         const shown = reads.get(video)?.shown;
-        if (shown)
-          renderer.setTexture(pictureOf(layer.source), frame, video.orientation, shown);
+        if (shown) renderer.setTexture(pictureOf(layer.source), frame, video.orientation, shown);
         else renderer.setTexture(pictureOf(layer.source), frame, video.orientation);
         if (!renderer.lost) {
           if (!uploaded.has(layer.source))
