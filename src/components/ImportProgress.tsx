@@ -16,6 +16,7 @@ import {
   setModelDownloadFailure,
   useModelDownload,
 } from "../store/modelDownload";
+import { displayFolder } from "../timeline/exportQuestions";
 import { MODEL_FAILURE_WORDS } from "../tools/modelFailure";
 
 /** The prefetch is loaded on first use, as the app's start loads it: the card only exists after a download
@@ -118,7 +119,7 @@ export default function ImportProgress(): JSX.Element | null {
           className="rounded-md border border-edge bg-panel/95 px-3 py-2 text-xs text-neutral-200 shadow-xl"
         >
           <div className="flex items-baseline justify-between gap-2">
-            <span className="truncate" title={j.path}>
+            <span className="truncate" title={displayFolder(j.path)}>
               {j.name}
             </span>
             <span
