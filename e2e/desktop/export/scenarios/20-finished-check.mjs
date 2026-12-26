@@ -518,7 +518,7 @@ export const scenarios = [
     await openExportDialog(t.d);
     const offered = await t.d.clickText("Fast", { sel: `${DIALOG} [role=radiogroup] label`, ms: 20_000 }).then(() => true, () => false);
     if (!offered) {
-      t.note("the dialog offers no Fast choice on this PC (no graphics chip): not judged");
+      t.note("the dialog offers no Fast choice (parked in this build, FAST_CHOICE_OFFERED false): not judged");
       await t.d.key("Escape");
       return;
     }
@@ -681,11 +681,11 @@ export const scenarios = [
         t.check("while it is checked the card says Checking the file", !!card?.status?.some((s) => /Checking the file/.test(s)), JSON.stringify(card));
         t.check("nothing is saved before the check ends", !existsSync(a.file));
         await shot(t, "checking");
-        nativeDialog(t.pid, ["-Kind", "close"]);
+        const closed = nativeDialog(t.pid, ["-Kind", "close"]);
         const asked = nativeDialog(t.pid, ["-Kind", "message", "-Title", "ArtDaddy", "-Button", "Cancel", "-TimeoutMs", "60000"]);
         t.check("closing during a check asks with the words for a check", asked.ok && flat(asked.text).includes(QUIT_CHECKING), JSON.stringify(asked));
         if (!asked.ok) {
-          t.note(`no box after the first close; page: ${await t.d.eval("document.body.innerText").then((x) => flat(x).slice(0, 500), (e) => e.message)}`);
+          t.note(`no box after the first close (${JSON.stringify(closed)}); page: ${await t.d.eval("document.body.innerText").then((x) => flat(x).slice(0, 500), (e) => e.message)}`);
           t.note(`any box, 30 s more: ${JSON.stringify(nativeDialog(t.pid, ["-Kind", "message", "-Title", "*", "-Button", "Cancel", "-TimeoutMs", "30000"]))}`);
         }
         await t.sleep(2000);
@@ -755,7 +755,10 @@ export const scenarios = [
       await hold.wait("jobs_verify_export", 1, 900_000);
       made = await sha256(path.join(out, partialsOf(out, path.basename(a))[0]));
       await exportOne(client, { output_path: b, resolution: "2160p" });
-      pid = await until(t, () => encoder.suspended()[0] ?? null, 300_000, 200);
+      pid = await until(t, async () => {
+        await answerIfAsked(t);
+        return encoder.suspended()[0] ?? null;
+      }, 300_000, 200);
       t.check("the second export renders while the first is checked", !!pid && alive(pid) && !existsSync(b), `encoder ${pid}; ${partialsIn(out).join(", ")}`);
       nativeDialog(t.pid, ["-Kind", "close"]);
       const asked = nativeDialog(t.pid, ["-Kind", "message", "-Title", "ArtDaddy", "-Button", "OK", "-TimeoutMs", "60000"]);
