@@ -10,7 +10,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { CDP_PORT } from "../app.mjs";
-import { cardState, lockFile, nativeDialog, openExportDialog, startExport, waitForEnd } from "../journey.mjs";
+import { cardState, DIALOG, lockFile, nativeDialog, openExportDialog, startExport, waitForEnd } from "../journey.mjs";
 import { decodesCleanly, ffmpeg, partialsIn, probe, sha256 } from "../media.mjs";
 import { mcpClient } from "../mcp.mjs";
 import { outDir, projectWith } from "./01-dialog.mjs";
@@ -451,6 +451,28 @@ export const scenarios = [
     await t.d.key("Escape");
     const left = [out, ...["folder", "clips", "copies"].map((n) => path.join(t.dir, n))].flatMap((d) => partialsIn(d));
     t.check("no partial is left anywhere", left.length === 0, left.join(", "));
+  }),
+
+  scenario("finished-healthy-fast", async (t) => {
+    await projectWith(t, "fast", [{ file: t.fixtures.busy(30), at: 0 }]);
+    const out = outDir(t);
+    const file = path.join(out, "fast.mp4");
+    await openExportDialog(t.d);
+    const offered = await t.d.clickText("Fast", { sel: `${DIALOG} [role=radiogroup] label`, ms: 20_000 }).then(() => true, () => false);
+    if (!offered) {
+      t.note("the dialog offers no Fast choice on this PC (no graphics chip): not judged");
+      await t.d.key("Escape");
+      return;
+    }
+    await startExport(t.d, t.pid, file);
+    const s = await waitForEnd(t.d, { ms: 600_000 });
+    await shot(t, "fast");
+    const whole = existsSync(file) && decodesCleanly(file);
+    const x264 = existsSync(file) && readFileSync(file).includes("x264 - core");
+    t.note(`Fast: ${s.status} ${s.error ?? ""}; lower ${flat(s.lower)}; x264 in the file ${x264}`);
+    t.check("healthy, the dialog's Fast choice: Done, saved and whole", s.status === "Done" && !!whole && whole.ok && partialsIn(out).length === 0, `${s.status} ${s.error ?? ""} ${whole ? whole.errors : "not saved"}`);
+    t.check("Fast was encoded by the graphics chip, not x264", existsSync(file) && !x264, `x264 ${x264}`);
+    await t.d.key("Escape");
   }),
 
   scenario("finished-recovery", async (t) => {
