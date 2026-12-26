@@ -394,7 +394,9 @@ const PHRASES: Record<string, Phrase> = {
   open_project: {
     bare: "find a project",
     ing: "Finding a project",
-    done: (a, r) => `Found ${quoted(r.name ?? a.project) || "the project"} in your projects`,
+    // A chat saved before the parameter was project_id holds `project`.
+    done: (a, r) =>
+      `Found ${quoted(r.name ?? a.project_id ?? a.project) || "the project"} in your projects`,
   },
   rename_project: {
     bare: "rename the project",

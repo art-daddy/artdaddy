@@ -1392,7 +1392,7 @@
     },
     {
       "name": "duplicate_project",
-      "description": "Save a copy of a project (timeline, library and chat history) as a brand-new project, e.g. a backup before a risky change. Nothing switches: you keep editing the current project and the user's screen stays on it; the copy waits in the user's project list. Name the copy for what it keeps (e.g. 'before the selects'). Defaults to copying the CURRENT project when `project` is omitted. Returns {id, name}.",
+      "description": "Save a copy of a project (timeline, library and chat history) as a brand-new project, e.g. a backup before a risky change. Nothing switches: you keep editing the current project and the user's screen stays on it; the copy waits in the user's project list. Name the copy for what it keeps (e.g. 'before the selects'). Defaults to copying the CURRENT project when `project_id` is omitted. Returns {id, name}.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -1400,9 +1400,9 @@
             "type": "string",
             "description": "Optional. Name for the copy (default '<source> copy')."
           },
-          "project": {
+          "project_id": {
             "type": "string",
-            "description": "Optional. Project id or path to copy; defaults to the current project."
+            "description": "Optional. Id of the project to copy (from list_projects); defaults to the current project."
           }
         },
         "required": [],
@@ -2597,17 +2597,17 @@
     },
     {
       "name": "open_project",
-      "description": "Point the user to an existing project, by its `id` (from list_projects) or a directory path: confirms it exists and that this app can open it. It does NOT switch you or the user's screen: your tools keep acting on the current project. Tell the user to open it from their project list (File > Open Project). Over MCP, manage_project {action:'open', id} switches. Returns {id, name}.",
+      "description": "Point the user to an existing project, by its `id` (from list_projects): confirms it exists and that this app can open it. It does NOT switch you or the user's screen: your tools keep acting on the current project. Tell the user to open it from their project list (File > Open Project). Over MCP, manage_project {action:'open', id} switches. Returns {id, name}.",
       "parameters": {
         "type": "object",
         "properties": {
-          "project": {
+          "project_id": {
             "type": "string",
-            "description": "Project id (from list_projects) or a project directory path."
+            "description": "Id of the project (from list_projects)."
           }
         },
         "required": [
-          "project"
+          "project_id"
         ],
         "additionalProperties": false
       },
@@ -2782,7 +2782,7 @@
     },
     {
       "name": "rename_project",
-      "description": "Rename a project. Defaults to the CURRENT project when `project` is omitted; otherwise pass a project id (from list_projects) or a directory path. The project's id and folder are unchanged. Returns {id, name, path}.",
+      "description": "Rename a project. Defaults to the CURRENT project when `project_id` is omitted; otherwise pass its id (from list_projects). The project's id and folder are unchanged. Returns {id, name}.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -2790,9 +2790,9 @@
             "type": "string",
             "description": "New human-facing project name."
           },
-          "project": {
+          "project_id": {
             "type": "string",
-            "description": "Optional. Project id or path; defaults to the current project."
+            "description": "Optional. Id of the project (from list_projects); defaults to the current project."
           }
         },
         "required": [
@@ -4224,10 +4224,12 @@
         "type": "object",
         "properties": {
           "action": {
-            "type": "string"
+            "type": "string",
+            "description": "What to do: 'list' (each project's id and name, and which one is open), 'current' (the open project), 'open' (switch to the project `id`) or 'create' (make a project named `name`, with optional `aspect` and `fps`, and switch to it)."
           },
           "id": {
-            "type": "string"
+            "type": "string",
+            "description": "Id of the project (from action='list')."
           },
           "name": {
             "type": "string"

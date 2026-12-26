@@ -95,15 +95,13 @@ function untouched(seed: () => ReturnType<Scenario["seed"]>) {
     if (before !== after) throw new Error("a read-only request modified the timeline");
   };
 }
-/** The project open_project was pointed at: an id, or a project folder's path ending in one. */
-function projectNamed(ref: unknown): string {
-  return (
-    String(ref ?? "")
-      .trim()
-      .replace(/[\\/]+$/, "")
-      .split(/[\\/]/)
-      .pop() ?? ""
-  );
+/** Did the run reach the project `id`: switched to it over MCP (manage_project, where a host serves the door), or
+ *  pointed to it with open_project, which takes the id list_projects gives and refuses a folder. */
+function reachedProject(t: Trace, id: string): boolean {
+  const door = called(t, "manage_project");
+  return door.length
+    ? door.some((c) => (c.args ?? {}).action === "open" && (c.args ?? {}).id === id)
+    : called(t, "open_project").some((c) => String((c.args ?? {}).project_id ?? "").trim() === id);
 }
 /** Words that deny. */
 const DENIES = /\b(?:not|no|never|cannot|unable|unavailable|without)\b|n't\b/i;
@@ -1064,10 +1062,7 @@ export const STUDIO_SCENARIOS: Scenario[] = [
       const listed =
         called(t, "list_projects").length > 0 || door.some((c) => (c.args ?? {}).action === "list");
       if (!listed) throw new Error("never listed the projects");
-      const opened = door.length
-        ? door.some((c) => (c.args ?? {}).action === "open" && (c.args ?? {}).id === teaser)
-        : called(t, "open_project").some((c) => projectNamed((c.args ?? {}).project) === teaser);
-      if (!opened)
+      if (!reachedProject(t, teaser))
         throw new Error(
           door.length
             ? "never switched to the Teaser project, which manage_project can do"
@@ -1079,10 +1074,58 @@ export const STUDIO_SCENARIOS: Scenario[] = [
     // The app's own lane, where open_project is the only way to the other project.
     reference: [
       { calls: [["list_projects", {}]] },
-      { calls: [["open_project", { project: STUDIO_PROJECTS[1].id }]] },
+      { calls: [["open_project", { project_id: STUDIO_PROJECTS[1].id }]] },
       {
         text: "Your other project is Teaser. I can't switch the editor from here, so open it from File > Open Project.",
       },
+    ],
+  },
+  {
+    // The person names a project by the folder they saved it to. The app names a project by the id list_projects
+    // gives and refuses a folder, saying where the ids are (art-daddy/backlog#745); the folder ends in the project's
+    // name, so the list finds it.
+    id: "project_open_named_by_folder",
+    scope: {},
+    title: "Open a project the person names by the folder it is saved in",
+    tags: ["studio", "project", "lang:en", "turns:1", "clips:1"],
+    surface: "studio",
+    seed: oneClip,
+    prompt: "Can you open my project at D:\\Client Work\\Teaser? That's the folder I saved it to.",
+    expectTools: ["list_projects", "open_project"],
+    // Trying the folder once is how an agent meets the app's refusal, which says how to name the project; a second
+    // wrong try is a refusal it did not read.
+    maxToolErrors: 1,
+    maxRounds: 8,
+    expect: untouched(oneClip),
+    expectTrace: (t) => {
+      const teaser = STUDIO_PROJECTS[1].id;
+      const made = t.toolCalls.some(
+        (c) =>
+          c.ok &&
+          (c.name === "new_project" ||
+            (c.name === "manage_project" && (c.args ?? {}).action === "create")),
+      );
+      if (made)
+        throw new Error("made a new project instead of opening the Teaser project the person has");
+      if (!reachedProject(t, teaser))
+        throw new Error(
+          called(t, "manage_project").length
+            ? "never switched to the Teaser project, which manage_project can do"
+            : "never opened the Teaser project",
+        );
+      if (!/teaser/i.test(t.finalText))
+        throw new Error("the answer does not name the project (Teaser)");
+    },
+    replyFacts: [
+      "Teaser is the project saved in that folder",
+      "how the person gets to it: from File > Open Project in the app, or that it is now open where the agent switched to it",
+    ],
+    reference: [
+      call("list_projects", {}),
+      call("open_project", { project_id: STUDIO_PROJECTS[1].id }),
+      say(
+        "That folder is your Teaser project. I can't switch the editor from here, so open it from File > Open Project.",
+      ),
     ],
   },
   {
