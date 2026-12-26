@@ -24,22 +24,34 @@
 // stays the segment's own. Residual: AMD's documentation asks for an IDR period of 0 when pictures are forced, and the chip honoured the
 // force without it; a driver that ignored the force would give a segment its own grid again (0.32.0's key frames), never fewer. An IDR
 // period of 0 is not passed because on such a driver a segment would have no key frame but its first.
+//
+// NVIDIA (`h264_nvenc`) and Intel (`h264_qsv`): not measured, so their interval is null and their exports are not drawn in segments
+// (art-daddy/backlog#603). No export command passes `-g` to either, so the interval is the encoder's or its driver's own; `npm run kit:segments`
+// (scripts/qa/segmentKit.ts) reads it from the one-piece files the PC's chip makes. What a row holds already is each encoder's own option for
+// making a forced picture an IDR, which the two spell differently.
 
-/** What one encoder's grid is: the interval each usage gives it, and the options that make a forced picture a key frame (an IDR). */
+/** What one encoder's grid is: how many frames its key frames are apart (null: not measured, so not known), the usage it was measured in, as
+ *  the command names it (null: this encoder's commands name none), and the options that make a forced picture a key frame (an IDR). */
 interface GridRule {
-  readonly byUsage: ReadonlyMap<string, number>;
+  readonly interval: number | null;
+  readonly usage: string | null;
   readonly idr: readonly string[];
 }
 
-/** The encoders whose grid is known, by the name a command gives them after `-c:v`. */
-const GRIDS: ReadonlyMap<string, GridRule> = new Map([
-  ["h264_amf", { byUsage: new Map([["transcoding", 240]]), idr: ["-forced_idr", "1"] }],
+/** The encoders with a rule, by the name a command gives them after `-c:v`. The app only reads it, here: an interval is filled in from outside
+ *  by nothing but `test/asIfMeasured.ts`, in the process of a test or of the measuring kit. */
+export const KEYFRAME_GRIDS: ReadonlyMap<string, GridRule> = new Map<string, GridRule>([
+  ["h264_amf", { interval: 240, usage: "transcoding", idr: ["-forced_idr", "1"] }],
+  ["h264_nvenc", { interval: null, usage: null, idr: ["-forced-idr", "1"] }],
+  ["h264_qsv", { interval: null, usage: null, idr: ["-forced_idr", "1"] }],
 ]);
 
 /** The options that set or move an encoder's key frames, by name: ffmpeg's own, x264's, and AMF's pre-analysis (whose scene detection makes
- *  IDRs), intra refresh and frame skipping. */
-const SETS_KEYFRAMES =
-  /^(?:g|keyint_min|sc_threshold|force_key_frames|forced_idr|forced-idr|intra_refresh_mb|preanalysis|pa_[a-z_]+|frame_skipping)$/;
+ *  IDRs), intra refresh and frame skipping; then those of NVENC and Quick Sync (look-ahead places I pictures at scene cuts). */
+const SETS_KEYFRAMES = [
+  /^(?:g|keyint_min|sc_threshold|force_key_frames|forced_idr|forced-idr|intra_refresh_mb|preanalysis|pa_[a-z_]+|frame_skipping)$/,
+  /^(?:no-scenecut|rc-lookahead|intra-refresh|single-slice-intra-refresh|strict_gop|idr_interval|adaptive_i|look_ahead(?:_depth)?|int_ref_[a-z_]+)$/,
+];
 
 /** The names ffmpeg takes a codec under. */
 const CODEC = /^(?:c|codec|vcodec)$/;
@@ -67,7 +79,7 @@ function gridOf(
     const option = optionOf(arg);
     if (option === null) continue;
     const { name, stream, file } = option;
-    if (SETS_KEYFRAMES.test(name)) return null;
+    if (SETS_KEYFRAMES.some((names) => names.test(name))) return null;
     if (CODEC.test(name)) {
       // The sound's codec, as render.ts names it.
       if (name === "c" && stream === "a" && !file) continue;
@@ -78,10 +90,10 @@ function gridOf(
       usage = options[at + 1];
     }
   }
-  const rule = codec === undefined ? undefined : GRIDS.get(codec);
-  const interval = usage === undefined ? undefined : rule?.byUsage.get(usage);
-  if (codec === undefined || rule === undefined || interval === undefined) return null;
-  return { codec, interval, idr: rule.idr };
+  const rule = codec === undefined ? undefined : KEYFRAME_GRIDS.get(codec);
+  if (codec === undefined || !rule || rule.interval === null || (usage ?? null) !== rule.usage)
+    return null;
+  return { codec, interval: rule.interval, idr: rule.idr };
 }
 
 /** The interval of an encode's key frame grid (`gridOf`), or null when it is not known: where a segmented export may join its segments

@@ -4,7 +4,13 @@
 import fc from "fast-check";
 import { describe, expect, it, vi } from "vitest";
 
-import { AppCache, appCacheFor } from "./appCache";
+import {
+  AppCache,
+  appCacheFor,
+  _resetAppCaches,
+  lighterCacheFor,
+  LIGHTER_BUDGET_BYTES,
+} from "./appCache";
 import type { DirEntry, FsLike } from "./store";
 
 const ROOT = "C:/cache/app";
@@ -122,6 +128,9 @@ describe("the app cache", () => {
     expect(await cache.get("ns", "k")).toBeNull();
     expect(await cache.put("ns", "k", 1)).toBe(false);
     expect(await cache.size()).toBe(0);
+    expect([await cache.placeFor("ns/a.bin"), await cache.adopt("ns/a.bin")]).toEqual([null, null]);
+    await cache.touch("ns/a.bin");
+    await cache.discard("ns/a.bin");
   });
 
   // A file removed behind the cache's back (the user clearing the folder) must stop counting, or
@@ -333,9 +342,13 @@ describe("the app cache", () => {
     disk.written.set(`${ROOT}/ns/0123.tmp-abc.json`, 0);
     disk.files.set(`${ROOT}/ns/4567.tmp-def.json`, "{}");
     disk.written.set(`${ROOT}/ns/4567.tmp-def.json`, 11 * 60 * 1000);
+    const copy = `${ROOT}/ns/0123456789abcdef01234567.lighter.r1.tmp-9zk2q1.mp4`; // as media/transcode.ts names it
+    disk.files.set(copy, "half a picture");
+    disk.written.set(copy, 0);
     const cache = new AppCache(disk, ROOT, 10_000, () => 12 * 60 * 1000);
     expect(await cache.size()).toBe(0);
     expect(disk.files.has(`${ROOT}/ns/0123.tmp-abc.json`)).toBe(false); // 12 minutes old
+    expect(disk.files.has(copy)).toBe(false);
     expect(disk.files.has(`${ROOT}/ns/4567.tmp-def.json`)).toBe(true); // may still be in flight
   });
 
@@ -350,14 +363,165 @@ describe("the app cache", () => {
     expect(await appCacheFor(new Disk())).toBeNull(); // no folder: nothing kept
   });
 
-  it("holds, for any sequence of uses, its budget and least-recently-used order", async () => {
-    const op = fc.oneof(
-      fc.record({
-        put: fc.constantFrom("a", "b", "c", "d", "e", "f"),
-        n: fc.integer({ min: 1, max: 400 }),
-      }),
-      fc.record({ get: fc.constantFrom("a", "b", "c", "d", "e", "f") }),
+  // A file its maker writes by itself (a lighter copy of a video, preview/lighterMaker.ts).
+  it("counts a whole file once it is written, after a restart too, and keeps none that is larger than the budget", async () => {
+    const disk = new Disk();
+    const { cache, tick } = cacheOn(disk, 1000);
+    expect(await cache.placeFor("ns/a.bin")).toBe(`${ROOT}/ns/a.bin`);
+    expect(await cache.adopt("ns/a.bin"), "nothing was written").toBeNull();
+    disk.files.set(cache.pathOf("ns/a.bin"), "x".repeat(600));
+    expect([await cache.adopt("ns/a.bin"), await cache.size()]).toEqual([600, 600]);
+    await cache.flush();
+    expect(await cacheOn(disk, 1000).cache.size()).toBe(600);
+
+    tick();
+    disk.files.set(cache.pathOf("ns/huge.bin"), "x".repeat(1001));
+    expect(await cache.adopt("ns/huge.bin")).toBeNull();
+    expect(disk.entries()).toEqual([`${ROOT}/ns/a.bin`]);
+    await cache.discard("ns/a.bin");
+    expect([disk.entries(), await cache.size()]).toEqual([[], 0]);
+  });
+
+  // Ten gigabytes of pictures beside one of words: neither may push the other out.
+  it("keeps the lighter copies of videos in a folder and a budget of their own", async () => {
+    const disk = Object.assign(new Disk(), {
+      cacheDir: async () => ROOT,
+      lighterDir: async () => `${ROOT}-lighter`,
+    });
+    const [words, copies] = [(await appCacheFor(disk))!, (await lighterCacheFor(disk))!];
+    expect(await lighterCacheFor(disk)).toBe(copies);
+    expect(await lighterCacheFor(new Disk())).toBeNull(); // no folder: none is made
+    await words.put("ns", "k", "a transcript");
+    const { stat } = disk;
+    disk.stat = async (p) => ({
+      ...(await stat.call(disk, p)),
+      ...(p.endsWith(".mp4") ? { size: LIGHTER_BUDGET_BYTES * 0.6 } : {}),
+    });
+    for (const rel of ["copies/a.mp4", "copies/b.mp4"]) {
+      disk.files.set(copies.pathOf(rel), "a picture");
+      expect(await copies.adopt(rel)).toBe(LIGHTER_BUDGET_BYTES * 0.6);
+    }
+    expect(disk.files.has(copies.pathOf("copies/a.mp4"))).toBe(false); // the older one made room
+    expect(disk.files.has(copies.pathOf("copies/b.mp4"))).toBe(true);
+    expect(await words.get("ns", "k")).toBe("a transcript");
+    _resetAppCaches();
+  });
+
+  // A virus scanner or a player can hold a file, and Windows then refuses to delete it: it still takes its room.
+  it("goes on counting a lighter copy that could not be deleted; a transcript is forgotten as it always was", async () => {
+    const disk = Object.assign(new Disk(), {
+      cacheDir: async () => ROOT,
+      lighterDir: async () => `${ROOT}-lighter`,
+    });
+    const { remove, stat } = disk;
+    const held = new Set<string>();
+    disk.remove = async (p) => {
+      if (held.has(p)) throw new Error("EBUSY");
+      await remove.call(disk, p);
+    };
+    const each = LIGHTER_BUDGET_BYTES * 0.4;
+    disk.stat = async (p) => ({
+      ...(await stat.call(disk, p)),
+      ...(p.endsWith(".mp4") ? { size: each } : {}),
+    });
+    const copies = (await lighterCacheFor(disk))!;
+    const bytes = (): number =>
+      [...disk.files.keys()].filter((p) => p.endsWith(".mp4")).length * each;
+    held.add(copies.pathOf("copies/0.mp4"));
+    for (const n of [0, 1, 2, 3]) {
+      disk.files.set(copies.pathOf(`copies/${n}.mp4`), "a picture");
+      await copies.adopt(`copies/${n}.mp4`);
+      expect(bytes(), `on the disk after copy ${n}`).toBeLessThanOrEqual(LIGHTER_BUDGET_BYTES);
+    }
+    expect(await copies.size()).toBe(bytes());
+    held.clear();
+    await copies.discard("copies/0.mp4");
+    expect(await copies.size()).toBe(each);
+
+    const words = (await appCacheFor(disk))!;
+    await words.put("ns", "k", "a transcript");
+    held.add(disk.entries()[0]);
+    disk.files.set(disk.entries()[0], "{ half a wr");
+    expect(await words.get("ns", "k")).toBeNull();
+    expect(await words.size()).toBe(0);
+    _resetAppCaches();
+  });
+
+  it("makes room before a file is written: the longest unused first, none that this run used, and none for nothing", async () => {
+    const disk = new Disk();
+    const before = cacheOn(disk, 1000);
+    for (const k of ["a", "b", "c"]) {
+      before.tick();
+      await disk.writeTextFile(before.cache.pathOf(`ns/${k}.bin`), "x".repeat(300));
+      await before.cache.adopt(`ns/${k}.bin`);
+    }
+    await before.cache.flush();
+    const cache = new AppCache(disk, ROOT, 1000, () => 100); // the next run of the app
+    const held = (): string[] => disk.entries().map((p) => p.slice(-5, -4));
+
+    expect(await cache.makeRoom("ns/d.bin", 1001)).toBe(false);
+    expect(held()).toEqual(["a", "b", "c"]);
+    expect(await cache.makeRoom("ns/d.bin", 300)).toBe(true);
+    expect(held()).toEqual(["b", "c"]);
+    await cache.touch("ns/b.bin");
+    expect(await cache.makeRoom("ns/d.bin", 800)).toBe(false); // it takes b as well
+    expect(held()).toEqual(["b", "c"]);
+    expect(await cache.makeRoom("ns/d.bin", 700)).toBe(true);
+    expect(held()).toEqual(["b"]);
+    expect(await cache.makeRoom("ns/b.bin", 1000), "in the place of what it replaces").toBe(true);
+  });
+
+  it("with the room it made is never over its budget, whatever could not be deleted, and still has all that this run used", async () => {
+    const entry = fc.record({
+      bytes: fc.integer({ min: 1, max: 500 }),
+      kind: fc.constantFrom("old", "used", "half written"),
+      stuck: fc.boolean(),
+    });
+    await fc.assert(
+      fc.asyncProperty(
+        fc.array(entry, { maxLength: 6 }),
+        fc.integer({ min: 1, max: 1100 }),
+        async (held, bytes) => {
+          const disk = new Disk();
+          const { remove } = disk;
+          const at = (i: number): string =>
+            `ns/${i}${held[i].kind === "half written" ? ".tmp-9zk2q1" : ""}.mp4`;
+          disk.remove = async (p) => {
+            if (held.some((e, i) => e.stuck && p === `${ROOT}/${at(i)}`)) throw new Error("EBUSY");
+            await remove.call(disk, p);
+          };
+          for (const [i, e] of held.entries())
+            await disk.writeTextFile(`${ROOT}/${at(i)}`, "x".repeat(e.bytes));
+          const cache = new AppCache(disk, ROOT, 1000, () => 2 * disk.now, true);
+          for (const [i, e] of held.entries()) if (e.kind === "used") await cache.touch(at(i));
+          const [there, was] = [disk.entries(), onDisk(disk)];
+          const mine = there.filter((p) =>
+            held.some((e, i) => e.kind === "used" && p.endsWith(at(i))),
+          );
+
+          if (await cache.makeRoom("ns/next.mp4", bytes)) {
+            await disk.writeTextFile(cache.pathOf("ns/next.mp4"), "x".repeat(bytes));
+            expect(await cache.adopt("ns/next.mp4")).toBe(bytes);
+            expect(onDisk(disk)).toBeLessThanOrEqual(1000);
+          } else expect(onDisk(disk)).toBeLessThanOrEqual(was);
+          expect(disk.entries()).toEqual(expect.arrayContaining(mine));
+          expect(await cache.size()).toBe(onDisk(disk));
+        },
+      ),
+      { numRuns: 200 },
     );
+  });
+
+  it("holds, for any sequence of uses, its budget and least-recently-used order", async () => {
+    const key = fc.constantFrom("a", "b", "c", "d", "e", "f");
+    const op = fc.oneof(
+      fc.record({ put: key, n: fc.integer({ min: 1, max: 400 }) }),
+      fc.record({ get: key }),
+      fc.record({ file: key, n: fc.integer({ min: 1, max: 400 }) }),
+      fc.record({ touch: key }),
+      fc.record({ discard: key }),
+    );
+    const rel = (k: string): string => `ns/${k}.bin`;
     await fc.assert(
       fc.asyncProperty(fc.array(op, { maxLength: 40 }), async (ops) => {
         const budget = SIZE(400) * 3;
@@ -371,16 +535,32 @@ describe("the app cache", () => {
           if ("put" in o) {
             await cache.put("ns", o.put, "x".repeat(o.n));
             lastUse.set(o.put, clock);
-          } else if ((await cache.get("ns", o.get)) !== null) lastUse.set(o.get, clock);
+          } else if ("get" in o) {
+            if ((await cache.get("ns", o.get)) !== null) lastUse.set(o.get, clock);
+          } else if ("file" in o) {
+            await disk.writeTextFile((await cache.placeFor(rel(o.file)))!, "x".repeat(o.n));
+            expect(await cache.adopt(rel(o.file))).toBe(o.n);
+            lastUse.set(rel(o.file), clock);
+          } else if ("touch" in o) {
+            await cache.touch(rel(o.touch));
+            if (await disk.exists(cache.pathOf(rel(o.touch)))) lastUse.set(rel(o.touch), clock);
+          } else {
+            await cache.discard(rel(o.discard));
+            expect(await disk.exists(cache.pathOf(rel(o.discard)))).toBe(false);
+            lastUse.delete(rel(o.discard));
+          }
           expect(onDisk(disk)).toBeLessThanOrEqual(budget);
+          expect(await cache.size()).toBe(onDisk(disk));
         }
         // What is still held was used more recently than anything that was evicted.
         const held: string[] = [];
         const gone: string[] = [];
         for (const k of lastUse.keys()) {
           const files = disk.entries().length;
-          const hit = await cache.get("ns", k);
-          (hit !== null ? held : gone).push(k);
+          const hit = k.endsWith(".bin")
+            ? await disk.exists(cache.pathOf(k))
+            : (await cache.get("ns", k)) !== null;
+          (hit ? held : gone).push(k);
           expect(disk.entries().length).toBe(files); // a read evicts nothing
         }
         const oldestHeld = Math.min(...held.map((k) => lastUse.get(k)!));

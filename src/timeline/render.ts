@@ -113,6 +113,7 @@ import {
   type SegmentFacts,
 } from "./exportSegments";
 import { keyframeInterval, segmentKeyframeArgs } from "./keyframeGrid";
+import { segmentMakerOf, segmentMakerSwitchedOff, segmentsAtOnce } from "./segmentMakers";
 import { exportFlag, type ExportFlagName } from "../api/exportFlags";
 import { clipKind, rendersAsStill } from "./helpers";
 import { extOf, kindOf, REPLAYED_STILL_EXTS } from "../media/formats";
@@ -1887,7 +1888,9 @@ function segmentFacts(
     look: false,
     lean: !options.lean ? "none" : options.lean.plain === true ? "plain" : "on",
     capped: options.maxDurationSec !== undefined,
-    switchedOff: options.segments === false,
+    switchedOff:
+      options.segments === false ||
+      segmentMakerSwitchedOff(encodingMaker(streamed.output, options)),
     encoder: finalEncoderKind(streamed.output, options.mode, { chip: options.chip }),
     maker: options.chip ?? null,
     fps,
@@ -1898,6 +1901,16 @@ function segmentFacts(
     height: streamed.output.height,
     sound: streamed.audio !== undefined,
   };
+}
+
+/** The maker whose chip encodes an export, or null where the processor does: an export may name a chip that does not encode it. Its segments
+ *  are that maker's (segmentMakers.ts): the switch that takes them away, and how many run at once. */
+function encodingMaker(
+  output: CompiledRenderPlan["output"],
+  options: Pick<ExportOptions, "mode" | "chip">,
+): ChipMaker | null {
+  const kind = finalEncoderKind(output, options.mode, { chip: options.chip });
+  return kind === "chip" ? (options.chip ?? null) : null;
 }
 
 /** The names ffprobe gives a colour fact a stream does not say for certain. */
@@ -4277,7 +4290,7 @@ function segmentedChipPlanOnce(
     const prefix = segmentPrefix(index);
     // The end card follows the video's last frame, so only the last segment draws it; every segment carries the watermark over its own frames.
     // No final paces a segment, so, as in the chip's one pass, its clips' decoders set its pace: they take the threads the decoder budget gives
-    // them (fix 3, decoderBudget.ts) on the export's memory ceiling shared by the segments that may run at once (SEGMENTS_AT_ONCE), so those
+    // them (fix 3, decoderBudget.ts) on the export's memory ceiling shared by the segments that may run at once (segmentsAtOnce), so those
     // segments' decoders together hold no more than one command's may. One segment of the 10-minute vertical edit on this PC's AMD chip took
     // 40.0 s on one decoder thread a clip and 19.6 s on four, every packet the chip made the same (E-THREADS, 10 Dec 2026). Without a ceiling
     // (a plan not built for this PC's memory) they keep their producer's one thread a clip.
@@ -4296,7 +4309,8 @@ function segmentedChipPlanOnce(
         memoryCeiling:
           options.memoryCeiling === undefined
             ? undefined
-            : options.memoryCeiling / SEGMENTS_AT_ONCE,
+            : options.memoryCeiling /
+              segmentsAtOnce(encodingMaker(streamed.output, options), SEGMENTS_AT_ONCE),
         segmentPart: true,
       },
       undefined,
@@ -7143,10 +7157,11 @@ interface HandOverGate {
 /** The one answer the queue's door reads (the spec's `replan`, exportQueue.ts `confirmExportRequest`) and the hand-over reads once more
  *  (`prepareRenderSubmission`'s `run`, asked by the supervisor after its last wait: jobSupervisor.ts `handOver`), so a switch turned off while
  *  the export waits on anything after the door is read with nothing awaited between the reading and the hand-over. It reads every switch that
- *  shapes how an export already planned is run: `segments` for an export drawn in segments (its segments, and the app process running them
- *  side by side, `renderParallel`, are that one switch), and the switches of the four threads ({@link switchesAllow}: the streamed final's x264
- *  on STREAMED_X264_THREADS, the restart that makes them safe, {@link restartsItself}, and the encoder's choice they shape). Once `segments` is
- *  off the export is built without them ({@link unsegmentedSubmission}, planned again as the switches of the four threads stand); otherwise it
+ *  shapes how an export already planned is run: for one drawn in segments, `segments` and the chip maker's own switch (segmentMakers.ts): either
+ *  takes its segments away, and with them `renderParallel`, the app process running them side by side; and the switches of the four threads
+ *  ({@link switchesAllow}: the streamed final's x264 on STREAMED_X264_THREADS, the restart that makes them safe, {@link restartsItself}, and
+ *  the encoder's choice they shape). Once a switch of its segments is off the export is built without them
+ *  ({@link unsegmentedSubmission}, planned again as the switches of the four threads stand); otherwise it
  *  is planned again as those stand. And it reads, whatever the plan's shape, the switches that let the app start an export by itself: the app's
  *  own restart of a failed export (`carry.restart` of kind `auto`) goes on only while `auto_restart` and its reason's switch are on
  *  (exportRestart.ts `restartSwitchedOn`, the reading the decision to restart made), so one turned off between that decision and the hand-over
@@ -7163,7 +7178,9 @@ function handOverGate(
   const threads = shapedBySwitches(plan);
   const restart = carry?.restart?.kind === "auto" ? carry.restart : null;
   if (!segmented && !threads && !restart) return null;
-  const segmentsAllow = (): boolean => !segmented || exportFlag("segments");
+  const segmentsAllow = (): boolean =>
+    !segmented ||
+    (exportFlag("segments") && !segmentMakerSwitchedOff(segmentMakerOf(plan.encoder)));
   const restartAllowed = (): boolean =>
     !restart ||
     restartSwitchedOn(restart.meta.reason, (name) => exportFlag(name as ExportFlagName));
@@ -7403,7 +7420,7 @@ export async function prepareRenderSubmission(
                 ? {
                     renderParallel: {
                       independent: [0, renderPlan.steps.length - 1],
-                      width: SEGMENTS_AT_ONCE,
+                      width: segmentsAtOnce(segmentMakerOf(renderPlan.encoder), SEGMENTS_AT_ONCE),
                     },
                   }
                 : {}),
