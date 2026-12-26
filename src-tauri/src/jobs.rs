@@ -2059,9 +2059,18 @@ impl Supervisor {
   }
 
   fn claim_export_output(&self, id: &str) -> Result<workspace::OutputClaim, String> {
-    let path = self.deliveries.lock().map_err(|error| error.to_string())?.get(id)
-      .ok_or("output capacity has no admitted delivery")?.stage_path.clone();
-    self.workspace.claim_output(&Self::workspace_key(Path::new(&path)), &|| {
+    // A later step claims under the root its export already holds: once the drive has gone, the stage path may resolve
+    // elsewhere, and the step would wait for that claim for ever (backlog#1120).
+    let held = self.lock().jobs.get(id).and_then(|job| job.output_root.clone());
+    let root = match held {
+      Some(root) => root,
+      None => {
+        let path = self.deliveries.lock().map_err(|error| error.to_string())?.get(id)
+          .ok_or("output capacity has no admitted delivery")?.stage_path.clone();
+        Self::workspace_key(Path::new(&path))
+      }
+    };
+    self.workspace.claim_output(&root, &|| {
       let entries = self.deliveries.lock().map_err(|error| error.to_string())?;
       let entry = entries.get(id).ok_or("output intent vanished while waiting for temporary capacity")?;
       self.journal()?.validate_delivery(entry)?;
@@ -8100,28 +8109,38 @@ mod export_delivery_tests {
       meta: serde_json::json!({ "kind": "export", "plan": { "sources": sources } }) }
   }
 
-  // art-daddy/backlog#1120: the claim is let go under the root it was taken under. A destination reached through a drive that
-  // has gone (as a `subst` letter goes) no longer resolves there, and the claim it kept held every later export.
-  #[test]
-  fn an_export_whose_drive_is_gone_gives_back_its_output_claim() {
-    let dir = tempfile::tempdir().unwrap();
-    let (volume, drive) = (dir.path().join("volume"), dir.path().join("drive"));
+  /// `film`'s stage on a folder reached through a link, as a drive: removing the link pulls it (`pull`).
+  fn on_a_drive(dir: &Path, jobs: &Supervisor) -> (PathBuf, String) {
+    let (volume, drive) = (dir.join("volume"), dir.join("drive"));
     std::fs::create_dir_all(volume.join("clips")).unwrap();
     #[cfg(windows)]
     assert!(std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&drive).arg(&volume)
       .stdout(std::process::Stdio::null()).status().unwrap().success());
     #[cfg(unix)]
     std::os::unix::fs::symlink(&volume, &drive).unwrap();
-    let (jobs, started) = handed(dir.path());
-    intent(&jobs, &volume.join("clips"), "film");
+    intent(jobs, &volume.join("clips"), "film");
     let stage = drive.join("clips").join("film.partial").to_string_lossy().into_owned();
     jobs.deliveries.lock().unwrap().get_mut("film").unwrap().stage_path = stage.clone();
+    (drive, stage)
+  }
+
+  fn pull(drive: &Path) {
+    #[cfg(windows)]
+    std::fs::remove_dir(drive).unwrap();
+    #[cfg(unix)]
+    std::fs::remove_file(drive).unwrap();
+  }
+
+  // art-daddy/backlog#1120: the claim is let go under the root it was taken under. A destination reached through a drive that
+  // has gone (as a `subst` letter goes) no longer resolves there, and the claim it kept held every later export.
+  #[test]
+  fn an_export_whose_drive_is_gone_gives_back_its_output_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let (jobs, started) = handed(dir.path());
+    let (drive, stage) = on_a_drive(dir.path(), &jobs);
     jobs.submit(render_of("film", &stage, None)).unwrap();
     let (_, ended) = started.recv_timeout(HANG).unwrap();
-    #[cfg(windows)]
-    std::fs::remove_dir(&drive).unwrap();
-    #[cfg(unix)]
-    std::fs::remove_file(&drive).unwrap();
+    pull(&drive);
     ended(ProcEvent::Exit(Some(-1)));
     let polls = std::cell::Cell::new(0);
     let next = jobs.workspace.claim_output("next", &|| {
@@ -8129,6 +8148,24 @@ mod export_delivery_tests {
       if polls.get() > 20 { Err("the export on the gone drive still holds its claim".into()) } else { Ok(()) }
     });
     assert_eq!(next.err(), None);
+  }
+
+  // art-daddy/backlog#1120: a later step claims under the root its export already holds, so it never waits for that claim,
+  // although its stage path resolves elsewhere once the drive has gone.
+  #[test]
+  fn a_later_step_of_an_export_whose_drive_is_gone_does_not_wait_for_its_own_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let (jobs, started) = handed(dir.path());
+    let (drive, stage) = on_a_drive(dir.path(), &jobs);
+    let scratch = jobs.stage_render_scratch("film", vec![], vec![]).unwrap();
+    let spec = JobSpec { args: vec!["-f".into(), "nut".into(), "part.nut".into()], steps: vec![vec![stage.clone()]],
+      cwd: Some(scratch), ..render_of("film", &stage, None) };
+    jobs.submit(spec).unwrap();
+    let (_, first) = started.recv_timeout(HANG).unwrap();
+    pull(&drive);
+    std::thread::spawn(move || first(ProcEvent::Exit(Some(0))));
+    let second = started.recv_timeout(HANG).map(|(id, _)| id);
+    assert_eq!(second.as_deref(), Ok("film"), "the second step waits for its own export's claim");
   }
 
   // art-daddy/backlog#1120: an export refused as it starts (its source went with the drive) ends on the thread that starts
