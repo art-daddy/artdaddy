@@ -1,6 +1,7 @@
 // No report may hold the name of a person's file, a folder of theirs or their user name, and the words
-// that find the fault must stay (art-daddy/backlog#1115). Every case goes through composeBody, where an
-// export report is shaped, both for a new report and for one an older version stored.
+// that find the fault must stay (art-daddy/backlog#1115). Nor a login in a web address
+// (art-daddy/backlog#1144). Every case goes through composeBody, where an export report is shaped, both for
+// a new report and for one an older version stored.
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 
@@ -321,6 +322,42 @@ const CASES: ReadonlyArray<readonly [string, string, string]> = [
     "[path] was not found",
   ],
   ["a cut name with a year's apostrophe", "value 'Zqa '90s mix...", "value '[path]..."],
+  // art-daddy/backlog#1144: a web address can carry a login, a user name and a password.
+  [
+    "a login in a web address",
+    "Server returned 403 for https://Zqmia:Zqp%40ss@store.example.com/u/Zq/Zq.mp4",
+    "Server returned 403 for https://store.example.com/[path]",
+  ],
+  [
+    "a login the browser refuses to fetch",
+    "Request cannot be constructed from a URL that includes credentials: https://Zqmia:Zqpw@example.com/",
+    "Request cannot be constructed from a URL that includes credentials: https://example.com/",
+  ],
+  [
+    "a user name alone, with no path",
+    "could not reach https://Zqmia@example.com",
+    "could not reach https://example.com",
+  ],
+  [
+    "a password with an @ and a ? on a stream's address",
+    "rtmp://Zqmia:Zq@pa?ss@live.example.com/app: Input/output error",
+    "rtmp://live.example.com/app: Input/output error",
+  ],
+  [
+    "a login on our own server",
+    "request failed: https://Zqmia:Zqpw@api.artdaddy.app/generate/video (502)",
+    "request failed: https://api.artdaddy.app/generate/video (502)",
+  ],
+  [
+    "a login behind escaped slashes",
+    '{"url":"https:\\/\\/Zqmia:Zqpw@example.com"}',
+    '{"url":"https:\\/\\/example.com"}',
+  ],
+  [
+    "an @ in a query, which is no login",
+    "see https://example.com?to=a@b.org",
+    "see https://example.com/[path]",
+  ],
 ];
 
 const KEPT = [
@@ -394,6 +431,19 @@ describe("what a report says about a failure", () => {
   it("takes the names out of the quality field too", () => {
     const body = composeBody({ status: "failed", quality: "C:\\Zq\\a.mp4" });
     expect(body?.quality).toBe("[file].mp4");
+  });
+
+  it("takes a login out wherever a cut fell in its address", () => {
+    const address = "https://Zqzq:zqzqzqzq@files.example.com";
+    for (let k = 1; k < address.length; k++) {
+      // A cut an older version made, and the line a tool leaves where it cuts.
+      for (const cut of [" ... ", "\n…[900 chars elided]…\n"]) {
+        const raw = `GET ${address.slice(0, k)}${cut}${address.slice(k)}: Server returned 403`;
+        const out = sent(raw);
+        expect(out, raw).not.toMatch(/[zq]/i);
+        expect(out, raw).toContain(": Server returned 403");
+      }
+    }
   });
 });
 
@@ -490,6 +540,11 @@ describe("the address in an error's trail", () => {
     ["http://tauri.localhost/Zq%20a.MOV", "http://tauri.localhost/[file].mov"],
     ["/assets/Zq.mp4?v=2", "/assets/[file].mp4?v=2"],
     ["/assets/effects.json", "/assets/effects.json"],
+    [
+      "https://Zqmia:Zqpw@api.artdaddy.app/generate/video",
+      "https://api.artdaddy.app/generate/video",
+    ],
+    ["ws://Zqmia:Zqpw@localhost:7861/socket", "ws://localhost:7861/socket"],
   ])("makes %s safe", (url, safe) => {
     expect(scrubPrivateUrl(url)).toBe(safe);
   });
@@ -598,6 +653,28 @@ describe("no name survives, the fault's words do", () => {
         expect(out).not.toContain("Zq");
         expect(out).toContain(kept);
       }),
+      { numRuns: 1000 },
+    );
+  });
+
+  it("of a web address's login, whatever it is made of", () => {
+    const secret = (chars: string) =>
+      fc.array(fc.constantFrom(...chars), { maxLength: 6 }).map((c) => `Zq${c.join("")}`);
+    const login = fc
+      .tuple(secret("abc019._-"), fc.option(secret("abc019._~-!$&'()*+,;=%:@?#"), { nil: "" }))
+      .map(([user, password]) => (password ? `${user}:${password}` : user));
+    fc.assert(
+      fc.property(
+        fc.constantFrom("https", "http", "ftp", "rtsp"),
+        login,
+        fc.constantFrom("example.com", "api.artdaddy.app", "localhost:8080", "[::1]"),
+        fc.constantFrom("", "/", "/a/b"),
+        (scheme, user, host, path) => {
+          const out = sent(`could not reach ${scheme}://${user}@${host}${path} today`);
+          expect(out).not.toContain("Zq");
+          expect(out).toContain(`://${host}`);
+        },
+      ),
       { numRuns: 1000 },
     );
   });
