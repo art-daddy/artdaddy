@@ -358,6 +358,11 @@ const CASES: ReadonlyArray<readonly [string, string, string]> = [
     "see https://example.com?to=a@b.org",
     "see https://example.com/[path]",
   ],
+  [
+    "an @ in the query of a server name without a dot",
+    "see http://myserver?to=a@b.org",
+    "see http://myserver/[path]",
+  ],
 ];
 
 const KEPT = [
