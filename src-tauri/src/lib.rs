@@ -809,6 +809,7 @@ pub fn run() {
       read_file_head,
       read_file_range,
       paths_exist,
+      jobs::file_record,
       host_platform,
       check_for_update,
       download_update,

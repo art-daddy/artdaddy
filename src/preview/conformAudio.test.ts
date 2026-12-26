@@ -673,6 +673,34 @@ describe("a window inside one already extracted is read from it, with no new run
     expect(await firstWrong(trimmed, 2 * RATE)).toBeNull();
   });
 
+  // The middle of a file is not read to name its extracts: the file system's record of it is.
+  it("a file changed only in its middle, at the same size and write time: a trim is not read from the old file's extract", async () => {
+    const s = source();
+    s.disk.put(SOURCE, new Uint8Array(3 * 64 * 1024));
+    await s.open(0, 8);
+    const [old] = s.extracts();
+    const was = s.disk.files.get(SOURCE)!;
+    const bytes = was.bytes.slice();
+    bytes[bytes.length >> 1] = 7;
+    s.disk.files.set(SOURCE, { bytes, mtimeMs: was.mtimeMs });
+    // What the old file's extract holds is not the new file's sound.
+    s.disk.put(`${s.folder}/${old}`, wavFile(LENGTH, true, 12_345));
+    const trimmed = await s.open(2, 5);
+    expect(s.ffmpeg.outputs).toHaveLength(2);
+    expect(await firstWrong(trimmed, 2 * RATE)).toBeNull();
+  });
+
+  it("where the platform has no record of the source, a change in its middle could go unseen, so only a window's own extract is read", async () => {
+    const s = source();
+    s.disk.refuses = (look) => look === "fileRecord";
+    const [placed, inside] = await Promise.all([s.open(0, 8), s.open(2, 5)]);
+    await s.open(0, 8);
+    await s.open(2, 5);
+    expect(s.ffmpeg.outputs).toHaveLength(2);
+    expect(await firstWrong(placed, 0)).toBeNull();
+    expect(await firstWrong(inside, 2 * RATE)).toBeNull();
+  });
+
   it("an extract a run died in is never read for a window inside it: that window is extracted on its own", async () => {
     const s = source();
     await s.open(0, 8);

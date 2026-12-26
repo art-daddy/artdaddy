@@ -23,8 +23,10 @@
 // A trim, a split or an undo gives a clip a new window, and each new window used to be extracted
 // afresh although its sound was already on disk: on a 3-hour video, 2 GB of it for every trim
 // (art-daddy/backlog#289). An extract's name now says which source file (its path, size,
-// when it was last written, and its first and last bytes: sourceKey) and which window it holds, so a
-// window that lies inside one on disk, or inside one being made, is read from there and runs no ffmpeg.
+// when it was last written, the file system's record of it, and its first and last bytes: sourceKey) and
+// which window it holds, so a window that lies inside one on disk, or inside one being made, is read from
+// there and runs no ffmpeg. Where the platform has no record of the file, a change in its middle could go
+// unseen, so only a window's own extract is read.
 //
 // That is right only where the longer extract holds, at every moment, the sound an extract of the window
 // itself would hold there. So every extract is made with its frame N the source's sound N/48000 s after
@@ -168,20 +170,26 @@ const sameWindow = (a: MsWindow, b: MsWindow): boolean =>
 const ENDS_BYTES = 64 * 1024;
 
 /** What names a source file's extracts: its path; its size and last write where the platform can tell
- *  them; and a digest of its first and last ENDS_BYTES, read on every ask, so no extract of a file is
- *  read for another file put at the same path, even one put back with the same size and write time
- *  (restored from a backup, copied by a tool that keeps the time): its header or its index, at one end
- *  or the other, differs. A file that matches in all of these, both ends byte for byte, is taken for
- *  the same file. */
-async function sourceKey(store: ProjectStoreAccess, abs: string): Promise<string> {
+ *  them; the file system's record of it (fileRecord), whose change time a rewrite moves even when the
+ *  size and the write time are put back; and a digest of its first and last ENDS_BYTES. All read on
+ *  every ask, without reading the file between its ends, so no extract of a file is read for another
+ *  file put at the same path, nor for the same file changed only in its middle. `recorded` is false
+ *  where there is no record, and then such a change could go unseen. Not seen at all: a change between
+ *  the ends that leaves the record as it was (on Windows, one written through a memory-mapped view). */
+async function sourceKey(
+  store: ProjectStoreAccess,
+  abs: string,
+): Promise<{ key: string; recorded: boolean }> {
   const stamp = await store.fileStamp?.(abs).catch(() => null);
   const size = stamp?.size;
+  const record = await store.fileRecord?.(abs);
   const head = await store.readHead?.(abs, ENDS_BYTES).catch(() => null);
   const tail =
     typeof size === "number" && size > ENDS_BYTES
       ? await store.readRange?.(abs, size - ENDS_BYTES, ENDS_BYTES).catch(() => null)
       : null;
-  return shortHash(`${abs}|${size ?? ""}|${stamp?.mtimeMs ?? ""}|${digest(head)}|${digest(tail)}`);
+  const said = [abs, size ?? "", stamp?.mtimeMs ?? "", record ?? "", digest(head), digest(tail)];
+  return { key: shortHash(said.join("|")), recorded: !!record };
 }
 
 /** A 32-bit FNV-1a of `bytes`, with their length; "" where they could not be read. */
@@ -288,7 +296,8 @@ export interface ConformDeps {
  *  where in it. An extract of the same source file, made or being made, that this window may be read
  *  from (serves) is used as it is, so a trim, a split or an undo inside a window already extracted runs
  *  no ffmpeg (art-daddy/backlog#289); otherwise this window is extracted once and reused after. With
- *  `own`, only an extract of this very window will do, for a reader that cannot read a part of a file.
+ *  `own`, only an extract of this very window will do, for a reader that cannot read a part of a file;
+ *  and only that where the platform has no record of the source (sourceKey).
  *  Null when the span has no audio (a source with no sound track, or an offline file, which a relink
  *  retries), which the caller must treat as "nothing to play". The file is handed out only once it
  *  is whole: a caller that asks while it is being made waits for that run. A run that fails, or
@@ -309,21 +318,22 @@ export async function conformWindow(
   const fromMs = Math.round(Math.max(0, inSec) * 1000);
   const ask: MsWindow = { fromMs, durMs: Math.round(Math.max(0, outSec) * 1000) - fromMs };
   if (!(ask.durMs > 0)) return null;
-  const source = await sourceKey(deps.store, abs);
+  const { key: source, recorded } = await sourceKey(deps.store, abs);
+  const only = own || !recorded;
   const at = await deps.store.prepareArtifact(`preview/${extractName(source, ask)}`);
-  const there = await onDisk(deps.store, at, source, ask, own);
+  const there = await onDisk(deps.store, at, source, ask, only);
   if (!live(deps.store)) throw new ConformError("the project was closed");
   if (there) return located(there, ask);
   // Looked up and claimed with no await between, so two callers can never both start a run for one
   // window, nor one for a window that lies inside a window being made.
   const session = currentProjectSession(deps.store.projectDir);
   const group = `${deps.store.projectDir}\u0000${session}\u0000${source}`;
-  const id = `${group}\u0000${ask.fromMs}\u0000${ask.durMs}${own ? "\u0000own" : ""}`;
+  const id = `${group}\u0000${ask.fromMs}\u0000${ask.durMs}${only ? "\u0000own" : ""}`;
   const start = (): Run => {
     let sound!: Promise<Sound>;
     const done = guarded(deps.store, abs, ask.durMs / 1000, async (signal, writing) => {
       // An extract the window may be read from may have been finished since the look above.
-      const found = onDisk(deps.store, at, source, ask, own);
+      const found = onDisk(deps.store, at, source, ask, only);
       sound = found.then((made) => (made ? "fine" : soundOf(deps, abs, signal)));
       return (await found) ?? (await extract(deps, abs, ask, at, sound, signal, writing));
     });
@@ -339,7 +349,7 @@ export async function conformWindow(
   // This window's own run settles it, for every caller. A longer window's may not: this window may start
   // where that extract is not sure; or that run fails, on a part of the source this window never reaches,
   // or for being as long as it is (too slow, stuck). Then this window is tried on its own, at once.
-  for (let alone = own; ; alone = true) {
+  for (let alone = only; ; alone = true) {
     const run = making.get(id) ?? (alone ? undefined : covering(group, ask)) ?? start();
     try {
       // From a source with a coarse clock only a window with the same start is read (extract), so a
@@ -370,7 +380,7 @@ function covering(group: string, ask: MsWindow): Run | undefined {
 }
 
 /** The shortest whole extract of the source `source` on disk that the window `ask` may be read from (this
- *  very window's own when it is there: no other that holds it is as short), or with `own` this very
+ *  very window's own when it is there: no other that holds it is as short), or with `only` this very
  *  window's only. `at` is where this window's own would be, so its folder is where they all are. Null
  *  where there is none, or the platform cannot list a folder. A file a run died in, or that a run is
  *  still writing under its temporary name, is not taken. */
@@ -379,7 +389,7 @@ async function onDisk(
   at: string,
   source: string,
   ask: MsWindow,
-  own: boolean,
+  only: boolean,
 ): Promise<Made | null> {
   const dir = at.slice(0, at.lastIndexOf("/"));
   const found: Made[] = [];
@@ -388,7 +398,7 @@ async function onDisk(
     if (!m || m[1] !== source) continue;
     const [fromMs, durMs, sureMs] = m.slice(2).map(Number);
     const made: Made = { wav: `${dir}/${e.name}`, of: { fromMs, durMs }, sureMs };
-    if (own ? sameWindow(made.of, ask) : serves(made, ask)) found.push(made);
+    if (only ? sameWindow(made.of, ask) : serves(made, ask)) found.push(made);
   }
   found.sort((a, b) => a.of.durMs - b.of.durMs || a.of.fromMs - b.of.fromMs);
   for (const f of found) if (await whole(store, f.wav)) return f;

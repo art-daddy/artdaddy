@@ -51,6 +51,10 @@ export interface FsLike {
   readHead?(path: string, maxBytes: number): Promise<Uint8Array>;
   /** `maxBytes` from `offset` on: short or empty past the end. Optional (desktop + e2e). */
   readRange?(path: string, offset: number, maxBytes: number): Promise<Uint8Array>;
+  /** The file system's record of a file (its size, its write and change times and which file it is) as one
+   *  string, without reading the file: a rewrite that puts the size and write time back still changes it.
+   *  Rejects where the file system keeps no change time. Optional (desktop + e2e). */
+  fileRecord?(path: string): Promise<string>;
   /** Size and file-vs-directory WITHOUT opening the file. Optional (desktop only).
    *  The cheap answer to both "how big is this?" and "is this a folder?" — asking either
    *  question by reading the file is what took a 16 GB machine down. `mtimeMs` is when the file
@@ -865,6 +869,12 @@ export class ProjectStoreAccess {
     if (!st || st.isDirectory) return null;
     const t = st.mtimeMs;
     return { size: st.size, mtimeMs: typeof t === "number" && Number.isFinite(t) ? t : null };
+  }
+
+  /** The file system's record of a file (FsLike.fileRecord), or null where there is none to be had. */
+  async fileRecord(path: string): Promise<string | null> {
+    if (!this.fs.fileRecord) return null;
+    return this.fs.fileRecord(path).catch(() => null);
   }
 
   /** One look at `path` that tells "nothing is there" (the file system said NotFound) from a look it refused; null

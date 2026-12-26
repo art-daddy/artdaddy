@@ -697,4 +697,29 @@ describe("what was made or known before is not relied on (art-daddy/backlog#289)
     expect(frames(await p.play(2, 4), 0), "the old file's sound").toEqual([[16384, 16384]]);
     expect(p.runs()).toBe(2);
   });
+
+  it("the extract of a file since changed only in its middle, at its size and write time, is not read", async () => {
+    const dir = await folder("middle");
+    const [file, edited] = [joinPath(dir, "linked.wav"), joinPath(dir, "edited.wav")];
+    const stamp = new Date(1_700_000_000_000);
+    const take = (level: string, to: string) =>
+      run([...tone(`${level}|${level}`, RATE, 8), "-c:a", "pcm_s16le", to]);
+    await take("0.25", file);
+    await take("if(between(t,2,4),0.5,0.25)", edited);
+    await fsp.utimes(file, stamp, stamp);
+    const p = await project(file);
+    expect(frames(await p.play(0, 8), 2 * RATE)).toEqual([[8192, 8192]]);
+    const before = await fsp.readFile(file);
+    await fsp.copyFile(edited, file);
+    await fsp.utimes(file, stamp, stamp);
+    const after = await fsp.readFile(file);
+    // The same size and the same 64 KiB at each end: only the sound between them differs.
+    expect(after.length).toBe(before.length);
+    expect(after.subarray(0, 65_536).equals(before.subarray(0, 65_536))).toBe(true);
+    expect(after.subarray(-65_536).equals(before.subarray(-65_536))).toBe(true);
+    const trimmed = await p.play(2.5, 3.5);
+    expect(frames(trimmed, 0), "the old file's sound").toEqual([[16384, 16384]]);
+    expectSame(trimmed, await alone(file, 2.5, 3.5), "against the window extracted alone");
+    expect(p.runs()).toBe(2);
+  });
 });

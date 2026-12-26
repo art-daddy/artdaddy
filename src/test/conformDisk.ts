@@ -80,9 +80,11 @@ export class MemDisk implements FsLike {
   readonly renames: Array<[string, string]> = [];
   /** Set to make the next rename fail, as a rename the platform refuses does. */
   failNextRename = false;
-  /** Set to refuse a look at a file: at its size, or at its first bytes. */
-  refuses: (look: "stat" | "readHead", path: string) => boolean = () => false;
+  /** Set to refuse a look at a file: at its size, its first bytes or its change record. */
+  refuses: (look: "stat" | "readHead" | "fileRecord", path: string) => boolean = () => false;
   private clock = 0;
+  private readonly records = new WeakMap<object, number>();
+  private recorded = 0;
 
   put(path: string, bytes: Uint8Array, size?: number): void {
     this.files.set(norm(path), { bytes: bytes.slice(), size, mtimeMs: ++this.clock });
@@ -133,6 +135,16 @@ export class MemDisk implements FsLike {
   async readHead(path: string, maxBytes: number): Promise<Uint8Array> {
     if (this.refuses("readHead", path)) throw new Error(`EACCES: ${path}`);
     return (await this.readBytes(path)).slice(0, maxBytes);
+  }
+  /** The file's change record, as the app's `file_record` gives it: another after every write, kept by a
+   *  rename, and not put back with the write time. */
+  async fileRecord(path: string): Promise<string> {
+    if (this.refuses("fileRecord", path)) throw new Error(`EACCES: ${path}`);
+    const f = this.files.get(norm(path));
+    if (!f) throw new Error(`ENOENT: ${path}`);
+    let record = this.records.get(f);
+    if (record === undefined) this.records.set(f, (record = ++this.recorded));
+    return `${f.size ?? f.bytes.length}:${f.mtimeMs}:${record}`;
   }
   async stat(path: string): Promise<{ isDirectory: boolean; size: number; mtimeMs?: number }> {
     if (this.refuses("stat", path)) throw new Error(`EACCES: ${path}`);
