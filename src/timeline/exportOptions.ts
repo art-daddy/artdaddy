@@ -28,6 +28,7 @@ import {
 import { rungOf, type PeakSample, type Plan, type Rung } from "./exportPlan";
 import { STREAMED_PART_SECONDS, STREAMED_SOURCE_INPUTS } from "./exportParts";
 import { segmentRefusal } from "./exportSegments";
+import { segmentMakerSwitchedOff } from "./segmentMakers";
 import type { LeanOptions } from "./leanOptions";
 import type { RenderWorkload } from "./renderPlan";
 import type { ExportResources } from "../platform/host";
@@ -1068,7 +1069,7 @@ export function recordedPicture(
  *  N1), else the one-pass engine. The planner also streams an export for its many sources, and for those the segments are told by the
  *  same count of sources the planner reads (its clips' inputs: STREAMED_SOURCE_INPUTS); outside the rule nothing here moves (the
  *  dialog still reads such an export as one pass, as before). The server's switch is read here as the export's door reads it
- *  (`exportFlag("segments")`, exportFlags.ts): off, no export is drawn in segments, so the dialog reads the streamed export or one pass the
+ *  (`exportFlag("segments")`, and the chip maker's own, segmentMakers.ts): with either off the dialog reads the streamed export or one pass the
  *  door then builds. What the dialog cannot see keeps the plan's own population apart from this one: a frugal build, a plain Try again, a
  *  start again of a segmented export (which the door builds without segments), a command too long, the switch turning between the dialog
  *  and the hand-over, or, at the edge of the limit, a sound clip whose file proves to have no sound stream, which the render drops. */
@@ -1095,7 +1096,8 @@ export function dialogCalibrationEngine(
       look: false,
       lean: "on",
       capped: false,
-      switchedOff: !exportFlag("segments"),
+      switchedOff:
+        !exportFlag("segments") || segmentMakerSwitchedOff(encoder === "chip" ? route.chip : null),
       encoder,
       maker: route.chip ?? null,
       fps,
