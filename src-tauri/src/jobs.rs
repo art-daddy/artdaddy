@@ -182,6 +182,8 @@ struct Job {
   told: HashMap<usize, Told>,
   /// The evidence of the step a failed export's render failed on, once the job has ended so (`JobView::failed_step_stderr`).
   failed_step: Option<String>,
+  /// The workspace root its output claim was taken under, while the job keeps it (`retain_output_claim`).
+  output_root: Option<String>,
 }
 
 /// What a step of a job said on its error stream, while it runs: all of it, kept as the job keeps its own output, and of it, in
@@ -2074,10 +2076,10 @@ impl Supervisor {
     })
   }
 
-  fn finish_output_claim(&self, id: &str) {
-    if let Some(delivery) = self.deliveries.lock().unwrap_or_else(|error| error.into_inner()).get(id) {
-      self.workspace.finish_output_claim(&Self::workspace_key(Path::new(&delivery.stage_path)));
-    }
+  /// Keeps `claim` for the job's processes; `finish` lets it go under the root it was taken under, since the stage path of a
+  /// destination whose drive has gone may no longer resolve to it (backlog#1120).
+  fn retain_output_claim(&self, id: &str, claim: workspace::OutputClaim) {
+    if let Some(job) = self.lock().jobs.get_mut(id) { job.output_root = Some(claim.retain()); }
   }
 
   fn create_initial_entry(&self, entries: &mut HashMap<String, ExportDelivery>, planned: ExportDelivery,
@@ -2849,7 +2851,7 @@ impl Supervisor {
     state.jobs.insert(spec.id.clone(), Job { spec, state: JobState::Exited, pid: None, step: 0, code: Some(0),
       kill_requested: false, committed: false, stdout: String::new(), stderr_head: String::new(), stderr_elided: 0,
       stderr: String::new(), queued_at, started_at: None, ended_at: Some(now_ms()), parallel_plan: None, parallel: None,
-      told: HashMap::new(), failed_step: None });
+      told: HashMap::new(), failed_step: None, output_root: None });
   }
 
   fn restore_delivery_view(&self, delivery: &ExportDelivery) {
@@ -2898,7 +2900,7 @@ impl Supervisor {
       state.jobs.insert(delivery.id.clone(), Job { spec, state: phase, pid: None, step: 0, code: None,
         kill_requested: false, committed: false, stdout: String::new(), stderr_head: String::new(), stderr_elided: 0,
         stderr: String::new(), queued_at: delivery.created_at, started_at: (phase == JobState::Running).then(now_ms), ended_at: None,
-        parallel_plan: None, parallel: None, told: HashMap::new(), failed_step: None });
+        parallel_plan: None, parallel: None, told: HashMap::new(), failed_step: None, output_root: None });
       state.jobs[&delivery.id].view()
     };
     Ok(view)
@@ -3040,7 +3042,6 @@ impl Supervisor {
       fn drop(&mut self) {
         self.0.copying.lock().unwrap_or_else(|error| error.into_inner()).remove(&self.1);
         self.0.finish_copy_job(&self.1);
-        self.0.finish_output_claim(&self.1);
         self.0.wake_copy_joiners();
       }
     }
@@ -3198,6 +3199,7 @@ impl Supervisor {
         parallel: None,
         told: HashMap::new(),
         failed_step: None,
+        output_root: None,
       };
       let view = job.view();
       st.order.push(job.spec.id.clone());
@@ -3261,15 +3263,17 @@ impl Supervisor {
       self.finish(&spec.id, step, None, None);
       return;
     }
-    let mut output_claim = None;
-    if let Err(error) = self.admit_step(&mut spec, &dependency_spec, step, &mut output_claim) {
-      self.finish(&spec.id, step, Some(-1), Some(error));
-      return;
-    }
+    let output_claim = match self.admit_step(&mut spec, &dependency_spec, step) {
+      Ok(claim) => claim,
+      Err(error) => {
+        self.finish(&spec.id, step, Some(-1), Some(error));
+        return;
+      }
+    };
     let me = self.clone();
     let id = spec.id.clone();
     let on_event: Arc<dyn Fn(ProcEvent) + Send + Sync> = Arc::new(move |ev| me.on_event(&id, step, ev));
-    if let Some(output_claim) = output_claim { output_claim.retain(); }
+    if let Some(output_claim) = output_claim { self.retain_output_claim(&spec.id, output_claim); }
     let started = if is_streamed(&spec) {
       let owner = self.clone();
       let retained = dependency_spec;
@@ -3305,14 +3309,16 @@ impl Supervisor {
 
   /// What a step must pass before its process starts, on its own or beside others (jobs/parallel.rs): its export's output claim,
   /// the check of its sources and worker against what admission fingerprinted (`retain_render_job`, #162), the export's clock
-  /// and scratch, and the native contract of its output. `output_claim` is the caller's, kept until the process is handed over.
-  fn admit_step(&self, spec: &mut JobSpec, dependency_spec: &JobSpec, step: usize,
-    output_claim: &mut Option<workspace::OutputClaim>) -> Result<(), String> {
+  /// and scratch, and the native contract of its output. The claim returned is kept until the process is handed over. A refused
+  /// step's claim is dropped before this returns: ending the job starts the next export on this thread, which would wait for it
+  /// for ever (backlog#1120).
+  fn admit_step(&self, spec: &mut JobSpec, dependency_spec: &JobSpec, step: usize)
+    -> Result<Option<workspace::OutputClaim>, String> {
     let admitted_render = self.deliveries.lock().unwrap_or_else(|error| error.into_inner()).get(&spec.id)
       .is_some_and(|delivery| matches!(delivery.source, DeliverySource::Render { .. }));
-    if admitted_render {
-      *output_claim = Some(self.transition_execution_clock(&spec.id, true).and_then(|_| self.claim_export_output(&spec.id))?);
-    }
+    let output_claim = if admitted_render {
+      Some(self.transition_execution_clock(&spec.id, true).and_then(|_| self.claim_export_output(&spec.id))?)
+    } else { None };
     self.retain_render_job(dependency_spec)?;
     let delivery = self.deliveries.lock().unwrap_or_else(|error| error.into_inner()).get(&spec.id).cloned();
     // An export is given no execution deadline: nothing stops it for the time it has run (the owner, 2 Dec 2026). Every
@@ -3351,7 +3357,7 @@ impl Supervisor {
     if spec.program == "ffmpeg" && !exporting && spec.meta.get("_native_execution_deadline").is_none() {
       spec.meta["_native_execution_deadline"] = serde_json::json!(now_ms().saturating_add(EXPORT_EXECUTION_LIMIT_MS));
     }
-    Ok(())
+    Ok(output_claim)
   }
 
   fn on_event(&self, id: &str, step: usize, ev: ProcEvent) {
@@ -3382,7 +3388,7 @@ impl Supervisor {
   }
 
   fn finish(&self, id: &str, step: usize, mut code: Option<i32>, mut error: Option<String>) {
-    let (lane, view) = {
+    let (lane, view, output_root) = {
       let mut deliveries = self.deliveries.lock().unwrap_or_else(|error| error.into_inner());
       let mut st = self.lock();
       let Some(job) = st.jobs.get_mut(id) else { return };
@@ -3436,14 +3442,15 @@ impl Supervisor {
       job.told.clear();
       let lane = job.spec.lane.clone();
       let view = job.view();
+      let output_root = job.output_root.take();
       if let Some(l) = st.lanes.get_mut(&lane) {
         if l.running.as_deref() == Some(id) {
           l.running = None;
         }
       }
-      (lane, view)
+      (lane, view, output_root)
     };
-    self.finish_output_claim(id);
+    if let Some(root) = output_root { self.workspace.finish_output_claim(&root); }
     (self.notify)(Notice::Changed(view));
     self.pump(&lane);
   }

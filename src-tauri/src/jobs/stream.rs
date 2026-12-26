@@ -275,24 +275,30 @@ impl FinalOutput {
       None => Ok(()),
     };
     let Some(charge) = self.charge.take() else { return Ok(()) };
-    let measured = std::fs::symlink_metadata(&self.path).map_err(|error| error.to_string());
-    let metadata = match measured {
-      Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => metadata,
-      Ok(_) => { charge.retain(); return Err("native pending output is not a regular file".into()); }
-      Err(error) => { charge.retain(); return Err(error); }
-    };
+    let settled = self.settle(charge, producer_complete, boundary);
+    // However settlement ends, the writer is done: its claim must not hold the next export (backlog#1120).
+    self.workspace.settle_output_writer(&self.key);
+    settled
+  }
+
+  /// Keeps in `charge` only what is left on disk; an error before that returns the whole reservation.
+  fn settle(&self, charge: super::workspace::Charge, producer_complete: bool, boundary: Result<(), String>) -> Result<(), String> {
+    let metadata = std::fs::symlink_metadata(&self.path).map_err(|error| error.to_string())?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+      return Err("native pending output is not a regular file".into());
+    }
     let actual = metadata.len();
     let capped = actual >= self.limit;
     let discard = capped || !producer_complete || boundary.is_err();
     if discard {
       if let Err(error) = std::fs::remove_file(&self.path) {
         charge.retain();
+        self.workspace.release(&self.key, self.limit.saturating_sub(actual), 0);
         return Err(format!("native incomplete output could not be cleaned: {error}"));
       }
     }
     charge.retain();
     self.workspace.release(&self.key, self.limit.saturating_sub(if discard { 0 } else { actual }), u64::from(discard));
-    self.workspace.settle_output_writer(&self.key);
     if discard { Err(format!("native output write boundary refused completion: {}",
       serde_json::json!({ "limit": self.limit, "observed": actual, "producer_complete": producer_complete,
         "sink_error": boundary.err(), "cleaned": true }))) }
