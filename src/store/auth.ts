@@ -9,6 +9,7 @@ import { create } from "zustand";
 import { fetchProfile, verifyAccess, type Profile } from "../api/auth";
 import { apiBase } from "../api/config";
 import { identityEpoch } from "../api/identity";
+import { confirmedAccount, sessionSettled, setSessionChecker } from "../api/sessionGate";
 import { clearUsage, refreshUsage } from "../api/usage";
 
 export type AuthStatus = "checking" | "unlocked" | "locked" | "offline";
@@ -22,15 +23,24 @@ export interface ProfileScope {
 interface AuthState {
   /** unlocked = signed in; locked = must sign in; offline = server unreachable. */
   status: AuthStatus;
+  /** The account the server's check confirmed (src/api/sessionGate.ts): who is signed in, known before /me answers and
+   *  also when it never does. Null until the first yes and once signed out, and on the web, where only /me says who. */
+  account: string | null;
   /** Identity behind the avatar/profile page. Null until /me answers. */
   profile: Profile | null;
   /** Where and for whom `profile` was read; null with no profile. A /me answer is kept only while both are still the
    *  ones it was asked under, and a purchase is kept for the account only under them (`verifiedAccount`). */
   profileFor: ProfileScope | null;
+  /** The sign-in /me is being read for right now; null when nothing is on its way. */
+  profileAsked: ProfileScope | null;
   /** This device holds a stored session it just cannot verify. Only meaningful with
    *  `offline`: it is what separates "you are signed in, the server is down" from
    *  "we have no idea who you are". */
   hasStoredSession: boolean;
+  /** This process opened the editor before the saved session was confirmed (src/api/earlyStart.ts). Set once, before
+   *  the first render, and never cleared: AuthProvider keeps the editor mounted for the whole process, and when the
+   *  sign-in screen is needed it takes the editor's place while the editor is kept, hidden, underneath. */
+  early: boolean;
   /** Re-verify the current session against the server. */
   verify: () => Promise<void>;
   /** A live 401 (rotated / revoked token) calls this. */
@@ -40,50 +50,111 @@ interface AuthState {
   setStoredSession: (has: boolean) => void;
 }
 
+/** The checks that are out, each for the server and the sign-in it was asked under. */
+const checksOut = new Set<ProfileScope>();
+
 export const useAuth = create<AuthState>((set) => ({
   status: "checking",
+  account: null,
   profile: null,
   profileFor: null,
+  profileAsked: null,
   hasStoredSession: false,
+  early: false,
   verify: async () => {
     // Who /me names is the account of the server this check asks and of the sign-in it starts under: an answer that
     // lands after a sign-out, a sign-in or a change of server is about someone else by then, and is not kept.
     const asked: ProfileScope = { server: apiBase(), epoch: identityEpoch() };
     // ONLY the gate check decides the status. A failure loading the profile or the balance is
     // cosmetic and must never read as "the server is unreachable" and lock the app.
-    let ok: boolean;
+    let ok: boolean | null; // null: the server could not be reached
+    checksOut.add(asked);
     try {
       ok = await verifyAccess();
     } catch {
+      ok = null;
+    } finally {
+      checksOut.delete(asked);
+    }
+    // The same holds for the verdict itself: a check that was out while the person signed out (or in, or the server
+    // changed) says nothing about who is here now. A sign-in or a sign-out settles the status itself; a change of
+    // server does not, so a first check that was out when the app was pointed elsewhere is asked again of the new
+    // server rather than leaving the start unanswered.
+    if (asked.server !== apiBase() || asked.epoch !== identityEpoch()) {
+      if (asked.server !== apiBase() && useAuth.getState().status === "checking")
+        void useAuth.getState().verify();
+      return;
+    }
+    if (ok === null) {
+      sessionSettled("unreachable");
       set({ status: "offline" }); // server unreachable — local editing still works
       return;
     }
-    set({ status: ok ? "unlocked" : "locked" });
+    // Requests held for the confirmation go first, so the profile and the balance read below are not queued behind it.
+    sessionSettled(ok ? "verified" : "refused");
+    const account = confirmedAccount();
+    // Nobody, or another account than the one on the screen: its name and its balance go now, whatever becomes of the
+    // reads below.
+    const shown = useAuth.getState().profile;
+    const left = !ok || (account !== null && shown !== null && shown.user_id !== account);
+    set({
+      status: ok ? "unlocked" : "locked",
+      account: ok ? account : null,
+      ...(ok ? { profileAsked: asked } : {}),
+      ...(left ? { profile: null, profileFor: null } : {}),
+    });
     // The balance belongs to the identity, so every transition that changes who
     // we are must move it — not just the meter's mount. Signing in mid-session
     // left the readout blank until a reload; a revoked token left the previous
     // account's credits on screen. The profile behind the avatar is the same.
-    if (!ok) {
-      clearUsage();
-      set({ profile: null, profileFor: null });
-      return;
-    }
+    if (left) clearUsage(!ok);
+    if (!ok) return;
     try {
       void refreshUsage();
       const profile = await fetchProfile();
-      if (profile && asked.server === apiBase() && asked.epoch === identityEpoch())
+      if (
+        profile &&
+        asked.server === apiBase() &&
+        asked.epoch === identityEpoch() &&
+        (account === null || profile.user_id === account)
+      )
         set({ profile, profileFor: asked });
     } catch {
       /* identity is known; the decoration around it can wait for the next verify */
+    } finally {
+      set((s) => (s.profileAsked === asked ? { profileAsked: null } : s));
     }
   },
   markLocked: () => {
-    set({ status: "locked", profile: null, profileFor: null, hasStoredSession: false });
+    sessionSettled("refused");
+    set({
+      status: "locked",
+      account: null,
+      profile: null,
+      profileFor: null,
+      hasStoredSession: false,
+    });
     clearUsage();
   },
-  markOffline: () => set({ status: "offline" }),
+  markOffline: () => {
+    sessionSettled("unreachable");
+    set({ status: "offline" });
+  },
   setStoredSession: (has) => set({ hasStoredSession: has }),
 }));
+
+// A request that finds the session unconfirmed has it checked (src/api/sessionGate.ts). While the start is at it, or a
+// check of exactly this sign-in is out (after a sign-in, still behind the sign-in screen), the answer is already on its
+// way; with nobody signed in there is none to ask for.
+setSessionChecker(() => {
+  const { status, verify } = useAuth.getState();
+  const [server, epoch] = [apiBase(), identityEpoch()];
+  const out = [...checksOut].some((c) => c.server === server && c.epoch === epoch);
+  if (out || status === "checking") return true;
+  if (status === "locked") return false;
+  void verify();
+  return true;
+});
 
 /** The account /me named for `server` under sign-in `epoch`, or null when no profile was read for exactly those (not
  *  read yet, or read for another server or an earlier sign-in). What a purchase's request id is kept for
@@ -118,4 +189,30 @@ export function isSignedOutGate(
 ): boolean {
   if (E2E_AUTH_BYPASS) return false;
   return s.status === "locked" || (s.status === "offline" && !s.hasStoredSession);
+}
+
+/** An editor that opened before its saved session was confirmed (src/api/earlyStart.ts) does not know whose account it
+ *  works for until the check answers and /me names it. What depends on that (an export's branding) waits for it, for
+ *  at most `ms` or until `signal` aborts, and then goes on with what is known. Never rejects. Anywhere else, and once
+ *  nothing more is on its way, it resolves at once. */
+export function whenAccountKnown(ms: number, signal?: AbortSignal): Promise<void> {
+  const unknown = (s: AuthState) =>
+    s.status === "checking" || (s.status === "unlocked" && !s.profile && s.profileAsked !== null);
+  const now = useAuth.getState();
+  if (!now.early || !unknown(now) || signal?.aborted) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let unsubscribe = () => {};
+    const finish = () => {
+      clearTimeout(timer);
+      unsubscribe();
+      signal?.removeEventListener("abort", finish);
+      resolve();
+    };
+    timer = setTimeout(finish, ms);
+    unsubscribe = useAuth.subscribe((s) => {
+      if (!unknown(s)) finish();
+    });
+    signal?.addEventListener("abort", finish, { once: true });
+  });
 }

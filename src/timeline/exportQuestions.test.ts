@@ -574,6 +574,8 @@ describe("small helpers", () => {
     expect(displayFolder("\\\\nas\\share")).toBe("\\\\nas\\share");
     // a share as the app keeps it (forward slashes) is shown the way the person's system writes it
     expect(displayFolder("//nas/share/Videos")).toBe("\\\\nas\\share\\Videos");
+    expect(displayFolder("\\\\nas\\share/clip.mp4")).toBe("\\\\nas\\share\\clip.mp4");
+    expect(displayFolder("\\\\?\\C:/a/b.mp4")).toBe("\\\\?\\C:\\a\\b.mp4");
     expect(displayFolder("")).toBe("");
   });
 

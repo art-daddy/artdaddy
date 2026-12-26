@@ -587,5 +587,6 @@ export const useBilling = createBillingStore({
   account: (grant) => verifiedAccount(grant.server, grant.epoch),
 });
 
-// The agent's words for a refusal for credits name the way out the account has (src/api/usage.ts), from this state.
-readSubscriptionWith(() => subscriptionStanding(useBilling.getState().state));
+// The agent's words for a refusal for credits name the way out the account has (src/api/usage.ts), from this state; a
+// refusal already on screen is worded again when it changes.
+readSubscriptionWith(() => subscriptionStanding(useBilling.getState().state), useBilling.subscribe);

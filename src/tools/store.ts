@@ -4,7 +4,7 @@
 // fs plugin in production, a mock/Node fs in tests. Ports the Python
 // `_resolve_media_ref` + `Library.resolve` logic (src/akaru).
 
-import { type AppCache, appCacheFor } from "./appCache";
+import { type AppCache, appCacheFor, lighterCacheFor } from "./appCache";
 import { currentProjectSession } from "./coordinator";
 import { workRoot } from "./workFolder";
 
@@ -82,6 +82,9 @@ export interface FsLike {
    *  its scratch while it runs (`workFolder.ts`). Optional: without it scratch stays in the
    *  project. */
   workDir?(): Promise<string>;
+  /** The folder of the lighter copies of large videos, outside every project (`<app cache dir>/lighter`,
+   *  see `appLighterRoot`). Optional: without it there are none, and the preview plays the originals. */
+  lighterDir?(): Promise<string>;
 }
 
 export interface DirEntry {
@@ -144,6 +147,29 @@ function baseName(p: string): string {
   return parts[parts.length - 1] ?? "";
 }
 
+/** Windows by the webview's agent, as tools/tauri.ts asks it. Not `platform/host`: the test setup loads this module
+ *  before a test file's mocks apply, and `host` would be loaded, unmocked, along with it. */
+function onWindows(): boolean {
+  return typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent);
+}
+
+/** The folder a write at `path` must make first, or "" where there is none to make (a bare name, or a file right at a
+ *  drive's, a share's or the filesystem's root). Windows' rules hold on Windows and for a path spelled its way; Mac and
+ *  Linux read `//x/y` as `/x/y`, an ordinary folder, and `\` as part of a name. */
+function parentDir(path: string): string {
+  const windows = onWindows() || /^([a-z]:|\\\\)/i.test(path);
+  const cut = windows
+    ? Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"))
+    : path.lastIndexOf("/");
+  if (cut <= 0) return "";
+  const parent = path.slice(0, cut).replace(windows ? /[\\/]+$/ : /\/+$/, "");
+  return windows && WINDOWS_ROOT.test(parent) ? "" : parent;
+}
+
+/** A drive, a share (`\\server\share`) or the extended spelling of one (`\\?\UNC\server\share`): nothing to make. */
+const WINDOWS_ROOT =
+  /^(?:[a-z]:|[\\/]{2}\?[\\/]UNC(?:[\\/]+[^\\/]+){0,2}|[\\/]{2}[^\\/]*(?:[\\/]+[^\\/]+)?)$/i;
+
 /** True when `ref` is a raw system path an AGENT must never supply — a bare absolute path or a
  *  `..` escape. Absolute paths are INTERNAL only; the agent deals in library refs (media id /
  *  filename) and contained project-relative paths. Single source of the agent-ref rule, shared by
@@ -153,6 +179,12 @@ function baseName(p: string): string {
 export function isUnsafeAgentRef(ref: string): boolean {
   const s = (ref ?? "").trim();
   return isAbsolute(s) || s.split(/[\\/]+/).some((seg) => seg === "..");
+}
+
+/** `path` as a native file dialog takes it. The Windows one refuses forward slashes, and the dialog plugin leaves a
+ *  share's leading `//`, so the chooser would start elsewhere. Mac and Linux get the path as it is. */
+export function dialogPath(path: string): string {
+  return onWindows() ? path.replace(/\//g, "\\") : path;
 }
 
 /** Join path segments with POSIX separators (accepted by Tauri fs on Windows). */
@@ -595,9 +627,24 @@ export class ProjectStoreAccess {
     return row ? `media:${row.id}:${st.size}:${written}` : `file:${s}:${st.size}:${written}`;
   }
 
+  /** WHICH version of the file `abs` is there now: {@link fileIdentity} and the exact time it was last written, for the
+   *  app's own media too. For what must never outlive the bytes it was made from (a lighter copy, preview/lighterCopy.ts):
+   *  a second is time enough to replace a file by one as large. Null when that cannot be said. */
+  async fileVersion(abs: string, known?: LibraryClip): Promise<string | null> {
+    const written = (await this.fileStamp(normSep((abs ?? "").trim())))?.mtimeMs ?? null;
+    const identity = written === null ? null : await this.fileIdentity(abs, known);
+    return identity && `${identity}:${written}`;
+  }
+
   /** The app-wide cache this store's filesystem names, or null where there is none. */
   appCache(): Promise<AppCache | null> {
     return appCacheFor(this.fs);
+  }
+
+  /** The lighter copies of large videos and their records, or null where there is no place for them. Only the
+   *  screen's compositor may show one (preview/lighterCopy.ts). */
+  lighterCopies(): Promise<AppCache | null> {
+    return lighterCacheFor(this.fs);
   }
 
   /** A catalog row whose FILE is not on disk: generation is asynchronous, so a `media_ref` is real
@@ -854,7 +901,7 @@ export class ProjectStoreAccess {
   async writeBytes(path: string, data: Uint8Array): Promise<void> {
     if (this.dead) return; // deleted project: drop the write (RF4)
     if (!this.fs.writeBytes) throw new Error("this filesystem does not support binary writes");
-    const parent = path.slice(0, path.lastIndexOf("/"));
+    const parent = parentDir(path);
     if (parent) await this.fs.mkdir(parent);
     await this.fs.writeBytes(path, data);
   }
@@ -865,7 +912,7 @@ export class ProjectStoreAccess {
   async writeBytesAtomic(path: string, data: Uint8Array): Promise<void> {
     if (this.dead) return; // deleted project: drop the write (RF4)
     if (!this.fs.writeBytes) throw new Error("this filesystem does not support binary writes");
-    const parent = path.slice(0, path.lastIndexOf("/"));
+    const parent = parentDir(path);
     if (parent) await this.fs.mkdir(parent);
     await atomicWriteBytes(this.fs, path, data);
   }
@@ -875,7 +922,7 @@ export class ProjectStoreAccess {
   async appendBytes(path: string, data: Uint8Array): Promise<boolean> {
     if (this.dead) return false;
     if (!this.fs.appendBytes) return false;
-    const parent = path.slice(0, path.lastIndexOf("/"));
+    const parent = parentDir(path);
     if (parent) await this.fs.mkdir(parent);
     await this.fs.appendBytes(path, data);
     return true;
@@ -973,7 +1020,7 @@ export class ProjectStoreAccess {
   async copyFile(src: string, dst: string): Promise<void> {
     if (this.dead) return;
     if (!this.fs.copyFile) throw new Error("this filesystem does not support copy");
-    const parent = dst.slice(0, dst.lastIndexOf("/"));
+    const parent = parentDir(dst);
     if (parent) await this.fs.mkdir(parent);
     await this.fs.copyFile(src, dst);
   }
@@ -1031,7 +1078,7 @@ export class ProjectStoreAccess {
    *  owning session closed mid-write; returns whether the write committed. */
   async writeProjectText(full: string, contents: string, guard?: () => boolean): Promise<boolean> {
     if (this.dead) return false; // deleted project: drop the write (RF4)
-    const parent = full.slice(0, full.lastIndexOf("/"));
+    const parent = parentDir(full);
     if (parent) await this.fs.mkdir(parent);
     return atomicWriteText(this.fs, full, contents, guard);
   }
