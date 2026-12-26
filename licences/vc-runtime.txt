@@ -1,0 +1,7 @@
+Microsoft Visual C++ runtime
+
+ArtDaddy's Windows installer includes these files of the Microsoft Visual C++ runtime, unchanged:
+msvcp140.dll, vcruntime140.dll, vcruntime140_1.dll, vcomp140.dll.
+
+They are Microsoft's, not open source, and are redistributed under the Visual Studio license terms:
+https://learn.microsoft.com/en-us/visualstudio/releases/2022/redistribution

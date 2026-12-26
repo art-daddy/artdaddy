@@ -1,21 +1,29 @@
 # Third-party components
 
-ArtDaddy ships several programs it did not write. They keep their own licenses, and
+ArtDaddy ships programs and libraries it did not write. They keep their own licenses, and
 those licenses are why this application is distributed under the GPL: the bundled
 ffmpeg builds are GPL, and a work that conveys them must be GPL-compatible.
 
-Apart from the one library under "A library inside the application" below, nothing here is linked into the application. Each is an independent
-executable that ArtDaddy launches as a subprocess ("sidecar") and communicates with
-over its command line and standard streams.
+Every installer carries the exact license text of each program, library, font and model in it, under
+`resources/licences/`; the app shows them under **Help → About → Open-source licenses**. The list is written at build
+time by `scripts/licences.mjs` from what is really staged, and the build stops when something has no text
+(`scripts/licenceComponents.mjs` names the programs, fonts and models).
+
+The programs below are independent executables that ArtDaddy launches as subprocesses ("sidecars") and talks to over
+their command lines and standard streams. The libraries of the app itself are npm packages and Rust crates, listed in
+the app.
 
 ## Bundled executables
 
 | Component | Upstream | License |
 | --- | --- | --- |
 | ffmpeg / ffprobe (Windows, Linux) | [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds) — `*-gpl` builds | **GPL-3.0-or-later** (these builds enable GPL components such as libx264) |
-| ffmpeg / ffprobe (macOS) | [ffmpeg.martin-riedl.de](https://ffmpeg.martin-riedl.de/) | GPL or LGPL depending on the build; see the upstream page |
+| ffmpeg / ffprobe (macOS) | [ffmpeg.martin-riedl.de](https://ffmpeg.martin-riedl.de/) | GPL (the build the app ships is checked for it) |
 | whisper.cpp (`whisper-cli`) | [ggml-org/whisper.cpp](https://github.com/ggml-org/whisper.cpp) | MIT |
-| yt-dlp | [yt-dlp/yt-dlp](https://github.com/yt-dlp/yt-dlp) | Unlicense |
+| yt-dlp | [yt-dlp/yt-dlp](https://github.com/yt-dlp/yt-dlp) | Unlicense, with bundled parts under their own licenses |
+| Node.js (`artdaddy-browser`, runs the page browser) | [nodejs/node](https://github.com/nodejs/node) | MIT, with bundled parts under their own licenses |
+| Playwright and its headless Chromium and ffmpeg | [microsoft/playwright](https://github.com/microsoft/playwright) | Apache-2.0; Chromium BSD-3-Clause and others; ffmpeg LGPL-2.1-or-later |
+| Microsoft Visual C++ runtime (Windows, beside whisper-cli) | Microsoft | Microsoft's redistribution terms |
 
 `scripts/fetch-sidecars.mjs` downloads these at build time from the URLs above; they
 are not committed to this repository.
@@ -46,7 +54,7 @@ stages it only when its size and SHA-256 equal the values pinned in `src/tools/s
 The `whisper-cli` that runs it is built from whisper.cpp's source by this repository's workflows, with the small changes
 in `scripts/smoke-whisper.mjs`.
 
-## A library inside the application
+## A library the assistant uses
 
 | Component | Upstream | License |
 | --- | --- | --- |
@@ -56,14 +64,15 @@ The assistant's `read_file` tool uses pdf.js to read the text of a PDF. It is an
 unmodified as a part the app loads only when a PDF is read, with its worker as a file of its own; its license ships in
 the package (`node_modules/pdfjs-dist/LICENSE`). Word files are read by the app's own code on top of `fflate` (MIT),
 which the app already uses for project bundles.
+
 ## Obtaining the source of bundled GPL components
 
-The ffmpeg builds are unmodified upstream releases. Their corresponding source is
-published by the projects linked above, which is where these binaries come from.
-If you need a copy and cannot obtain it from upstream, open an issue and we will
-point you at the exact release the build came from.
+The ffmpeg builds are unmodified upstream releases. The exact source of each bundled GPL program is linked in the app
+(Help → About → Open-source licenses), at the projects above, which is where these binaries come from. If you cannot
+get it there, open an issue at [art-daddy/artdaddy](https://github.com/art-daddy/artdaddy/issues) and we will give it
+to you.
 
 ## Fonts and assets
 
-Fonts bundled for captions and titles carry their own licenses; see
-`src-tauri/resources/` for the files shipped with a release.
+The five fonts bundled for captions and titles (Anton, Bebas Neue, Oswald, Playfair Display, Poppins) are under the SIL
+Open Font License 1.1; their texts are in the app's list.

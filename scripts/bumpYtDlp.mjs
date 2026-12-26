@@ -7,7 +7,8 @@
 //
 // The digests come from the release's own SHA2-256SUMS, and every asset is then downloaded and hashed
 // before anything is written: a checksum file that disagrees with the bytes it describes is refused.
-import { readFileSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -66,4 +67,11 @@ for (const { name } of Object.values(YT_DLP_PIN.assets)) {
 }
 
 writeFileSync(stagingFile, updated);
-console.log(`pinned yt-dlp ${latest} in scripts/sidecarStaging.mjs. Commit it, and run the release gate.`);
+// The installers carry the licence texts of exactly the pinned version.
+execFileSync(process.execPath, [join(here, "licences.mjs"), "--fetch", "yt-dlp"], { stdio: "inherit" });
+const texts = join(here, "..", "licences", "texts");
+for (const file of readdirSync(texts).filter((f) => f.startsWith(`yt-dlp-${YT_DLP_PIN.version}-`)))
+  rmSync(join(texts, file));
+console.log(
+  `pinned yt-dlp ${latest} in scripts/sidecarStaging.mjs. Commit it with licences/texts/, and run the release gate.`,
+);

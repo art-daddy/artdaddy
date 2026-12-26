@@ -6,7 +6,7 @@
 // feature break. Mocking the platform here is the whole point of the separation.
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 const ed = {
   selection: null as string | null,
@@ -108,6 +108,11 @@ function restartExport() {
   renderBar();
   openExport();
 }
+
+// The first Export click loads the renderer on demand, which on a busy PC outlasts the one second a `waitFor` allows.
+beforeAll(async () => {
+  await import("../timeline/render");
+});
 
 beforeEach(() => {
   onMachine("windows"); // the folders here are Windows ones, unless a case says otherwise

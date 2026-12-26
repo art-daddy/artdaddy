@@ -182,6 +182,8 @@ jobs:
             $application.Refresh()
             if (-not $application.HasExited) { Stop-Process -Id $application.Id -Force }
           }
+          node scripts/licences.mjs --verify $destination
+          if ($LASTEXITCODE -ne 0) { throw "The installed app is missing a license text" }
       - uses: actions/upload-artifact@v4
         if: always()
         with:

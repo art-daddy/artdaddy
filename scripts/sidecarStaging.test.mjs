@@ -1,5 +1,6 @@
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -16,8 +17,10 @@ import {
   isPinnedBuild,
   isTransientDownloadFailure,
   matchesSha256,
+  nodeLicenceBeside,
   parseSha256Sums,
   rewriteYtDlpPin,
+  stagedNodeLicence,
   stalePaths,
   verifySha256,
   voiceFilterPin,
@@ -609,4 +612,41 @@ describe("a download that hiccups is tried again; one that is wrong never is", (
     expect(fetcher).toMatch(/await downloadVerified\(\{ url, sha256 \}, fetchBytes/);
     expect(fetcher).not.toMatch(/\bverifySha256\b/);
   });
+});
+
+describe("what fetch-sidecars leaves in src-tauri/binaries", () => {
+  // The macOS release asks lipo and otool about every file there, so one file that is no program stops the release.
+  // The real script runs here, on a copy of what it reads, staging only the Node sidecar: that needs no download.
+  it("is programs only, with Node's licence kept elsewhere", () => {
+    mkdirSync(join(here, "..", "reports"), { recursive: true });
+    const root = mkdtempSync(join(here, "..", "reports", "fetch-sidecars-test-"));
+    try {
+      for (const file of [
+        "scripts/fetch-sidecars.mjs",
+        "scripts/sidecarStaging.mjs",
+        "scripts/smoke-whisper.mjs",
+        "src/brand.json",
+        "src/tools/speechVoiceFilter.ts",
+      ]) {
+        mkdirSync(dirname(join(root, file)), { recursive: true });
+        copyFileSync(join(here, "..", file), join(root, file));
+      }
+      const env = { ...process.env, TEMP: root, TMP: root, TMPDIR: root };
+      delete env.TARGET_TRIPLE;
+      const result = spawnSync(
+        process.execPath,
+        [join(root, "scripts", "fetch-sidecars.mjs"), "--only", "artdaddy-browser"],
+        { env, encoding: "utf8" },
+      );
+      expect(result.status, result.stderr).toBe(0);
+      const staged = readdirSync(join(root, "src-tauri", "binaries"));
+      expect(staged).toEqual([expect.stringMatching(/^artdaddy-browser-[^.]+(\.exe)?$/)]);
+      if (nodeLicenceBeside(process.execPath)) {
+        const triple = staged[0].replace(/^artdaddy-browser-|\.exe$/g, "");
+        expect(existsSync(stagedNodeLicence(join(root, "src-tauri"), triple))).toBe(true);
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 120_000);
 });
