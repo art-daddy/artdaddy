@@ -1111,6 +1111,33 @@ describe("useChat loop deps + remaining actions", () => {
     expect(await lastDeps.runTool("nope", {})).toEqual({ ok: false, error: "unknown tool: nope" });
   });
 
+  it("a generation is worked out from the project as it is at the question, and stays that call when its shape changes", async () => {
+    let canvas = { width: 1080, height: 1920 };
+    vi.mocked(openToolHost).mockImplementationOnce(
+      (id: string) =>
+        ({
+          projectId: id,
+          ready: Promise.resolve(),
+          has: () => true,
+          run: vi.fn(async () => ({})),
+          store: () => ({ projectDir: "C:/p", readText: async () => JSON.stringify({ canvas }) }),
+        }) as Any,
+    );
+    setDesktop("p1");
+    useChat.setState({ projectId: "p1" });
+    await useChat.getState().send("a picture for this scene");
+    const shown = await lastDeps.settle("generate_image", { prompt: "a red kite" });
+    expect(shown).toMatchObject({ prompt: "a red kite", aspect_ratio: "9:16", count: 1 });
+    canvas = { width: 1920, height: 1080 };
+    expect(await lastDeps.settle("generate_image", shown)).toEqual(shown);
+    expect(await lastDeps.settle("generate_image", { prompt: "a red kite" })).toMatchObject({
+      aspect_ratio: "16:9",
+    });
+    // The other calls that are asked about have no settings to fill in.
+    expect(await lastDeps.settle("library_op", { action: "delete", id: "media_1" })).toBeNull();
+    expect(await lastDeps.settle("video_ask", { media_ref: "m", question: "?" })).toBeNull();
+  });
+
   // A chat saved before manage_project replaced the five project tools still holds calls by their names,
   // and a model may repeat one: it gets the sentence naming what to call instead, and nothing runs.
   it.each([

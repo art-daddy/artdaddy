@@ -940,6 +940,112 @@ describe("a project is never copied into its own folder, or over the folder that
   });
 });
 
+describe("a copy holds the edits the person sees, or there is no copy", () => {
+  const DEST = "D:/Client Work/Active Cut";
+  afterEach(async () => resetTestDocuments());
+
+  const copies: [string, (reg: ProjectRegistry) => Promise<{ path: string }>, RegExp][] = [
+    [
+      "Duplicate",
+      (reg) => reg.duplicateProject("proj_active", "backup"),
+      /^no copy was made: the project's latest edits could not be saved into it \(disk full\)$/,
+    ],
+    [
+      "Save As",
+      (reg) => reg.saveProjectAs("proj_active", DEST),
+      /^the project was not saved there: its latest edits could not be written \(disk full\)$/,
+    ],
+  ];
+
+  /** The project is open and was just made 720x1280, which its timeline file does not say yet. */
+  async function openAndEdited(): Promise<{
+    fs: MemFs;
+    ctx: ClientToolContext;
+    reg: ProjectRegistry;
+  }> {
+    const { ctx, fs } = await mkCtx();
+    registerTestDocument(ACTIVE);
+    const edit = (await setProjectSettingsTool({ width: 720, height: 1280 }, ctx)) as Any;
+    expect(edit.ok).toBe(true);
+    // Saved only now, by the test: the copy has to read the open project, whatever its autosave has done.
+    await flushTestDocuments();
+    await fs.writeTextFile(
+      `${ACTIVE}/internals/timeline.json`,
+      JSON.stringify({
+        units: "frames",
+        canvas: { width: 1080, height: 1920, fps: 30 },
+        tracks: [],
+      }),
+    );
+    return { fs, ctx, reg: ProjectRegistry.fromProjectDir(ACTIVE, fs) };
+  }
+
+  /** The disk takes no timeline outside the project's own folder. */
+  function fullDisk(fs: MemFs): void {
+    const real = fs.writeTextFile.bind(fs);
+    fs.writeTextFile = async (p: string, c: string) => {
+      if (!p.startsWith(ACTIVE) && /internals\/timeline[^/]*\.json$/.test(norm(p)))
+        throw new Error("disk full");
+      return real(p, c);
+    };
+  }
+
+  it.each(copies)("%s: it is the timeline on the screen, not the older file", async (_name, copy) => {
+    const { fs, reg } = await openAndEdited();
+    const { path } = await copy(reg);
+    const tl = JSON.parse(await fs.readTextFile(`${path}/internals/timeline.json`));
+    expect([tl.canvas.width, tl.canvas.height]).toEqual([720, 1280]);
+  });
+
+  it.each(copies)(
+    "%s: when they cannot be written it says so, and nothing is listed or left to open",
+    async (_name, copy, why) => {
+      const { fs, reg } = await openAndEdited();
+      const listed = await readRegistry(fs);
+      const folders = [...fs.dirs].filter((d) => parent(d) === PROJECTS);
+      fullDisk(fs);
+      await expect(copy(reg)).rejects.toThrow(why);
+      expect(await readRegistry(fs)).toEqual(listed);
+      expect(await reg.dirFor("proj_active")).toBe(ACTIVE);
+      expect([...fs.dirs].filter((d) => parent(d) === PROJECTS)).toEqual(folders);
+      expect(await fs.exists(`${DEST}/internals/project.json`)).toBe(false);
+    },
+  );
+
+  it("Save As: the same folder can be chosen again once there is room", async () => {
+    const { fs, reg } = await openAndEdited();
+    const real = fs.writeTextFile;
+    fullDisk(fs);
+    await expect(reg.saveProjectAs("proj_active", DEST)).rejects.toThrow(/disk full/);
+    fs.writeTextFile = real;
+    await reg.saveProjectAs("proj_active", DEST);
+    expect(await reg.dirFor("proj_active")).toBe(DEST);
+    const tl = JSON.parse(await fs.readTextFile(`${DEST}/internals/timeline.json`));
+    expect([tl.canvas.width, tl.canvas.height]).toEqual([720, 1280]);
+  });
+
+  it("the agent's duplicate is an error it can tell the person, never a backup that is not one", async () => {
+    const { fs, ctx } = await openAndEdited();
+    fullDisk(fs);
+    const tools = new ClientToolRegistry();
+    registerProjectTools(tools, () => ctx);
+    const r = (await tools.run("manage_project", { action: "duplicate", name: "backup" })) as Any;
+    expect(r.ok).toBe(false);
+    expect(String(r.error)).toContain("no copy was made");
+    expect((await readRegistry(fs)).projects.map((p: Any) => p.id)).toEqual(["proj_active"]);
+  });
+
+  it("a project that is not open is copied as its files are", async () => {
+    const { ctx, fs } = await mkCtx();
+    fullDisk(fs); // nothing has to be written into it
+    const r = (await duplicateProjectTool({ name: "backup" }, ctx)) as Any;
+    expect(r.ok).toBe(true);
+    expect(await fs.readTextFile(`${PROJECTS}/${r.id}/internals/timeline.json`)).toBe(
+      await fs.readTextFile(`${ACTIVE}/internals/timeline.json`),
+    );
+  });
+});
+
 describe("a copy of a project leaves behind only what is the project's", () => {
   // A duplicate failed with "failed to copy file ... internals/transcript.tmp-f3bi3l.json ... (os error
   // 2)": the file was listed, then the write that owned it renamed it into place before the copy got
@@ -1373,6 +1479,34 @@ describe("manage_project create", () => {
     expect(old.ok).toBe(false);
     expect(String(old.error)).toMatch(/unknown param\(s\) aspect_ratio/);
     expect(await readRegistry(fs)).toEqual(before);
+  });
+
+  // It used to become 1 or 120 without a word, and the project looked right until it was exported (art-daddy/backlog#262).
+  it.each([0, -24, 121, 500, 29.97, "-24", "25 fps"])(
+    "refuses the frame rate %j, says which there are, and makes nothing",
+    async (fps) => {
+      const { ctx, fs } = await mkCtx();
+      const before = await readRegistry(fs);
+      const tools = new ClientToolRegistry();
+      registerProjectTools(tools, () => ctx);
+      const r = (await tools.run("manage_project", { action: "create", name: "Odd", fps })) as Any;
+      expect(r.ok).toBe(false);
+      expect(String(r.error)).toMatch(/^fps must be a whole number between 1 and 120 \(got /);
+      expect(await readRegistry(fs)).toEqual(before);
+    },
+  );
+
+  it.each([
+    [1, 1],
+    [120, 120],
+    ["24", 24],
+    [null, 30], // left out, as a model in strict mode says it
+  ])("makes the project at the frame rate %j", async (fps, made) => {
+    const { ctx } = await mkCtx();
+    const tools = new ClientToolRegistry();
+    registerProjectTools(tools, () => ctx);
+    const r = (await tools.run("manage_project", { action: "create", name: "Rate", fps })) as Any;
+    expect(r.canvas).toEqual({ width: 1080, height: 1920, fps: made });
   });
 });
 

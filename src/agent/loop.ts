@@ -99,6 +99,13 @@ export interface LoopDeps {
   infer: (roundInput: RoundInput, attachments?: InferenceAttachment[]) => Promise<RoundResultDTO>;
   /** Execute one (client) tool and return its result object. */
   runTool: (name: string, args: Record<string, unknown>, trace: ToolTrace) => Promise<unknown>;
+  /** A call the person is about to be asked about, with every setting it left open filled in; null when it has none to fill.
+   *  Asked once per call, before the question: what the card showed is what an Allow runs, whatever changed in between.
+   *  Optional: without it a call runs as the model wrote it. */
+  settle?: (
+    name: string,
+    args: Record<string, unknown>,
+  ) => Promise<Record<string, unknown> | null>;
   /** Read a tool result's `_attachments` (media the model should SEE) into
    *  inference attachments for the NEXT round. Optional. */
   collectAttachments?: (rawAttachments: unknown) => Promise<InferenceAttachment[]>;
@@ -120,13 +127,17 @@ export interface LoopDeps {
   noteForRound?: () => Record<string, string> | null;
 }
 
-function pendingDict(c: PendingCall): Record<string, unknown> {
+function pendingDict(
+  c: PendingCall,
+  settled?: Record<string, unknown> | null,
+): Record<string, unknown> {
   return {
     call_id: c.call_id,
     name: c.name,
     arguments: c.arguments ?? {},
     rationale: c.rationale ?? "",
     reasoning_summary: c.reasoning_summary ?? [],
+    ...(settled ? { settled } : {}),
   };
 }
 
@@ -184,6 +195,8 @@ export class ClientTurnRunner {
   private late = false;
   // The calls of this round that were run or answered: none is run, asked for or decided again, by any drive.
   private answered = new Set<string>();
+  // The calls of this round the person was asked about, as the card showed them (LoopDeps.settle).
+  private settled = new Map<string, Record<string, unknown> | null>();
 
   constructor(private readonly d: LoopDeps) {}
 
@@ -341,6 +354,7 @@ export class ClientTurnRunner {
     this.callRound.clear();
     this.rationale.clear();
     this.answered.clear();
+    this.settled.clear();
     for (const c of this.batch) this.callRound.set(c.call_id, round);
     const first = this.batch[0];
     if (first?.rationale) this.rationale.set(first.call_id, first.rationale);
@@ -368,7 +382,18 @@ export class ClientTurnRunner {
       // carries its own Allow/Deny.
       const undecided = this.undecided();
       if (undecided.length > 0) {
-        this.d.emit("awaiting_approval", { calls: undecided.map(pendingDict) });
+        const open = undecided.filter((c) => !this.settled.has(c.call_id));
+        if (open.length && this.d.settle) {
+          for (const c of open)
+            this.settled.set(
+              c.call_id,
+              await this.d.settle(c.name, c.arguments).catch(() => null),
+            );
+          continue; // Stop, or a switch to Autopilot, may have come meanwhile
+        }
+        this.d.emit("awaiting_approval", {
+          calls: undecided.map((c) => pendingDict(c, this.settled.get(c.call_id))),
+        });
         this.d.emit("turn_paused", this.d.session());
         return; // paused for approval — approve()/deny() resume
       }
@@ -551,7 +576,8 @@ export class ClientTurnRunner {
     );
     let result: Record<string, unknown>;
     try {
-      result = asResult(await this.d.runTool(call.name, call.arguments, trace));
+      const args = this.settled.get(call.call_id) ?? call.arguments;
+      result = asResult(await this.d.runTool(call.name, args, trace));
       trace.result(result);
     } catch (e) {
       if (this.d.stopped() && looksLikeAbort(e)) {

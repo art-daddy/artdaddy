@@ -16,7 +16,7 @@ import type { CommandRunner } from "./command";
 import type { ClientToolContext } from "./context";
 import { registerGenerationTools } from "./generation";
 import { IMAGE_MODELS, MUSIC_MODELS, TTS_MODELS, VIDEO_MODELS } from "./genModels";
-import { QUOTE_CONTRACT, QUOTE_TEXT_CAP, holdInputs } from "./holdInputs";
+import { QUOTE_CONTRACT, QUOTE_TEXT_CAP, holdInputs, priceIsCeiling } from "./holdInputs";
 import { ClientToolRegistry } from "./registry";
 import { ProjectStoreAccess, joinPath, type FsLike } from "./store";
 
@@ -184,10 +184,14 @@ function rows(): Row[] {
         ...(count === undefined ? {} : { count }),
       });
     }
-    // The resolution is what moves a Gemini image's price: asked for, left out (the tool then defaults it) or dropped (a
-    // model without the lever ignores it), and one the model does not offer is refused.
-    for (const resolution of [undefined, null, "", "1K", "2K", "4K"]) {
-      const offered = !resolution || !m.resolutions?.length || m.resolutions.includes(resolution);
+    // The resolution is what moves a Gemini image's price: asked for, or left out (the tool then defaults it). One the model does
+    // not make is refused; the one size of a model without the lever is no choice, so it is not sent.
+    for (const resolution of [undefined, null, "", "auto", "1K", "2K", "4K"]) {
+      const offered =
+        !resolution ||
+        resolution === "auto" ||
+        resolution === m.fixed_resolution ||
+        Boolean(m.resolutions?.includes(resolution));
       add(
         `image ${m.id} resolution=${JSON.stringify(resolution)}`,
         "generate_image",
@@ -203,7 +207,7 @@ function rows(): Row[] {
       `image ${m.id} resolution="8K" (not offered)`,
       "generate_image",
       { prompt: "a red car", model: m.id, resolution: "8K" },
-      !m.resolutions?.length, // a model with no lever drops it; one with a lever refuses it
+      false,
     );
     // An image's references and its prompt move its hold by how many and how long: none up to the model's cap (one over is
     // refused, so nothing is quoted), and prompts in several scripts, padded, long, and with a lone surrogate.
@@ -216,14 +220,33 @@ function rows(): Row[] {
       );
     for (const [name, prompt] of PROMPTS)
       add(`image ${m.id} prompt ${name}`, "generate_image", { prompt, model: m.id });
+    // What to leave out goes into the prompt of a model without a field for it, so it is part of what that prompt is measured by.
+    for (const negative_prompt of ["text, 透かし", "  "])
+      add(`image ${m.id} negative_prompt=${JSON.stringify(negative_prompt)}`, "generate_image", {
+        prompt: "a red car",
+        model: m.id,
+        negative_prompt,
+      });
+    // A model whose picture from references has a shape, a size and a number of its own refuses a call that names one.
+    for (const asked of [{ count: 2 }, { resolution: "1K" }, { aspect_ratio: "9:16" }])
+      if (m.max_reference_images > 0)
+        add(
+          `image ${m.id} with a reference image and ${JSON.stringify(asked)}`,
+          "generate_image",
+          { prompt: "a red car", model: m.id, reference_images: ["ref.png"], ...asked },
+          !m.references_own_size &&
+            (!("resolution" in asked) ||
+              m.fixed_resolution === "1K" ||
+              Boolean(m.resolutions?.includes("1K"))),
+        );
     // The quality and the aspect ratio size a GPT Image picture, so they are quoted as the call sends them: each the model
     // offers, none (the vendor's default), and one it does not offer, which the tool refuses.
-    for (const quality of [undefined, ...(m.qualities ?? []), "ultra"])
+    for (const quality of [undefined, "standard", ...(m.qualities ?? []), "ultra"])
       add(
         `image ${m.id} quality=${JSON.stringify(quality)}`,
         "generate_image",
         { prompt: "a red car", model: m.id, ...(quality === undefined ? {} : { quality }) },
-        quality !== "ultra" || !m.qualities?.length,
+        quality !== "ultra",
       );
     for (const aspect_ratio of [undefined, ...m.aspect_ratios, "21:9"])
       add(
@@ -239,12 +262,16 @@ function rows(): Row[] {
   }
   add("video: the default model, nothing else", "generate_video", { prompt: "a van" });
   for (const m of VIDEO_MODELS) {
-    for (const duration of [undefined, null, 0, 4, 5.7, 6, 8, 12, 99, "5", "soon"]) {
-      add(`video ${m.id} duration=${JSON.stringify(duration)}`, "generate_video", {
-        prompt: "a van",
-        model: m.id,
-        ...(duration === undefined ? {} : { duration }),
-      });
+    for (const [duration, made] of [
+      ...[undefined, null, 0, "", "auto", 4, 6, 8, "8"].map((d) => [d, true] as const),
+      ...[5.7, 12, 99, -4, "5", "soon"].map((d) => [d, false] as const),
+    ]) {
+      add(
+        `video ${m.id} duration=${JSON.stringify(duration)}`,
+        "generate_video",
+        { prompt: "a van", model: m.id, ...(duration === undefined ? {} : { duration }) },
+        made,
+      );
     }
     // Resolution and sound are what move a video's price once its length is set (720p and 1080p, with and without audio). A
     // model that always makes its sound refuses a silent clip, so nothing is sent and nothing is quoted.
@@ -264,14 +291,13 @@ function rows(): Row[] {
         );
       }
     }
-    // A negative prompt does not move the price, but a model that takes none refuses one (a blank one is no prompt).
+    // What to leave out does not move a clip's price, and no model refuses it.
     for (const negative_prompt of ["shaky", "   "])
-      add(
-        `video ${m.id} negative_prompt=${JSON.stringify(negative_prompt)}`,
-        "generate_video",
-        { prompt: "a van", model: m.id, negative_prompt },
-        !negative_prompt.trim() || m.supports_negative_prompt !== false,
-      );
+      add(`video ${m.id} negative_prompt=${JSON.stringify(negative_prompt)}`, "generate_video", {
+        prompt: "a van",
+        model: m.id,
+        negative_prompt,
+      });
     // A resolution the model does not offer is refused by the tool, so nothing is sent and nothing is quoted.
     add(
       `video ${m.id} resolution="4K" (not offered)`,
@@ -279,12 +305,17 @@ function rows(): Row[] {
       { prompt: "a van", model: m.id, resolution: "4K" },
       false,
     );
-    for (const duration of [4, 6, 8]) {
+    for (const duration of [undefined, 4, 6, 8]) {
       add(
         `video ${m.id} in reference mode, duration=${duration}`,
         "generate_video",
-        { prompt: "a van", model: m.id, duration, reference_images: ["ref.png"] },
-        Boolean(m.supports_reference_images),
+        {
+          prompt: "a van",
+          model: m.id,
+          reference_images: ["ref.png"],
+          ...(duration === undefined ? {} : { duration }),
+        },
+        Boolean(m.supports_reference_images) && (duration ?? 8) === 8,
       );
     }
   }
@@ -313,8 +344,20 @@ function rows(): Row[] {
     }
   }
   add("music: the default model", "generate_music", { prompt: "lofi beat" });
-  for (const m of MUSIC_MODELS)
+  for (const m of MUSIC_MODELS) {
     add(`music ${m.id}`, "generate_music", { prompt: "lofi beat", model: m.id });
+    for (const [setting, taken] of [
+      ["lyrics", m.supports_lyrics],
+      ["style_instructions", m.supports_style_instructions],
+    ] as const)
+      for (const words of ["la la", "  "])
+        add(
+          `music ${m.id} ${setting}=${JSON.stringify(words)}`,
+          "generate_music",
+          { prompt: "lofi beat", model: m.id, [setting]: words },
+          Boolean(taken) || !words.trim(),
+        );
+  }
   return out;
 }
 
@@ -397,11 +440,7 @@ describe("what an image's quote measures is what the server measures", () => {
 
   it("quotes a quality or an aspect ratio the model does not offer as nothing", async () => {
     for (const m of IMAGE_MODELS) {
-      const refused = [
-        { aspect_ratio: "21:9" },
-        ...(m.qualities?.length ? [{ quality: "ultra" }] : []),
-      ];
-      for (const asked of refused) {
+      for (const asked of [{ aspect_ratio: "21:9" }, { quality: "ultra" }]) {
         const args = { prompt: "a red car", model: m.id, ...asked };
         expect(await paidCall("generate_image", args), `${m.id}: the tool refused`).toBeNull();
         expect(holdInputs("generate_image", args), `${m.id} ${JSON.stringify(asked)}`).toBeNull();
@@ -411,22 +450,43 @@ describe("what an image's quote measures is what the server measures", () => {
 });
 
 describe("a video call its model refuses is quoted as nothing", () => {
-  it("a silent clip from a model that always makes its sound, or a negative prompt for one that takes none", async () => {
-    const refusing = VIDEO_MODELS.filter(
-      (m) => m.can_be_silent === false || m.supports_negative_prompt === false,
-    );
-    expect(refusing.length).toBeGreaterThan(0);
-    for (const m of refusing) {
-      const refused = [
-        ...(m.can_be_silent === false ? [{ generate_audio: false }] : []),
-        ...(m.supports_negative_prompt === false ? [{ negative_prompt: "shaky" }] : []),
-      ];
-      for (const asked of refused) {
-        const args = { prompt: "a van", model: m.id, ...asked };
-        expect(await paidCall("generate_video", args), `${m.id}: the tool refused`).toBeNull();
-        expect(holdInputs("generate_video", args), `${m.id} ${JSON.stringify(asked)}`).toBeNull();
-      }
+  it("a silent clip from a model that always makes its sound, or a length it does not make", async () => {
+    const refused = VIDEO_MODELS.flatMap((m) => [
+      ...(m.can_be_silent === false ? [{ model: m.id, generate_audio: false }] : []),
+      ...(m.supports_reference_images
+        ? [{ model: m.id, duration: 4, reference_images: ["ref.png"] }]
+        : []),
+      { model: m.id, duration: 5 },
+    ]);
+    for (const asked of refused) {
+      const args = { prompt: "a van", ...asked };
+      const said = JSON.stringify(asked);
+      expect(await paidCall("generate_video", args), `${said}: the tool refused`).toBeNull();
+      expect(holdInputs("generate_video", args), said).toBeNull();
     }
+    expect(refused.some((asked) => "generate_audio" in asked)).toBe(true);
+    expect(refused.some((asked) => "reference_images" in asked)).toBe(true);
+  });
+});
+
+describe("a price is called the most a call can cost only where the charge cannot pass it", () => {
+  it("is so for the models sold at one price a clip or a track, and for no picture, no voice and no other clip", () => {
+    const calls: [string, Args, string][] = [
+      ...IMAGE_MODELS.map((m): [string, Args, string] => ["generate_image", { prompt: "p" }, m.id]),
+      ...VIDEO_MODELS.map((m): [string, Args, string] => ["generate_video", { prompt: "p" }, m.id]),
+      ...TTS_MODELS.map((m): [string, Args, string] => ["generate_voiceover", { text: "p" }, m.id]),
+      ...MUSIC_MODELS.map((m): [string, Args, string] => ["generate_music", { prompt: "p" }, m.id]),
+    ];
+    const ceilings = calls
+      .filter(([tool, args, model]) => priceIsCeiling(holdInputs(tool, { ...args, model })!))
+      .map(([, , id]) => id);
+    expect(ceilings.sort()).toEqual(
+      [
+        ...VIDEO_MODELS.filter((m) => m.id.startsWith("veo-")).map((m) => m.id),
+        ...MUSIC_MODELS.map((m) => m.id),
+      ].sort(),
+    );
+    expect(ceilings).not.toContain("gemini-omni-1.2-flash");
   });
 });
 
@@ -520,6 +580,7 @@ describe("a price is only ever shown for a call that can be priced", () => {
     ],
     ["a voiceover with no text", "generate_voiceover", { text: "   " }],
     ["an unknown voice model", "generate_voiceover", { text: "hi", model: "no-such-model" }],
+    ["an unknown voice", "generate_voiceover", { text: "hi", voice: "Nobody" }],
     [
       "a music model given to the voiceover tool",
       "generate_voiceover",
@@ -596,10 +657,15 @@ describe("the quote carries no content of the user's", () => {
     for (const [tool, args] of [
       ["generate_image", { prompt: secret, name: secret, reference_images: [secret] }],
       ["generate_video", { prompt: secret, start_frame: secret, name: secret }],
-      ["generate_music", { prompt: secret, lyrics: secret, mood: secret }],
+      [
+        "generate_music",
+        { prompt: secret, lyrics: secret, mood: secret, model: "lyria-3-pro" },
+      ],
       ["generate_voiceover", { text: "hello", style: secret, voice: "Charon" }],
     ] as [string, Args][]) {
-      expect(JSON.stringify(holdInputs(tool, args)), tool).not.toContain(secret);
+      const quoted = holdInputs(tool, args);
+      expect(quoted, `${tool} is priced`).not.toBeNull();
+      expect(JSON.stringify(quoted), tool).not.toContain(secret);
     }
   });
 

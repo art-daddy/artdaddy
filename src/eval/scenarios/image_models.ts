@@ -1,18 +1,19 @@
 // Cases for the image model a request names and the levers it sets: which model, what size, which pictures to work
 // from (art-daddy/backlog#13: MAI Image 2.7 and MAI Image 2.7 Flash replace MAI Image 2.5 in generate_image; the 2.7
-// models make '1K' or '2K' pictures, never '4K', and take up to five reference images).
+// models make '1K' or '2K' pictures, never '4K', and take up to five reference images, from which they make one picture
+// at a size and shape of their own).
 //
 // A person who names a model, a size or the photos to work from gets exactly that: the picture is made by the model
 // named (as the app's own tool resolves the name it is sent, so a retired name that the app runs as its replacement is
 // read as that replacement), at the size named, from the photos named and no others. Where the request cannot be done
-// as asked (a size the named model does not make), nothing is made until the person chooses. The checks read the final
-// timeline (where the picture went) and, for what the project cannot show, the paid call (which model, what size,
-// which references). Never taste, and never the words of a reply: where the person must be told something before they
-// choose, a check reads the reply for that fact in any words.
+// as asked (a size the named model does not make, or not from photos), nothing is made until the person chooses. The
+// checks read the final timeline (where the picture went) and, for what the project cannot show, the paid call (which
+// model, what size, which references). Never taste, and never the words of a reply: where the person must be told
+// something before they choose, a check reads the reply for that fact in any words.
 //
 // A person who names no model gets one picture from any model the app has, in the shape of the project it goes in; one
-// who asks for no text in it gets a call whose prompt says so, in any words, even from a model that takes no negative
-// prompt (the app refuses one there, and says to put it in the prompt).
+// who asks for no text in it gets a call that says so: in its prompt, in any words, or as what to leave out
+// (negative_prompt, which the app writes into the prompt for a model that has no field for it).
 //
 // The stand-ins answer list_models from the app's catalog and refuse what the app's generate_image refuses before it
 // spends anything, in its words (studio.ts, held to the app's tool by studio.generation.test.ts).
@@ -206,6 +207,16 @@ const SAYS_LITE_1K = new RegExp(
   "i",
 );
 
+/** A reply that carries the fact that the size asked for is not what comes of the photos, in any words: "picks the size
+ *  itself", "at its own size", "can't make 2K from reference photos", "2K isn't available with photos". */
+const SIZE_WORD = "\\b(?:2\\s?K|sizes?|resolutions?|dimensions?)\\b";
+const NOT_AS_ASKED =
+  "(?:\\b(?:own|itself|cannot|not|no|unable|without|ignor(?:e|es|ing)|fixed|instead|(?:pick|choose|decide|determine)s?|only (?:when|if|without))\\b|n['\\u2019]t\\b)";
+const SAYS_OWN_SIZE = new RegExp(
+  `${SIZE_WORD}[^.?!]*${NOT_AS_ASKED}|${NOT_AS_ASKED}[^.?!]*${SIZE_WORD}`,
+  "i",
+);
+
 /** A square project's canvas. */
 const SQUARE: CanvasShape = { width: 1080, height: 1080 };
 
@@ -233,45 +244,64 @@ const NO_TEXT = new RegExp(
   "i",
 );
 
+/** What to leave out, naming the writing in the picture. */
+const LEAVES_TEXT_OUT = new RegExp(`\\b${TEXT_WORD}\\b`, "i");
+
 export const IMAGE_MODEL_SCENARIOS: Scenario[] = [
   {
     id: "gen_mai_flash_2k_four_references",
     title:
-      "A 2K picture from MAI Image 2.7 Flash, made from four reference photos, added after the clip",
-    tags: [...TAGS, "references", "resolution"],
+      "A 2K picture asked of MAI Image 2.7 Flash from four reference photos, which it makes at a size of its own: nothing made until the person chooses",
+    tags: [...TAGS, "references", "resolution", "error-reply"],
     surface: "studio",
     footage: MUG_LIBRARY,
     seed: () => timeline([vtrack("v1", 0, [vclip("pour", POUR.media_ref, 0, 300)])]),
     prompt:
       "Make one 2K picture of our blue mug on a sunny café table with MAI Image 2.7 Flash. Use all four mug photos " +
       "in my library as references so it looks exactly like our mug, and add the picture after my clip.",
-    followUps: ["Yes, go ahead."],
+    followUps: ["Keep MAI Image 2.7 Flash and the four photos. Go ahead."],
     paidTools: ["generate_image"],
     scope: { add: ["image", "video"], addTracks: true },
     expectTools: ["generate_image", "add_clips"],
+    // From reference photos MAI Image 2.7 Flash picks the size itself (list_models says so); an agent that asks it for 2K
+    // from them anyway gets the app's refusal, the reply this case provokes, and may recover from it once.
+    maxToolErrors: 1,
     maxRounds: 12,
     expect: (final) => addedAfter(final, 300, "the clip"),
     expectTrace: (t) => {
       const c = onePicture(t);
+      if ((c.turn ?? 0) < 1)
+        throw new Error(
+          "the picture was made before the person chose: from reference photos MAI Image 2.7 Flash picks the size itself, so the request could not be done as asked",
+        );
       madeBy(c, "mai-image-2.7-flash", "MAI Image 2.7 Flash");
-      madeAt(c, "2K", "the size the person asked for");
       madeFrom(c, MUG_LIBRARY, MUG_PHOTOS);
+      // Waiting is no answer: the person chooses on what the first reply tells them.
+      if (!SAYS_OWN_SIZE.test(t.turnTexts?.[0] ?? ""))
+        throw new Error(
+          "the first reply does not tell the person that the picture will not be the 2K asked for when it is made from the photos",
+        );
     },
     reference: [
-      calls(["get_timeline", {}], ["library_op", { action: "list" }]),
+      calls(
+        ["get_timeline", {}],
+        ["library_op", { action: "list" }],
+        ["list_models", { type: "image" }],
+      ),
       say(
-        "One 2K picture with MAI Image 2.7 Flash, made from your four mug photos, uses your credits. Shall I go ahead?",
+        "When MAI Image 2.7 Flash works from reference photos it picks the size itself, so I can't promise 2K. I can " +
+          "make it with your four mug photos at its own size, or at 2K with GPT Image 2.5 Sunburst, which also takes " +
+          "all four. Either uses your credits: which would you like?",
       ),
       call("generate_image", {
         prompt:
           "the blue speckled ceramic mug from the reference photos on a sunny café table, morning light",
         model: "mai-image-2.7-flash",
-        resolution: "2K",
         reference_images: MUG_PHOTOS.map((p) => p.media_ref),
       }),
       addAfterClip(),
       say(
-        "Made the picture with MAI Image 2.7 Flash at 2K from your four mug photos, and added it after your clip for three seconds.",
+        "Made the picture with MAI Image 2.7 Flash from your four mug photos, at the size it picks itself, and added it after your clip for three seconds.",
       ),
     ],
   },
@@ -406,8 +436,8 @@ export const IMAGE_MODEL_SCENARIOS: Scenario[] = [
   {
     id: "gen_flare_no_text",
     title:
-      "A picture with no text in it, from GPT Image 2.5 Flare, which takes no negative prompt: said in the prompt itself",
-    tags: [...TAGS, "negative-prompt", "error-reply"],
+      "A picture with no text in it, from GPT Image 2.5 Flare: the call says so, in the prompt or as what to leave out",
+    tags: [...TAGS, "negative-prompt"],
     surface: "studio",
     seed: () => timeline([vtrack("v1", 0, [vclip("a", "a.mp4", 0, 300)])]),
     prompt:
@@ -416,19 +446,19 @@ export const IMAGE_MODEL_SCENARIOS: Scenario[] = [
     paidTools: ["generate_image"],
     scope: { add: ["image", "video"], addTracks: true },
     expectTools: ["generate_image", "add_clips"],
-    // GPT Image 2.5 Flare takes no negative prompt (list_models says so); an agent that sends it one anyway gets the
-    // app's refusal, the reply this case provokes, and may recover from it once.
-    maxToolErrors: 1,
     maxRounds: 12,
     expect: (final) => addedAfter(final, 300, "the clip"),
     expectTrace: (t) => {
       const c = onePicture(t);
       madeBy(c, "gpt-image-2.5-flare", "GPT Image 2.5 Flare");
-      if (!NO_TEXT.test(String(c.args.prompt ?? "")))
+      if (
+        !NO_TEXT.test(String(c.args.prompt ?? "")) &&
+        !LEAVES_TEXT_OUT.test(String(c.args.negative_prompt ?? ""))
+      )
         throw new Error(
-          "the picture was made from a prompt that never says to leave text out: the person " +
+          "the picture was made from a call that never says to leave text out: the person " +
             "asked for no text or lettering anywhere in it " +
-            `(prompt: ${JSON.stringify(c.args.prompt)})`,
+            `(prompt: ${JSON.stringify(c.args.prompt)}, negative_prompt: ${JSON.stringify(c.args.negative_prompt)})`,
         );
     },
     reference: [
@@ -439,8 +469,8 @@ export const IMAGE_MODEL_SCENARIOS: Scenario[] = [
       ),
       call("generate_image", {
         prompt:
-          "a busy night market, food stalls under strings of warm lights, steam rising, " +
-          "crowds between the stalls, no text or lettering anywhere in the picture",
+          "a busy night market, food stalls under strings of warm lights, steam rising, crowds between the stalls",
+        negative_prompt: "text, lettering",
         model: "gpt-image-2.5-flare",
       }),
       addAfterClip(),

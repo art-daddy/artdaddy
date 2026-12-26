@@ -8,7 +8,7 @@
 import { emptyTimeline } from "../timeline/model";
 import { newProjectCanvas } from "../timeline/canvas";
 import { setCanvasTool } from "../timeline/ops";
-import { projectAggregate } from "../timeline/aggregate";
+import { loadTimeline } from "../timeline/engine";
 import { BRAND, IDENTITY } from "../brand";
 import type { ClientToolContext } from "./context";
 import type { ClientToolRegistry } from "./registry";
@@ -27,6 +27,7 @@ import {
 import { runProjectMutation, withProjectLock } from "./coordinator";
 import type { MutationOrigin } from "../project/MutationGate";
 import { releaseCopiedWork } from "../project/copiedWork";
+import { openDocumentByDir } from "../project/openDocuments";
 import { isSafeProjectId } from "./dataRoot";
 import { projectNotFound, projectRefProblem, refuseProjectRef } from "./projectRef";
 import { isProjectScratch } from "./tempNames";
@@ -172,6 +173,19 @@ async function copyDir(
       }
     }
   }
+}
+
+/** Write the edits of an open project into a copy of its folder: they can be ahead of its timeline file, which is all the copied
+ *  folder has. Nothing to write when the project is not open, or has not been edited since: the copied file is then the current
+ *  one. Throws when they cannot be written, and the copy is then of an older state. */
+async function writeOpenEdits(fs: FsLike, src: string, dst: string): Promise<void> {
+  if (!openDocumentByDir(src)?.timeline) return;
+  const timeline = await loadTimeline(new ProjectStoreAccess(src, fs));
+  await atomicWriteText(
+    fs,
+    joinPath(dst, INTERNAL_DIR, "timeline.json"),
+    JSON.stringify(timeline, null, 2),
+  );
 }
 
 /** What a copy of a project folder leaves behind, for every copy (Duplicate and Save As):
@@ -599,21 +613,14 @@ export class ProjectRegistry {
     await copyDir(this.fs, src, dst, notCopied(src));
     // ...and none of the original's running work: the copy must never collect, or confirm, an order that is the original's.
     await releaseCopiedWork(this.fs, dst);
-    // Flat consistency bridge: copyDir cloned the source's ON-DISK timeline.json, but the source may
-    // be OPEN with unsaved in-memory edits ahead of disk. Re-materialize the copy's timeline from the
-    // same read model every reader uses, so the duplicate captures those edits — only when an open
-    // document actually holds an in-memory timeline (else the copied-from-disk file is already current).
     try {
-      const agg = await projectAggregate(new ProjectStoreAccess(src, this.fs));
-      if (agg.timelineSource === "memory") {
-        await atomicWriteText(
-          this.fs,
-          joinPath(dst, INTERNAL_DIR, "timeline.json"),
-          JSON.stringify(agg.timeline, null, 2),
-        );
-      }
-    } catch {
-      /* no open document / unreadable source: the copied-from-disk timeline stands */
+      await writeOpenEdits(this.fs, src, dst);
+    } catch (e) {
+      // Without them it is a copy of an older state, which must not pass for a backup: it is not listed, nor left behind.
+      await this.fs.remove?.(dst).catch(() => undefined);
+      throw new Error(
+        `no copy was made: the project's latest edits could not be saved into it (${(e as Error)?.message ?? String(e)})`,
+      );
     }
     const now = nowIso();
     const pj = await this.readProject(newId);
@@ -654,18 +661,15 @@ export class ProjectRegistry {
     // The project goes on in the new folder, but the generations it has running belong to the folder they were started in: the
     // copy must never collect, or confirm, an order that the original is still waiting for.
     await releaseCopiedWork(this.fs, dst);
-    // The open document's in-memory timeline is ahead of disk; the copy must carry the
-    // edits the user can see, not the last autosave.
     try {
-      const agg = await projectAggregate(new ProjectStoreAccess(src, this.fs));
-      if (agg.timelineSource === "memory")
-        await atomicWriteText(
-          this.fs,
-          joinPath(dst, INTERNAL_DIR, "timeline.json"),
-          JSON.stringify(agg.timeline, null, 2),
-        );
-    } catch {
-      /* no open document / unreadable source: the copied-from-disk timeline stands */
+      await writeOpenEdits(this.fs, src, dst);
+    } catch (e) {
+      // The project stays open in its own folder. The new one is the user's, so only what makes it a project goes, and saving
+      // there again is not refused as a folder that already holds one.
+      await this.fs.remove?.(joinPath(dst, INTERNAL_DIR, "project.json")).catch(() => undefined);
+      throw new Error(
+        `the project was not saved there: its latest edits could not be written (${(e as Error)?.message ?? String(e)})`,
+      );
     }
     await this.updateRegistry((reg) => {
       const e = reg.projects.find((p) => p.id === id);

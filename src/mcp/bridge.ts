@@ -118,10 +118,19 @@ async function listTools(): Promise<Record<string, unknown>> {
 }
 
 /** The id a call names a project by: `project_id`, or `id`, which is what manage_project called it while it was a tool
- *  for MCP alone (sessions and scripts written then still send it). Empty when the call names none. */
-function projectIdArg(args: Record<string, unknown>): string {
-  const named = args.project_id ?? args.id;
-  return named === undefined || named === null ? "" : String(named).trim();
+ *  for MCP alone (sessions and scripts written then still send it). Undefined when the call names none (null counts as
+ *  none); "" when it names one with nothing in it, which is a mistake and never the open project. */
+function projectIdArg(args: Record<string, unknown>): string | undefined {
+  const named = [args.project_id, args.id].find((v) => v !== undefined && v !== null);
+  return named === undefined ? undefined : String(named).trim();
+}
+
+/** The project that is really open. The store still names the last one on the start screen, where none is. */
+async function openProjectId(): Promise<string | null> {
+  const { activeId } = (await projects()).getState();
+  if (!activeId) return null;
+  const { openDocumentById } = await import("../project/openDocuments");
+  return openDocumentById(activeId) ? activeId : null;
 }
 
 /** Why `ref` names no project, in the words the app's own tool uses (tools/projectRef.ts), or null for an id. */
@@ -131,25 +140,31 @@ async function projectRefRefusal(ref: string): Promise<string | null> {
   return problem === null ? null : refuseProjectRef("manage_project", problem).error;
 }
 
-/** The project `rename` or `duplicate` acts on: the one named, which must be in the project list, or the open one. */
+/** Why `ref` is not a project in the project list, read afresh, or null for one that is. */
+async function listedProjectRefusal(ref: string): Promise<string | null> {
+  const refusal = await projectRefRefusal(ref);
+  if (refusal) return refusal;
+  const useProjects = await projects();
+  await useProjects.getState().refresh();
+  return useProjects.getState().projects.some((p) => p.id === ref)
+    ? null
+    : refuseProjectRef("manage_project", projectNotFound(ref)).error;
+}
+
+/** The project `rename` or `duplicate` acts on: the one named, which must be in the project list, or the open one when none
+ *  is named. */
 async function projectToChange(
   args: Record<string, unknown>,
   verb: "rename" | "duplicate",
 ): Promise<{ id: string } | { refused: string }> {
-  const useProjects = await projects();
   const ref = projectIdArg(args);
-  if (!ref) {
-    const { activeId } = useProjects.getState();
-    return activeId
-      ? { id: activeId }
-      : { refused: refuseProjectRef("manage_project", `no project is open to ${verb}.`).error };
+  if (ref === undefined) {
+    const open = await openProjectId();
+    const none = `no project is open to ${verb}: say which project.`;
+    return open ? { id: open } : { refused: refuseProjectRef("manage_project", none).error };
   }
-  const refusal = await projectRefRefusal(ref);
-  if (refusal) return { refused: refusal };
-  await useProjects.getState().refresh();
-  return useProjects.getState().projects.some((p) => p.id === ref)
-    ? { id: ref }
-    : { refused: refuseProjectRef("manage_project", projectNotFound(ref)).error };
+  const refusal = await listedProjectRefusal(ref);
+  return refusal ? { refused: refusal } : { id: ref };
 }
 
 /** manage_project over MCP. The app's own (tools/project.ts) runs inside a chat's project and never switches it; an
@@ -194,7 +209,9 @@ async function manageProject(args: Record<string, unknown>): Promise<Record<stri
     case "open": {
       const id = projectIdArg(args);
       if (!id) return nothingRan("open requires 'project_id' (from action='list')");
-      const refusal = await projectRefRefusal(id);
+      // Looked up before anything is switched: opening closes the project on the person's screen, which an id no project has
+      // must not do.
+      const refusal = await listedProjectRefusal(id);
       if (refusal) return nothingRan(refusal);
       const ready = await activateProject(id);
       const refused = compatibilityRefusal();
@@ -230,13 +247,13 @@ async function manageProject(args: Record<string, unknown>): Promise<Record<stri
     case "create": {
       const name = String(args.name ?? "").trim();
       if (!name) return nothingRan("create requires 'name'");
-      // The shape and size are read as the app's own create reads them (timeline/canvas.ts), so a shape it does not
-      // know is refused here before anything is made.
+      // The shape, size and rate are read as the app's own create reads them (timeline/canvas.ts), so one it does not know
+      // is refused here before anything is made.
       const sized = (await import("../timeline/canvas")).newProjectCanvas(args);
       if ("error" in sized) return nothingRan(sized.error);
       const aspect = args.aspect ? String(args.aspect) : undefined;
       const quality = args.quality ? String(args.quality) : undefined;
-      const fps = typeof args.fps === "number" ? Math.trunc(args.fps) : undefined;
+      const fps = typeof args.fps === "number" ? args.fps : undefined;
       // A size scales a shape: 9:16 when none is named. With neither, the project is the one the app's New Project
       // makes (its canvas follows the first clip).
       const summary = quality
@@ -286,11 +303,10 @@ async function manageProject(args: Record<string, unknown>): Promise<Record<stri
       const copyName = String(args.name ?? "").trim();
       const copy = await store.duplicate(source.id, copyName || undefined);
       // Nothing switches: the copy is only another project in the list (the store's duplicate never opens it).
-      const after = useProjects.getState();
-      const sourceName = after.projects.find((p) => p.id === source.id)?.name ?? source.id;
-      const openName = after.activeId
-        ? (after.projects.find((p) => p.id === after.activeId)?.name ?? after.activeId)
-        : null;
+      const after = useProjects.getState().projects;
+      const sourceName = after.find((p) => p.id === source.id)?.name ?? source.id;
+      const openId = await openProjectId();
+      const openName = openId ? (after.find((p) => p.id === openId)?.name ?? openId) : null;
       return textResult({
         created: copy.id,
         name: copy.name,
@@ -314,12 +330,16 @@ async function callTool(
   const name = String(params.name ?? "");
   const args = (params.arguments ?? {}) as Record<string, unknown>;
 
-  // manage_project never reaches the registry, so it reads a number written as text ("24" for its
-  // fps) and keeps a number inside the range its schema declares here, by the same rules every
-  // other tool gets there.
+  // manage_project never reaches the registry, so an argument it does not have is refused here (an older tool's `project`, or
+  // `aspect_ratio`, would otherwise be ignored and the call made on another project, or in another shape) and a number written as
+  // text ("24" for its fps) is read here, by the same rules every other tool gets there. An empty project_id is kept: it is a
+  // mistake to refuse, not a call that names no project.
   if (name === "manage_project") {
-    const { clampArgs, numbersFromText } = await import("../contract/clamp");
-    return manageProject(clampArgs(name, numbersFromText(name, args)));
+    const { unknownParamsRefusal } = await import("../tools/registry");
+    const refusal = unknownParamsRefusal(name, args, ["id"]);
+    if (refusal) return nothingRan(refusal);
+    const { numbersFromText } = await import("../contract/clamp");
+    return manageProject(numbersFromText(name, args));
   }
 
   // A tool manage_project replaced (an older session's or script's habit): the sentence that names what to call

@@ -402,32 +402,29 @@ describe("generate_image — model & param resolution", () => {
     }
   });
 
-  it("refuses a negative prompt for a model that takes none before anything is spent, and sends one that takes it", async () => {
-    for (const model of ["gpt-image-2.5-sunburst", "gpt-image-1.5", "mai-image-2.7"]) {
-      proxy.mockClear();
-      const r = await runTool(
-        "generate_image",
-        { prompt: "a cat", model, negative_prompt: "text" },
-        ctxWith(),
-      );
-      expect(r.ok, model).toBe(false);
-      expect(String(r.error), model).toContain("say what to leave out in the prompt itself");
-      expect(proxy, model).not.toHaveBeenCalled();
-      // A blank one is no negative prompt.
-      const blank = await runTool(
-        "generate_image",
-        { prompt: "a cat", model, negative_prompt: "  " },
-        ctxWith(),
-      );
-      expect(blank.ok, model).toBe(true);
-      expect(lastCall().body.args.negative_prompt, model).toBeUndefined();
-    }
-    await runTool(
+  // What to leave out reaches every image model (genModels.conformance.test.ts walks them all): in the model's own field, or as
+  // the prompt's last line. The agent is told which, and what is kept with the picture holds the two apart.
+  it("puts what to leave out at the end of the prompt on a model without a field for it, and says so", async () => {
+    const r = await runTool(
+      "generate_image",
+      { prompt: "a cat", model: "gpt-image-2.5-sunburst", negative_prompt: " text, watermark. " },
+      ctxWith(),
+    );
+    expect(r.ok).toBe(true);
+    expect(lastCall().body.args.prompt).toBe("a cat\nDo not include: text, watermark.");
+    expect(lastCall().body.args).not.toHaveProperty("negative_prompt");
+    expect(String(r.note)).toContain("went into the prompt");
+    expect(submit.mock.calls.at(-1)?.[0].source).toMatchObject({
+      prompt: "a cat",
+      negative_prompt: "text, watermark.",
+    });
+    const own = await runTool(
       "generate_image",
       { prompt: "a cat", model: "nano-banana-pro", negative_prompt: "text" },
       ctxWith(),
     );
-    expect(lastCall().body.args.negative_prompt).toBe("text");
+    expect(lastCall().body.args).toMatchObject({ prompt: "a cat", negative_prompt: "text" });
+    expect(own.note).toBeUndefined();
   });
 
   it("passes a valid gemini resolution through as a resolution lever", async () => {
@@ -440,24 +437,58 @@ describe("generate_image — model & param resolution", () => {
     expect(lastCall().body.args.size).toBeUndefined(); // client never sends raw pixels
   });
 
-  it("silently drops a resolution on a model with none (gemini nano-banana)", async () => {
-    const r = await runTool(
-      "generate_image",
-      { prompt: "x", model: "nano-banana", resolution: "2K" },
-      ctxWith(),
-    );
-    expect(r.ok).toBe(true);
-    expect(lastCall().body.args.resolution).toBeUndefined();
+  it("refuses a size or a quality the model has no choice of, before anything is spent, and names one that has", async () => {
+    for (const [asked, taker] of [
+      [{ resolution: "2K" }, "nano-banana-pro"],
+      [{ resolution: "4K" }, "nano-banana-pro"],
+      [{ quality: "high" }, "gpt-image-2"],
+      [{ quality: "max" }, "gpt-image-2.5-sunburst"],
+      [{ quality: "ultra" }, "no image model has ultra"],
+    ] as const) {
+      const r = await runTool("generate_image", { prompt: "x", model: "nano-banana", ...asked }, ctxWith());
+      expect(r.ok, JSON.stringify(asked)).toBe(false);
+      expect(String(r.error), JSON.stringify(asked)).toContain("nano-banana has no choice of");
+      expect(String(r.error), JSON.stringify(asked)).toContain(taker);
+    }
+    expect(proxy).not.toHaveBeenCalled();
+    expect(submit).not.toHaveBeenCalled();
   });
 
-  it("silently drops a quality on a model with none (gemini)", async () => {
-    const r = await runTool(
-      "generate_image",
-      { prompt: "x", model: "nano-banana", quality: "high" },
-      ctxWith(),
-    );
-    expect(r.ok).toBe(true);
-    expect(lastCall().body.args.quality).toBeUndefined();
+  it("makes the picture when the size is the one the model makes, or a setting only says as usual", async () => {
+    for (const asked of [
+      { resolution: "1K" },
+      { resolution: "1k" },
+      ...["", "auto", "default", "standard"].flatMap((usual) => [
+        { resolution: usual },
+        { quality: usual },
+      ]),
+    ]) {
+      const r = await runTool("generate_image", { prompt: "x", model: "nano-banana", ...asked }, ctxWith());
+      expect(r.ok, `${JSON.stringify(asked)}: ${String(r.error)}`).toBe(true);
+      expect(lastCall().body.args.resolution, JSON.stringify(asked)).toBeUndefined();
+      expect(lastCall().body.args.quality, JSON.stringify(asked)).toBeUndefined();
+    }
+  });
+
+  // From reference pictures MAI makes one picture at a shape and size of its own, whatever was asked.
+  it("refuses more than one picture, a size or a shape from a MAI model's reference pictures, before anything is spent", async () => {
+    for (const model of ["mai-image-2.7", "mai-image-2.7-flash"])
+      for (const [asked, says] of [
+        [{ count: 2 }, "makes one picture with reference_images"],
+        [{ resolution: "2K" }, "picks the size itself with reference_images"],
+        [{ aspect_ratio: "16:9" }, "picks the shape itself with reference_images"],
+      ] as const) {
+        const r = await runTool(
+          "generate_image",
+          { prompt: "x", model, reference_images: ["ref.png"], ...asked },
+          ctxWithFiles("ref.png"),
+        );
+        expect(r.ok, `${model} ${JSON.stringify(asked)}`).toBe(false);
+        expect(String(r.error)).toContain(`${model} ${says}`);
+        expect(String(r.error), "names a model that can").toMatch(/use a model that makes .*: \w/);
+      }
+    expect(proxy).not.toHaveBeenCalled();
+    expect(encode).not.toHaveBeenCalled();
   });
 
   it("sends gpt-image-1.5 the levers (aspect_ratio + quality), never a pixel size", async () => {
@@ -544,7 +575,9 @@ describe("generate_image — model & param resolution", () => {
       expect(proxyName).toBe("generate_image");
       expect(body.args.provider).toBe("mai");
       expect(body.args.backend_id).toBe("MAI-Image-2.7");
-      expect(body.args.resolution).toBe("1K");
+      // With references its picture has a shape and a size of its own, so neither is asked of it.
+      expect(body.args).not.toHaveProperty("resolution");
+      expect(body.args).not.toHaveProperty("aspect_ratio");
       expect(body.args.reference_images).toEqual(["ref0", "ref1"]);
       expect(jobError).toBeNull();
     },
@@ -837,11 +870,11 @@ describe("generate_video — model & param resolution", () => {
     expect(body.media.end_frame).toEqual({ b64: "b64data", ext: ".jpg" });
   });
 
-  it("encodes reference images and forces duration back to 8s", async () => {
+  it("encodes reference images into an 8 s clip", async () => {
     videoOk();
     const r = await runTool(
       "generate_video",
-      { prompt: "x", reference_images: ["ref.png"], duration: 4 },
+      { prompt: "x", reference_images: ["ref.png"] },
       ctxWithFiles("ref.png"),
     );
     expect(r.ok).toBe(true);
@@ -849,6 +882,33 @@ describe("generate_video — model & param resolution", () => {
     expect(body.args.reference_images).toEqual(["vref0"]);
     expect(body.media.vref0).toEqual({ b64: "b64data", ext: ".jpg" });
     expect(body.args.duration).toBe(8);
+  });
+
+  it("refuses another length than 8 s from reference images before anything is spent", async () => {
+    videoOk();
+    for (const model of ["veo-3.1", "gemini-omni-1.2-flash"]) {
+      const asked = { prompt: "x", model, reference_images: ["ref.png"] };
+      const r = await runTool("generate_video", { ...asked, duration: 4 }, ctxWithFiles("ref.png"));
+      expect(r).toMatchObject({ ok: false });
+      expect(String(r.error)).toContain(`${model} makes 8 seconds with reference_images`);
+      expect(proxy, model).not.toHaveBeenCalled();
+      expect(encode, model).not.toHaveBeenCalled();
+      const eight = await runTool("generate_video", { ...asked, duration: 8 }, ctxWithFiles("ref.png"));
+      expect(eight.ok, model).toBe(true);
+      proxy.mockClear();
+      encode.mockClear();
+    }
+  });
+
+  it("refuses a length the model does not make before anything is spent, never making another one instead", async () => {
+    videoOk();
+    for (const duration of [5, 5.7, 12, 60, -4]) {
+      const r = await runTool("generate_video", { prompt: "x", model: "veo-3.1", duration }, ctxWith());
+      expect(r, String(duration)).toMatchObject({ ok: false });
+      expect(String(r.error)).toContain("veo-3.1 duration must be one of [4,6,8] seconds");
+    }
+    expect(proxy).not.toHaveBeenCalled();
+    expect(submit).not.toHaveBeenCalled();
   });
 
   it("honours a non-default duration when there are no reference images", async () => {
@@ -863,9 +923,9 @@ describe("generate_video — model & param resolution", () => {
     expect(lastCall().body.args.duration).toBe(8);
   });
 
-  // Gemini Omni always makes its sound and takes no negative prompt; the server refuses both after the person approved the price,
-  // so the tool refuses them first, in the server's words, and spends nothing.
-  it("refuses a silent clip or a negative prompt on gemini-omni-1.2-flash before anything is sent", async () => {
+  // Gemini Omni always makes its sound; the server refuses a silent one after the person approved the price, so the tool refuses it
+  // first, in the server's words, and spends nothing. It has no field for what to leave out, so that goes into the prompt.
+  it("refuses a silent clip on gemini-omni-1.2-flash before anything is sent", async () => {
     videoOk();
     const model = "gemini-omni-1.2-flash";
     const silent = await runTool(
@@ -875,15 +935,21 @@ describe("generate_video — model & param resolution", () => {
     );
     expect(silent).toMatchObject({ ok: false });
     expect(String(silent.error)).toContain(`${model} always makes its audio`);
-    const negative = await runTool(
-      "generate_video",
-      { prompt: "x", model, negative_prompt: "shaky" },
-      ctxWith(),
-    );
-    expect(negative).toMatchObject({ ok: false });
-    expect(String(negative.error)).toContain(`${model} takes no negative_prompt`);
     expect(proxy).not.toHaveBeenCalled();
     expect(submit).not.toHaveBeenCalled();
+  });
+
+  it("puts what to leave out at the end of the prompt on gemini-omni-1.2-flash, and says so", async () => {
+    videoOk();
+    const r = await runTool(
+      "generate_video",
+      { prompt: "x", model: "gemini-omni-1.2-flash", negative_prompt: "shaky" },
+      ctxWith(),
+    );
+    expect(r).toMatchObject({ ok: true });
+    expect(String(r.note)).toContain("went into the prompt");
+    expect(lastCall().body.args.prompt).toBe("x\nDo not include: shaky.");
+    expect(lastCall().body.args).not.toHaveProperty("negative_prompt");
   });
 
   it("makes a gemini-omni-1.2-flash clip with its sound, sending no blank negative prompt", async () => {

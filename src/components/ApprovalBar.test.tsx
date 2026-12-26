@@ -23,6 +23,7 @@ vi.mock("../api/usage", async (importOriginal) => ({
   subscribeUsage: () => () => {},
 }));
 
+import { settledCall } from "../tools/genCalls";
 import ApprovalBar from "./ApprovalBar";
 
 const VIDEO = { prompt: "a van", model: "veo-3.1", duration: 8 };
@@ -93,7 +94,45 @@ describe("the price beside the buttons", () => {
     usage.limit = 0;
     usage.remaining = 0;
     render(bar(pending("generate_image", { prompt: "a car", count: 2 })));
-    expect(await screen.findByText("Up to 96 credits")).toBeInTheDocument();
+    expect(await screen.findByText("About 96 credits")).toBeInTheDocument();
+  });
+
+  it("says about for a call that is charged by what it really used, and tells the chat so", async () => {
+    const onPrice = vi.fn();
+    const omni = pending("generate_video", { ...VIDEO, model: "gemini-omni-1.2-flash" });
+    render(<ApprovalBar pending={omni} onApprove={vi.fn()} onDeny={vi.fn()} onPrice={onPrice} />);
+    expect(await screen.findByText("About 96 credits · you have 120 left")).toBeInTheDocument();
+    expect(onPrice).toHaveBeenLastCalledWith("c1", 96, true);
+  });
+
+  it("tells the chat a price the call can never pass as one", async () => {
+    const onPrice = vi.fn();
+    const veo = pending("generate_video", VIDEO);
+    render(<ApprovalBar pending={veo} onApprove={vi.fn()} onDeny={vi.fn()} onPrice={onPrice} />);
+    await screen.findByText("Up to 96 credits · you have 120 left");
+    expect(onPrice).toHaveBeenCalledTimes(1);
+    expect(onPrice).toHaveBeenLastCalledWith("c1", 96, false);
+  });
+});
+
+describe("what an Allow makes", () => {
+  it("shows the settings the call left open, and prices that call, whatever the project is by now", async () => {
+    const asked = { prompt: "a car", model: "gpt-image-2.5-sunburst", negative_prompt: "text" };
+    const settled = settledCall("generate_image", asked, { width: 1920, height: 1080 })!;
+    render(bar({ ...pending("generate_image", asked), settled }));
+    expect(
+      screen.getByText("GPT Image 2.5 Sunburst · 16:9 · 1K · high · 1 picture"),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Do not include: text.")).toBeInTheDocument();
+    await screen.findByText(/About 96/);
+    // No project is open here: worked out again from what the model wrote it would be 9:16.
+    expect(quoteHold.mock.calls[0][0].args.aspect_ratio).toBe("16:9");
+  });
+
+  it("shows no settings line for a call without one", async () => {
+    render(bar(pending("generate_video", VIDEO)));
+    await screen.findByText(/Up to 96/);
+    expect(screen.queryByText(/ · 8 s/)).not.toBeInTheDocument();
   });
 });
 
@@ -107,7 +146,7 @@ describe("the price never gets in the way", () => {
     fireEvent.click(screen.getByRole("button", { name: "Deny" }));
     expect(onApprove).toHaveBeenCalledTimes(1);
     expect(onDeny).toHaveBeenCalledTimes(1);
-    expect(screen.queryByText(/Up to/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Up to|About/)).not.toBeInTheDocument();
   });
 
   it("says nothing about price when the server has none", async () => {
@@ -115,7 +154,7 @@ describe("the price never gets in the way", () => {
     render(bar(pending("generate_video", VIDEO)));
     await waitFor(() => expect(quoteHold).toHaveBeenCalled());
     await settle();
-    expect(screen.queryByText(/Up to/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Up to|About/)).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Allow" })).toBeInTheDocument();
   });
 
@@ -141,7 +180,7 @@ describe("it only asks about a call that holds credits", () => {
     render(bar(pending(name, { prompt: "p", question: "q", url: "https://example.com/v.mp4" })));
     await settle();
     expect(quoteHold).not.toHaveBeenCalled();
-    expect(screen.queryByText(/Up to/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Up to|About/)).not.toBeInTheDocument();
   });
 
   it("does not ask about a call the tool will refuse", async () => {
@@ -154,42 +193,42 @@ describe("it only asks about a call that holds credits", () => {
 describe("it asks again only when the price would change", () => {
   it("is the same question when only the prompt's words differ, not its length", async () => {
     const { rerender } = render(bar(pending("generate_image", { prompt: "a car", count: 2 })));
-    await screen.findByText(/Up to 96/);
+    await screen.findByText(/About 96/);
     rerender(bar(pending("generate_image", { prompt: "a bus", count: 2 })));
     await settle();
     expect(quoteHold).toHaveBeenCalledTimes(1);
-    expect(screen.getByText(/Up to 96/)).toBeInTheDocument();
+    expect(screen.getByText(/About 96/)).toBeInTheDocument();
   });
 
   it("is a new question when the prompt's length changes (a longer prompt can cost more)", async () => {
     quoteHold.mockResolvedValueOnce({ credits: 96 }).mockReturnValueOnce(new Promise(() => {}));
     const { rerender } = render(bar(pending("generate_image", { prompt: "a car", count: 2 })));
-    await screen.findByText(/Up to 96/);
+    await screen.findByText(/About 96/);
     rerender(bar(pending("generate_image", { prompt: "a completely different prompt", count: 2 })));
     await settle();
     expect(quoteHold).toHaveBeenCalledTimes(2);
-    expect(screen.queryByText(/Up to 96/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/About 96/)).not.toBeInTheDocument();
   });
 
   it("is a new question when the quality changes (it sizes a GPT Image picture)", async () => {
     quoteHold.mockResolvedValueOnce({ credits: 96 }).mockReturnValueOnce(new Promise(() => {}));
     const asked = { prompt: "a car", model: "gpt-image-2" };
     const { rerender } = render(bar(pending("generate_image", { ...asked, quality: "low" })));
-    await screen.findByText(/Up to 96/);
+    await screen.findByText(/About 96/);
     rerender(bar(pending("generate_image", { ...asked, quality: "high" })));
     await settle();
     expect(quoteHold).toHaveBeenCalledTimes(2);
-    expect(screen.queryByText(/Up to 96/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/About 96/)).not.toBeInTheDocument();
   });
 
   it("is a new question when the count changes, and the old price is not shown meanwhile", async () => {
     quoteHold.mockResolvedValueOnce({ credits: 96 }).mockReturnValueOnce(new Promise(() => {}));
     const { rerender } = render(bar(pending("generate_image", { prompt: "a car", count: 2 })));
-    await screen.findByText(/Up to 96/);
+    await screen.findByText(/About 96/);
     rerender(bar(pending("generate_image", { prompt: "a car", count: 4 })));
     await settle();
     expect(quoteHold).toHaveBeenCalledTimes(2);
-    expect(screen.queryByText(/Up to 96/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/About 96/)).not.toBeInTheDocument();
   });
 
   it("drops a price that arrives after the question was withdrawn", async () => {
@@ -204,7 +243,7 @@ describe("it asks again only when the price would change", () => {
     await settle();
     answer({ credits: 96 });
     await settle();
-    expect(screen.queryByText(/Up to 96/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/About 96/)).not.toBeInTheDocument();
   });
 
   it("withdraws the question when the bar goes away", async () => {

@@ -308,7 +308,7 @@ async function openProjectByName(d, project) {
 async function askAndAllow(t, prompt, onItsWay) {
   const before = new Set(libraryRows(t.project.id).map((r) => r.id));
   await send(t.d, prompt);
-  const price = await waitPane(t.d, /Up to [\d.]+ credits[^\n]*/, 30_000).catch(() => null);
+  const price = await waitPane(t.d, /(About|Up to) [\d.]+ credits[^\n]*/, 30_000).catch(() => null);
   t.note(`the approval bar's price: ${price ? `"${price}"` : "none shown"}`);
   await t.d.clickText("Allow", { sel: "button", ms: 20_000 });
   await waitPane(t.d, new RegExp(onItsWay.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")), 30_000);

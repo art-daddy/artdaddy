@@ -48,7 +48,8 @@ describe("tool descriptions name no internal file", () => {
   it("walks every tool, every parameter and every text variant the contract has", () => {
     const text = contractText();
     expect(text.length).toBeGreaterThan(400);
-    expect(new Set(text.map(([at]) => at.split(/[ .[]/)[0])).size).toBeGreaterThanOrEqual(60);
+    const walked = new Set(text.map(([at]) => at.split(/[ .[]/)[0]));
+    expect([...walked].sort()).toEqual(toolDefinitions().map((t) => t.name).sort());
   });
 
   it("none of them does", () => {

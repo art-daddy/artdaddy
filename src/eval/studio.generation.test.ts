@@ -133,6 +133,20 @@ describe("generate_image refuses what the app refuses, before anything is spent,
     ["a reference that is not a name", { prompt: "x", reference_images: ["look-0.png", ""] }],
     ["references that are not a list", { prompt: "x", reference_images: "look-0.png" }],
     ["a quality the model does not offer", { prompt: "x", model: "gpt-image-2", quality: "ultra" }],
+    ["a quality from a model without one", { prompt: "x", model: "mai-image-2.7", quality: "high" }],
+    [
+      "a size from MAI 2.7 Flash with references, which it sizes itself",
+      {
+        prompt: "x",
+        model: "mai-image-2.7-flash",
+        resolution: "2K",
+        reference_images: LOOKS.slice(0, 5),
+      },
+    ],
+    [
+      "two pictures from MAI with references, which makes one",
+      { prompt: "x", model: "mai-image-2.7", count: 2, reference_images: LOOKS.slice(0, 2) },
+    ],
     ["a shape no model makes", { prompt: "x", aspect_ratio: "4:3" }],
   ];
 
@@ -148,21 +162,20 @@ describe("generate_image answers what the app makes of an accepted call", () => 
   const accepted: [string, Record<string, unknown>][] = [
     ["no model named: the default", { prompt: "x" }],
     [
-      "MAI 2.7 Flash at 2K with five references",
-      {
-        prompt: "x",
-        model: "mai-image-2.7-flash",
-        resolution: "2K",
-        reference_images: LOOKS.slice(0, 5),
-      },
+      "MAI 2.7 Flash with five references",
+      { prompt: "x", model: "mai-image-2.7-flash", reference_images: LOOKS.slice(0, 5) },
     ],
     [
       "the retired MAI name, made by MAI 2.7",
       { prompt: "x", model: "MAI Image 2.5", resolution: "2K" },
     ],
     [
-      "a quality a MAI model has no lever for, left out as the app does",
-      { prompt: "x", model: "mai-image-2.7", quality: "high" },
+      "settings that ask for nothing, on a model without them",
+      { prompt: "x", model: "nano-banana", quality: "auto", resolution: "1K" },
+    ],
+    [
+      "what to leave out, on a model without a field for it",
+      { prompt: "x", model: "gpt-image-2", negative_prompt: "text, watermark" },
     ],
     ["more pictures than a call makes", { prompt: "x", count: 9 }],
   ];
@@ -199,8 +212,12 @@ describe("generate_video refuses what the app refuses, before anything is spent,
       { prompt: "x", model: "gemini-omni-1.2-flash", generate_audio: false },
     ],
     [
-      "a negative prompt to Omni",
-      { prompt: "x", model: "gemini-omni-1.2-flash", negative_prompt: "no people" },
+      "a length the model does not make",
+      { prompt: "x", model: "gemini-omni-1.2-flash", duration: 10 },
+    ],
+    [
+      "4 seconds from references, which always make 8",
+      { prompt: "x", model: "veo-3.1", duration: 4, reference_images: ["look-0.png"] },
     ],
     ["an end frame without a start frame", { prompt: "x", end_frame: "look-1.png" }],
     [
@@ -226,8 +243,8 @@ describe("generate_video answers what the app makes of an accepted call", () => 
       { prompt: "x", model: "gemini-omni-1.2-flash", resolution: "4k", start_frame: "look-0.png" },
     ],
     [
-      "a blank negative prompt to Omni, which is no prompt",
-      { prompt: "x", model: "gemini-omni-1.2-flash", negative_prompt: "  " },
+      "what to leave out, to Omni, which has no field for it",
+      { prompt: "x", model: "gemini-omni-1.2-flash", negative_prompt: "people" },
     ],
     [
       "Veo at 1080p in 16:9",

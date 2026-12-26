@@ -98,16 +98,16 @@ export const useProjects = create<ProjectsState>((set, get) => ({
     const reg = await localRegistry();
     // "Auto": the default canvas until the first video clip says otherwise (timeline/canvasAuto.ts).
     const auto = aspect === AUTO_ASPECT;
-    // Every shape and size is the one canvas resolver's (timeline/canvas.ts), which the agent's manage_project offers
+    // Every shape, size and rate is the one canvas resolver's (timeline/canvas.ts), which the agent's manage_project offers
     // too: a shape it does not know is refused, never made as 9:16 (MCP's create did that to 4:3 until it was).
     const canvas = resolveCanvas(
-      { aspect_ratio: auto ? "9:16" : aspect, quality },
-      { ...DEFAULT_CANVAS, fps },
+      { aspect_ratio: auto ? "9:16" : aspect, quality, fps },
+      DEFAULT_CANVAS,
     );
     if ("error" in canvas) throw new Error(canvas.error);
     const { id, dir } = await reg.createProject(
       name,
-      { width: canvas.width, height: canvas.height, fps },
+      { width: canvas.width, height: canvas.height, fps: canvas.fps },
       "",
       at,
       auto,

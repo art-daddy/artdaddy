@@ -26,7 +26,11 @@ test.describe("generating an image", () => {
     await expect(qa.pane.getByText("Generate an image")).toBeVisible({ timeout: 15_000 });
     await expect(qa.pane.getByText(`“${IMAGE_PROMPT}”`)).toBeVisible();
     await expect(qa.pane.getByText("This spends your credits.")).toBeVisible();
-    await expect(gen.priceLine).toHaveText("Up to 24 credits · you have 488 left", {
+    // What will be made, with the settings the call left open filled in (the shape is the project's).
+    await expect(
+      qa.pane.getByText("GPT Image 2.5 Sunburst · 16:9 · 1K · high · 1 picture"),
+    ).toBeVisible();
+    await expect(gen.priceLine).toHaveText("About 24 credits · you have 488 left", {
       timeout: 10_000,
     });
     asked.stop();

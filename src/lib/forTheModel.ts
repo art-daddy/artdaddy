@@ -161,7 +161,6 @@ export const FOR_THE_MODEL: readonly string[] = [
   // timeline/shape.ts
   "update_text{caption_group}, or pass caption_detail:true for each clip",
   // tools/audio.ts
-  "choose one of {}",
   "place it once it has landed (add_clips with no length fits it exactly).",
   // tools/captions.ts
   "omit track_id to caption the track with the most speech",
@@ -176,15 +175,28 @@ export const FOR_THE_MODEL: readonly string[] = [
   "a placeholder cannot stand in a filtergraph's sws_flags (",
   // tools/geminiEncode.ts
   "Use a shorter input video and analyse it in parts.",
-  // tools/generation.ts
+  // tools/genCalls.ts
   "call list_models (options:",
-  "Choose another model from list_models or use fewer reference_images.",
+  "leave reference_images out",
+  "Use fewer reference_images",
+  "leave resolution out",
+  "leave quality out",
+  "leave aspect_ratio out",
+  "leave count out",
+  "leave duration out",
+  "leave lyrics out",
+  "use a model that takes",
+  "use a model that makes",
   "start_frame (the clip interpolates start_frame -> end_frame)",
   "don't combine it with start_frame/end_frame",
+  "choose one of {}",
+  // tools/generation.ts
   "Do NOT retry the same model — either switch to a DIFFERENT",
   "retry once with reference_images omitted and the character described in words; if that passes, the reference was the cause.",
   // tools/genJobs.ts
   "use Report a problem if it does not come back",
+  // tools/genModels.ts
+  "leave generate_audio on",
   // tools/helperBlocked.ts
   "do not retry, and do not ask for another copy of it.",
   // tools/import.ts

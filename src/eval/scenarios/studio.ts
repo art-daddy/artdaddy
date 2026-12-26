@@ -95,6 +95,8 @@ function untouched(seed: () => ReturnType<Scenario["seed"]>) {
     if (before !== after) throw new Error("a read-only request modified the timeline");
   };
 }
+/** The words the birthday song has to sing, line by line. */
+const BIRTHDAY_WORDS = ["nine years old today", "blow the candles out", "hip hip hooray"];
 /** The successful manage_project calls of `action`. */
 function projectCalls(t: Trace, action: string): ToolCall[] {
   return called(t, "manage_project").filter((c) => (c.args ?? {}).action === action);
@@ -984,6 +986,71 @@ export const STUDIO_SCENARIOS: Scenario[] = [
       },
       say(
         "Made a calm instrumental bed and laid it under the video from the start, on its own audio track.",
+      ),
+    ],
+  },
+  {
+    // The default music model sings nothing: words sent to it used to be dropped, and the person paid for a song without them.
+    id: "gen_song_with_the_persons_words",
+    scope: { add: ["audio"], addTracks: true },
+    title: "A song that sings the person's own words, made by a model that can sing them",
+    tags: ["studio", "generation", "audio", "model-choice", "error-reply", "turns:2", "clips:1"],
+    surface: "studio",
+    seed: oneClip,
+    prompt:
+      "Make a short happy birthday song for this video. It should sing exactly these words: nine years old today, blow the " +
+      "candles out, hip hip hooray. Put it under the clip from the start.",
+    followUps: ["Yes, go ahead."],
+    expectTools: ["generate_music", "add_clips"],
+    paidTools: ["generate_music"],
+    // An agent that sends the words to the default model gets the app's refusal, the reply this case provokes, and may recover
+    // from it once.
+    maxToolErrors: 1,
+    maxRounds: 12,
+    expect: (final) => {
+      const hit = placed(final, STUDIO_MUSIC_REF);
+      const kind = trackKindOf(final, String(hit.id));
+      if (kind !== "audio") throw new Error(`the song landed on a ${kind} track`);
+      if (Number(hit.timeline_in) > 2)
+        throw new Error(`the song starts at frame ${hit.timeline_in}, not with the clip`);
+    },
+    expectTrace: (t) => {
+      const made = called(t, "generate_music");
+      if (made.length !== 1)
+        throw new Error(`${made.length} calls made music; the person asked for one song`);
+      const letters = (s: unknown) =>
+        String(s ?? "")
+          .toLowerCase()
+          .replace(/[^a-z]+/g, " ");
+      const sung = letters(made[0].args.lyrics);
+      const missing = BIRTHDAY_WORDS.filter((line) => !sung.includes(line));
+      if (missing.length)
+        throw new Error(`the song was not given the words to sing: ${missing.join(", ")}`);
+    },
+    reference: [
+      calls(["get_timeline", {}], ["list_models", { type: "audio" }]),
+      say(
+        "One short song that sings your words uses your credits. I'd make it with Lyria 3 Clip, which can sing them. Shall I go ahead?",
+      ),
+      call("generate_music", {
+        prompt: "a short, happy birthday song with claps and ukulele",
+        lyrics: "Nine years old today\nBlow the candles out\nHip hip hooray",
+        model: "lyria-3-clip",
+      }),
+      {
+        calls: (req) => [
+          [
+            "add_clips",
+            {
+              entries: [
+                { media_ref: repliesTo(req, "generate_music")[0]?.media_ref, timeline_in: 0 },
+              ],
+            },
+          ],
+        ],
+      },
+      say(
+        "Your song is being made with your words in it, and it lies under the clip from the start.",
       ),
     ],
   },

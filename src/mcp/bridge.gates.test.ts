@@ -129,7 +129,10 @@ beforeEach(async () => {
   vi.useRealTimers();
   h.activeId = "p1";
   h.openedId = "p1";
-  h.projects = [{ id: "p1", name: "First cut" }];
+  h.projects = [
+    { id: "p1", name: "First cut" },
+    { id: "p2", name: "Second cut" },
+  ];
   h.created.length = 0;
   h.renamed.length = 0;
   h.duplicated.length = 0;
@@ -270,10 +273,6 @@ describe("a gate that closes while a call is on its way in", () => {
 
 describe("manage_project", () => {
   it("list: every project by id and name, and which one is open", async () => {
-    h.projects = [
-      { id: "p1", name: "First cut" },
-      { id: "p2", name: "Second cut" },
-    ];
     const reply = await call("manage_project", { action: "list" });
     expect(reply.isError).toBe(false);
     expect(body(reply)).toEqual({
@@ -286,7 +285,6 @@ describe("manage_project", () => {
   });
 
   it("open: sends the app to the project the way a click does, and says it is ready once its document is open", async () => {
-    h.projects = [...h.projects, { id: "p2", name: "Second cut" }];
     window.history.replaceState({}, "", "/");
     const reply = await call("manage_project", { action: "open", id: "p2" });
     expect(window.location.pathname).toBe("/p/p2");
@@ -333,16 +331,12 @@ describe("manage_project", () => {
     expect(body(reply)).toEqual({ created: "made_1", name: "Trailer", ready: true });
   });
 
-  it("create: an fps written as plain text is passed on as that number, and other text is not", async () => {
+  it("create: an fps written as plain text is passed on as that number", async () => {
     // A number written as text is read as the number at every numeric parameter
     // (art-daddy/backlog#209), manage_project's fps included, though the bridge answers that tool
-    // itself. Until then "25" was not passed on at all. Text that is no plain number still is not.
+    // itself. Until then "25" was not passed on at all.
     await call("manage_project", { action: "create", name: "T", fps: "25" });
-    await call("manage_project", { action: "create", name: "T", fps: "25 fps" });
-    expect(h.created).toEqual([
-      ["T", undefined, 25],
-      ["T", undefined, undefined],
-    ]);
+    expect(h.created).toEqual([["T", undefined, 25]]);
   });
 
   it.each([
@@ -362,6 +356,31 @@ describe("manage_project", () => {
     [{ action: "duplicate", project_id: "nope" }, /project not found: nope/],
     [{ action: "remove" }, /unknown action 'remove'/],
     [{}, /unknown action ''/],
+    // An argument the tool does not have, which the call would then be made without: the rename landed on the open project
+    // instead of p2, and the project was made vertical.
+    [
+      { action: "rename", project: "p2", name: "X" },
+      /unknown param\(s\) project\. Allowed: .*project_id.*\. Call manage_project with action 'list'/,
+    ],
+    [{ action: "duplicate", project: "p2" }, /unknown param\(s\) project\./],
+    [
+      { action: "create", name: "T", aspect_ratio: "16:9" },
+      /unknown param\(s\) aspect_ratio\. Allowed: .*\baspect\b/,
+    ],
+    // A project named with nothing in it is a mistake, not the open project.
+    [{ action: "rename", project_id: "", name: "X" }, /project id is required/],
+    [{ action: "rename", project_id: "  ", name: "X" }, /project id is required/],
+    [{ action: "rename", id: "", name: "X" }, /project id is required/],
+    [{ action: "duplicate", project_id: "" }, /project id is required/],
+    // Opening closes the project on the person's screen, so an id no project has is refused before that.
+    [{ action: "open", project_id: "nope" }, /project not found: nope/],
+    [{ action: "open", id: "nope" }, /project not found: nope/],
+    // A rate the app cannot make, which became another one without a word (art-daddy/backlog#262).
+    [{ action: "create", name: "T", fps: 500 }, /fps must be a whole number between 1 and 120/],
+    [{ action: "create", name: "T", fps: -24 }, /fps must be a whole number between 1 and 120/],
+    [{ action: "create", name: "T", fps: "-24" }, /fps must be a whole number between 1 and 120/],
+    [{ action: "create", name: "T", fps: 29.97 }, /fps must be a whole number .*got 29\.97/],
+    [{ action: "create", name: "T", fps: "25 fps" }, /fps must be a whole number .*got "25 fps"/],
   ])("refuses %j without creating, changing or opening anything", async (args, why) => {
     window.history.replaceState({}, "", "/");
     const reply = await call("manage_project", args);
@@ -370,6 +389,7 @@ describe("manage_project", () => {
     expect(h.created).toEqual([]);
     expect(h.renamed).toEqual([]);
     expect(h.duplicated).toEqual([]);
+    expect(h.routes).toEqual([]);
     expect(window.location.pathname).toBe("/");
   });
 
@@ -384,17 +404,7 @@ describe("manage_project", () => {
     ]);
   });
 
-  it("create: a frame rate outside 1-120 is kept inside it, as set_project_settings keeps it (art-daddy/backlog#262)", async () => {
-    await call("manage_project", { action: "create", name: "T", fps: -24 });
-    await call("manage_project", { action: "create", name: "T", fps: 500 });
-    // Text is read as a number only when the parameter would take that number, so "-24" stays text, which no
-    // frame rate is: the project gets the default rate, never -24.
-    await call("manage_project", { action: "create", name: "T", fps: "-24" });
-    expect(h.created.map((args) => args[2])).toEqual([1, 120, undefined]);
-  });
-
   it("open: a project named by project_id or, as scripts written before it still send, by id", async () => {
-    h.projects = [...h.projects, { id: "p2", name: "Second cut" }];
     window.history.replaceState({}, "", "/");
     expect(body(await call("manage_project", { action: "open", project_id: "p2" }))).toEqual({
       opened: "p2",
@@ -408,7 +418,6 @@ describe("manage_project", () => {
   });
 
   it("rename: the open project when none is named, or the one named; the app stays where it is", async () => {
-    h.projects = [...h.projects, { id: "p2", name: "Second cut" }];
     const first = await call("manage_project", { action: "rename", name: "  Final cut  " });
     expect(first.isError).toBe(false);
     expect(body(first)).toEqual({ renamed: "p1", name: "Final cut" });
@@ -425,16 +434,32 @@ describe("manage_project", () => {
     expect(h.routes, "a rename moved the app").toEqual([]);
   });
 
-  it("rename and duplicate with nothing open and nothing named: refused, and nothing changes", async () => {
-    h.activeId = null;
-    for (const args of [{ action: "rename", name: "X" }, { action: "duplicate" }]) {
-      const reply = await call("manage_project", args);
-      expect(reply.isError, JSON.stringify(args)).toBe(true);
-      expect(reply.content[0].text, JSON.stringify(args)).toMatch(/no project is open/);
-    }
-    expect(h.renamed).toEqual([]);
-    expect(h.duplicated).toEqual([]);
-  });
+  it.each([
+    ["no project was open yet", () => (h.activeId = null)],
+    // The start screen after a project was closed: the store still names the last one, which is not on the screen.
+    ["the start screen is showing", () => (h.documentOpens = false)],
+  ])(
+    "rename and duplicate that name no project while %s: refused, and nothing changes",
+    async (_when, close) => {
+      close();
+      for (const [verb, args] of [
+        ["rename", { action: "rename", name: "X" }],
+        ["rename", { action: "rename", name: "X", project_id: null }],
+        ["duplicate", { action: "duplicate" }],
+      ] as const) {
+        const reply = await call("manage_project", args);
+        expect(reply.isError, JSON.stringify(args)).toBe(true);
+        expect(reply.content[0].text, JSON.stringify(args)).toContain(
+          `no project is open to ${verb}: say which project.`,
+        );
+      }
+      expect(h.renamed).toEqual([]);
+      expect(h.duplicated).toEqual([]);
+      // One that is named needs nothing open.
+      const named = await call("manage_project", { action: "rename", id: "p2", name: "B-roll" });
+      expect(body(named)).toEqual({ renamed: "p2", name: "B-roll" });
+    },
+  );
 
   it("duplicate: copies the open project as a new one in the list, and nothing switches", async () => {
     const reply = await call("manage_project", { action: "duplicate", name: "Backup" });

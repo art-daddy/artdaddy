@@ -1539,7 +1539,7 @@
           },
           "model": {
             "type": "string",
-            "description": "Optional. A picture model id from list_models. Leave it out to get the default."
+            "description": "Optional. A picture model id from list_models. Leave it out to get the default. If the person named a model that is not in list_models, say so and offer the nearest one from the list; never swap it silently."
           },
           "aspect_ratio": {
             "type": "string",
@@ -1568,11 +1568,11 @@
           },
           "negative_prompt": {
             "type": "string",
-            "description": "Optional. What to avoid, on a model whose supports_negative_prompt is true in list_models; otherwise say it in the prompt."
+            "description": "Optional. What to leave out, in plain words, for example \"text, watermark\"."
           },
           "seed": {
             "type": "integer",
-            "description": "Optional. Seed for repeatable output (random if omitted)."
+            "description": "Optional. Seed for repeatable output (random if omitted). Works only on a model whose supports_seed is true in list_models."
           },
           "name": {
             "type": "string",
@@ -1599,7 +1599,7 @@
     },
     {
       "name": "generate_music",
-      "description": "Call list_models first: it lists the music models, which take lyrics or a style note, and the default. Leave `model` out to get the default.\n\nMakes a short music clip: a bed under narration, an intro sting or an outro, or a song with sung lyrics on a model that takes them. Give at least one of prompt, mood or genre (bpm optional). `instrumental` is on by default, best under a voice.\n\nReturns at once with {ok, media_ref, instrumental, status:'generating'} (about 30-60 s). Its length is known only once it lands: then inspect_media it and add_clips {media_ref, timeline_in, timeline_out}; loop:true or stretch:true fills a longer scene. To place it sooner, give a timeline_out and no loop, stretch or source_span: that length is kept. Under a voice keep it low (volume about 0.12) and duck it with duck:{against:'<voice track id>'} (set_clip_properties). The same inputs are cached, so a repeat is free. An export is refused while any is pending. Costs money.",
+      "description": "Call list_models first: it lists the music models, which take lyrics or a style note, and the default. Leave `model` out to get the default.\n\nMakes a short music clip: a bed under narration, an intro sting or an outro, or a song with sung lyrics. Lyrics and a style note need a model that takes them: any other refuses the call. Give at least one of prompt, mood or genre (bpm optional). `instrumental` is on by default, best under a voice.\n\nReturns at once with {ok, media_ref, instrumental, status:'generating'} (about 30-60 s). Its length is known only once it lands: then inspect_media it and add_clips {media_ref, timeline_in, timeline_out}; loop:true or stretch:true fills a longer scene. To place it sooner, give a timeline_out and no loop, stretch or source_span: that length is kept. Under a voice keep it low (volume about 0.12) and duck it with duck:{against:'<voice track id>'} (set_clip_properties). Asking again makes and pays for a new one; to use the same one again, place its media_ref again. An export is refused while any is pending. Costs money.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -1625,19 +1625,19 @@
           },
           "lyrics": {
             "type": "string",
-            "description": "Optional. Sung lyrics, optionally with [Verse]/[Chorus] section tags. Honoured ONLY by models whose list_models shows supports_lyrics (ignored otherwise); implies vocals, so it overrides instrumental."
+            "description": "Optional. Sung lyrics, optionally with [Verse]/[Chorus] section tags. Only on a model whose supports_lyrics is true in list_models; any other refuses them. They imply vocals, so they override instrumental."
           },
           "style_instructions": {
             "type": "string",
-            "description": "Optional. Free-text delivery/style note (e.g. 'female vocal, warm and slow'). Honoured ONLY by models whose list_models shows supports_style_instructions; ignored otherwise."
+            "description": "Optional. Free-text delivery/style note (e.g. 'female vocal, warm and slow'). Only on a model whose supports_style_instructions is true in list_models; any other refuses it (put the style in the prompt there)."
           },
           "seed": {
             "type": "integer",
-            "description": "Optional. Seed for repeatable output."
+            "description": "Optional. Seed for repeatable output. Works only on a model whose supports_seed is true in list_models."
           },
           "model": {
             "type": "string",
-            "description": "Optional. A music model id from list_models (type 'audio'). Leave it out to get the default."
+            "description": "Optional. A music model id from list_models (type 'audio'). Leave it out to get the default. If the person named a model that is not in list_models, say so and offer the nearest one from the list; never swap it silently."
           }
         },
         "required": [],
@@ -1664,7 +1664,7 @@
           },
           "model": {
             "type": "string",
-            "description": "Optional. A video model id from list_models. Leave it out to get the default."
+            "description": "Optional. A video model id from list_models. Leave it out to get the default. If the person named a model that is not in list_models, say so and offer the nearest one from the list; never swap it silently."
           },
           "aspect_ratio": {
             "type": "string",
@@ -1696,11 +1696,11 @@
             "items": {
               "type": "string"
             },
-            "description": "Optional. Finished library pictures that guide the look, as many and of what the model's list_models entry allows (max_reference_images, reference_images_of). Not with start_frame or end_frame; the clip is then reference_seconds long."
+            "description": "Optional. Finished library pictures that guide the look, as many and of what the model's list_models entry allows (max_reference_images, reference_images_of). Not with start_frame or end_frame; the clip is then reference_seconds long, so leave duration out."
           },
           "negative_prompt": {
             "type": "string",
-            "description": "Optional. What to avoid, on a model whose supports_negative_prompt is true in list_models; otherwise say it in the prompt."
+            "description": "Optional. What to leave out, in plain words, for example \"text, watermark\"."
           },
           "generate_audio": {
             "type": "boolean",
@@ -1708,7 +1708,7 @@
           },
           "seed": {
             "type": "integer",
-            "description": "Optional. Seed for repeatable output (random if omitted)."
+            "description": "Optional. Seed for repeatable output (random if omitted). Works only on a model whose supports_seed is true in list_models."
           },
           "name": {
             "type": "string",
@@ -1735,7 +1735,7 @@
     },
     {
       "name": "generate_voiceover",
-      "description": "Call list_models first: it lists the voice models, every voice with its vibe, the languages and the defaults. Leave `model` and `voice` out to get the defaults.\n\nTurns a script into a spoken voice-over: to narrate a video with no talking head, or for a spoken hook or callout (a talking-head video already has its voice). `style` is a plain delivery note; inline tags like [whispers] or [laughs] work in the text.\n\nReturns at once with {ok, media_ref, voice, status:'generating'} (about 5-20 s). Its length is known only once it lands: then add_clips {media_ref, timeline_in} with no length, so the clip is as long as the speech (a guessed timeline_out is kept as given and can cut it short). For captions in sync, place it and call get_transcript: word times come in project frames, ready for a text clip with animation.timing:'transcript'. The same text, voice and style is cached, so a repeat is free. An export is refused while any is pending. Costs money.",
+      "description": "Call list_models first: it lists the voice models, every voice with its vibe, the languages and the defaults. Leave `model` and `voice` out to get the defaults.\n\nTurns a script into a spoken voice-over: to narrate a video with no talking head, or for a spoken hook or callout (a talking-head video already has its voice). `style` is a plain delivery note; inline tags like [whispers] or [laughs] work in the text.\n\nReturns at once with {ok, media_ref, voice, status:'generating'} (about 5-20 s). Its length is known only once it lands: then add_clips {media_ref, timeline_in} with no length, so the clip is as long as the speech (a guessed timeline_out is kept as given and can cut it short). For captions in sync, place it and call get_transcript: word times come in project frames, ready for a text clip with animation.timing:'transcript'. Asking again makes and pays for a new one; to use the same one again, place its media_ref again. An export is refused while any is pending. Costs money.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -1757,7 +1757,7 @@
           },
           "model": {
             "type": "string",
-            "description": "Optional. A voice model id from list_models (type 'audio'). Leave it out to get the default."
+            "description": "Optional. A voice model id from list_models (type 'audio'). Leave it out to get the default. If the person named a model that is not in list_models, say so and offer the nearest one from the list; never swap it silently."
           }
         },
         "required": [
@@ -2482,8 +2482,6 @@
           },
           "fps": {
             "type": "integer",
-            "minimum": 1,
-            "maximum": 120,
             "description": "Optional. create: frames per second, 1-120 (default 30)."
           }
         },

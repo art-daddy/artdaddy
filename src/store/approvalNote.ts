@@ -10,8 +10,9 @@ export interface ApprovalNote {
   v: 1;
   /** The turn that was waiting. */
   turn: string;
-  /** Each call the card asked about (its id), worded as the card worded it. */
-  calls: { id: string; label: string; credits?: number }[];
+  /** Each call the card asked about (its id), worded as the card worded it. `estimate`: its price was one it can cost more
+   *  than ("About", not "Up to"). */
+  calls: { id: string; label: string; credits?: number; estimate?: true }[];
   /** The project whose close put the card down, written only once that close was committed (sealedNote): from then on
    *  nothing can run the calls listed. Absent while the card waits, and on every note saved before such a close. */
   closedIn?: string;
@@ -30,10 +31,22 @@ export function approvalNote(turn: string, calls: readonly PendingApproval[]): A
 }
 
 /** The note with the price the card showed for one of its calls; the same note when that changes nothing. */
-export function withPrice(note: ApprovalNote, id: string, credits: number): ApprovalNote {
+export function withPrice(
+  note: ApprovalNote,
+  id: string,
+  credits: number,
+  estimate = false,
+): ApprovalNote {
   if (!Number.isFinite(credits) || credits < 0) return note;
-  if (!note.calls.some((c) => c.id === id && c.credits !== credits)) return note;
-  return { ...note, calls: note.calls.map((c) => (c.id === id ? { ...c, credits } : c)) };
+  const changed = (c: ApprovalNote["calls"][number]): boolean =>
+    c.id === id && (c.credits !== credits || Boolean(c.estimate) !== estimate);
+  if (!note.calls.some(changed)) return note;
+  return {
+    ...note,
+    calls: note.calls.map((c) =>
+      c.id === id ? { id, label: c.label, credits, ...(estimate ? { estimate: true } : {}) } : c,
+    ),
+  };
 }
 
 /** The note without the given calls (each answered, so no longer waiting); null when no call is left, and the same note
@@ -93,11 +106,11 @@ export function readApprovalNote(v: unknown): ApprovalNote | null {
   const read: ApprovalNote["calls"] = [];
   for (const c of calls as unknown[]) {
     if (!c || typeof c !== "object") return null;
-    const { id, label, credits } = c as Record<string, unknown>;
+    const { id, label, credits, estimate } = c as Record<string, unknown>;
     if (typeof id !== "string" || !id || typeof label !== "string" || !label.trim()) return null;
     if (credits === undefined) read.push({ id, label });
     else if (typeof credits === "number" && Number.isFinite(credits) && credits >= 0)
-      read.push({ id, label, credits });
+      read.push({ id, label, credits, ...(estimate === true ? { estimate } : {}) });
     else return null;
   }
   return closedIn === undefined
@@ -110,7 +123,9 @@ export function readApprovalNote(v: unknown): ApprovalNote | null {
 export function waitedLine(note: ApprovalNote): string {
   const asked = note.calls
     .map((c) =>
-      c.credits === undefined ? c.label : `${c.label} (up to ${creditsText(c.credits)})`,
+      c.credits === undefined
+        ? c.label
+        : `${c.label} (${c.estimate ? "about" : "up to"} ${creditsText(c.credits)})`,
     )
     .join("; ");
   const ran =

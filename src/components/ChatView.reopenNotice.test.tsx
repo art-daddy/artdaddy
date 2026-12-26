@@ -141,9 +141,9 @@ const GENERIC =
 const LOOK_WAITED =
   "The app closed or the project was switched while this reply was waiting for your approval: Watch a video and answer a question about it. It did not run, and nothing was charged for it. Send a message to carry on.";
 const PICTURE_WAITED =
-  "The app closed or the project was switched while this reply was waiting for your approval: Generate an image (up to 96 credits). It did not run, and nothing was charged for it. Send a message to carry on.";
+  "The app closed or the project was switched while this reply was waiting for your approval: Generate an image (about 96 credits). It did not run, and nothing was charged for it. Send a message to carry on.";
 const BOTH_WAITED =
-  "The app closed or the project was switched while this reply was waiting for your approval: Generate an image (up to 96 credits); Watch a video and answer a question about it. They did not run, and nothing was charged for them. Send a message to carry on.";
+  "The app closed or the project was switched while this reply was waiting for your approval: Generate an image (about 96 credits); Watch a video and answer a question about it. They did not run, and nothing was charged for them. Send a message to carry on.";
 /** A look the card shows no price for. */
 const FIND_WAITED =
   "The app closed or the project was switched while this reply was waiting for your approval: Search a video for a moment. It did not run, and nothing was charged for it. Send a message to carry on.";
@@ -190,7 +190,7 @@ async function ask(calls: ReturnType<typeof call>[]): Promise<void> {
   expect(askedIds()).toEqual(calls.map((c) => c.call_id));
   expect(cards()).toHaveLength(calls.length);
   if (calls.some((c) => c.name === "generate_image")) {
-    await screen.findByText(/Up to 96 credits/);
+    await screen.findByText(/About 96 credits/);
     await act(flush);
   }
 }

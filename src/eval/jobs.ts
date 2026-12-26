@@ -51,6 +51,7 @@ import {
 } from "../timeline/exportAwaiting";
 import type { ExportReasonCode } from "../api/exportReason";
 import type { Clip, Timeline } from "../timeline/model";
+import { musicCall } from "../tools/genCalls";
 import {
   fileMedia,
   registerStudioStubs,
@@ -296,6 +297,7 @@ export function registerJobStubs(
       status: "generating",
       count,
       assets: refs.map((media_ref) => ({ media_ref, kind: "image" })),
+      ...(made.note ? { note: made.note } : {}),
     };
   });
 
@@ -318,6 +320,7 @@ export function registerJobStubs(
       kind: "video",
       status: "generating",
       media_ref: ref,
+      ...(made.note ? { note: made.note } : {}),
     };
   });
 
@@ -344,14 +347,16 @@ export function registerJobStubs(
 
   registry.register("generate_music", async (args) => {
     const a = args ?? {};
+    const made = musicCall(a);
+    if ("error" in made) return { ok: false, error: made.error };
     const ref = nextRef("music");
     const prompt = str(a.prompt, "a music bed");
     await start("generate_music", [ref], "audio", prompt, LANDED_SECONDS.music);
     return {
       ok: true,
-      model: str(a.model, "music-1"),
+      model: made.model.id,
       prompt,
-      instrumental: a.instrumental !== false,
+      instrumental: !made.lyrics && a.instrumental !== false,
       seed: null,
       status: "generating",
       media_ref: ref,

@@ -212,7 +212,7 @@ test.describe("voice-over on the 3.8 voices", () => {
       );
       const priced = startTimer(waitName("generation", "a voice-over's price in the approval bar"));
       await qa.send("Record a short welcome narration");
-      await expect(gen.priceLine).toHaveText("Up to 4 credits · you have 488 left", {
+      await expect(gen.priceLine).toHaveText("About 4 credits · you have 488 left", {
         timeout: 15_000,
       });
       priced.stop();
@@ -295,7 +295,7 @@ test.describe("voice-over on the 3.8 voices", () => {
       plainText("The narration is ready."),
     );
     await qa.send("Narrate the whole workshop script");
-    await expect(gen.priceLine).toHaveText("Up to 40 credits · you have 488 left", {
+    await expect(gen.priceLine).toHaveText("About 40 credits · you have 488 left", {
       timeout: 15_000,
     });
     priced.stop();
@@ -817,7 +817,7 @@ test.describe("the voice names: two on offer, the old names still taken", () => 
         plainText("The narration is ready."),
       );
       await qa.send("Record a short welcome narration");
-      await expect(gen.priceLine).toHaveText("Up to 4 credits · you have 488 left", {
+      await expect(gen.priceLine).toHaveText("About 4 credits · you have 488 left", {
         timeout: 15_000,
       });
       await gen.allowButton.click();
@@ -898,7 +898,7 @@ test.describe("the voice names: two on offer, the old names still taken", () => 
       plainText("The second line is ready."),
     );
     await qa.send("Record one more line for this project in the voice it used");
-    await expect(gen.priceLine).toHaveText("Up to 3 credits · you have 488 left", {
+    await expect(gen.priceLine).toHaveText("About 3 credits · you have 488 left", {
       timeout: 15_000,
     });
     await gen.allowButton.click();

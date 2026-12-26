@@ -211,7 +211,7 @@ export function resolveCanvas(
 
 /** The canvas manage_project's `create` makes: `aspect` (default 9:16) scaled to `quality` (default the preset's own
  *  1080 short edge) at `fps` (default 30), or why it cannot, in the parameter's own name. The app's tool, the MCP door
- *  and the evals' stand-in all read a new project's shape here, so one of them cannot take a shape the others refuse. */
+ *  and the evals' stand-in all read a new project's shape and rate here, so one of them cannot take what the others refuse. */
 export function newProjectCanvas(args: Args): ResolvedCanvas | { error: string } {
   const given = (v: unknown): string | undefined =>
     v === undefined || v === null || v === "" ? undefined : String(v);
@@ -219,9 +219,11 @@ export function newProjectCanvas(args: Args): ResolvedCanvas | { error: string }
   // hasOwn, as resolveCanvas does: an inherited key ("__proto__") is no shape.
   if (!Object.hasOwn(ASPECT, aspect))
     return { error: `unknown aspect '${aspect}' (use one of: ${Object.keys(ASPECT).join(", ")})` };
-  const fps = typeof args.fps === "number" ? Math.trunc(args.fps) : DEFAULT_CANVAS.fps;
-  return resolveCanvas(
-    { aspect_ratio: aspect, quality: given(args.quality), fps },
-    { ...DEFAULT_CANVAS, fps },
-  );
+  // Refused, not pulled into range: a project made at another rate than the one asked for looks right until it is exported.
+  const fps = given(args.fps) === undefined ? DEFAULT_CANVAS.fps : args.fps;
+  if (!Number.isInteger(fps) || (fps as number) < MIN_FPS || (fps as number) > MAX_FPS)
+    return {
+      error: `fps must be a whole number between ${MIN_FPS} and ${MAX_FPS} (got ${JSON.stringify(args.fps)})`,
+    };
+  return resolveCanvas({ aspect_ratio: aspect, quality: given(args.quality), fps }, DEFAULT_CANVAS);
 }

@@ -621,11 +621,11 @@ describe("project_list_and_open: the projects listed are the projects that open"
       name: "Teaser",
     });
     expect(state.opened).toEqual(["proj_teaser"]);
-    // As the door: an id the list does not hold never finishes opening, and a folder or no id is refused before
-    // anything opens, each in the door's words.
-    expect(studioManageProject(state, { action: "open", id: "proj_nope" })).toMatchObject({
+    // As the door: an id the list does not hold, a folder or no id is refused before anything opens, each in the door's
+    // words.
+    expect(studioManageProject(state, { action: "open", id: "proj_nope" })).toEqual({
       ok: false,
-      reply: { opened: "proj_nope", ready: false },
+      reply: `project not found: proj_nope. ${PROJECT_ID_HELP}`,
     });
     expect(
       studioManageProject(state, { action: "open", project_id: "D:/Projects/proj_teaser" }),

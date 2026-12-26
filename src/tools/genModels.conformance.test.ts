@@ -182,14 +182,17 @@ const LISTS = {
 };
 
 describe("the shapes, lengths, sizes and qualities list_models gives a model", () => {
-  // A size only other models make must not cost anything, and has to be answered with the sizes this one makes. A model without a
-  // list has no such lever and ignores one (what was said of nano-banana-2-lite and what it did once differed, art-daddy/backlog#162).
+  // A size only other models make must not cost anything: the person would pay for less than was asked. It has to be answered with
+  // the sizes this one makes and, for a size or a quality, with a model that makes it. A model without a list has no such lever: it
+  // takes the one size it makes, and refuses any other (what was said of nano-banana-2-lite and what it did once differed,
+  // art-daddy/backlog#162).
   it.each(PICTURES)(
-    "are the ones it is sent (%s); another model's is refused before anything starts, or ignored without such a list",
+    "are the ones it is sent (%s); another model's is refused before anything starts, naming a model that makes it",
     async (kind) => {
       const rows = await listed(kind);
       const wrong: string[] = [];
       const seen = { sent: 0, refused: 0 };
+      const chosen = ["resolution", "quality"];
       for (const [arg, fact] of Object.entries(LISTS)) {
         const values = [...new Set(rows.flatMap((row) => (row[fact] ?? []) as unknown[]))];
         for (const row of rows)
@@ -197,8 +200,18 @@ describe("the shapes, lengths, sizes and qualities list_models gives a model", (
             const { reply, sent, started } = await make(kind, { model: row.id, [arg]: value });
             const own = row[fact] as unknown[] | undefined;
             const at = `${row.id}, ${arg} ${value}`;
-            if (!own) {
+            const maker = rows.some(
+              (other) =>
+                other.id !== row.id &&
+                (other[fact] as unknown[] | undefined)?.includes(value) &&
+                String(reply.error).includes(other.id),
+            );
+            if (!own && value === GEN_BY_ID[row.id].fixed_resolution) {
               if (reply.ok !== true || sent?.[arg] !== undefined)
+                wrong.push(`${at}, the one it makes: ${reply.error ?? `sent ${sent?.[arg]}`}`);
+            } else if (!own) {
+              seen.refused += 1;
+              if (reply.ok !== false || started || !maker)
                 wrong.push(`${at}, no ${fact} listed: ${reply.error ?? `sent ${sent?.[arg]}`}`);
             } else if (own.includes(value)) {
               seen.sent += 1;
@@ -207,7 +220,7 @@ describe("the shapes, lengths, sizes and qualities list_models gives a model", (
             } else {
               seen.refused += 1;
               const named = [row.id, ...own].every((v) => String(reply.error).includes(String(v)));
-              if (reply.ok !== false || started || !named)
+              if (reply.ok !== false || started || !named || (chosen.includes(arg) && !maker))
                 wrong.push(`${at}, not listed: ${reply.error ?? `sent ${sent?.[arg]}`}`);
             }
           }
@@ -269,23 +282,40 @@ describe("what else list_models says a model can do", () => {
     expect(maximum).toBeGreaterThan(1);
   });
 
+  // What to leave out is never refused and never lost: it is in the request once, in the model's own field or as the prompt's last
+  // line. A model that got it twice, or in a field it has not, would be told something else than the person approved.
   it.each(PICTURES)(
-    "a negative prompt goes to the %s models that say they take one; the others refuse it before anything starts",
+    "what to leave out reaches every %s model exactly once, in its own field or at the end of the prompt",
     async (kind) => {
       const wrong: string[] = [];
+      const ways = new Set<string>();
       for (const row of await listed(kind)) {
-        const { reply, sent, started } = await make(kind, {
+        const least = MAKES[kind].least as { prompt: string };
+        const { reply, sent } = await make(kind, {
           model: row.id,
           negative_prompt: "text on screen",
         });
-        const held = row.supports_negative_prompt
-          ? reply.ok === true && sent?.negative_prompt === "text on screen"
-          : reply.ok === false && !started && /in the prompt itself/.test(reply.error);
-        if (!held) wrong.push(`${row.id}: ${reply.error ?? `sent ${sent?.negative_prompt}`}`);
+        const field = GEN_BY_ID[row.id].supports_negative_prompt === true;
+        ways.add(field ? "field" : "line");
+        const times = JSON.stringify(sent ?? {}).split("text on screen").length - 1;
+        const held = field
+          ? sent?.negative_prompt === "text on screen" && sent?.prompt === least.prompt
+          : sent?.prompt === `${least.prompt}\nDo not include: text on screen.` &&
+            !("negative_prompt" in (sent ?? {}));
+        if (reply.ok !== true || times !== 1 || !held || Boolean(reply.note) === field)
+          wrong.push(`${row.id}: ${reply.error ?? `${times} times in ${JSON.stringify(sent)}`}`);
+        const blank = await make(kind, { model: row.id, negative_prompt: "  " });
+        if (blank.sent?.prompt !== least.prompt || blank.sent?.negative_prompt)
+          wrong.push(`${row.id}, blank: ${JSON.stringify(blank.sent)}`);
       }
       expect(wrong).toEqual([]);
+      expect([...ways].sort(), "both ways are walked").toEqual(["field", "line"]);
     },
   );
+
+  it("list_models no longer makes the agent choose a model by where it takes what to leave out", async () => {
+    for (const row of await listed()) expect(row, row.id).not.toHaveProperty("supports_negative_prompt");
+  });
 
   it("a silent clip comes from the video models that say they can; the others refuse it before anything starts", async () => {
     const wrong: string[] = [];
@@ -323,24 +353,30 @@ describe("what else list_models says a model can do", () => {
     expect(wrong).toEqual([]);
   });
 
-  it("a music model sings the lyrics, follows the style note and leaves vocals out when it says it does", async () => {
+  it("a music model sings the lyrics and follows the style note when it says it does; the others refuse them before anything starts", async () => {
     const wrong: string[] = [];
-    for (const row of await listed("music")) {
-      const sung = await make("music", {
-        model: row.id,
-        lyrics: "la la hey",
-        style_instructions: "whispered",
-      });
+    const seen = { sung: 0, refused: 0 };
+    const rows = await listed("music");
+    for (const row of rows) {
+      for (const [fact, arg, words] of [
+        ["supports_lyrics", "lyrics", "la la hey"],
+        ["supports_style_instructions", "style_instructions", "whispered"],
+      ] as const) {
+        const { reply, sent, started } = await make("music", { model: row.id, [arg]: words });
+        const takers = rows.filter((other) => other[fact]).map((other) => other.id);
+        if (row[fact]) seen.sung += 1;
+        else seen.refused += 1;
+        const held = row[fact]
+          ? reply.ok === true && String(sent?.prompt).includes(words)
+          : reply.ok === false && !started && takers.every((id) => reply.error.includes(id));
+        if (!held) wrong.push(`${row.id}, ${arg}: ${reply.error ?? `sent ${sent?.prompt}`}`);
+      }
       const bed = await make("music", { model: row.id, instrumental: true });
-      const got = {
-        supports_lyrics: String(sung.sent?.prompt).includes("la la hey"),
-        supports_style_instructions: String(sung.sent?.prompt).includes("whispered"),
-        supports_instrumental: String(bed.sent?.prompt).includes("instrumental"),
-      };
-      for (const [fact, does] of Object.entries(got))
-        if (row[fact] !== does) wrong.push(`${row.id}: ${fact} ${row[fact]}, and it is ${does}`);
+      if (String(bed.sent?.prompt).includes("instrumental") !== row.supports_instrumental)
+        wrong.push(`${row.id}: supports_instrumental ${row.supports_instrumental}`);
     }
     expect(wrong).toEqual([]);
+    expect(Math.min(seen.sung, seen.refused)).toBeGreaterThan(0);
   });
 });
 

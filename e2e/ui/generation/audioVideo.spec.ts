@@ -36,7 +36,7 @@ test.describe("generating video and audio", () => {
     const id = await qa.openProject("sweep_qa_gen_video");
     await qa.send("Make a four second establishing shot of a lighthouse");
     await expect(qa.pane.getByText("Generate a video")).toBeVisible({ timeout: 15_000 });
-    await expect(gen.priceLine).toHaveText("Up to 60 credits · you have 488 left", {
+    await expect(gen.priceLine).toHaveText("About 60 credits · you have 488 left", {
       timeout: 10_000,
     });
     // Priced as sent: the default model, four seconds, sound on (the default), and no resolution
@@ -84,7 +84,7 @@ test.describe("generating video and audio", () => {
     const id = await qa.openProject("sweep_qa_gen_voice");
     await qa.send("Record a short welcome narration");
     await expect(qa.pane.getByText("Generate a voiceover")).toBeVisible({ timeout: 15_000 });
-    await expect(gen.priceLine).toHaveText("Up to 3 credits · you have 488 left", {
+    await expect(gen.priceLine).toHaveText("About 3 credits · you have 488 left", {
       timeout: 10_000,
     });
     // The price depends on the script's length only, so only a stand-in of that length is sent:

@@ -173,6 +173,17 @@ describe("useProjects", () => {
     },
   );
 
+  it.each([0, -24, 500])(
+    "create at %d frames a second makes nothing and says which rates there are",
+    async (fps) => {
+      await expect(useProjects.getState().create("H", "16:9", fps)).rejects.toThrow(
+        `fps must be between 1 and 120 (got ${fps})`,
+      );
+      expect(reg.createProject).not.toHaveBeenCalled();
+      expect(reg.register).not.toHaveBeenCalled();
+    },
+  );
+
   it("open sets the active project", async () => {
     reg.readProject.mockResolvedValue({ name: "A", settings: {} });
     await useProjects.getState().open("p1");

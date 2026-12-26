@@ -40,22 +40,9 @@ import { kindOf } from "../media/formats";
 import { isWebUrl } from "../../scripts/webUrl.mjs";
 import { registerJourneyStubs, type JourneyState } from "./journey";
 import { clipKind } from "../timeline/helpers";
-import {
-  callAspect,
-  callResolution,
-  type CanvasShape,
-  DEFAULTS,
-  IMAGE_IDS,
-  imageCount,
-  imageRefusal,
-  listModelsReply,
-  resolveGenModel,
-  VIDEO_IDS,
-  videoReferenceRefusal,
-  videoReferences,
-  videoRefusal,
-  videoSeconds,
-} from "../tools/genModels";
+import { imageCall, LINE_NOTE, musicCall, videoCall } from "../tools/genCalls";
+import { callPrompt, type CanvasShape, listModelsReply } from "../tools/genModels";
+import { unknownParamsRefusal } from "../tools/registry";
 
 /** What the studio stubs recorded, for a scenario's `expectTrace` grader. */
 export interface StudioState extends JourneyState {
@@ -386,15 +373,20 @@ function newStudioProjectId(state: StudioState, name: string): string {
  *  door and the stand-ins tell one story: the host once knew only the open project, and refused to open the Teaser the
  *  list had just shown. As over MCP, `open` and `create` switch the project `current` reports (recorded in `opened`;
  *  `create` used to be refused here: art-daddy/backlog#406), and `rename` and `duplicate` never switch. A project is
- *  named by `project_id`, or by `id`, the name the door still takes from sessions written before. Null for an action
- *  the door does not have. */
+ *  named by `project_id`, or by `id`, the name the door still takes from sessions written before; one named with nothing
+ *  in it is refused, and any other argument the tool does not have is refused before anything happens. Null for an
+ *  action the door does not have. */
 export function studioManageProject(
   state: StudioState,
   args: Record<string, unknown>,
 ): { ok: boolean; reply: Record<string, unknown> | string } | null {
+  const refusal = unknownParamsRefusal("manage_project", args, ["id"]);
+  if (refusal) return { ok: false, reply: refusal };
   const action = String(args.action ?? "");
-  const named = args.project_id ?? args.id;
-  const ref = named === undefined || named === null ? "" : String(named).trim();
+  const named = [args.project_id, args.id].find((v) => v !== undefined && v !== null);
+  const ref = named === undefined ? undefined : String(named).trim();
+  const projectNamedOrOpen = () =>
+    ref === undefined ? activeProject(state) : studioProjectNamed(state, "manage_project", ref);
   if (action === "list") {
     const all = projectsNow(state);
     const projects = all.map((p) => ({ id: p.id, name: p.name }));
@@ -417,13 +409,13 @@ export function studioManageProject(
   if (action === "rename") {
     const name = String(args.name ?? "").trim();
     if (!name) return { ok: false, reply: "rename requires 'name'" };
-    const project = studioProjectOrOpen(state, "manage_project", ref);
+    const project = projectNamedOrOpen();
     if ("error" in project) return { ok: false, reply: project.error };
     state.projects.push({ id: project.id, name });
     return { ok: true, reply: { renamed: project.id, name } };
   }
   if (action === "duplicate") {
-    const source = studioProjectOrOpen(state, "manage_project", ref);
+    const source = projectNamedOrOpen();
     if ("error" in source) return { ok: false, reply: source.error };
     const name = String(args.name ?? "").trim() || `${source.name} copy`;
     const id = newStudioProjectId(state, name);
@@ -440,21 +432,8 @@ export function studioManageProject(
   }
   if (action !== "open") return null;
   if (!ref) return { ok: false, reply: "open requires 'project_id' (from action='list')" };
-  const problem = projectRefProblem(ref, isSafeProjectId);
-  if (problem) return { ok: false, reply: refuseProjectRef("manage_project", problem).error };
-  // The door does not look an id up before it switches: one no project has never finishes opening, and is told so.
-  if (!projectsNow(state).some((p) => p.id === ref))
-    return {
-      ok: false,
-      reply: {
-        opened: ref,
-        ready: false,
-        reason:
-          "the project did not finish opening, so it cannot be edited yet and the previously active project is still the one that will receive writes",
-        remedy:
-          "call manage_project action='current' to see what is actually active, then action='open' again. If the app shows 'already open somewhere else', close it there first.",
-      },
-    };
+  const project = studioProjectNamed(state, "manage_project", ref);
+  if ("error" in project) return { ok: false, reply: project.error };
   state.opened.push(ref);
   return { ok: true, reply: { opened: ref, ready: true } };
 }
@@ -662,96 +641,30 @@ export function studioListModels(
   return listModelsReply(args, canvas);
 }
 
-/** What the app's generate_image makes of a call before it spends anything (tools/generation.ts generateImage, in its
- *  order and words): the model that makes the pictures (a retired model's name runs as its replacement) and how many,
- *  or the refusal. Whether each reference is in the library is not checked here: the stand-ins keep no catalog. */
+/** What the app's generate_image makes of a call before it spends anything (tools/genCalls.ts, the app's own): the model that
+ *  makes the pictures (a retired model's name runs as its replacement), how many, and what the reply says besides, or the
+ *  refusal. Whether each reference is in the library is not checked here: the stand-ins keep no catalog. */
 export function studioImageCall(
   args: Record<string, unknown>,
-): { ok: true; model: string; count: number } | { ok: false; error: string } {
-  if (!String(args.prompt ?? "").trim()) return { ok: false, error: "prompt is required" };
-  const m = resolveGenModel(String(args.model ?? ""), "image", DEFAULTS.image);
-  if (!m)
-    return {
-      ok: false,
-      error: `unknown image model ${JSON.stringify(args.model)}; call list_models (options: ${IMAGE_IDS.join(", ")})`,
-    };
-  const refs = args.reference_images ?? [];
-  if (!Array.isArray(refs) || refs.some((ref) => typeof ref !== "string" || !ref.trim()))
-    return { ok: false, error: "reference_images must be an array of non-empty media_ref strings" };
-  if (refs.length && !m.supports_reference_images)
-    return { ok: false, error: `${m.id} does not support reference images` };
-  if (refs.length > (m.max_reference_images ?? 0))
-    return {
-      ok: false,
-      error: `${m.id} supports at most ${m.max_reference_images ?? 0} reference image(s) per ArtDaddy request; got ${refs.length}. Choose another model from list_models or use fewer reference_images.`,
-    };
-  const quality = args.quality != null ? String(args.quality) : undefined;
-  if (quality && m.qualities?.length && !m.qualities.includes(quality))
-    return { ok: false, error: `${m.id} quality must be one of ${JSON.stringify(m.qualities)}` };
-  const negativeRefused = imageRefusal(m, args.negative_prompt);
-  if (negativeRefused) return { ok: false, error: negativeRefused };
-  if (callResolution(m, args.resolution, true) === null)
-    return {
-      ok: false,
-      error: `${m.id} resolution must be one of ${JSON.stringify(m.resolutions)}`,
-    };
-  // A call that names no aspect ratio is sent with the model's own nearest the project's, so only one the call names
-  // can be refused.
-  const aspect = callAspect(m, args.aspect_ratio);
-  if (aspect && !m.aspect_ratios.includes(aspect))
-    return {
-      ok: false,
-      error: `${m.id} aspect_ratio must be one of ${JSON.stringify(m.aspect_ratios)}`,
-    };
-  return { ok: true, model: m.id, count: imageCount(m, args.count) };
+): { ok: true; model: string; count: number; note?: string } | { ok: false; error: string } {
+  if (!callPrompt(args.prompt)) return { ok: false, error: "prompt is required" };
+  const call = imageCall(args, null);
+  if ("error" in call) return { ok: false, error: call.error };
+  const { model, count, words } = call;
+  return { ok: true, model: model.id, count, ...(words.line ? { note: LINE_NOTE } : {}) };
 }
 
-/** What the app's generate_video makes of a call before it spends anything (tools/generation.ts generateVideo, in its
- *  order and words): the model that makes the clip and its seconds, or the refusal. Whether each frame is in the library
- *  is not checked here: the stand-ins keep no catalog. */
+/** What the app's generate_video makes of a call before it spends anything (tools/genCalls.ts, the app's own): the model that
+ *  makes the clip, its seconds, and what the reply says besides, or the refusal. Whether each frame is in the library is not
+ *  checked here: the stand-ins keep no catalog. */
 export function studioVideoCall(
   args: Record<string, unknown>,
-): { ok: true; model: string; seconds: number } | { ok: false; error: string } {
-  if (!String(args.prompt ?? "").trim()) return { ok: false, error: "prompt is required" };
-  const m = resolveGenModel(String(args.model ?? ""), "video", DEFAULTS.video);
-  if (!m)
-    return {
-      ok: false,
-      error: `unknown video model ${JSON.stringify(args.model)}; call list_models (options: ${VIDEO_IDS.join(", ")})`,
-    };
-  const startFrame = args.start_frame != null ? String(args.start_frame) : "";
-  const endFrame = args.end_frame != null ? String(args.end_frame) : "";
-  const refs = videoReferences(args.reference_images);
-  if (startFrame && !m.supports_start_frame)
-    return { ok: false, error: `${m.id} does not support a start frame (image-to-video)` };
-  if (endFrame && !m.supports_end_frame)
-    return { ok: false, error: `${m.id} does not support an end frame (interpolation)` };
-  const referencesRefused = videoReferenceRefusal(m, refs.length);
-  if (referencesRefused) return { ok: false, error: referencesRefused };
-  if (endFrame && !startFrame)
-    return {
-      ok: false,
-      error: "end_frame requires start_frame (the clip interpolates start_frame -> end_frame)",
-    };
-  if (refs.length && (startFrame || endFrame))
-    return {
-      ok: false,
-      error: "reference_images is a separate mode; don't combine it with start_frame/end_frame",
-    };
-  const refusal = videoRefusal(m, args.generate_audio, args.negative_prompt);
-  if (refusal) return { ok: false, error: refusal };
-  if (callResolution(m, args.resolution, false) === null)
-    return {
-      ok: false,
-      error: `${m.id} resolution must be one of ${JSON.stringify(m.resolutions)}`,
-    };
-  const aspect = callAspect(m, args.aspect_ratio);
-  if (aspect && !m.aspect_ratios.includes(aspect))
-    return {
-      ok: false,
-      error: `${m.id} aspect_ratio must be one of ${JSON.stringify(m.aspect_ratios)}`,
-    };
-  return { ok: true, model: m.id, seconds: videoSeconds(args.duration, refs.length > 0) };
+): { ok: true; model: string; seconds: number; note?: string } | { ok: false; error: string } {
+  if (!callPrompt(args.prompt)) return { ok: false, error: "prompt is required" };
+  const call = videoCall(args, null);
+  if ("error" in call) return { ok: false, error: call.error };
+  const { model, seconds, words } = call;
+  return { ok: true, model: model.id, seconds, ...(words.line ? { note: LINE_NOTE } : {}) };
 }
 
 /** Register the deterministic stand-ins for everything outside the timeline.
@@ -1284,7 +1197,8 @@ export function registerStudioStubs(
       state.generated.push({ media_ref: asset.media_ref, kind: "image", prompt });
       generated(asset.media_ref, "image", asset.path.slice("library/".length));
     }
-    return { ok: true, model: made.model, status: "generating", count, assets };
+    const note = made.note ? { note: made.note } : {};
+    return { ok: true, model: made.model, status: "generating", count, assets, ...note };
   });
 
   registry.register("generate_video", async (args) => {
@@ -1300,6 +1214,7 @@ export function registerStudioStubs(
       kind: "video",
       status: "generating",
       media_ref: STUDIO_VIDEO_REF,
+      ...(made.note ? { note: made.note } : {}),
     };
   });
 
@@ -1321,14 +1236,17 @@ export function registerStudioStubs(
 
   registry.register("generate_music", async (args) => {
     const a = (args ?? {}) as Record<string, unknown>;
+    // Lyrics or a style note for a model that takes none are refused as the app refuses them (tools/genCalls.ts).
+    const made = musicCall(a);
+    if ("error" in made) return { ok: false, error: made.error };
     const prompt = str(a.prompt, "a music bed");
     state.generated.push({ media_ref: STUDIO_MUSIC_REF, kind: "audio", prompt });
     generated(STUDIO_MUSIC_REF, "audio", `${STUDIO_MUSIC_REF}.mp3`);
     return {
       ok: true,
-      model: str(a.model, "music-1"),
+      model: made.model.id,
       prompt,
-      instrumental: a.instrumental !== false,
+      instrumental: !made.lyrics && a.instrumental !== false,
       seed: null,
       status: "generating",
       media_ref: STUDIO_MUSIC_REF,

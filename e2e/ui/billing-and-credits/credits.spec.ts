@@ -95,7 +95,7 @@ test.describe("credits", () => {
     await qa.openProject("sweep_qa_credits_unmetered");
     await expect(readout(qa).getByText(/cr left|cr —|AI paused/)).toHaveCount(0);
     await qa.send("Make an opening picture of a paper boat");
-    await expect(gen.priceLine).toHaveText("Up to 24 credits", { timeout: 15_000 });
+    await expect(gen.priceLine).toHaveText("About 24 credits", { timeout: 15_000 });
     await gen.denyButton.click();
     await expect(qa.reply("No picture then.")).toBeVisible({ timeout: 15_000 });
     await openProfile(qa);

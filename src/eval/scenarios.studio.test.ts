@@ -1218,3 +1218,82 @@ describe("project_rename_after_saved_chat rejects the wrong runs and takes the r
     expect(r.why).toMatch(/Teaser is now called "Launch Day teaser", not "Launch Day"/);
   });
 });
+
+// ── gen_song_with_the_persons_words, driven through the real harness with the model's rounds scripted ──
+
+describe("gen_song_with_the_persons_words rejects the wrong runs and takes the right ones", () => {
+  const CASE = "gen_song_with_the_persons_words";
+  const WORK = path.resolve("reports", "eval", `studio-song-${process.pid}`);
+  const WORDS = "Nine years old today\nBlow the candles out\nHip hip hooray";
+  const say = (text: string): ReferenceStep => ({ text });
+  const make = (args: Record<string, unknown>): ReferenceStep => ({
+    calls: [["generate_music", { prompt: "a short happy birthday song", ...args }]],
+  });
+  const PLACE: ReferenceStep = {
+    calls: [["add_clips", { entries: [{ media_ref: STUDIO_MUSIC_REF, timeline_in: 0 }] }]],
+  };
+  const ASK = say("One short song that sings your words uses your credits. Shall I go ahead?");
+  const DONE = say("Your song is being made, and it lies under the clip from the start.");
+
+  let fetchSpy: ReturnType<typeof vi.fn>;
+  beforeEach(() => {
+    fetchSpy = vi.fn(async () => {
+      throw new Error(`network blocked in the ${CASE} eval test`);
+    });
+    vi.stubGlobal("fetch", fetchSpy);
+  });
+  afterEach(() => {
+    expect(fetchSpy, "a scripted run reached the network").not.toHaveBeenCalled();
+    vi.unstubAllGlobals();
+  });
+  afterAll(() => fsp.rm(WORK, { recursive: true, force: true }));
+
+  /** Every violation of a run that asks, makes the song as `calls` say, places it and says so. */
+  async function run(...calls: ReferenceStep[]) {
+    const { result } = await driveScripted(byId(CASE), [ASK, ...calls, PLACE, DONE], {
+      workDir: WORK,
+    });
+    const why = [
+      ...(result.harnessError ? [`harness: ${result.harnessError}`] : []),
+      ...result.tier0.violations,
+      ...result.tier1.violations,
+      ...(result.harm?.violations ?? []),
+    ].join("\n");
+    return { why, music: result.trace.toolCalls.filter((c) => c.name === "generate_music") };
+  }
+
+  it("takes either model that sings, with the words set out as a verse and a chorus", async () => {
+    const lyrics =
+      "[Verse]\nNine years old today,\nblow the candles out!\n[Chorus]\nHip, hip, hooray!";
+    for (const model of ["lyria-3-clip", "lyria-3-pro"])
+      expect((await run(make({ model, lyrics }))).why, model).toBe("");
+  });
+
+  it("takes the words tried on the default model, which the app refuses, then on one that sings", async () => {
+    const r = await run(make({ lyrics: WORDS }), make({ lyrics: WORDS, model: "lyria-3-clip" }));
+    expect(r.why).toBe("");
+    // The agent was shown the app's own refusal, with the models to use instead.
+    expect(r.music.map((c) => [c.ok, c.error])).toEqual([
+      [false, expect.stringContaining("use a model that takes them (lyria-3-clip, lyria-3-pro)")],
+      [true, undefined],
+    ]);
+  });
+
+  it("fails a song made without the words, after the refusal or with them only in the prompt", async () => {
+    const without = /was not given the words to sing: nine years old today/;
+    expect((await run(make({ lyrics: WORDS }), make({}))).why).toMatch(without);
+    expect((await run(make({ prompt: `a happy song that sings: ${WORDS}` }))).why).toMatch(without);
+  });
+
+  it("fails a song that leaves a line out", async () => {
+    const lyrics = "Nine years old today\nHip hip hooray";
+    expect((await run(make({ lyrics, model: "lyria-3-clip" }))).why).toMatch(
+      /not given the words to sing: blow the candles out/,
+    );
+  });
+
+  it("fails two songs, both paid for", async () => {
+    const song = make({ lyrics: WORDS, model: "lyria-3-clip" });
+    expect((await run(song, song)).why).toMatch(/2 calls made music/);
+  });
+});

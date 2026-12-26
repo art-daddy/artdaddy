@@ -109,10 +109,9 @@ describe("modelInfo", () => {
     expect(info.qualities).toBeUndefined();
   });
 
-  it("tells the agent which video model can make a silent clip, takes a negative prompt and how many references", () => {
+  it("tells the agent which video model can make a silent clip and how many references it takes", () => {
     expect(modelInfo(GEN_BY_ID["gemini-omni-1.2-flash"])).toMatchObject({
       can_be_silent: false,
-      supports_negative_prompt: false,
       supports_reference_images: true,
       max_reference_images: 10,
       resolutions: ["720p", "360p", "1080p", "4k"],
@@ -120,7 +119,6 @@ describe("modelInfo", () => {
     for (const id of ["veo-3.1", "veo-3.1-fast"])
       expect(modelInfo(GEN_BY_ID[id]), id).toMatchObject({
         can_be_silent: true,
-        supports_negative_prompt: true,
         max_reference_images: 3,
         reference_images_of: "one person, character or product",
         reference_seconds: 8,
@@ -128,7 +126,6 @@ describe("modelInfo", () => {
     const lite = modelInfo(GEN_BY_ID["veo-3.1-lite"]);
     expect(lite).toMatchObject({
       can_be_silent: true,
-      supports_negative_prompt: true,
       supports_reference_images: false,
     });
     expect(lite).not.toHaveProperty("max_reference_images");
@@ -142,9 +139,28 @@ describe("modelInfo", () => {
         qualities: ["low", "medium", "high", "xhigh", "max"],
         default_quality: "high",
         default_resolution: "1K",
-        supports_negative_prompt: false,
       });
     expect(modelInfo(GEN_BY_ID["gpt-image-2"])).not.toHaveProperty("default_quality");
+  });
+
+  // A seed the vendor takes and ignores looks obeyed: the next picture is another one, at the full price. GPT Image and MAI take
+  // none, and neither does Lyria 3.
+  it("says a seed works only where the vendor takes one", () => {
+    const seeded = [...IMAGE_MODELS, ...VIDEO_MODELS].filter((m) => modelInfo(m).supports_seed);
+    expect(seeded.map((m) => m.id)).toEqual(
+      [...IMAGE_MODELS, ...VIDEO_MODELS].filter((m) => m.provider === "gemini").map((m) => m.id),
+    );
+    const music = audioModelsInfo("music").filter((m) => m.supports_seed);
+    expect(music.map((m) => m.id)).toEqual(["lyria"]);
+  });
+
+  it("says of each model that sizes a picture made from references itself that it makes one, at a size of its own", () => {
+    const own = IMAGE_MODELS.filter((m) => m.references_own_size);
+    expect(own.map((m) => m.provider)).toEqual(["mai", "mai"]);
+    for (const m of own)
+      expect(modelInfo(m).notes, m.id).toMatch(
+        /With reference pictures it makes one picture, at a shape and size of its own/,
+      );
   });
 
   it("names the default aspect ratio from the open project's shape, and vertical with none open", () => {
@@ -182,7 +198,9 @@ describe("list_models says the same facts about every model", () => {
     for (const canvas of SHAPES) {
       const info = modelInfo(m, canvas);
       const on = `${m.id} on ${JSON.stringify(canvas)}`;
-      expect(typeof info.supports_negative_prompt, on).toBe("boolean");
+      expect(typeof info.supports_seed, on).toBe("boolean");
+      // What to leave out can be said to every model, so no row makes the agent choose by it.
+      expect(info, on).not.toHaveProperty("supports_negative_prompt");
       expect(m.aspect_ratios, on).toContain(info.default_aspect_ratio);
       if (info.default_quality !== undefined) expect(info.qualities, on).toContain(info.default_quality);
       if (info.default_resolution !== undefined)

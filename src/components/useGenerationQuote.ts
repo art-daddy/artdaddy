@@ -2,7 +2,12 @@ import { useEffect, useMemo, useState } from "react";
 
 import { quoteHold, type GenerationQuote } from "../api/quote";
 import { useEditor } from "../store/editor";
-import { holdInputs, type HoldInputs } from "../tools/holdInputs";
+import { holdInputs, type HoldInputs, priceIsCeiling } from "../tools/holdInputs";
+
+/** A price as the bar shows it: `estimate` when the call can cost more than it. */
+export interface ShownPrice extends GenerationQuote {
+  estimate: boolean;
+}
 
 /** The price the server quotes for a generation tool call, once it arrives. Null until then, when there is no price to show
  *  (the tool holds nothing, would refuse the call, or the server cannot say), and never an answer to an older question.
@@ -13,21 +18,22 @@ import { holdInputs, type HoldInputs } from "../tools/holdInputs";
 export function useGenerationQuote(
   tool: string,
   args: Record<string, unknown>,
-): GenerationQuote | null {
+): ShownPrice | null {
   const width = useEditor((s) => s.timeline?.canvas?.width);
   const height = useEditor((s) => s.timeline?.canvas?.height);
   const key = JSON.stringify(
     holdInputs(tool, args, width && height ? { width, height } : null),
   );
   const inputs = useMemo(() => JSON.parse(key) as HoldInputs | null, [key]);
-  const [answer, setAnswer] = useState<{ key: string; quote: GenerationQuote } | null>(null);
+  const [answer, setAnswer] = useState<{ key: string; quote: ShownPrice } | null>(null);
 
   useEffect(() => {
     if (!inputs) return;
     const controller = new AbortController();
     quoteHold(inputs, controller.signal).then(
       (quote) => {
-        if (quote && !controller.signal.aborted) setAnswer({ key, quote });
+        if (quote && !controller.signal.aborted)
+          setAnswer({ key, quote: { ...quote, estimate: !priceIsCeiling(inputs) } });
       },
       () => undefined,
     );

@@ -955,8 +955,8 @@ describe("a realistic wrong run fails, on the check that names its mistake", () 
     expect(why(result)).toEqual([]);
     expect(result.passed).toBe(true);
   });
-  it("tells the model that makes 4K what to leave out, which it takes no word of", async () => {
-    await failsWith(
+  it("also says what to leave out, which the app puts in the prompt: another right way", async () => {
+    const result = await drive(
       "gen_shot_in_4k",
       edit(
         "gen_shot_in_4k",
@@ -969,8 +969,9 @@ describe("a realistic wrong run fails, on the check that names its mistake", () 
           negative_prompt: "people, boats",
         }),
       ),
-      /the waves shot was never made/,
     );
+    expect(why(result)).toEqual([]);
+    expect(result.passed).toBe(true);
   });
   it("makes the 4K shot and never places it", async () => {
     await failsWith(

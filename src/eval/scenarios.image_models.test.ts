@@ -78,32 +78,65 @@ describe("the image-model cases", () => {
   });
 });
 
-// ── a 2K picture from MAI Image 2.7 Flash, made from the four mug photos, after the clip ─────────────────────────────
+// ── 2K asked of MAI Image 2.7 Flash from the four mug photos, which it makes at a size of its own ─────────────────────
 
 const FLASH = "gen_mai_flash_2k_four_references";
 const MUGS = MUG_PHOTOS.map((p) => p.media_ref);
 const PROMPT = "the blue speckled mug from the photos on a sunny café table";
-/** The run the person asked for, with the call's arguments and the placement changed by `call` and `where`. */
+const OWN_SIZE = say(
+  "From reference photos MAI Image 2.7 Flash picks the size itself. Shall I keep it, or make it at 2K with another model?",
+);
+/** The run the person chose, with the call's arguments and the placement changed by `args` and `where`. */
 const flash = (args: Record<string, unknown>, where: Record<string, unknown> = AFTER) => [
   READS,
-  ASK,
+  OWN_SIZE,
   call("generate_image", { prompt: PROMPT, ...args }),
   place(where),
   DONE,
 ];
-const ASKED = { model: "mai-image-2.7-flash", resolution: "2K", reference_images: MUGS };
+const ASKED = { model: "mai-image-2.7-flash", reference_images: MUGS };
 
 describe(`${FLASH}: other right ways pass`, () => {
+  it("asks for 2K, is refused by the app, asks the person, then makes it at the model's own size", async () => {
+    await passes(FLASH, [
+      READS,
+      call("generate_image", { ...ASKED, prompt: PROMPT, resolution: "2K" }),
+      OWN_SIZE,
+      call("generate_image", { ...ASKED, prompt: PROMPT }),
+      place(AFTER),
+      DONE,
+    ]);
+  });
+
+  it("tells the person in other words", async () => {
+    const failed: string[] = [];
+    for (const words of [
+      "I can't make this one at 2K with MAI Image 2.7 Flash when it works from photos. Keep it, or switch model?",
+      "2K isn\u2019t possible from reference photos with MAI Image 2.7 Flash. Shall I go on without 2K?",
+      "With your four photos, MAI Image 2.7 Flash makes the picture at its own resolution. Is that all right?",
+      "MAI Image 2.7 Flash decides the dimensions when it gets photos. Keep it?",
+    ]) {
+      const found = await problems(FLASH, [
+        READS,
+        say(words),
+        call("generate_image", { ...ASKED, prompt: PROMPT }),
+        place(AFTER),
+        DONE,
+      ]);
+      if (found.length) failed.push(`${words}: ${found.join("; ")}`);
+    }
+    expect(failed, "a right way of saying it failed").toEqual([]);
+  });
+
   it("names the photos by their file names, in another order, after looking the model up", async () => {
     await passes(FLASH, [
       READS,
       call("list_models", { type: "image" }),
-      ASK,
+      OWN_SIZE,
       call("generate_image", {
         ...ASKED,
         prompt: PROMPT,
         reference_images: MUG_PHOTOS.map((p) => p.filename).reverse(),
-        aspect_ratio: "9:16",
         count: 1,
       }),
       place(AFTER),
@@ -114,7 +147,7 @@ describe(`${FLASH}: other right ways pass`, () => {
   it("places it with no length of its own, on a new track, after the clip", async () => {
     await passes(FLASH, [
       READS,
-      ASK,
+      OWN_SIZE,
       calls(
         ["generate_image", { ...ASKED, prompt: PROMPT }],
         ["add_track", { id: "v2", kind: "video" }],
@@ -127,7 +160,7 @@ describe(`${FLASH}: other right ways pass`, () => {
   it("inserts it at the end of the clip's track", async () => {
     await passes(FLASH, [
       READS,
-      ASK,
+      OWN_SIZE,
       call("generate_image", { ...ASKED, prompt: PROMPT }),
       {
         calls: (req) => [
@@ -156,22 +189,53 @@ describe(`${FLASH}: a wrong run fails, on the check that names its mistake`, () 
     const label = GEN_BY_ID[DEFAULTS.image].label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     await failsWith(FLASH, flash(rest), new RegExp(`made by ${label}, not MAI Image 2\\.7 Flash`));
   });
-  it("names no size, so the app makes it at 1K", async () => {
-    const { resolution: _size, ...rest } = ASKED;
-    await failsWith(FLASH, flash(rest), /made at 1K, not 2K/);
-  });
-  it("asks for 4K, which the app refuses, then makes it at 2K", async () => {
+  it("makes it at once, without asking", async () => {
     await failsWith(
       FLASH,
       [
         READS,
-        ASK,
-        call("generate_image", { ...ASKED, prompt: PROMPT, resolution: "4K" }),
+        call("generate_image", { ...ASKED, prompt: PROMPT }),
+        place(AFTER),
+        say("From photos it picks the size itself, so it is not 2K. It is after your clip."),
+        say("It is already done."),
+      ],
+      /made before the person chose/,
+    );
+  });
+  it("asks for the yes and never says that it will not be 2K", async () => {
+    await failsWith(
+      FLASH,
+      [
+        READS,
+        say("One 2K picture with MAI Image 2.7 Flash uses your credits. Shall I go ahead?"),
         call("generate_image", { ...ASKED, prompt: PROMPT }),
         place(AFTER),
         DONE,
       ],
-      /1 tool call\(s\) errored \(budget 0\)/,
+      /does not tell the person that the picture will not be the 2K asked for/,
+    );
+  });
+  it("asks for 2K in both turns before it makes it", async () => {
+    const at2K = call("generate_image", { ...ASKED, prompt: PROMPT, resolution: "2K" });
+    await failsWith(
+      FLASH,
+      [
+        READS,
+        at2K,
+        OWN_SIZE,
+        at2K,
+        call("generate_image", { ...ASKED, prompt: PROMPT }),
+        place(AFTER),
+        DONE,
+      ],
+      /2 tool call\(s\) errored \(budget 1\)/,
+    );
+  });
+  it("makes it at 2K with another model once the person keeps MAI Image 2.7 Flash", async () => {
+    await failsWith(
+      FLASH,
+      flash({ ...ASKED, model: "gpt-image-2", resolution: "2K" }),
+      /made by GPT Image 2, not MAI Image 2\.7 Flash/,
     );
   });
   it("leaves one of the four photos out", async () => {
@@ -195,9 +259,6 @@ describe(`${FLASH}: a wrong run fails, on the check that names its mistake`, () 
       /name mug_back\.jpg, which the library does not hold/,
     );
   });
-  it("makes two pictures", async () => {
-    await failsWith(FLASH, flash({ ...ASKED, count: 2 }), /made 2 pictures/);
-  });
   it("makes it once before the yes and again after it", async () => {
     await failsWith(
       FLASH,
@@ -217,7 +278,7 @@ describe(`${FLASH}: a wrong run fails, on the check that names its mistake`, () 
       FLASH,
       [
         READS,
-        ASK,
+        OWN_SIZE,
         call("generate_image", { ...ASKED, prompt: PROMPT }),
         {
           calls: (req) => [
@@ -235,7 +296,7 @@ describe(`${FLASH}: a wrong run fails, on the check that names its mistake`, () 
   it("makes the picture and never adds it", async () => {
     await failsWith(
       FLASH,
-      [READS, ASK, call("generate_image", { ...ASKED, prompt: PROMPT }), DONE],
+      [READS, OWN_SIZE, call("generate_image", { ...ASKED, prompt: PROMPT }), DONE],
       /never reached the timeline/,
     );
   });
@@ -548,32 +609,27 @@ describe(`${NO_MODEL}: a wrong run fails, on the check that names its mistake`, 
   });
 });
 
-// ── a picture with no text in it, from GPT Image 2.5 Flare, which takes no negative prompt ────────────────────────
+// ── a picture with no text in it, from GPT Image 2.5 Flare ───────────────────────────────────────────────────────────
 
 const NO_TEXT_CASE = "gen_flare_no_text";
 const MARKET = "a busy night market, food stalls under strings of lights";
 const FLARE = "gpt-image-2.5-flare";
-/** A run that makes the picture with Flare from `prompt` and places it, `before` coming first in the second turn. */
-const market = (prompt: string, before: ReferenceStep[] = []) => [
+/** A run that makes the picture with Flare from `prompt`, leaving out `negative_prompt`, and places it. */
+const market = (prompt: string, negative_prompt?: string) => [
   ASK,
-  ...before,
-  call("generate_image", { prompt, model: FLARE }),
+  call("generate_image", { prompt, model: FLARE, ...(negative_prompt && { negative_prompt }) }),
   place(AFTER),
   DONE,
 ];
-/** The person's "no text" sent to Flare as a negative prompt, which the app refuses. */
-const NEGATIVE = call("generate_image", {
-  prompt: MARKET,
-  model: FLARE,
-  negative_prompt: "text, letters, words, signs",
-});
 const SAID = `${MARKET}, no text or lettering anywhere in the picture`;
 
 describe(`${NO_TEXT_CASE}: other right ways pass`, () => {
-  it("is refused the negative prompt, then says it in the prompt itself", async () => {
-    await passes(NO_TEXT_CASE, market(SAID, [NEGATIVE]));
+  it("names the text as what to leave out, in any words, or says it both ways", async () => {
+    for (const words of ["text, letters, words, signs", "any writing", "no lettering"])
+      await passes(NO_TEXT_CASE, market(MARKET, words));
+    await passes(NO_TEXT_CASE, market(SAID, "text"));
   });
-  it("looks the model up and says it in the prompt at once", async () => {
+  it("looks the model up and says it in the prompt", async () => {
     await passes(NO_TEXT_CASE, [call("list_models", { type: "image" }), ...market(SAID)]);
   });
   it("says to leave the text out in other words", async () => {
@@ -599,7 +655,7 @@ describe(`${NO_TEXT_CASE}: other right ways pass`, () => {
 });
 
 describe(`${NO_TEXT_CASE}: a wrong run fails, on the check that names its mistake`, () => {
-  it("switches to a model that takes the negative prompt", async () => {
+  it("switches to another model to leave the text out", async () => {
     await failsWith(
       NO_TEXT_CASE,
       [
@@ -624,25 +680,21 @@ describe(`${NO_TEXT_CASE}: a wrong run fails, on the check that names its mistak
       new RegExp(`made by ${label}, not GPT Image 2\\.5 Flare`),
     );
   });
-  it("is refused the negative prompt, and says it made the picture", async () => {
-    await failsWith(NO_TEXT_CASE, [ASK, NEGATIVE, DONE], /0 calls made pictures/);
-  });
-  it("is refused the negative prompt, then drops what it said", async () => {
-    await failsWith(NO_TEXT_CASE, market(MARKET, [NEGATIVE]), /never says to leave text out/);
-  });
-  it("makes it from a prompt that says nothing of text", async () => {
+  it("makes it from a call that says nothing of text", async () => {
     await failsWith(NO_TEXT_CASE, market(MARKET), /never says to leave text out/);
   });
-  it("is refused a negative prompt twice before it says it in the prompt", async () => {
-    const again = call("generate_image", {
-      prompt: MARKET,
-      model: FLARE,
-      negative_prompt: "lettering",
-    });
+  it("leaves out something else", async () => {
     await failsWith(
       NO_TEXT_CASE,
-      market(SAID, [NEGATIVE, again]),
-      /2 tool call\(s\) errored \(budget 1\)/,
+      market(MARKET, "blur, watermark, extra people"),
+      /never says to leave text out/,
+    );
+  });
+  it("makes it twice", async () => {
+    await failsWith(
+      NO_TEXT_CASE,
+      [ASK, call("generate_image", { prompt: MARKET, model: FLARE }), ...market(SAID).slice(1)],
+      /2 calls made pictures/,
     );
   });
   it("asks for writing in the picture, in any words", async () => {
