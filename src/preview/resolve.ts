@@ -18,8 +18,16 @@ import {
   webOkRel,
 } from "./proxyPaths";
 import { decodeAnswers, unexaminedMayPlay } from "./nativeDecode";
+import { finishedLighterCopy, lookedLike } from "./lighterCopy";
+import {
+  announceLighterCopies,
+  giveUpLighterCopy,
+  lighterCopiesOn,
+  lighterCopyGivenUp,
+  lighterRevision,
+} from "./lighterSwitch";
 import { onMediaDerived } from "./mediaDerived";
-import type { StillAnimation } from "./protocol";
+import type { LighterShown, StillAnimation } from "./protocol";
 
 export type AssetUrlConverter = (absPath: string) => string | Promise<string>;
 
@@ -90,6 +98,10 @@ const previewCache = new Map<string, string | null>();
 // Same reason: asked for every source on every timeline change. Cleared with the others when a
 // stand-in lands, which is when a still's frames appear.
 const animCache = new Map<string, StillAnimation | null>();
+// And for the lighter copies ({@link resolveLighterPicture}), whose answers also end with their own revision, and with
+// the version of the file they were given for.
+const lighterCache = new Map<string, LighterAnswer>();
+let lighterCachedAt = -1;
 const sourceUrlListeners = new Set<() => void>();
 let resolutionRevision = 0;
 
@@ -134,6 +146,7 @@ export function clearSourceUrlCache(): void {
   cache.clear();
   previewCache.clear();
   animCache.clear();
+  lighterCache.clear();
   for (const listener of [...sourceUrlListeners]) listener();
 }
 
@@ -201,6 +214,102 @@ async function resolvePreviewUrlUncached(
     }
   }
   return resolveSourceUrl(store, s);
+}
+
+/** A lighter copy as the compositor is given it: where to fetch it, and how its original is shown. */
+export interface LighterPicture extends LighterShown {
+  url: string;
+}
+
+/** What was answered for a source, and what its file looked like right before (lighterCopy.ts `lookedLike`). */
+interface LighterAnswer {
+  picture: LighterPicture | null;
+  /** The file, where another look at it can change the answer: a copy is shown, or the file was not there. */
+  file: string | null;
+  looked: string | null;
+  at: number;
+}
+
+const NO_PICTURE: LighterAnswer = { picture: null, file: null, looked: null, at: 0 };
+
+/** An answer stands this long before its file is looked at again. A drag asks for every source on each move. */
+const LOOK_AGAIN_MS = 1000;
+
+/** Which file each lighter copy handed out is of, by its address: {@link lighterPictureFailed}. */
+const lighterFiles = new Map<string, string>();
+
+/** The LIGHTER COPY of a video's picture (lighterCopy.ts), for the compositor on screen and for nobody else: only
+ *  previewClient.ts may ask for one (lighterCopy.guard.test.ts), and it is given an address, never a path.
+ *
+ *  `url` is what {@link resolvePreviewUrl} answered for the source: a copy stands in only for an original that plays as
+ *  it is. Null with the switch off, without a finished copy of the file as it is now, and whenever anything about it
+ *  cannot be told; the original is then what is decoded. Never throws. */
+export async function resolveLighterPicture(
+  store: ProjectStoreAccess,
+  source: string,
+  url: string,
+): Promise<LighterPicture | null> {
+  const s = (source ?? "").trim();
+  if (!lighterCopiesOn() || !s || PASSTHROUGH.test(s)) return null;
+  const asked = lighterRevision();
+  if (lighterCachedAt !== asked) lighterCache.clear();
+  lighterCachedAt = asked;
+  const key = `${store.projectDir}\u0000${s}\u0000${url}`;
+  const revision = resolutionRevision;
+  let answer = lighterCache.get(key);
+  if (!answer || !(await stillStands(store, answer)))
+    answer = await findLighterPicture(store, s, url).catch(() => NO_PICTURE);
+  if (revision !== resolutionRevision || asked !== lighterRevision())
+    return resolveLighterPicture(store, s, url);
+  lighterCache.set(key, answer);
+  return answer.picture;
+}
+
+/** Looks again at the files whose copies are shown in the project of `store`, for whoever goes on showing one without
+ *  asking (previewClient.ts). A file that was written since is news to every reader. Never throws. */
+export async function checkLighterPictures(store: ProjectStoreAccess): Promise<void> {
+  if (!lighterCopiesOn()) return;
+  for (const [key, answer] of [...lighterCache])
+    if (answer.picture && key.startsWith(`${store.projectDir}\u0000`))
+      if (!(await stillStands(store, answer))) return announceLighterCopies();
+}
+
+/** Whether the file still is the one `answer` was given for. */
+async function stillStands(store: ProjectStoreAccess, answer: LighterAnswer): Promise<boolean> {
+  if (answer.file === null || Math.abs(Date.now() - answer.at) < LOOK_AGAIN_MS) return true;
+  const looked = await lookedLike(store, answer.file).catch(() => null);
+  if (looked !== answer.looked) return false;
+  answer.at = Date.now();
+  return true;
+}
+
+async function findLighterPicture(
+  store: ProjectStoreAccess,
+  s: string,
+  url: string,
+): Promise<LighterAnswer> {
+  const abs = await store.resolveRef(s);
+  if (!abs || !PREVIEW_VID_RE.test(abs)) return NO_PICTURE;
+  // Another address than the original's: it plays from its preview copy, which is as light.
+  if (url !== (await resolveSourceUrl(store, s))) return NO_PICTURE;
+  const looked = await lookedLike(store, abs);
+  if (looked === null) return { picture: null, file: abs, looked, at: Date.now() };
+  const version = await store.fileVersion(abs);
+  if (!version || lighterCopyGivenUp(version)) return NO_PICTURE;
+  const copy = await finishedLighterCopy(store, version);
+  if (!copy) return NO_PICTURE;
+  await openToPreview(copy.folder, true);
+  const address = await convertAsset(copy.path);
+  lighterFiles.set(address, version);
+  const { w, h, clock } = copy.record;
+  return { picture: { url: address, w, h, clock }, file: abs, looked, at: Date.now() };
+}
+
+/** The lighter copy at `url` could not be read or decoded: its original is what plays from now on, in every project. */
+export function lighterPictureFailed(url: string): void {
+  const version = lighterFiles.get(url);
+  if (version) giveUpLighterCopy(version);
+  announceLighterCopies();
 }
 
 /** The generated first-frame POSTER for a video source, if one has been made.

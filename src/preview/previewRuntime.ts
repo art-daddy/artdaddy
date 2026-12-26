@@ -1,5 +1,12 @@
 import { loadImage } from "./loader";
-import type { PreviewEndpoint, PreviewInbound, PreviewOutbound, StillAnimation } from "./protocol";
+import { DecoderSwap } from "./decoderSwap";
+import type {
+  LighterShown,
+  PreviewEndpoint,
+  PreviewInbound,
+  PreviewOutbound,
+  StillAnimation,
+} from "./protocol";
 import { previewFailureOf } from "./previewFailure";
 import type { PreviewFailure } from "../api/editorEvents";
 import { PreviewRenderer } from "./renderer";
@@ -62,6 +69,12 @@ export function startPreviewRuntime(scope: PreviewScope): () => void {
   let urls: Record<string, string> = {};
   let posters: Record<string, string> = {};
   let animations: Record<string, StillAnimation> = {};
+  /** The sources whose `urls` entry is a lighter copy, each with how its original is shown (protocol.ts). */
+  let lighter: Record<string, LighterShown> = {};
+  /** What each decoder reads: its address and, for a lighter copy, the size its picture is shown at. */
+  const reads = new WeakMap<VideoSource, { url: string; shown?: { w: number; h: number } }>();
+  /** The decoders that take over from what plays when a video changes between its file and its lighter copy. */
+  const swap = new DecoderSwap<VideoSource>(takeOver);
   let time = 0;
   let dirty = true;
   let lastTime = NaN;
@@ -114,6 +127,7 @@ export function startPreviewRuntime(scope: PreviewScope): () => void {
       urls = message.urls;
       posters = message.posters ?? {};
       animations = message.animations ?? {};
+      lighter = message.lighter ?? {};
       time = message.time;
       prepare();
     } else if (message.type === "seek") {
@@ -175,7 +189,9 @@ export function startPreviewRuntime(scope: PreviewScope): () => void {
         if (!url || prepared.get(source) === url) continue;
         const reloaded = prepared.has(source);
         prepared.set(source, url);
+        if (handOver(source, url)) continue;
         if (reloaded) {
+          swap.drop(source);
           videos.get(source)?.close();
           videos.delete(source);
           dims.delete(source);
@@ -203,31 +219,89 @@ export function startPreviewRuntime(scope: PreviewScope): () => void {
               prepared.delete(source);
             });
         } else if (kind === "video") {
-          const video: VideoSource = new VideoSource(url, (reason) =>
-            reportFailure(source, reason, video.codecFamily),
-          );
-          videos.set(source, video);
-          void video
-            .whenReady()
-            .then(() => {
-              if (!current(source, url) || videos.get(source) !== video) return;
-              dims.set(source, { ...video.dims, end: video.end });
-              post({ type: "dims", source, w: video.dims.w, h: video.dims.h });
-              dirty = true;
-            })
-            .catch((error) => {
-              if (!current(source, url)) return;
-              console.warn(
-                `[preview] video not decodable (needs an H.264 proxy?): ${source}`,
-                error,
-              );
-              failed.add(source);
-              reportFailure(source, previewFailureOf(error), video.codecFamily);
-            });
+          videos.set(source, open(source, url));
         }
       }
     }
     standInPosters();
+  }
+
+  /** A decoder of `source` that reads `url`. One of a lighter copy that cannot be read or decoded says so to the page,
+   *  which answers with the original's address; what is on screen stays until that one has a picture. */
+  function open(source: string, url: string): VideoSource {
+    const shown = lighter[source];
+    const video: VideoSource = shown
+      ? new VideoSource(
+          url,
+          () => refuse(source, url, video),
+          () => refuse(source, url, video),
+          shown.clock,
+        )
+      : new VideoSource(url, (reason) => reportFailure(source, reason, video.codecFamily));
+    reads.set(video, { url, ...(shown ? { shown: { w: shown.w, h: shown.h } } : {}) });
+    void video
+      .whenReady()
+      .then(() => {
+        if (!disposed && videos.get(source) === video) measured(source, video);
+      })
+      .catch((error) => {
+        if (!holds(source, video)) return;
+        if (shown) return refuse(source, url, video);
+        console.warn(`[preview] video not decodable (needs an H.264 proxy?): ${source}`, error);
+        if (swap.next(source) === video) {
+          swap.drop(source);
+          // The copy it was to replace may be of a file that is gone: what it drew last stays, and nothing new of it.
+          videos.get(source)?.close();
+          videos.delete(source);
+        }
+        failed.add(source);
+        reportFailure(source, previewFailureOf(error), video.codecFamily);
+      });
+    return video;
+  }
+
+  /** What the decoder that plays `source` says of it: the size it is shown at, and where its picture ends. */
+  function measured(source: string, video: VideoSource): void {
+    const { w, h } = reads.get(video)?.shown ?? video.dims;
+    dims.set(source, { w, h, end: video.end });
+    post({ type: "dims", source, w, h });
+    dirty = true;
+  }
+
+  /** Whether `video` is the one `source` plays from, or the one that is to take over from it. */
+  function holds(source: string, video: VideoSource): boolean {
+    return !disposed && (videos.get(source) === video || swap.next(source) === video);
+  }
+
+  function refuse(source: string, url: string, video: VideoSource): void {
+    if (!holds(source, video)) return;
+    if (swap.next(source) === video) swap.drop(source);
+    else video.close();
+    post({ type: "lighterFailed", source, url });
+  }
+
+  /** `source` is to be read from `url` from now on: between a video's file and its lighter copy that is no reload. What
+   *  plays goes on until the next one has the picture of the same moment (decoderSwap.ts). False when it is one. */
+  function handOver(source: string, url: string): boolean {
+    const playing = videos.get(source);
+    const read = playing && reads.get(playing);
+    if (!read) return false;
+    // Back to what still plays, because the one that waited is not wanted after all: nothing to open again.
+    if (read.url === url) swap.drop(source);
+    // A copy that plays and is asked for no more is not to be shown any more, whatever comes after it.
+    else if (read.shown || lighter[source])
+      swap.wait(source, open(source, url), read.shown !== undefined);
+    else return false;
+    return true;
+  }
+
+  /** `next` plays `source` from now on. What is on screen stays until its first picture is drawn. */
+  function takeOver(source: string, next: VideoSource): void {
+    videos.get(source)?.close();
+    videos.set(source, next);
+    failed.delete(source);
+    if (uploaded.has(source)) uploaded.set(source, NaN); // drawn again even at the same timestamp
+    measured(source, next);
   }
 
   /** A video's poster stands in for its picture until its first real frame is uploaded. It is tried on EVERY render message, not only when the source is first prepared:
@@ -293,6 +367,13 @@ export function startPreviewRuntime(scope: PreviewScope): () => void {
     lastTime = at;
     lastTimeline = drawn;
     const scene = buildScene(drawn, at, dims);
+    if (swap.busy) {
+      const moments = new Map<string, number[]>();
+      for (const layer of scene.layers)
+        if (layer.kind === "video")
+          moments.set(layer.source, [...(moments.get(layer.source) ?? []), layer.sourceTime ?? 0]);
+      for (const [source, places] of moments) swap.onScreen(source, places);
+    }
     const visible = new Set<string>();
     let starving = false;
     const fps = canvasFps(drawn);
@@ -312,7 +393,9 @@ export function startPreviewRuntime(scope: PreviewScope): () => void {
       video.pump(layer.sourceTime ?? 0);
       const frame = video.nearestFrame(layer.sourceTime ?? 0);
       if (frame && uploaded.get(layer.source) !== frame.timestamp) {
-        renderer.setTexture(layer.source, frame, video.orientation);
+        const shown = reads.get(video)?.shown;
+        if (shown) renderer.setTexture(layer.source, frame, video.orientation, shown);
+        else renderer.setTexture(layer.source, frame, video.orientation);
         if (!uploaded.has(layer.source)) post({ type: "firstFrame", source: layer.source });
         uploaded.set(layer.source, frame.timestamp);
         changed = true;
@@ -327,6 +410,7 @@ export function startPreviewRuntime(scope: PreviewScope): () => void {
       if (!visible.has(source)) {
         video.idle();
         uploaded.delete(source);
+        swap.offScreen(source);
       }
     }
     const textLayers: Layer[] = [];
@@ -349,6 +433,7 @@ export function startPreviewRuntime(scope: PreviewScope): () => void {
     disposed = true;
     if (timer !== null) clearTimeout(timer);
     scope.onmessage = null;
+    swap.close();
     for (const video of videos.values()) video.close();
     for (const still of stills.values()) still.close();
     renderer?.dispose();

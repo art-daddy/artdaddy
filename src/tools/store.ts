@@ -5,7 +5,7 @@
 // `_resolve_media_ref` + `Library.resolve` logic (src/akaru).
 
 import { rememberPrivateNames } from "../api/privateText";
-import { type AppCache, appCacheFor } from "./appCache";
+import { type AppCache, appCacheFor, lighterCacheFor } from "./appCache";
 import { currentProjectSession } from "./coordinator";
 import { workRoot } from "./workFolder";
 
@@ -83,6 +83,9 @@ export interface FsLike {
    *  its scratch while it runs (`workFolder.ts`). Optional: without it scratch stays in the
    *  project. */
   workDir?(): Promise<string>;
+  /** The folder of the lighter copies of large videos, outside every project (`<app cache dir>/lighter`,
+   *  see `appLighterRoot`). Optional: without it there are none, and the preview plays the originals. */
+  lighterDir?(): Promise<string>;
 }
 
 export interface DirEntry {
@@ -631,9 +634,24 @@ export class ProjectStoreAccess {
     return row ? `media:${row.id}:${st.size}:${written}` : `file:${s}:${st.size}:${written}`;
   }
 
+  /** WHICH version of the file `abs` is there now: {@link fileIdentity} and the exact time it was last written, for the
+   *  app's own media too. For what must never outlive the bytes it was made from (a lighter copy, preview/lighterCopy.ts):
+   *  a second is time enough to replace a file by one as large. Null when that cannot be said. */
+  async fileVersion(abs: string, known?: LibraryClip): Promise<string | null> {
+    const written = (await this.fileStamp(normSep((abs ?? "").trim())))?.mtimeMs ?? null;
+    const identity = written === null ? null : await this.fileIdentity(abs, known);
+    return identity && `${identity}:${written}`;
+  }
+
   /** The app-wide cache this store's filesystem names, or null where there is none. */
   appCache(): Promise<AppCache | null> {
     return appCacheFor(this.fs);
+  }
+
+  /** The lighter copies of large videos and their records, or null where there is no place for them. Only the
+   *  screen's compositor may show one (preview/lighterCopy.ts). */
+  lighterCopies(): Promise<AppCache | null> {
+    return lighterCacheFor(this.fs);
   }
 
   /** A catalog row whose FILE is not on disk: generation is asynchronous, so a `media_ref` is real
