@@ -5,6 +5,7 @@ import { IndexCoordinator } from "./indexCoordinator";
 import { __resetSpeechJobs, useSpeechJobs } from "./speechJobs";
 import { __resetExportFlags, __setExportFlag } from "../api/exportFlags";
 import { useProxyJobs } from "./proxyJobs";
+import { onMediaDerived } from "../preview/mediaDerived";
 import type { Timeline } from "../timeline/model";
 import { SPEECH_PACE_KEY } from "../tools/speechPace";
 import { BATCH_LOOKAHEAD, BATCH_MAX_FILES } from "../tools/transcribeBatch";
@@ -843,6 +844,32 @@ describe("IndexCoordinator", () => {
     await settle(() => onProxy.mock.calls.length > 0);
     expect(clearSourceUrlCache).toHaveBeenCalled();
     expect(onProxy).toHaveBeenCalled();
+  });
+
+  // A view that looked before a film's picture was there looks again only when told of that film. Its job here may have
+  // nothing to announce (another window of the project made the picture) or fail after writing it (art-daddy/backlog#740).
+  it.each([
+    ["finds everything made already", async () => false],
+    [
+      "fails part way",
+      async () => {
+        throw new Error("ffprobe died");
+      },
+    ],
+  ])("a job that %s still tells the views of its own film", async (_how, job) => {
+    processImportedMedia.mockImplementation(job);
+    const told: unknown[] = [];
+    const off = onMediaDerived((news) => told.push([news.source, news.refs]));
+    const clips = [{ path: "library/a.mp4", id: "media_a" }];
+    const c = new IndexCoordinator(fakeStore(clips), makeRunner, vi.fn(), vi.fn());
+    try {
+      await c.sweep(tl([]));
+      await settle(() => told.length > 0);
+      expect(told).toEqual([["library/a.mp4", ["media_a"]]]);
+    } finally {
+      off();
+      c.dispose();
+    }
   });
 
   it("toggles the importing overlay around a proxy transcode", async () => {

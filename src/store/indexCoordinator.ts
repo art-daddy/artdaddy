@@ -76,6 +76,7 @@ import { isMarkedUnusable, isPermanentMediaFailure, markUnusable } from "../tool
 import { reportAppError } from "../api/appEvents";
 import { lookedLike } from "../preview/lighterCopy";
 import type { LighterResult } from "../preview/lighterMaker";
+import { announceMediaDerived } from "../preview/mediaDerived";
 import { useSpeechJobs } from "./speechJobs";
 import {
   ENGINE_FAILURE_ID,
@@ -946,8 +947,9 @@ export class IndexCoordinator {
       const name = this.nameByPath.get(source) || source.split(/[\\/]/).pop() || source;
       useProxyJobs.getState().begin(source, name, this.idsOf(source));
     };
+    let changed = false;
     try {
-      const changed = await mods.processImportedMedia(
+      changed = await mods.processImportedMedia(
         this.store,
         runner,
         source,
@@ -972,6 +974,10 @@ export class IndexCoordinator {
         this.onProxyReady();
       }
     } finally {
+      // A view that looked before this file's picture was there shows nothing until it hears of the file. The picture
+      // can be there although this job announced none: another window of the project made it, or the job failed after
+      // writing it. A view that shows it already does nothing.
+      if (!changed && !this.disposed) announceMediaDerived(source, this.idsOf(source));
       if (this.rows.delete(source)) useProxyJobs.getState().finish(source);
     }
   }
