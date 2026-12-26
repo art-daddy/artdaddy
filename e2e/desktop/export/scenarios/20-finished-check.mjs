@@ -134,8 +134,34 @@ async function reopen(t, label) {
 }
 
 /** Holds the page's own requests to the app process for `cmds` until they are released (every one past `max` of a command
- *  goes on at once). With stage "Response" the app process has done the step and the page has not heard yet. */
-async function holdIpc(t, cmds, { stage = "Request", max = 1 } = {}) {
+ *  goes on at once). With stage "Response" the app process has done the step and the page has not heard yet. Tauri sends a
+ *  page's requests by postMessage, which cannot be held, once one of its fetches to the app process failed (seen on the
+ *  start after a crash); such a page is loaded again first. */
+async function holdIpc(t, cmds, opts) {
+  if (!(await holdable(t))) {
+    t.note("this page's requests to the app process are not fetches; loading it again");
+    const at = await t.d.eval("location.pathname");
+    await t.d.eval("void setTimeout(() => location.reload(), 100)");
+    await t.sleep(3000);
+    await t.d.waitFor("[...document.querySelectorAll('button')].some((b) => (b.innerText ?? '').trim() === 'File')", 180_000);
+    if (at.startsWith("/p/")) await t.d.waitFor("!!document.querySelector('[data-track-id]')", 60_000);
+    await t.sleep(3000);
+    if (!(await holdable(t))) throw new Error("the page's requests to the app process cannot be held");
+  }
+  return intercept(t, cmds, opts);
+}
+
+async function holdable(t) {
+  const probe = await intercept(t, ["jobs_verify_export"]);
+  try {
+    await t.d.eval("void window.__TAURI_INTERNALS__.invoke('jobs_verify_export', { id: 'qa318-probe' }).catch(() => {})");
+    return !!(await until(t, () => probe.held.length, 5000, 100));
+  } finally {
+    await probe.stop();
+  }
+}
+
+async function intercept(t, cmds, { stage = "Request", max = 1 } = {}) {
   const d = t.d;
   const held = [];
   let stopped = false;
@@ -576,7 +602,9 @@ export const scenarios = [
       const half = verifies.slice(0, Math.floor(wanted.length / 2));
       for (const h of half) await hold.release(h);
       await hold.wait("jobs_publish_export", half.length, 180_000).catch((e) => t.note(`${round.id}: ${e.message}`));
-      t.note(`${round.id}: ${wanted.length} films; ${verifies.length} made, ${half.length} checked; already saved: ${wanted.filter((w) => existsSync(w.file)).length}`);
+      const already = wanted.filter((w) => existsSync(w.file)).length;
+      t.note(`${round.id}: ${wanted.length} films; ${verifies.length} made, ${half.length} checked; already saved: ${already}`);
+      t.check(`${round.id}: the crash leaves films made and not yet saved`, verifies.length === wanted.length && already <= half.length, `${verifies.length} of ${wanted.length} held at their check, ${already} saved`);
       await crashApp(t);
       await t.app.launch(`after crash, ${round.id}`);
       client = await door(t);
