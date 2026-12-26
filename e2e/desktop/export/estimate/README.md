@@ -53,6 +53,13 @@ In a worktree you already have, skip `new` and `finish`: `git -C $wt fetch origi
   `-WebviewDir <folder>` runs every row on that one web view folder instead (the history goes from row to row, and stays).
   The four default rows take about 20 to 25 min in the slot, builds included (one more stall attempt adds about 6).
 
+On the QA machine instead (no agent, beside this PC's real-app slot), on a pushed commit that carries the lane; the rows'
+reports come back with the run's evidence under `<lab>\qa-win1\<item>`:
+
+```powershell
+python <wiki>\scripts\dispatch.py slot qa-win1 --item <item> --wait 240 -- powershell -NoProfile -ExecutionPolicy Bypass -File <wiki>\scripts\lab\qa_win1\qa_win1_lane.ps1 -Item <item> -Ref <commit> -Mode lane -Lane e2e/desktop/export/estimate/qaMachine.mjs -Filter normal,stall,shortstall,nearstall,heavy
+```
+
 ## The rows
 
 P is 3 s of 720p, Q the same kind (picture, rate, layers) 400 times longer; every export runs on the processor.
