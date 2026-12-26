@@ -18,6 +18,7 @@ import type { CallProgress } from "../store/liveWait";
 import { isFailureKey, outsideTheApp, wordedNow } from "../api/usage";
 import { compatibilityAllowsWork } from "../update/compatibility";
 import { projectNotFound, projectRefProblem, refuseProjectRef } from "../tools/projectRef";
+import { resumedWork, workNow, type Work } from "../api/sessionGate";
 
 // Wire identifiers shared with Rust, not brand text: renaming one without the other
 // silently drops every request.
@@ -324,6 +325,7 @@ async function manageProject(args: Record<string, unknown>): Promise<Record<stri
 async function callTool(
   params: Record<string, unknown>,
   trace: ToolTrace,
+  work: Work | undefined,
   signal?: AbortSignal,
   progress?: (progress: CallProgress) => void,
 ): Promise<Record<string, unknown>> {
@@ -393,10 +395,22 @@ async function callTool(
   const offered = new Set(allTools().map((t) => t.name));
   if (!offered.has(name)) return nothingRan(`unknown tool: ${name}`);
   if (!host.has(name)) return nothingRan(`unknown tool: ${name}`);
+  // The program asked while one account was signed in, and its call waited for the project (above). Another account
+  // that signed in meanwhile has not asked for it, and would be the one to pay.
+  const mine = resumedWork(work);
+  if (mine === null) {
+    return nothingRan({
+      tool: name,
+      ran: false,
+      reason: "another account signed in while this call waited, so it did not run",
+      remedy:
+        "call this again if it is still needed: it then runs for the account that is signed in now",
+    });
+  }
 
   // No `origin` is passed: an MCP call is not part of a chat execution, so the mutation gate's
   // supersede check does not apply to it. It still runs under the project lock like any edit.
-  const out = await host.run(name, args, { surface: "mcp", signal, trace, progress });
+  const out = await host.run(name, args, { surface: "mcp", signal, trace, progress, work: mine });
   return toolReply(out, await mcpImageBlocks(out));
 }
 
@@ -506,6 +520,8 @@ export async function dispatch(
   signal?: AbortSignal,
   progress?: (progress: CallProgress) => void,
 ): Promise<Record<string, unknown>> {
+  // Whose request this is: whoever is signed in as it comes in, before anything here is waited for.
+  const work = workNow();
   const refused = compatibilityRefusal();
   if (refused) return refused;
   // The gate belongs to the DOOR, not to each method: the socket binds at boot, outside the
@@ -534,6 +550,7 @@ export async function dispatch(
         params.arguments ?? {},
         {
           ...agentEventContext(),
+          work,
           surface: "mcp",
           project_id: activeId ?? "",
           model: "",
@@ -545,7 +562,7 @@ export async function dispatch(
         String(req.id),
       );
       try {
-        const result = await callTool(params, trace, signal, progress);
+        const result = await callTool(params, trace, work, signal, progress);
         trace.result(result);
         return result;
       } catch (error) {

@@ -466,6 +466,10 @@ describe("what the line counts", () => {
     );
     const one = { ...r, exports: [{ saved_to: "Tape 14.mp4" }] };
     expect(call("export", { media_refs: ["a"] }, one).text).toBe("Exporting Tape 14.mp4");
+    const chosen = { ...r, folder: "D:/Work/Clips" };
+    expect(call("export", { media_refs: ["a", "b"] }, chosen).text).toBe(
+      "Exporting 2 files to D:\\Work\\Clips",
+    );
   });
 
   it("says what manage_exports actually did", () => {

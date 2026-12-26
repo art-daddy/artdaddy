@@ -33,7 +33,7 @@ function pending(name: string, args: Record<string, unknown> = {}): PendingAppro
 }
 
 function bar(p: PendingApproval, onApprove = vi.fn(), onDeny = vi.fn()) {
-  return <ApprovalBar pending={p} onApprove={onApprove} onDeny={onDeny} />;
+  return <ApprovalBar pending={p} work={undefined} onApprove={onApprove} onDeny={onDeny} />;
 }
 
 const settle = () => act(async () => {});
@@ -59,7 +59,7 @@ describe("the price beside the buttons", () => {
     );
     await screen.findByText(/Up to 96/);
     expect(quoteHold).toHaveBeenCalledTimes(1);
-    const [inputs, signal] = quoteHold.mock.calls[0];
+    const [inputs, , signal] = quoteHold.mock.calls[0];
     expect(inputs).toEqual({
       proxy: "generate_video",
       args: { backend_id: "veo-3.1-generate-001", duration: 8, generate_audio: true },
@@ -100,7 +100,15 @@ describe("the price beside the buttons", () => {
   it("says about for a call that is charged by what it really used, and tells the chat so", async () => {
     const onPrice = vi.fn();
     const omni = pending("generate_video", { ...VIDEO, model: "gemini-omni-1.2-flash" });
-    render(<ApprovalBar pending={omni} onApprove={vi.fn()} onDeny={vi.fn()} onPrice={onPrice} />);
+    render(
+      <ApprovalBar
+        pending={omni}
+        work={undefined}
+        onApprove={vi.fn()}
+        onDeny={vi.fn()}
+        onPrice={onPrice}
+      />,
+    );
     expect(await screen.findByText("About 96 credits · you have 120 left")).toBeInTheDocument();
     expect(onPrice).toHaveBeenLastCalledWith("c1", 96, true);
   });
@@ -108,7 +116,15 @@ describe("the price beside the buttons", () => {
   it("tells the chat a price the call can never pass as one", async () => {
     const onPrice = vi.fn();
     const veo = pending("generate_video", VIDEO);
-    render(<ApprovalBar pending={veo} onApprove={vi.fn()} onDeny={vi.fn()} onPrice={onPrice} />);
+    render(
+      <ApprovalBar
+        pending={veo}
+        work={undefined}
+        onApprove={vi.fn()}
+        onDeny={vi.fn()}
+        onPrice={onPrice}
+      />,
+    );
     await screen.findByText("Up to 96 credits · you have 120 left");
     expect(onPrice).toHaveBeenCalledTimes(1);
     expect(onPrice).toHaveBeenLastCalledWith("c1", 96, false);
@@ -250,7 +266,7 @@ describe("it asks again only when the price would change", () => {
     quoteHold.mockReturnValue(new Promise(() => {}));
     const { unmount } = render(bar(pending("generate_video", VIDEO)));
     await waitFor(() => expect(quoteHold).toHaveBeenCalled());
-    const signal = quoteHold.mock.calls[0][1] as AbortSignal;
+    const signal = quoteHold.mock.calls[0][2] as AbortSignal;
     expect(signal.aborted).toBe(false);
     unmount();
     expect(signal.aborted).toBe(true);

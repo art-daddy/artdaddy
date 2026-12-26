@@ -151,7 +151,9 @@ async function generateImage(
     source: { origin: "generated", model: m.id, ...words.asked },
     origin: ctx.origin,
     model: m.id,
-    // No ctx.signal on purpose: Stop and project-close must not cancel a call already paid for.
+    work: ctx.work,
+    signal: ctx.signal,
+    // No ctx.signal in the call itself, on purpose: Stop and project-close must not cancel one already paid for.
     run: async (order) => {
       let dto;
       try {
@@ -163,7 +165,7 @@ async function generateImage(
             order_id: order.orderId,
           },
           undefined,
-          { onOrder: order.orderAccepted },
+          { onOrder: order.orderAccepted, work: order.work },
         );
       } catch (e) {
         if (e instanceof RateLimitError) throw rateLimited(m.id, "image");
@@ -257,7 +259,9 @@ async function generateVideo(
     source: { origin: "generated", model: m.id, ...words.asked },
     origin: ctx.origin,
     model: m.id,
-    // No ctx.signal on purpose: Stop and project-close must not cancel a call already paid for.
+    work: ctx.work,
+    signal: ctx.signal,
+    // No ctx.signal in the call itself, on purpose: Stop and project-close must not cancel one already paid for.
     run: async (order) => {
       let dto;
       try {
@@ -268,6 +272,7 @@ async function generateVideo(
           controls?: unknown;
         }>("generate_video", { args: provArgs, media, order_id: order.orderId }, undefined, {
           onOrder: order.orderAccepted,
+          work: order.work,
         });
       } catch (e) {
         if (e instanceof RateLimitError) throw rateLimited(m.id, "video");

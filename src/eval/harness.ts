@@ -757,7 +757,7 @@ export async function driveScenario(
         }
         return raw;
       },
-      stateBlock: (signal) => readStateBlock(stateHost, signal),
+      stateBlock: (signal) => readStateBlock(stateHost, undefined, signal),
       frames: async () => [],
       calibration: () => chat.calibration,
       isPaid: (tool) => PAID_TOOLS.has(tool),
@@ -1050,7 +1050,7 @@ export async function driveScenario(
     // flag lets an eval measure that: the same scenarios, with and without it. The app reads it for a conversation's
     // first message, so not for a case that continues a prior chat.
     const preload = process.env.ARTDADDY_EVAL_PRELOAD === "1" && !recovery;
-    const readBlock = () => readStateBlock(stateHost);
+    const readBlock = () => readStateBlock(stateHost, undefined);
     const firstBlock = preload && !prior ? await readBlock() : null;
     const stateBlock = !!firstBlock;
     const firstTimeline = await timelineAtSend(0);

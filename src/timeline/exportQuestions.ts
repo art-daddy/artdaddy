@@ -81,6 +81,9 @@ export interface PreflightPicture {
   readonly movable: boolean;
   readonly seconds: number | null;
   readonly secondsGuessed: boolean;
+  /** `seconds` comes from enough of this PC's exports of exactly its kind to be said without "a rough guess" (exportOptions.ts
+   *  `sureOfKind`). Absent: not sure. Read only where `secondsGuessed` is false. */
+  readonly secondsSure?: boolean;
   readonly executionLimitSeconds: number | null;
 }
 
@@ -145,9 +148,9 @@ export function folderOf(path: string): string {
   return /^[A-Za-z]:$/.test(head) ? `${head}/` : head;
 }
 
-/** A folder as the person's own system writes it: backslashes for a path on a drive or on a share. */
+/** A folder or a file's path as the person's own system writes it: backslashes for a path on a drive or on a share. */
 export function displayFolder(path: string): string {
-  return /^([A-Za-z]:|\/\/[^/])/.test(path) ? path.replace(/\//g, "\\") : path;
+  return /^([A-Za-z]:|[\\/]{2}[^\\/])/.test(path) ? path.replace(/\//g, "\\") : path;
 }
 
 const NATIVE_RISK =
@@ -254,7 +257,9 @@ function noticeQuestion(p: PreflightPicture, shown: readonly NoticeReason[]): Ex
             label: "Estimated time",
             value: p.secondsGuessed
               ? `${time} (a rough guess from the size of the video: nothing like it has been exported on this PC yet)`
-              : `${time} (from earlier exports on this PC)`,
+              : p.secondsSure === true
+                ? `${time} (from earlier exports on this PC)`
+                : `${time} (a rough guess from earlier exports on this PC: too few like it to be sure)`,
           },
         ]
       : [],

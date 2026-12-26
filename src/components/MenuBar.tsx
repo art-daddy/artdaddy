@@ -6,6 +6,7 @@ import { useLocation } from "react-router-dom";
 
 import { apiBase, defaultApiBase, isApiBaseOverridden, setApiBase } from "../api/config";
 import { exportFlag } from "../api/exportFlags";
+import { workNow } from "../api/sessionGate";
 import { BRAND, PACKAGE_EXT } from "../brand";
 import AccountMenu from "./AccountMenu";
 import { useContractVersion } from "../contract/useContractVersion";
@@ -168,12 +169,12 @@ export default function MenuBar() {
     if (!store) return null;
     const { defaultExportStemOf } = await import("../timeline/render");
     const { save } = await import("@tauri-apps/plugin-dialog");
-    const { joinPath } = await import("../tools/store");
+    const { dialogPath, joinPath } = await import("../tools/store");
     const name = `${await defaultExportStemOf(store)}.mp4`;
     const dir = lastExportDir() ?? (await store.downloadDir());
     return await save({
       title: "Export video",
-      defaultPath: dir ? joinPath(dir, name) : name,
+      defaultPath: dir ? dialogPath(joinPath(dir, name)) : name,
       filters: [{ name: "MP4 video", extensions: ["mp4"] }],
     });
   };
@@ -185,6 +186,8 @@ export default function MenuBar() {
     // Two renders would race for the same output path and interleave their progress. The dialog
     // shows the running one instead of starting a second.
     if (exportRunning()) return;
+    // Whose export this is: whoever pressed. The save dialog below can stay open while another account signs in.
+    const work = workNow();
     // Ask WHERE before starting the job: cancelling the save dialog must leave nothing behind —
     // no render, and no job stuck in "preparing" with no ffmpeg attached to it.
     let outputPath: string | null = null;
@@ -234,6 +237,7 @@ export default function MenuBar() {
         {
           surface: "app",
           signal: controller.signal,
+          work,
           model: "",
           transcriptId: "",
           // What the person picked in the Mode row; nothing picked is the app's own choice (exportChoice.ts).

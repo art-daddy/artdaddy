@@ -68,6 +68,10 @@ const LATER_FLAG_NAMES = [
   "speech_voice_filter",
   "segments",
   "chip_apple",
+  "segments_amd",
+  "segments_nvidia",
+  "segments_intel",
+  "segments_apple",
 ];
 
 beforeEach(() => __resetExportFlags());
