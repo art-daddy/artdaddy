@@ -586,7 +586,7 @@ describe("the picture the Export dialog reads for the time a person reads (art-d
         height: plan.output.height,
       });
       expect(
-        dialogCalibrationEngine(workload, output, "quality", {}, compositeSize(workload)),
+        dialogCalibrationEngine(workload, output, "quality", {}, "medium", compositeSize(workload)),
         label,
       ).toBe(plan.selection?.backend);
       if (plan.selection?.backend === "partition-pipes-v1") streamed++;
@@ -609,7 +609,14 @@ describe("the picture the Export dialog reads for the time a person reads (art-d
           const output = recordedPicture(workload, { resolution: "source" });
           expect(output).toEqual(plan.output);
           expect(
-            dialogCalibrationEngine(workload, output, "quality", {}, compositeSize(workload)),
+            dialogCalibrationEngine(
+              workload,
+              output,
+              "quality",
+              {},
+              "medium",
+              compositeSize(workload),
+            ),
           ).toBe(plan.selection?.backend);
         },
       ),

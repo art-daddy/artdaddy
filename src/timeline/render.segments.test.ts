@@ -1179,16 +1179,29 @@ describe("the Export dialog reads a segmented export's own runs exactly where th
     ],
     ["4K, 11 sources, 80 s at 59.94, AMD", cuts(10, 8, fourK(59.94)), DELIVERABLE],
     ["4K, 5 sources, 40 s, AMD", cuts(4, 10, fourK(30)), DELIVERABLE],
-    // Twenty minutes of 4K: its segments alone fit the scratch, with its sound they do not (exportSegments.ts `segmentScratchBytes`).
+    // An hour of 4K: its segments alone fit the measured scratch, with its sound they do not (exportSegments.ts `segmentScratchBytes`).
     [
-      "4K, 11 sources, 20 min, AMD (past the scratch with its sound)",
-      cuts(10, 120, fourK(30)),
+      "4K, 11 sources, 60 min, AMD (past the scratch with its sound)",
+      cuts(10, 360, fourK(30)),
       DELIVERABLE,
     ],
-    // The same twenty minutes without its sound: within the scratch, so drawn in segments (confirm review of #178, N1).
+    // The same hour without its sound: within the measured scratch (confirm review of #178, N1), but past 0.32.x's count (33.6 GB),
+    // which is held too for now (review of #257 round 1, F2 and F3): streamed whole, as 0.32.x streams it.
     [
-      "4K, 10 sources, 20 min without sound, AMD (within the scratch)",
-      silent(cuts(10, 120, fourK(30))),
+      "4K, 10 sources, 60 min without sound, AMD (past 0.32.x's count)",
+      silent(cuts(10, 360, fourK(30))),
+      DELIVERABLE,
+    ],
+    // 20 minutes and a half of 4K: with its sound past 0.32.x's count (12.4 GB), without it within both counts (11.5 GB), so drawn in
+    // segments.
+    [
+      "4K, 11 sources, 20.5 min, AMD (past the scratch with its sound)",
+      cuts(10, 123, fourK(30)),
+      DELIVERABLE,
+    ],
+    [
+      "4K, 10 sources, 20.5 min without sound, AMD (within the scratch)",
+      silent(cuts(10, 123, fourK(30))),
       DELIVERABLE,
     ],
     // A slideshow below 4 frames a second keeps today's path (the owner's choice of 11 Dec 2026); at 4 the same project is drawn in segments.
@@ -1225,9 +1238,13 @@ describe("the Export dialog reads a segmented export's own runs exactly where th
       resolution: options.resolution,
       fps: options.fps ?? null,
     });
-    const read = dialogCalibrationEngine(plan.workload, output, options.mode ?? "quality", {
-      chip: options.chip,
-    });
+    const read = dialogCalibrationEngine(
+      plan.workload,
+      output,
+      options.mode ?? "quality",
+      { chip: options.chip },
+      options.quality,
+    );
     expect(read === "segments-v1", "the dialog reads the segmented runs").toBe(
       plan.segments !== undefined,
     );
@@ -1239,7 +1256,7 @@ describe("the Export dialog reads a segmented export's own runs exactly where th
     expect(segmented.length).toBeLessThan(rows.length - 3);
   });
 
-  it("holds the edges on the side their rows name: 32 sources one pass, 33 and three songs streamed in segments, 20 min of 4K streamed whole", () => {
+  it("holds the edges on the side their rows name: 32 sources one pass, 33 and three songs streamed in segments, an hour of 4K streamed whole with its sound and, for now, without it", () => {
     const of = (name: string) =>
       build(...(rows.find(([row]) => row === name)!.slice(1) as [Timeline, Any]));
     const thirtyTwo = of("HD, 32 sources, 62 s, AMD (one pass)");
@@ -1249,12 +1266,16 @@ describe("the Export dialog reads a segmented export's own runs exactly where th
       expect(of(name).sources, name).toHaveLength(33);
       expect(of(name).segments, name).toBeDefined();
     }
-    const twenty = of("4K, 11 sources, 20 min, AMD (past the scratch with its sound)");
-    expect(twenty.transport).toBe("partition-pipes-v1");
-    expect(twenty.segments).toBeUndefined();
+    const hour = of("4K, 11 sources, 60 min, AMD (past the scratch with its sound)");
+    expect(hour.transport).toBe("partition-pipes-v1");
+    expect(hour.segments).toBeUndefined();
+    // 0.32.x's count keeps the hour without its sound in one piece too, as 0.32.x does (review of #257 round 1, F2 and F3).
+    const silentHour = of("4K, 10 sources, 60 min without sound, AMD (past 0.32.x's count)");
+    expect(silentHour.transport).toBe("partition-pipes-v1");
+    expect(silentHour.segments).toBeUndefined();
   });
 
-  it("counts the sound in the scratch where the planner counts it: twenty minutes of 4K without sound drawn in segments and with its sound streamed whole, each read by the dialog as its plan's own population (confirm review of #178, N1)", () => {
+  it("counts the sound in the scratch where the planner counts it: 20 minutes and a half of 4K without sound drawn in segments and with its sound streamed whole, each read by the dialog as its plan's own population (confirm review of #178, N1)", () => {
     const of = (name: string) => {
       const [, timeline, options] = rows.find(([row]) => row === name)!;
       const plan = build(timeline, options);
@@ -1262,15 +1283,19 @@ describe("the Export dialog reads a segmented export's own runs exactly where th
         resolution: options.resolution,
         fps: options.fps ?? null,
       });
-      const read = dialogCalibrationEngine(plan.workload, output, options.mode, {
-        chip: options.chip,
-      });
+      const read = dialogCalibrationEngine(
+        plan.workload,
+        output,
+        options.mode,
+        { chip: options.chip },
+        options.quality,
+      );
       return { plan, read };
     };
-    const without = of("4K, 10 sources, 20 min without sound, AMD (within the scratch)");
-    const withSound = of("4K, 11 sources, 20 min, AMD (past the scratch with its sound)");
+    const without = of("4K, 10 sources, 20.5 min without sound, AMD (within the scratch)");
+    const withSound = of("4K, 11 sources, 20.5 min, AMD (past the scratch with its sound)");
     // The same picture, rate, length and layers, told apart only by the sound: the planner draws the one without it in segments, and the one
-    // with it is past the scratch (exportSegments.ts `segmentScratchBytes`).
+    // with it is past the scratch (exportSegments.ts `segmentRefusal`: 0.32.x's count, held beside the measured one for now).
     expect({ ...without.plan.workload, audioClips: 1 }).toEqual(withSound.plan.workload);
     expect(without.plan.workload.audioClips).toBe(0);
     expect(without.plan.segments, "without sound: drawn in segments").toBeDefined();
@@ -1307,7 +1332,7 @@ describe("the Export dialog reads a segmented export's own runs exactly where th
         fps: options.fps ?? null,
       });
       const read = (chip: ChipMaker) =>
-        dialogCalibrationEngine(plan.workload, output, options.mode, { chip });
+        dialogCalibrationEngine(plan.workload, output, options.mode, { chip }, options.quality);
       return { plan, read };
     };
     for (const [name, segmented] of sides) {
@@ -1342,14 +1367,20 @@ describe("the Export dialog reads a segmented export's own runs exactly where th
         resolution: options.resolution,
         fps: options.fps ?? null,
       });
-      return dialogCalibrationEngine(plan.workload, output, options.mode, { chip });
+      return dialogCalibrationEngine(
+        plan.workload,
+        output,
+        options.mode,
+        { chip },
+        options.quality,
+      );
     };
     // The rows drawn in segments while the switch is on, by why the planner streams them: their picture, which the dialog sees, or only their
     // many sources, which it counts for the segments alone and otherwise reads as one pass, as before phase 3.
     const byPicture = [
       "4K, 11 sources, 80 s, AMD",
       "4K, 11 sources, 80 s, AMD, to 480p",
-      "4K, 10 sources, 20 min without sound, AMD (within the scratch)",
+      "4K, 10 sources, 20.5 min without sound, AMD (within the scratch)",
       "4K, two clips of 31 s at 4, AMD, to 480p",
     ];
     const bySources = [

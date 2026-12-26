@@ -31,6 +31,7 @@ import { liveFeedOf, useExportJob } from "../store/exportJob";
 import {
   cancelExport,
   dismissExport,
+  failedAgainWords,
   gentlestRungOf,
   isCeilingStop,
   listExportRecords,
@@ -300,13 +301,11 @@ export default function ExportCard({
           elapsedMs: (r.endedAt ?? now) - (r.ranAt ?? r.startedAt),
           error: r.error,
         });
-        // A restart the app made that failed the same way says so in the reason's own words.
+        // A restart the app made that failed the same way says so in the reason's own words; the reason's row says which failure
+        // is the same (exportRestart.ts `failedAgainOn`), and any other is said in its own plain words (review of #257 round 1, F4).
         const failedAgain =
-          r.state === "failed" &&
-          r.attempt &&
-          r.attempt > 1 &&
-          failureOf(r.error).code === "memory_limit"
-            ? (restartWords(r.restartReason)?.failedAgain ?? null)
+          r.state === "failed" && r.attempt && r.attempt > 1
+            ? failedAgainWords(r.restartReason, r.error, r.stderrTail)
             : null;
         const detail = failedAgain ?? result.detail;
         const tryAgain =

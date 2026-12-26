@@ -16,7 +16,7 @@
 //   native render encoder: {"chip":true,"ended":"faulted","final":true,"status":"signal 11"}
 //   native render failed: <why>
 import type { ExportLimit } from "../api/exportVocabulary";
-import { MEMORY_REFUSED, causeOf } from "../api/exportReason";
+import { MEMORY_REFUSED, causeOf, reasonOfError } from "../api/exportReason";
 
 /** How an export's worker ended, as the app process that owns it saw it (stream.rs `EncoderEnd`): `faulted` a crash of its own,
  *  `failed` an error before anything else was stopped (or the app process ended it after the run was stopped for its own end),
@@ -137,4 +137,63 @@ export function limitThatFired(error: string, facts: NativeRunFacts): ExportLimi
     return peak !== undefined && peak < cap * 0.8 ? "os" : "commit";
   }
   return undefined;
+}
+
+/** How the app process says an export's final file outgrew the room the app left it, word for word: the write that would have
+ *  crossed that room, refused (src-tauri/src/jobs/stream/output/broker.rs); no room left at all when the file was to start
+ *  (src-tauri/src/jobs/workspace.rs `reserve_output`); and the account it gives when it removes a final file it did not finish
+ *  (src-tauri/src/jobs/stream.rs `FinalOutput::finish`), with the room (`limit`) and the size the file reached (`observed`). */
+const OUTPUT_CAPACITY_EXCEEDED = /native output capacity exceeded: offset=\d+, bytes=\d+, cap=\d+/;
+const NO_OUTPUT_CAPACITY = "export has no temporary capacity for its pending output";
+const OUTPUT_BOUNDARY = "native output write boundary refused completion: ";
+
+/** A whole number a JSON object on one line holds under `name`, read without parsing the line (other words may follow it). */
+function fieldOf(json: string, name: string): number | undefined {
+  const found = new RegExp(`[{,]\\s*"${name}"\\s*:\\s*(\\d+)\\s*[,}]`).exec(json);
+  return found ? whole(Number(found[1])) : undefined;
+}
+
+/** Whether an export's final file reached the room the app left it, and the app ended it there: the write that would have crossed it
+ *  was refused, the file reached it, or there was no room left for it at all. Read from the whole text of a failure, its workers'
+ *  lines included, since the account of a removed final file comes after the app process's own account of the failure. That account
+ *  is printed for every final file the app removes, whatever ended the export, so it counts here only when the size the file reached
+ *  is the room it had. It is not one of the limits `limitThatFired` reads, so the report files such a failure as it always did. */
+export function outputCapReached(text: string): boolean {
+  const all = String(text ?? "");
+  if (OUTPUT_CAPACITY_EXCEEDED.test(all) || all.includes(NO_OUTPUT_CAPACITY)) return true;
+  for (const line of all.split(/\r?\n/)) {
+    const at = line.indexOf(OUTPUT_BOUNDARY);
+    if (at < 0) continue;
+    const account = line.slice(at + OUTPUT_BOUNDARY.length);
+    const room = fieldOf(account, "limit");
+    const reached = fieldOf(account, "observed");
+    if (room !== undefined && room > 0 && reached !== undefined && reached >= room) return true;
+  }
+  return false;
+}
+
+/** How a write says the disk itself is full, under whatever room the app left the export: Windows' errors 112 (ERROR_DISK_FULL) and 39
+ *  (ERROR_HANDLE_DISK_FULL) by their numbers, since Windows words them in the PC's own language, and ENOSPC and EDQUOT in the words the
+ *  app process (Rust) and ffmpeg print for them. A number alone is Windows' only when its line does not carry another system's words for
+ *  it (39 is "Directory not empty" and 112 "Host is down" elsewhere). */
+const DISK_FULL_WORDS =
+  /No space left on device|Dis[ck] quota exceeded|There is not enough space on the disk|The disk is full|\bE(?:NOSPC|DQUOT)\b/i;
+const WINDOWS_DISK_FULL = /\(os error (?:112|39)\)/;
+const NOT_DISK_FULL = /Directory not empty|Host is down/i;
+
+/** Whether a failure's text says a write found the disk full: the physical disk, not the room the app left the export
+ *  (`outputCapReached`). Every failure the app already calls a full disk (exportReason.ts `reasonOfError`, `storage_full`) is one, and so
+ *  are the words above on any line of the text, its workers' lines included. Like the room, it is not one of the limits `limitThatFired`
+ *  reads, and the report files such a failure as it always did. */
+export function diskFullReached(text: string): boolean {
+  const all = String(text ?? "");
+  return (
+    reasonOfError(all) === "storage_full" ||
+    all
+      .split(/\r?\n/)
+      .some(
+        (line) =>
+          DISK_FULL_WORDS.test(line) || (WINDOWS_DISK_FULL.test(line) && !NOT_DISK_FULL.test(line)),
+      )
+  );
 }

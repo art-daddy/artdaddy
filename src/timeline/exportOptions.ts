@@ -1064,7 +1064,7 @@ export function recordedPicture(
 /** The population ({@link CalibrationEngine}) an export's measurements are kept under, as the Export dialog can tell it from the project before a
  *  plan exists: the streamed engine where the Automatic policy streams it for its picture or layers (`exceedsOnePass`), the segments where the
  *  rule of exportSegments.ts would draw that streamed export in segments, read with the facts the dialog has (Automatic, a deliverable with the
- *  lean paths, not frugal, not capped, the delivered picture and rate, the length at the render's whole count of frames a second, sound
+ *  lean paths, not frugal, not capped, the delivered picture, rate and quality, the length at the render's whole count of frames a second, sound
  *  counted in where sound clips play, as the planner counts it where the export has a sound mix, which only they make: confirm review of #178,
  *  N1), else the one-pass engine. The planner also streams an export for its many sources, and for those the segments are told by the
  *  same count of sources the planner reads (its clips' inputs: STREAMED_SOURCE_INPUTS); outside the rule nothing here moves (the
@@ -1077,7 +1077,8 @@ export function dialogCalibrationEngine(
   workload: RenderWorkload,
   output: ExportCalibration["output"],
   mode: ExportMode,
-  route: { chip?: ChipMaker | null } = {},
+  route: { chip?: ChipMaker | null },
+  quality: ExportQuality,
   /** The canvas whose picture the one-pass size is judged by: the project's, as everything the app decides with reads it, or, for the time a
    *  person reads, the one the render composites ({@link compositeSize}). */
   canvas: { width: number; height: number } = workload,
@@ -1107,6 +1108,7 @@ export function dialogCalibrationEngine(
       width: output.width,
       height: output.height,
       sound: workload.audioClips > 0,
+      quality,
     });
     if (refusal === null) return "segments-v1";
   }
@@ -1171,7 +1173,14 @@ function dialogEstimateBy(
   route: DialogRoute,
 ): DialogEstimate {
   const { output, canvas } = picture;
-  const population = dialogCalibrationEngine(workload, output, settings.mode, route, canvas);
+  const population = dialogCalibrationEngine(
+    workload,
+    output,
+    settings.mode,
+    route,
+    settings.quality,
+    canvas,
+  );
   const { encoder } = finalEncoderPolicy(output, executionEngineOf(population), settings.mode, {
     chip: route.chip,
     faster: route.faster,

@@ -550,13 +550,15 @@ describe("the app starts an export again by itself when the PC ran short of memo
     });
     expect(listExportRecords()[0].restarting).toBeUndefined();
     expect(restartDecisions().map((d) => d.record)).toEqual(["eligible"]);
-    // What the decision was shown: the system ended it for memory, and no stop for standing still. Its words do not name the chip.
+    // What the decision was shown: the system ended it for memory, no stop for standing still, and its output not at its cap. Its words do not name the chip.
     expect(restartDecisions()[0].failure).toEqual({
       code: "memory_limit",
       guard: "os",
       stopKind: null,
       stopSeconds: null,
       chipCaused: false,
+      outputCap: false,
+      diskFull: false,
     });
 
     // The assistant holds the first id and sees one export, running, on its second attempt: not a failure and not two.
@@ -3669,11 +3671,11 @@ describe("a long export drawn in segments, when it stops", () => {
     expect(t.jobs.submitted).toHaveLength(1);
   });
 
-  // A failure no recipe can cause (a full drive, one that cannot be written, a source that is gone) is not the segments' doing, but segments write
+  // A failure no recipe can cause (a drive that cannot be written, a source that is gone) is not the segments' doing, but segments write
   // files of their own that today's command does not: the person's Try again is today's command all the same, never in segments, and so is the
   // Try again after the same failure again (art-daddy/artdaddy#171, review round 2, S2). A lean export keeps its recipe after such a failure, as
-  // before: exportRetryPlain.test.ts.
-  it.each(["storage_full", "storage_unavailable", "source_unavailable"] as const)(
+  // before: exportRetryPlain.test.ts. A full drive is the segments' doing when they sit on it beside the joined file: the next test.
+  it.each(["storage_unavailable", "source_unavailable"] as const)(
     "failed for %s, a failure no recipe can cause, the person's Try again is today's command, never in segments, and so is the one after it",
     async (reason) => {
       const { t, first } = await longEdit();
@@ -3711,6 +3713,37 @@ describe("a long export drawn in segments, when it stops", () => {
     },
   );
 
+  // The segments sit on the disk beside the joined file, so a full disk can be theirs below any room the app set aside (review of #257 round 1,
+  // F1): started again by itself once, in one piece. A full disk again in one piece stands, and the person's Try again is today's command.
+  it("found the disk full, it starts again by itself once in one piece; full again, it stands, and its Try again is today's command", async () => {
+    const { t, first } = await longEdit();
+    early(t, first);
+    const error = `native render failed: ${FAILURE_TEXTS.storage_full}\n`;
+    t.jobs.exit(first, -1, error);
+    await flush(40);
+    expect(restartDecisions().map((d) => d.record)).toEqual(["eligible"]);
+    expect(restartDecisions()[0].failure).toMatchObject({ guard: null, diskFull: true });
+    expect(t.jobs.submitted, "started again by itself").toHaveLength(2);
+    const again = t.jobs.submitted[1];
+    expect((again.meta.plan as Any).stepRoles, "not in segments").toBeUndefined();
+    expect((again.meta.plan as Any).transport, "streamed").toBe("partition-pipes-v1");
+    t.jobs.exit(again.id, -1, error);
+    await flush(40);
+    expect(t.jobs.submitted, "one restart by itself, never two").toHaveLength(2);
+    const failed = listExportRecords()[0];
+    expect(failed).toMatchObject({ state: "failed", canRetry: true });
+    expect(failureOf(failed.error).code).toBe("storage_full");
+    await retryExport(first);
+    await flush(40);
+    expect(t.jobs.submitted).toHaveLength(3);
+    const third = t.jobs.submitted[2];
+    expect((third.meta.plan as Any).stepRoles, "not in segments").toBeUndefined();
+    expect((third.meta.plan as Any).transport, "streamed").toBe("partition-pipes-v1");
+    expect(handed(t, third)).toBe(STAGING_TRY_AGAIN);
+    t.jobs.exit(third.id, 0);
+    await whenExportsSettle();
+  });
+
   it("started again by itself after a memory stop, and failed again for another reason, its person's Try again is today's command, never in segments", async () => {
     const { t, first } = await longEdit();
     early(t, first);
@@ -3735,6 +3768,178 @@ describe("a long export drawn in segments, when it stops", () => {
     expect(handed(t, third)).toBe(STAGING_TRY_AGAIN);
     t.jobs.exit(third.id, 0);
     await whenExportsSettle();
+  });
+
+  // art-daddy/backlog#604: the room a segmented export's files need is counted before it starts, from what the graphics chip was measured to write at
+  // each quality, with a margin, and a count can still come short (a busier picture than any measured). The app process stops an export whose files
+  // outgrow the room it was given: its segments, or the joined file in the room the segments leave it. Such an export starts again once by itself, in
+  // one piece: today's streamed command, the person's own Try again byte for byte, however much of it was made, and it ends done.
+  const SEGMENTS_FULL = "native render failed: export scratch budget exceeded before write\n";
+  const ROOM = 1_073_741_824;
+  const JOIN_FULL = `native render failed: native output capacity exceeded: offset=${ROOM - 65_536}, bytes=262144, cap=${ROOM}\n`;
+  // The account the app process gives of the joined file it removed, the room's own numbers in it, then the join's end.
+  const JOIN_REMOVED = `native output write boundary refused completion: ${JSON.stringify({
+    limit: ROOM,
+    observed: ROOM,
+    producer_complete: false,
+    sink_error: null,
+    cleaned: true,
+  })}\nnative render failed: worker exited with code 1\n`;
+  /** ... the first segment made and part of the second: past a quarter of its pictures. */
+  const pastAQuarter = (t: Awaited<ReturnType<typeof setup>>, id: string) => {
+    early(t, id);
+    late(t, id);
+  };
+
+  it.each([
+    ["its segments outgrew the room counted for them, early", SEGMENTS_FULL, early],
+    [
+      "its segments outgrew the room counted for them, past a quarter of its pictures",
+      SEGMENTS_FULL,
+      pastAQuarter,
+    ],
+    ["its joined file outgrew the room its segments left it", JOIN_FULL, inTheJoin],
+    ["its joined file was removed at the room its segments left it", JOIN_REMOVED, inTheJoin],
+  ])(
+    "stopped because %s, it starts again once by itself in one piece, the person's Try again byte for byte, and ends done with the whole video",
+    async (_how, stderr, upTo) => {
+      const { t, first } = await longEdit();
+      upTo(t, first);
+      t.jobs.exit(first, -1, stderr);
+      await flush(40);
+      expect(
+        restartDecisions().map((d) => d.record),
+        "started again by itself",
+      ).toEqual(["eligible"]);
+      expect(t.jobs.submitted).toHaveLength(2);
+      const again = t.jobs.submitted[1];
+      expect((again.meta.plan as Any).stepRoles, "not in segments").toBeUndefined();
+      expect((again.meta.plan as Any).transport, "streamed").toBe("partition-pipes-v1");
+      expect(handed(t, again)).toBe(STAGING_TRY_AGAIN);
+      expect(listExportRecords()[0]).toMatchObject({
+        state: "running",
+        attempt: 2,
+        restarted: "in_one_piece",
+        restartReason: "segments_scratch",
+      });
+      const [listed] = await outcomes();
+      expect(listed).toMatchObject({ job_id: first, attempt: 2, restarted: "in_one_piece" });
+      t.jobs.exit(again.id, 0);
+      const ended = await whenExportEnds(first);
+      expect(ended).toMatchObject({ state: "done" });
+      expect(new TextDecoder().decode(await t.store.readBytes(ended!.destPath))).toBe(
+        "a whole video",
+      );
+      await whenExportsSettle();
+    },
+  );
+
+  it("started again in one piece and stopped again, it is not started a second time: the failure shows, and Try again is today's command", async () => {
+    const { t, first } = await longEdit();
+    early(t, first);
+    t.jobs.exit(first, -1, SEGMENTS_FULL);
+    await flush(40);
+    expect(t.jobs.submitted).toHaveLength(2);
+    const again = t.jobs.submitted[1];
+    t.jobs.exit(again.id, -1, JOIN_FULL);
+    await flush(40);
+    expect(t.jobs.submitted, "one restart by itself, never two").toHaveLength(2);
+    expect(listExportRecords()[0]).toMatchObject({ state: "failed", canRetry: true });
+    await retryExport(first);
+    await flush(40);
+    expect(t.jobs.submitted).toHaveLength(3);
+    expect(handed(t, t.jobs.submitted[2])).toBe(STAGING_TRY_AGAIN);
+    t.jobs.exit(t.jobs.submitted[2].id, 0);
+    await whenExportsSettle();
+  });
+
+  // Review of art-daddy/artdaddy#257 round 1, F4: the card said the segments' words for an export they started again in one piece only when
+  // that stopped for memory, which they are not about, and the plain words when it really did not fit again. Each failure in its own words.
+  const NOT_EVEN_IN_ONE_PIECE =
+    "This export did not fit the space set aside for exports, even in one piece. Export a shorter part or choose a lower quality.";
+  it.each([
+    [
+      "outgrew the room counted for its files in one piece too",
+      SEGMENTS_FULL,
+      NOT_EVEN_IN_ONE_PIECE,
+    ],
+    ["reached the room left for its file in one piece too", JOIN_FULL, NOT_EVEN_IN_ONE_PIECE],
+    ["was removed at the room left for its file", JOIN_REMOVED, NOT_EVEN_IN_ONE_PIECE],
+    [
+      "ran short of memory",
+      SHORT,
+      "Your PC ran short of memory. Close other programs and try again.",
+    ],
+    [
+      "found the disk full",
+      `native render failed: ${FAILURE_TEXTS.storage_full}\n`,
+      "A drive ran out of space. Free up some space and try again.",
+    ],
+  ])(
+    "started again in one piece by itself, then it %s: the card says so in the words for that failure",
+    async (_how, stderr, sentence) => {
+      const { t, first } = await longEdit();
+      early(t, first);
+      useEditor.setState({ projectId: "p", store: t.store });
+      render(createElement(ExportCard));
+      t.jobs.exit(first, -1, SEGMENTS_FULL);
+      await act(async () => {
+        await flush(40);
+      });
+      expect(t.jobs.submitted, "started again by itself").toHaveLength(2);
+      t.jobs.exit(t.jobs.submitted[1].id, -1, stderr);
+      await act(async () => {
+        await flush(40);
+      });
+      expect(t.jobs.submitted, "one restart by itself, never two").toHaveLength(2);
+      expect(listExportRecords()[0]).toMatchObject({
+        state: "failed",
+        attempt: 2,
+        restartReason: "segments_scratch",
+      });
+      expect(screen.getByText("Export stopped")).toBeVisible();
+      expect(screen.getByText(sentence)).toBeVisible();
+      expect(screen.queryAllByText(/even in one piece/)).toHaveLength(
+        sentence === NOT_EVEN_IN_ONE_PIECE ? 1 : 0,
+      );
+    },
+  );
+
+  it("with segments switched off while it ran, it is not started again by itself: the failure shows, and Try again is today's command", async () => {
+    const { t, first } = await longEdit();
+    try {
+      __setExportFlag("segments", false);
+      early(t, first);
+      t.jobs.exit(first, -1, SEGMENTS_FULL);
+      await flush(40);
+      expect(restartDecisions().map((d) => d.record)).toEqual(["flag_off"]);
+      expect(t.jobs.submitted).toHaveLength(1);
+      expect(listExportRecords()[0]).toMatchObject({
+        job_id: first,
+        state: "failed",
+        canRetry: true,
+      });
+      await retryExport(first);
+      await flush(40);
+      expect(t.jobs.submitted).toHaveLength(2);
+      expect(handed(t, t.jobs.submitted[1])).toBe(STAGING_TRY_AGAIN);
+      t.jobs.exit(t.jobs.submitted[1].id, 0);
+      await whenExportsSettle();
+    } finally {
+      __setExportFlag("segments", true);
+    }
+  });
+
+  it("drawn in one piece, an export that outgrew the room for its files is not started again by itself: no segments to leave out", async () => {
+    const t = await setup();
+    const first = await t.exportNow();
+    await flush();
+    expect(first.ok, JSON.stringify(first)).toBe(true);
+    expect((t.jobs.submitted[0].meta.plan as Any)?.stepRoles, "in one piece").toBeUndefined();
+    t.jobs.exit(first.job_id, -1, SEGMENTS_FULL);
+    await flush(40);
+    expect(t.jobs.submitted).toHaveLength(1);
+    expect(listExportRecords()[0]).toMatchObject({ job_id: first.job_id, state: "failed" });
   });
 
   // Review of art-daddy/artdaddy#190, round 7 (blocking): the switch of segments was read at the queue's door but not as the render was handed

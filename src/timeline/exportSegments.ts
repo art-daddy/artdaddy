@@ -19,27 +19,121 @@
 // encode, AMD, 10 Dec 2026.) An export whose part must be cut again where it holds no frame of the grid keeps today's parts too. The frames,
 // their times, the length and the sound are today's. A slideshow, below 4 frames a second, is never segmented (SEGMENT_MIN_FPS; the choice of
 // 11 Dec 2026).
+//
+// The scratch (art-daddy/backlog#604, 20 Dec 2026): until the join's file is delivered, the segments, the lossless sound and the joined file
+// all sit in the export's scratch, which the app process gives one payload of files (jobs.rs), so every picture byte is there twice. An export
+// is segmented only when that, counted from what its maker's chip was measured to write at its quality and a quarter over it, fits the
+// payload. Until then the picture was counted once, at 0.3 bits a pixel whatever the quality, against 12 GB: the report's hour of 4K, 6.35 GB
+// on the AMD chip, was counted at 33.6 GB and never segmented, while High in HD was counted below what the chip writes. For now that count
+// is held too (24 Dec 2026, review of art-daddy/artdaddy#257 round 1): an export is segmented only when both counts admit it, so nothing
+// 0.32.x makes in one piece is made in parts while the restart in one piece re-reads the project (F2) and an export queued behind a
+// segmented one can start with less room than its parts leave once removed (F3). The measured count only narrows 0.32.x's door (long High
+// in HD keeps today's path); long 4K, the report's hour among it, is made in parts once both are fixed and the old count goes.
 
 import type { ChipMaker } from "./exportEncoder";
-import type { FinalEncoderKind } from "./exportOptions";
+import type { ExportQuality, FinalEncoderKind } from "./exportOptions";
 import { STREAMED_PART_SECONDS } from "./exportParts";
 
 /** The makers whose chip encodes segments. The picture difference a join makes was measured on AMD only; NVIDIA and Intel encode with other
- *  rate control and B-frames, and join the list once their difference is measured on such a PC and their key frame grid is known
- *  (keyframeGrid.ts: without it no export is drawn in segments). */
-export const SEGMENT_MAKERS: readonly ChipMaker[] = ["amd"];
+ *  rate control and B-frames, and join the list once their difference is measured on such a PC, their key frame grid is known
+ *  (keyframeGrid.ts: without it no export is drawn in segments) and the rows their scratch is counted by are written
+ *  (SEGMENT_PICTURE_BITS: a maker without rows does not compile). */
+export const SEGMENT_MAKERS = ["amd"] as const satisfies readonly ChipMaker[];
 
-/** The most the segments and the sound of one export may take in its scratch, in bytes. The app process gives an export's scratch 20 GB,
- *  18 GB of it for files (jobs.rs `EXPORT_SCRATCH_LIMIT_BYTES`), and refuses a step that starts with the scratch past it; this keeps a
- *  third of it free for what the estimate cannot see. */
-export const SEGMENT_SCRATCH_BYTES = 12_000_000_000;
+/** The scratch the app process gives one export, as jobs.rs sets it (exportSegments.test.ts reads them there): 20 GB in all
+ *  (`EXPORT_SCRATCH_LIMIT_BYTES`), 18 GB of it for the export's files (`EXPORT_WORKSPACE_PAYLOAD_BYTES`), of which the file a step delivers
+ *  leaves 64 MiB to the others (`EXPORT_ADMISSION_HEADROOM_BYTES`). A step that would write past it ends the export. */
+export const NATIVE_SCRATCH_LIMIT_BYTES = 20_000_000_000;
+export const NATIVE_SCRATCH_PAYLOAD_BYTES = NATIVE_SCRATCH_LIMIT_BYTES - 2_000_000_000;
+export const NATIVE_OUTPUT_HEADROOM_BYTES = 64 * 1024 * 1024;
 
-/** What a segment's picture is counted at for the scratch, in bits per delivered pixel: the chip's files at the app's quality measured 0.13
- *  (the lab's 10- and 60-minute edits of busy footage, 611 MB and 3.5 GB), counted at more than twice that so grainy footage fits too. */
-export const SEGMENT_BITS_PER_PIXEL = 0.3;
+/** What the count leaves of the payload to the files it does not count: each segment's graph, input paths and captions, and the join's list. */
+export const SEGMENT_SCRATCH_RESERVE_BYTES = 256 * 1024 * 1024;
+
+/** The most one export's segments, sound and joined file may be counted at, in bytes: the payload less the delivered file's headroom and the
+ *  reserve, 17.66 GB. */
+export const SEGMENT_SCRATCH_BYTES =
+  NATIVE_SCRATCH_PAYLOAD_BYTES - NATIVE_OUTPUT_HEADROOM_BYTES - SEGMENT_SCRATCH_RESERVE_BYTES;
+
+/** How many times the picture sits in the scratch when the join ends: in the segments and in the joined file (the segments are removed with
+ *  the scratch, after the joined file is delivered). */
+export const SEGMENT_PICTURE_COPIES = 2;
+
+/** What the count adds over the most the chip was measured to write for an export's kind: a quarter. */
+export const SEGMENT_COUNT_MARGIN = 1.25;
+
+/** What each frame of the picture and each packet of the sound is counted at for the files' headers and indexes, in bytes. */
+export const SEGMENT_INDEX_BYTES = 64;
 
 /** One second of today's continuous sound as the segments' sound step writes it: lossless 64-bit samples, two channels at 48 kHz. */
 export const SOUND_BYTES_PER_SECOND = 48_000 * 2 * 8;
+
+/** One second of the joined file's sound at its most: AAC takes at most 6,144 bits a channel for each packet of 1,024 samples, and two
+ *  channels at 48 kHz make 46.875 packets a second. */
+export const AAC_BYTES_PER_SECOND = (6_144 / 8) * 2 * (48_000 / 1_024);
+const AAC_PACKETS_PER_SECOND = 48_000 / 1_024;
+
+/** One row of what a maker's chip writes, in bits per delivered pixel at each quality: the most it wrote for the files the row was measured
+ *  on, rounded up. A row counts an export's own picture and rate up to its `pixels` and `fps` and no further, so a bigger picture or a faster
+ *  rate is counted at no fewer bits a second than the files it was measured on; it counts only an export faster than `above` frames a second. */
+interface SegmentPictureRow {
+  readonly pixels: number;
+  readonly fps: number;
+  readonly above: number;
+  readonly bits: Readonly<Record<ExportQuality, number>>;
+}
+
+/** What a segment's picture is counted at, by maker: the most of its rows, with SEGMENT_COUNT_MARGIN over it.
+ *
+ *  AMD, measured: the chip's files with the app's own arguments on the lab's AMD PC on 20 Dec 2026 (30 s of the lab's bench footage at 30 and
+ *  60 frames a second, at each quality the dialog offers), and the 0.31.0 export report's files on the same PC (its hours of 4K and HD, ten
+ *  minutes of 4K at 60 and its short 4K edits). The rows measured at 60 frames a second count only an export above 30: they were measured on
+ *  busy footage, and an export at 30 is counted by the rows measured at 30.
+ *
+ *  Busy 4K at 30 is the one kind counted short: the chip wrote 0.255, 0.112 and 0.053 bits a pixel for it at High, Medium and Low, against the
+ *  0.172, 0.057 and 0.023 of the calm 4K the report's hour is made of (6.35 GB), and counting it in full would keep that hour from segments.
+ *  Such an export, when its files fill the scratch, starts again in one piece (segmentsRestart.ts). So may any export whose footage the chip
+ *  writes past its row and the quarter over it; none of the files measured did.
+ *
+ *  Not measured, and so not counted: NVIDIA and Intel. The 0.31.0 report carries what their chips wrote: NVIDIA (a T4, Medium only) 0.232 at
+ *  HD, 0.172 at 4K and 0.162 at 4K at 60, and Intel the same bytes at every quality, 0.060 at HD and 0.023 at 4K; such a maker joins
+ *  SEGMENT_MAKERS with rows of its own (art-daddy/backlog#603). */
+export const SEGMENT_PICTURE_BITS: Readonly<
+  Record<(typeof SEGMENT_MAKERS)[number], readonly SegmentPictureRow[]>
+> = {
+  amd: [
+    // 720p at 30, busy.
+    {
+      pixels: 1280 * 720,
+      fps: 30,
+      above: 0,
+      bits: { high: 0.53086, medium: 0.24731, low: 0.10983 },
+    },
+    // HD at 30: busy, still and street footage, the vertical edit and the report's hour.
+    {
+      pixels: 1920 * 1080,
+      fps: 30,
+      above: 0,
+      bits: { high: 0.38681, medium: 0.17901, low: 0.0835 },
+    },
+    // HD at 60, street.
+    {
+      pixels: 1920 * 1080,
+      fps: Infinity,
+      above: 30,
+      bits: { high: 0.20824, medium: 0.10284, low: 0.0468 },
+    },
+    // 4K at 30, calm: the talk footage, the report's hour and its short edit; not busy 4K at 30 (above).
+    { pixels: Infinity, fps: 30, above: 0, bits: { high: 0.17209, medium: 0.05671, low: 0.02254 } },
+    // 4K at 60, busy: the bench footage, the report's ten minutes and its short edit.
+    {
+      pixels: Infinity,
+      fps: Infinity,
+      above: 30,
+      bits: { high: 0.2118, medium: 0.0976, low: 0.04136 },
+    },
+  ],
+};
 
 /** How many segments the app process may encode at once: the job's `renderParallel` width (render.ts `prepareRenderSubmission`; the app process
  *  runs that many side by side, art-daddy/artdaddy#172). Each segment's clip decoders are budgeted on this share of the export's memory ceiling
@@ -91,6 +185,8 @@ export interface SegmentFacts {
   readonly height: number;
   /** Whether the export has sound. */
   readonly sound: boolean;
+  /** The quality the export asked for (ExportOptions `quality`, Medium when it names none): the chip's files are counted at it. */
+  readonly quality: ExportQuality;
 }
 
 /** Why an export keeps today's path; null when it is drawn in segments. One word per rule, checked in this order. */
@@ -111,11 +207,78 @@ export type SegmentRefusal =
   | "slideshow"
   | "scratch";
 
-/** The scratch an export's segments and sound are counted at, in bytes (see SEGMENT_BITS_PER_PIXEL and SOUND_BYTES_PER_SECOND). */
+/** The bits a second a segment's picture is counted at: the most any of its maker's rows counts for this quality, picture and rate, with
+ *  SEGMENT_COUNT_MARGIN over it (SEGMENT_PICTURE_BITS). Undefined when there is no number for it: a maker without rows, a quality without
+ *  numbers, or no picture or rate. */
+export function segmentBitsPerSecond(
+  maker: ChipMaker | null,
+  quality: ExportQuality,
+  pixels: number,
+  fps: number,
+): number | undefined {
+  const measured: readonly (ChipMaker | null)[] = SEGMENT_MAKERS;
+  if (
+    !measured.includes(maker) ||
+    !(pixels > 0 && pixels < Infinity) ||
+    !(fps > 0 && fps < Infinity)
+  )
+    return undefined;
+  let most: number | undefined;
+  for (const row of SEGMENT_PICTURE_BITS[maker as (typeof SEGMENT_MAKERS)[number]]) {
+    if (!(fps > row.above)) continue;
+    const bits: unknown = Object.hasOwn(row.bits, quality) ? row.bits[quality] : undefined;
+    if (typeof bits !== "number" || !(bits > 0)) return undefined;
+    const counted =
+      bits * SEGMENT_COUNT_MARGIN * Math.min(row.pixels, pixels) * Math.min(row.fps, fps);
+    if (most === undefined || counted > most) most = counted;
+  }
+  return most;
+}
+
+/** The scratch an export's files are counted at until its joined file is delivered, in bytes: its picture twice (the segments and the joined
+ *  file), every frame's and every sound packet's share of the files' indexes, and its sound twice (today's lossless mix, and the joined
+ *  file's AAC at its most). Infinity when there is no number to count it by (segmentBitsPerSecond), no picture (a side that is not
+ *  positive, so two negative sides are no picture either) or no length. */
 export function segmentScratchBytes(
+  facts: Pick<SegmentFacts, "maker" | "quality" | "frames" | "fps" | "width" | "height" | "sound">,
+): number {
+  if (!(facts.width > 0 && facts.height > 0)) return Infinity;
+  const bitsPerSecond = segmentBitsPerSecond(
+    facts.maker,
+    facts.quality,
+    facts.width * facts.height,
+    facts.fps,
+  );
+  if (bitsPerSecond === undefined || !(facts.frames >= 0 && facts.frames < Infinity))
+    return Infinity;
+  const seconds = facts.frames / facts.fps;
+  const picture =
+    (SEGMENT_PICTURE_COPIES * bitsPerSecond * seconds) / 8 + facts.frames * SEGMENT_INDEX_BYTES;
+  const sound = facts.sound
+    ? seconds * (SOUND_BYTES_PER_SECOND + AAC_BYTES_PER_SECOND) +
+      Math.ceil(seconds * AAC_PACKETS_PER_SECOND) * SEGMENT_INDEX_BYTES
+    : 0;
+  return Math.ceil(picture + sound);
+}
+
+/** The count 0.32.x held an export's segments and sound to (staging 495cc387): the picture once, at this many bits a delivered pixel whatever
+ *  the quality, and the lossless sound, against SEGMENT_LEGACY_SCRATCH_BYTES. */
+export const SEGMENT_LEGACY_BITS_PER_PIXEL = 0.3;
+export const SEGMENT_LEGACY_SCRATCH_BYTES = 12_000_000_000;
+
+/** The scratch an export is counted at by 0.32.x's count, in bytes: held beside the measured one (`segmentRefusal`) until the restart in one
+ *  piece exports the version captured at Export and an export queued behind a segmented one cannot start with less room than its parts leave
+ *  (review of art-daddy/artdaddy#257 round 1, F2 and F3). Infinity when there is no picture (a side that is not positive), no rate or no
+ *  length to count. */
+export function segmentLegacyScratchBytes(
   facts: Pick<SegmentFacts, "frames" | "fps" | "width" | "height" | "sound">,
 ): number {
-  const picture = (facts.frames * facts.width * facts.height * SEGMENT_BITS_PER_PIXEL) / 8;
+  if (
+    !(facts.width > 0 && facts.height > 0 && facts.fps > 0) ||
+    !(facts.frames >= 0 && facts.frames < Infinity)
+  )
+    return Infinity;
+  const picture = (facts.frames * facts.width * facts.height * SEGMENT_LEGACY_BITS_PER_PIXEL) / 8;
   const sound = facts.sound ? (facts.frames / facts.fps) * SOUND_BYTES_PER_SECOND : 0;
   return Math.ceil(picture + sound);
 }
@@ -127,7 +290,9 @@ export function segmentScratchBytes(
  *  frame-rate change is left alone, because each segment would change its rate from its own start; so is a project whose own rate is not
  *  whole (29.97, 59.94, 23.976), which the render counts at another rate than the one it states (`canvasFps` against `fps`); and so is a
  *  slideshow, a project below SEGMENT_MIN_FPS frames a second (read as the project states it, which by then is the render's rate and the
- *  delivered one). This rule is the one door: the planner draws segments only where it gives null, and the Export dialog reads it too. */
+ *  delivered one). Its files must fit the scratch by the measured count (segmentScratchBytes) and, for now, by 0.32.x's count too
+ *  (segmentLegacyScratchBytes): either refusal is `scratch`. This rule is the one door: the planner draws segments only where it gives null,
+ *  and the Export dialog reads it too. */
 export function segmentRefusal(facts: SegmentFacts): SegmentRefusal | null {
   if (facts.switchedOff) return "switched_off";
   if (facts.policy !== "auto") return "policy";
@@ -152,6 +317,8 @@ export function segmentRefusal(facts: SegmentFacts): SegmentRefusal | null {
   if (!(facts.canvasFps >= SEGMENT_MIN_FPS)) return "slideshow";
   const scratch = segmentScratchBytes(facts);
   if (!(Number.isFinite(scratch) && scratch <= SEGMENT_SCRATCH_BYTES)) return "scratch";
+  const legacy = segmentLegacyScratchBytes(facts);
+  if (!(Number.isFinite(legacy) && legacy <= SEGMENT_LEGACY_SCRATCH_BYTES)) return "scratch";
   return null;
 }
 
