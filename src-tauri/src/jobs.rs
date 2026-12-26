@@ -384,6 +384,9 @@ pub struct Supervisor {
   /// Runs while the record of a finished move is written, under the lock of the exports; an error is a failed write.
   #[cfg(test)]
   published_hook: Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
+  /// Runs just before each move of a finished export, with the name it moves to.
+  #[cfg(test)]
+  move_hook: Option<Arc<dyn Fn(&Path) + Send + Sync>>,
 }
 
 fn canonical_export_path(path: &Path) -> Result<PathBuf, String> {
@@ -827,6 +830,37 @@ fn nothing_at(path: &Path) -> bool {
   matches!(std::fs::symlink_metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
 }
 
+/// Moves `from` to `to`, which are in one folder, and replaces nothing: with anything at `to`, the system refuses the move as
+/// `AlreadyExists`, however shortly before the move it came to be there.
+#[cfg(windows)]
+fn move_without_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
+  use std::os::windows::ffi::OsStrExt;
+  let wide = |path: &Path| path.as_os_str().encode_wide().chain(std::iter::once(0)).collect::<Vec<u16>>();
+  // Without MOVEFILE_REPLACE_EXISTING.
+  let moved = unsafe { windows_sys::Win32::Storage::FileSystem::MoveFileExW(wide(from).as_ptr(), wide(to).as_ptr(), 0) };
+  if moved == 0 { return Err(std::io::Error::last_os_error()); }
+  Ok(())
+}
+
+#[cfg(unix)]
+fn move_without_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
+  use std::os::unix::ffi::OsStrExt;
+  let (old, new) = (std::ffi::CString::new(from.as_os_str().as_bytes())?, std::ffi::CString::new(to.as_os_str().as_bytes())?);
+  #[cfg(target_os = "macos")]
+  let moved = unsafe { libc::renamex_np(old.as_ptr(), new.as_ptr(), libc::RENAME_EXCL) } == 0;
+  #[cfg(target_os = "linux")]
+  let moved = unsafe { libc::syscall(libc::SYS_renameat2, libc::AT_FDCWD, old.as_ptr(), libc::AT_FDCWD, new.as_ptr(), libc::RENAME_NOREPLACE) } == 0;
+  if moved { return Ok(()); }
+  let error = std::io::Error::last_os_error();
+  if !matches!(error.raw_os_error(), Some(libc::ENOTSUP | libc::EINVAL | libc::ENOSYS)) { return Err(error); }
+  // A filesystem without such a move (exFAT, some network shares): the name is taken with an empty file, which fails when
+  // anything is there, and the file is moved onto that.
+  drop(std::fs::OpenOptions::new().write(true).create_new(true).open(to)?);
+  std::fs::rename(from, to).inspect_err(|_| {
+    if std::fs::symlink_metadata(to).is_ok_and(|entry| entry.len() == 0) { let _ = std::fs::remove_file(to); }
+  })
+}
+
 /// A name beside `dest`, in the same folder, that no entry has and no open export holds (`taken`, as `export_path_key`s):
 /// "name 2.mp4", "name 3.mp4"..., the way the page numbers a default destination. A name that already ends in a number
 /// keeps it ("Episode 3 2.mp4"), so the new name cannot be read as another episode or year.
@@ -886,6 +920,10 @@ pub struct ExportDelivery {
   /// Absent in a journal written before 2 Dec 2026, which makes every publication of it a recovery.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub admitted_launch: Option<String>,
+  /// The person chose this name with Save As for this export: the only case in which a move may replace what is there
+  /// (`publish_delivery_replacing`).
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub replace: bool,
   /// The sha256 of the film that was played through in this launch (decoded.rs). Never written down: another launch plays it again.
   #[serde(skip)]
   decoded: Option<String>,
@@ -1911,6 +1949,8 @@ impl Supervisor {
       initial_entry_hook: None,
       #[cfg(test)]
       published_hook: None,
+      #[cfg(test)]
+      move_hook: None,
     }
   }
 
@@ -2381,7 +2421,14 @@ impl Supervisor {
     Ok(())
   }
 
+  /// Admits an export that replaces nothing at its destination.
   pub fn prepare_delivery(&self, id: String, project_dir: String, stage_path: String, dest_path: String, source: DeliverySource) -> Result<ExportDelivery, String> {
+    self.prepare_delivery_replacing(id, project_dir, stage_path, dest_path, source, false)
+  }
+
+  /// Admits an export. `replace` says that the person chose `dest_path` with Save As for it, so a file there may be replaced.
+  pub fn prepare_delivery_replacing(&self, id: String, project_dir: String, stage_path: String, dest_path: String, source: DeliverySource,
+    replace: bool) -> Result<ExportDelivery, String> {
     let _busy = self.busy();
     let admitted_at = now_ms();
     if !valid_delivery_id(&id) {
@@ -2423,7 +2470,7 @@ impl Supervisor {
       state: "failed".into(), identity: None, created_at: admitted_at, render_job: None, sources, recovery_attempts: 0, source, followups_done: false,
       command_sha256: None, worker_identity: None, producer_complete: false, execution_queued_at_ms, execution_queued_ms: 0,
       render_scratch: None, copy_scratch: None, stage_ownership: Some(InitialEntryOwnership::Planned),
-      admitted_launch: Some(self.launch_id.to_string()), decoded: None };
+      admitted_launch: Some(self.launch_id.to_string()), replace, decoded: None };
     self.require_unleased_path(Path::new(&delivery.dest_path), deliveries.values().chain(std::iter::once(&delivery)), PathLeaseOperation::Mutation)?;
     let delivery = self.create_initial_entry(&mut deliveries, delivery, InitialEntryKind::Stage)?;
     let queued = if matches!(delivery.source, DeliverySource::Copy { .. }) { Some(self.retain_copy_job(&delivery, JobState::Queued)?) } else { None };
@@ -2550,29 +2597,63 @@ impl Supervisor {
     played
   }
 
-  /// Where an export may be published, when it is published later than asked: in a later launch of the app than the one that
-  /// admitted it (a recovery, after a crash or a quit, possibly days later now that nothing stops an export for its age),
-  /// or for a film the app kept for another try. `None` for its own destination when nothing is there, otherwise a free
-  /// name beside it. Such a save never replaces anything: whatever is at the destination is kept, even the file the person
-  /// chose to replace, because a newer file can have the same size and times. Otherwise the destination is used as
-  /// admitted (`None`), as it always was.
-  fn recovered_publication_target<'a>(&self, owner: &ExportDelivery, deliveries: impl Iterator<Item = &'a ExportDelivery>)
-    -> Result<Option<String>, String> {
-    if (self.admitted_now(owner) && !self.films().kept.contains(&owner.id)) || nothing_at(Path::new(&owner.dest_path)) { return Ok(None); }
-    let taken = deliveries
-      .filter(|other| other.id != owner.id && !matches!(other.state.as_str(), "published" | "cancelled" | "failed"))
-      .flat_map(|other| [other.dest_path.as_str(), other.stage_path.as_str()])
-      .map(|path| export_path_key(Path::new(path))).collect::<Vec<_>>();
-    beside_destination(Path::new(&owner.dest_path), &taken).map(Some)
+  /// Saves a checked export at its destination and replaces nothing there (`move_into_place`).
+  pub fn publish_delivery(&self, id: &str) -> Result<ExportDelivery, String> {
+    self.publish_delivery_replacing(id, false)
   }
 
-  pub fn publish_delivery(&self, id: &str) -> Result<ExportDelivery, String> {
-    let published = self.save_verified(id);
+  /// Saves a checked export. With `replace`, a file at its destination is replaced, but only by the launch that admitted the
+  /// export with `replace`, and never for a film it kept for another try. A recovery (another launch: a crash or a quit,
+  /// possibly days ago) replaces nothing, because a newer file can have the size and times of the one the person chose.
+  pub fn publish_delivery_replacing(&self, id: &str, replace: bool) -> Result<ExportDelivery, String> {
+    let published = self.save_verified(id, replace);
     self.note_check(id, published.as_ref().err());
     published
   }
 
-  fn save_verified(&self, id: &str) -> Result<ExportDelivery, String> {
+  /// Moves an export's partial to its destination, or to a free name beside it when something is there and the move replaces
+  /// nothing. That move cannot replace (`move_without_replacing`), so a file saved at either name after the look at it is kept
+  /// too. The record says "publishing" and where before each move, so a crash between the two finishes there.
+  fn move_into_place(&self, root: ExportJournal<'_>, deliveries: &mut HashMap<String, ExportDelivery>, id: &str, replace: bool)
+    -> Result<(), String> {
+    let owner = deliveries.get(id).cloned().ok_or("unknown export intent")?;
+    let asked = PathBuf::from(&owner.dest_path);
+    let fresh = self.admitted_now(&owner) && !self.films().kept.contains(id);
+    let replacing = replace && owner.replace && fresh;
+    // A folder at the name a new export of this launch asked for refuses the save, as it always has.
+    let folder = fresh && asked.is_dir();
+    let taken = deliveries.values()
+      .filter(|other| other.id != id && !matches!(other.state.as_str(), "published" | "cancelled" | "failed"))
+      .flat_map(|other| [other.dest_path.as_str(), other.stage_path.as_str()])
+      .map(|path| export_path_key(Path::new(path))).collect::<Vec<_>>();
+    let mut refusals = 0;
+    loop {
+      let mut publishing = deliveries.get(id).cloned().ok_or("unknown export intent")?;
+      publishing.state = "publishing".into();
+      // The asked name again each time round: a try before may have recorded a name beside it.
+      publishing.dest_path = owner.dest_path.clone();
+      if !(replacing || folder || nothing_at(&asked)) {
+        publishing.dest_path = beside_destination(&asked, &taken)?;
+        self.require_unleased_path(Path::new(&publishing.dest_path), deliveries.values(), PathLeaseOperation::ExportDestination(&publishing))?;
+      }
+      persist_delivery(root, &publishing)?;
+      let (from, to) = (PathBuf::from(&publishing.stage_path), PathBuf::from(&publishing.dest_path));
+      deliveries.insert(id.to_string(), publishing);
+      #[cfg(test)]
+      if let Some(hook) = &self.move_hook { hook(&to); }
+      let moved = if replacing { std::fs::rename(&from, &to) } else { move_without_replacing(&from, &to) };
+      let Err(error) = moved else { return Ok(()) };
+      // A move on a network drive can be done and still be answered with an error.
+      if matches!(landed(deliveries.get(id).ok_or("unknown export intent")?), Ok(Landed::Here)) { return Ok(()); }
+      // Something came to be at the name after the look at it: the next free name. A name that is refused every time ends it.
+      refusals += 1;
+      if replacing || folder || error.kind() != std::io::ErrorKind::AlreadyExists || refusals >= 8 {
+        return Err(step_failed(SAVE_FAILED, &error));
+      }
+    }
+  }
+
+  fn save_verified(&self, id: &str, replace: bool) -> Result<ExportDelivery, String> {
     let _busy = self.busy();
     let root = self.journal()?;
     let captured = self.deliveries.lock().map_err(|error| error.to_string())?.get(id).cloned().ok_or("unknown export intent")?;
@@ -2594,19 +2675,10 @@ impl Supervisor {
       return Err(NOT_AT_DESTINATION.into());
     }
     let mut deliveries = self.deliveries.lock().map_err(|error| error.to_string())?;
-    // Where the file goes: its destination, or, for a recovery that finds anything there, a free name beside it (decided
-    // here, under the lock, before anything is moved).
-    let mut beside = None;
     if checked_stage {
       let owner = deliveries.get(id).ok_or("unknown export intent")?;
       // The admitted destination stays held to every rule it always was, whether or not the file then goes beside it.
       self.require_unleased_path(Path::new(&owner.dest_path), deliveries.values(), PathLeaseOperation::ExportDestination(owner))?;
-      if let Some(path) = self.recovered_publication_target(owner, deliveries.values())? {
-        let mut moved = owner.clone();
-        moved.dest_path = path;
-        self.require_unleased_path(Path::new(&moved.dest_path), deliveries.values(), PathLeaseOperation::ExportDestination(&moved))?;
-        beside = Some(moved.dest_path);
-      }
     }
     let delivery = deliveries.get_mut(id).ok_or("unknown export intent")?;
     self.require_completed_producer(delivery)?;
@@ -2617,23 +2689,18 @@ impl Supervisor {
     if staged != checked_stage { return Err("export artifact path changed during publication verification".into()); }
     if checked_stage {
       delivery.check_execution_clock(now_ms())?;
-      let mut publishing = delivery.clone();
-      publishing.state = "publishing".into();
-      // Recorded before the move, so a crash between the two finishes at the same name, or beside it if that is taken by then.
-      if let Some(path) = beside { publishing.dest_path = path; }
-      persist_delivery(root, &publishing)?;
-      *delivery = publishing;
-      if let Err(error) = std::fs::rename(&delivery.stage_path, &delivery.dest_path) {
-        // A move on a network drive can be done and still be answered with an error.
-        if !matches!(landed(delivery), Ok(Landed::Here)) {
+      if let Err(error) = self.move_into_place(root, &mut deliveries, id, replace) {
+        let delivery = deliveries.get_mut(id).ok_or("unknown export intent")?;
+        if delivery.state == "publishing" {
           let mut retryable = delivery.clone();
           retryable.state = "verified".into();
           persist_delivery(root, &retryable)?;
           *delivery = retryable;
-          return Err(step_failed(SAVE_FAILED, &error));
         }
+        return Err(error);
       }
     }
+    let delivery = deliveries.get_mut(id).ok_or("unknown export intent")?;
     self.record_published(root, delivery);
     Ok(delivery.clone())
   }
@@ -2652,13 +2719,14 @@ impl Supervisor {
   }
 
   /// Ends an export that was not saved, as "cancelled" or "failed". False when it has ended already, or when its film is at its
-  /// destination: a saved film stays saved. Also false, for "failed", when a finished film was not checked: the app is closing, its
-  /// drive does not answer, another program holds it, or the last check of it could not be made (`could_not_check`: the page's own).
-  /// That says nothing about the film, which stays for the next try. A stop ("cancelled") still ends it.
+  /// destination: a saved film stays saved. Also false, for "failed", when a finished export (rendered or copied) was not
+  /// checked: the app is closing, its drive does not answer, another program holds the partial or the destination, or the last
+  /// check of it could not be made (`could_not_check`: the page's own). That says nothing about the film, which stays for the
+  /// next try. A stop ("cancelled") still ends it.
   fn end_delivery(&self, id: &str, state: &str, could_not_check: bool) -> Result<bool, String> {
     let root = self.journal()?;
     // One lock from the look at the disk to the record of the end: a move at the same moment is either seen here, or finds the export
-    // ended. The destination is read under it only when the partial is gone, which no export that is still being saved shows.
+    // ended. The destination's bytes are read under it only when the partial is gone, which no export that is still being saved shows.
     let mut deliveries = self.deliveries.lock().map_err(|error| error.to_string())?;
     let Some(delivery) = deliveries.get_mut(id) else { return Ok(false) };
     if delivery.state == "published" || delivery.state == "cancelled" { return Ok(false); }
@@ -2668,11 +2736,11 @@ impl Supervisor {
       self.record_published(root, delivery);
       return Ok(false);
     }
-    let finished = delivery.producer_complete && matches!(delivery.source, DeliverySource::Render { .. }) &&
-      matches!(delivery.state.as_str(), "prepared" | "verified" | "publishing");
+    let finished = delivery.producer_complete && matches!(delivery.state.as_str(), "prepared" | "verified" | "publishing");
     if state == "failed" && finished {
-      let stage = Path::new(&delivery.stage_path);
-      let held = unreadable(stage) || (matches!(there, Some(Err(_))) && unreadable(Path::new(&delivery.dest_path)));
+      let (stage, destination) = (Path::new(&delivery.stage_path), Path::new(&delivery.dest_path));
+      // A folder that has taken the destination's name is no file that might be the film.
+      let held = unreadable(stage) || (unreadable(destination) && !destination.is_dir());
       let mut films = self.films();
       if could_not_check || self.players.closed() || out_of_reach(stage) || held || films.unchecked.contains(id) {
         films.kept.insert(id.to_string());
@@ -3940,8 +4008,8 @@ pub async fn jobs_stage_render_scratch(jobs: tauri::State<'_, Supervisor>, id: S
 }
 
 #[tauri::command]
-pub async fn jobs_prepare_export(jobs: tauri::State<'_, Supervisor>, id: String, project_dir: String, stage_path: String, dest_path: String, source: DeliverySource) -> Result<ExportDelivery, String> {
-  supervisor_work(jobs.inner().clone(), move |supervisor| supervisor.prepare_delivery(id, project_dir, stage_path, dest_path, source)).await
+pub async fn jobs_prepare_export(jobs: tauri::State<'_, Supervisor>, id: String, project_dir: String, stage_path: String, dest_path: String, source: DeliverySource, replace: Option<bool>) -> Result<ExportDelivery, String> {
+  supervisor_work(jobs.inner().clone(), move |supervisor| supervisor.prepare_delivery_replacing(id, project_dir, stage_path, dest_path, source, replace.unwrap_or(false))).await
 }
 
 #[tauri::command]
@@ -3950,8 +4018,8 @@ pub async fn jobs_verify_export(jobs: tauri::State<'_, Supervisor>, id: String) 
 }
 
 #[tauri::command]
-pub async fn jobs_publish_export(jobs: tauri::State<'_, Supervisor>, id: String) -> Result<ExportDelivery, String> {
-  supervisor_work(jobs.inner().clone(), move |supervisor| supervisor.publish_delivery(&id)).await
+pub async fn jobs_publish_export(jobs: tauri::State<'_, Supervisor>, id: String, replace: Option<bool>) -> Result<ExportDelivery, String> {
+  supervisor_work(jobs.inner().clone(), move |supervisor| supervisor.publish_delivery_replacing(&id, replace.unwrap_or(false))).await
 }
 
 #[tauri::command]
@@ -6330,11 +6398,13 @@ mod export_delivery_tests {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("journal");
     let jobs = owner(&root);
-    let delivery = intent(&jobs, dir.path(), "export1");
+    let delivery = jobs.prepare_delivery_replacing("export1".into(), "original-project".into(),
+      dir.path().join("export1.partial").to_string_lossy().into(), dir.path().join("export1.mp4").to_string_lossy().into(),
+      DeliverySource::Render { paths: Vec::new() }, true).unwrap();
     render_bytes(&jobs, &delivery, b"verified rendered bytes");
     std::fs::write(&delivery.dest_path, b"old destination").unwrap();
     jobs.verify_delivery(&delivery.id).unwrap();
-    let published = jobs.publish_delivery(&delivery.id).unwrap();
+    let published = jobs.publish_delivery_replacing(&delivery.id, true).unwrap();
     assert_eq!(published.state, "published");
     assert_eq!(std::fs::read(&delivery.dest_path).unwrap(), b"verified rendered bytes");
     let reopened = owner(&root);
@@ -6451,9 +6521,9 @@ mod export_delivery_tests {
           }
         }
       })).with_export_root(dir.path().join("journal")).unwrap();
-      let delivery = jobs.prepare_delivery("copy-joined".into(), "original-project".into(),
+      let delivery = jobs.prepare_delivery_replacing("copy-joined".into(), "original-project".into(),
         dir.path().join("copy.partial").to_string_lossy().into(), dir.path().join("copy.wav").to_string_lossy().into(),
-        DeliverySource::Copy { path: source.to_string_lossy().into(), media_ref: "media_source".into() }).unwrap();
+        DeliverySource::Copy { path: source.to_string_lossy().into(), media_ref: "media_source".into() }, true).unwrap();
       std::fs::write(&delivery.dest_path, b"previous destination").unwrap();
       let first_owner = jobs.clone();
       let first_id = delivery.id.clone();
@@ -6494,7 +6564,7 @@ mod export_delivery_tests {
         assert!(!persisted.producer_complete);
       } else {
         jobs.verify_delivery(&delivery.id).unwrap();
-        jobs.publish_delivery(&delivery.id).unwrap();
+        jobs.publish_delivery_replacing(&delivery.id, true).unwrap();
         assert_eq!(std::fs::read(&delivery.dest_path).unwrap(), b"one admitted copy source");
       }
     }
@@ -6540,9 +6610,9 @@ mod export_delivery_tests {
       let source = dir.path().join("source.wav");
       std::fs::write(&source, b"copy made while the late page was held").unwrap();
       let jobs = owner(&dir.path().join("journal"));
-      let delivery = jobs.prepare_delivery("copy-late-join".into(), "original-project".into(),
+      let delivery = jobs.prepare_delivery_replacing("copy-late-join".into(), "original-project".into(),
         dir.path().join("copy.partial").to_string_lossy().into(), dir.path().join("copy.wav").to_string_lossy().into(),
-        DeliverySource::Copy { path: source.to_string_lossy().into(), media_ref: "media_source".into() }).unwrap();
+        DeliverySource::Copy { path: source.to_string_lossy().into(), media_ref: "media_source".into() }, true).unwrap();
       std::fs::write(&delivery.dest_path, b"previous destination").unwrap();
       let (found, pending) = std::sync::mpsc::channel();
       let (resume, gate) = std::sync::mpsc::channel::<()>();
@@ -6570,7 +6640,7 @@ mod export_delivery_tests {
         assert_eq!(outcome, Ok(()), "the copy succeeded, so the page that joined it must too");
         assert_eq!(job.code, Some(0));
         jobs.verify_delivery(&delivery.id).unwrap();
-        jobs.publish_delivery(&delivery.id).unwrap();
+        jobs.publish_delivery_replacing(&delivery.id, true).unwrap();
         assert_eq!(std::fs::read(&delivery.dest_path).unwrap(), b"copy made while the late page was held");
       }
       assert_eq!(std::fs::read(&source).unwrap(), b"copy made while the late page was held");
@@ -7110,14 +7180,14 @@ mod export_delivery_tests {
     jobs.prepare_delivery("unavailable-peer".into(), "original-project".into(),
       dir.path().join("unavailable.partial").to_string_lossy().into(), dir.path().join("unavailable-result.mp4").to_string_lossy().into(),
       DeliverySource::Render { paths: vec![unavailable.to_string_lossy().into()] }).unwrap();
-    let delivery = jobs.prepare_delivery("ready-independent".into(), "original-project".into(),
+    let delivery = jobs.prepare_delivery_replacing("ready-independent".into(), "original-project".into(),
       dir.path().join("ready.partial").to_string_lossy().into(), dir.path().join("ready-result.wav").to_string_lossy().into(),
-      DeliverySource::Copy { path: source.to_string_lossy().into(), media_ref: "media_ready".into() }).unwrap();
+      DeliverySource::Copy { path: source.to_string_lossy().into(), media_ref: "media_ready".into() }, true).unwrap();
     jobs.copy_delivery(&delivery.id).unwrap();
     jobs.verify_delivery(&delivery.id).unwrap();
     std::fs::write(&delivery.dest_path, b"previous unrelated delivery").unwrap();
     std::fs::remove_file(&unavailable).unwrap();
-    jobs.publish_delivery(&delivery.id).unwrap();
+    jobs.publish_delivery_replacing(&delivery.id, true).unwrap();
     assert_eq!(std::fs::read(&delivery.dest_path).unwrap(), b"ready verified artifact bytes");
     assert_eq!(std::fs::read(&source).unwrap(), b"ready verified artifact bytes");
     assert!(jobs.with_unleased_path(dir.path(), || std::fs::remove_dir_all(dir.path()).map_err(|error| error.to_string())).is_err());
@@ -7356,10 +7426,10 @@ mod export_delivery_tests {
       let jobs = jobs.with_export_root(directory.path().join("journal")).unwrap();
       let destination = directory.path().join("delivered.wav");
       std::fs::write(&destination, b"previous complete file").unwrap();
-      let delivery = jobs.prepare_delivery(format!("allocated-{producer}"), "original-project".into(),
+      let delivery = jobs.prepare_delivery_replacing(format!("allocated-{producer}"), "original-project".into(),
         directory.path().join("result.partial").to_string_lossy().into(), destination.to_string_lossy().into(),
         if producer == "copy" { DeliverySource::Copy { path: source.to_string_lossy().into(), media_ref: "media_source".into() } }
-        else { DeliverySource::Render { paths: vec![source.to_string_lossy().into()] } }).unwrap();
+        else { DeliverySource::Render { paths: vec![source.to_string_lossy().into()] } }, true).unwrap();
       let capture = if producer == "capture" {
         let cwd = jobs.stage_render_scratch(&delivery.id, vec![], vec![]).unwrap();
         let target = Path::new(&cwd).join("part.nut");
@@ -7399,7 +7469,7 @@ mod export_delivery_tests {
           jobs.copy_delivery(&delivery.id).unwrap();
           assert_eq!(std::fs::read(&delivery.stage_path).unwrap(), bytes);
           jobs.verify_delivery(&delivery.id).unwrap();
-          jobs.publish_delivery(&delivery.id).unwrap();
+          jobs.publish_delivery_replacing(&delivery.id, true).unwrap();
           assert_eq!(std::fs::read(&delivery.dest_path).unwrap(), bytes);
         }
         "capture" => {
@@ -7449,9 +7519,9 @@ mod export_delivery_tests {
     let stage = directory.path().join("result.partial");
     let destination = directory.path().join("result.wav");
     std::fs::write(&destination, b"previous complete file").unwrap();
-    let prepare = || restored.prepare_delivery("copy-after-allocated-restart".into(), "original-project".into(),
+    let prepare = || restored.prepare_delivery_replacing("copy-after-allocated-restart".into(), "original-project".into(),
       stage.to_string_lossy().into(), destination.to_string_lossy().into(),
-      DeliverySource::Copy { path: source.to_string_lossy().into(), media_ref: "media_source".into() });
+      DeliverySource::Copy { path: source.to_string_lossy().into(), media_ref: "media_source".into() }, true);
     assert!(prepare().unwrap_err().contains("allocation budget"));
     assert!(!stage.exists());
     assert!(!directory.path().join("journal").join("copy-after-allocated-restart.json").exists());
@@ -7463,7 +7533,7 @@ mod export_delivery_tests {
     restored.copy_delivery(&delivery.id).unwrap();
     assert_eq!(std::fs::read(&delivery.stage_path).unwrap(), bytes);
     restored.verify_delivery(&delivery.id).unwrap();
-    restored.publish_delivery(&delivery.id).unwrap();
+    restored.publish_delivery_replacing(&delivery.id, true).unwrap();
     assert_eq!(std::fs::read(&delivery.dest_path).unwrap(), bytes);
     restored.complete_delivery(&delivery.id).unwrap();
     assert_eq!(restored.workspace.available_bytes(), 8 * unit);
@@ -7631,9 +7701,9 @@ mod export_delivery_tests {
       let mut jobs = owner(&directory.path().join("journal"));
       jobs.workspace = Workspace::new(64);
       jobs.workspace.account_existing("peer", 32, 1).unwrap();
-      let delivery = jobs.prepare_delivery("shared-copy-budget".into(), "original-project".into(),
+      let delivery = jobs.prepare_delivery_replacing("shared-copy-budget".into(), "original-project".into(),
         directory.path().join("copy.partial").to_string_lossy().into(), destination.to_string_lossy().into(),
-        DeliverySource::Copy { path: source.to_string_lossy().into(), media_ref: "media_source".into() }).unwrap();
+        DeliverySource::Copy { path: source.to_string_lossy().into(), media_ref: "media_source".into() }, true).unwrap();
       let copied = jobs.copy_delivery(&delivery.id);
       if size > 32 {
         assert!(copied.is_err(), "copy ignored scratch retained by another export");
@@ -7649,7 +7719,7 @@ mod export_delivery_tests {
         drop(blocked);
         assert!(!scratch.exists());
         jobs.verify_delivery(&delivery.id).unwrap();
-        jobs.publish_delivery(&delivery.id).unwrap();
+        jobs.publish_delivery_replacing(&delivery.id, true).unwrap();
         assert_eq!(std::fs::read(&destination).unwrap(), bytes);
         assert_eq!(jobs.workspace.available_bytes(), 32);
       }

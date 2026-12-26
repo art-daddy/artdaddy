@@ -54,6 +54,7 @@ import {
   describeTryAgain,
   describeWaiting,
   failureOf,
+  KEPT_COPY_LINE,
   KEPT_FILM_LINE,
   nextWordsChangeAt,
   SAVE_ELSEWHERE_LINE,
@@ -311,7 +312,11 @@ export default function ExportCard({
           failureOf(r.error).code === "memory_limit"
             ? (restartWords(r.restartReason)?.failedAgain ?? null)
             : null;
-        const detail = kept ? KEPT_FILM_LINE : (failedAgain ?? result.detail);
+        const detail = kept
+          ? r.copy
+            ? KEPT_COPY_LINE
+            : KEPT_FILM_LINE
+          : (failedAgain ?? result.detail);
         const tryAgain = kept
           ? ""
           : r.state === "failed" && r.canRetry

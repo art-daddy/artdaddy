@@ -338,6 +338,7 @@ function noteRestartDecision(
 
 export function localDeliveryPort(store: ProjectStoreAccess): ExportDeliveryPort {
   const entries = new Map<string, ExportDelivery>();
+  const replaceable = new Set<string>();
   const scratch = new Map<string, string>();
   const entry = (id: string) => {
     const value = entries.get(id);
@@ -348,6 +349,15 @@ export function localDeliveryPort(store: ProjectStoreAccess): ExportDeliveryPort
     const probe = await store.probeMedia(file, 0);
     if (!probe || probe.size <= 0) throw new Error("streaming artifact identity is unavailable");
     return { sha256: probe.sha256, size: probe.size };
+  };
+  // What the native delivery saves beside a file it may not replace (jobs.rs `beside_destination`).
+  const besideName = async (dest: string) => {
+    const dot = dest.lastIndexOf(".");
+    const named = dot > dest.lastIndexOf("/") + 1;
+    const [stem, ext] = named ? [dest.slice(0, dot), dest.slice(dot)] : [dest, ""];
+    for (let n = 2; n <= 1000; n++)
+      if (!(await store.exists(`${stem} ${n}${ext}`))) return `${stem} ${n}${ext}`;
+    throw new Error("no free name beside the export's destination");
   };
   return {
     protocol: async () => EXPORT_PROTOCOL_VERSION,
@@ -376,9 +386,10 @@ export function localDeliveryPort(store: ProjectStoreAccess): ExportDeliveryPort
       }
       return cwd;
     },
-    prepare: async (id, projectDir, stagePath, destPath, source) => {
+    prepare: async (id, projectDir, stagePath, destPath, source, replace) => {
       if (!store.canRename || stagePath === destPath)
         throw new Error("export needs a distinct atomic staging path");
+      if (replace) replaceable.add(id);
       const value: ExportDelivery = {
         version: 1,
         id,
@@ -406,7 +417,7 @@ export function localDeliveryPort(store: ProjectStoreAccess): ExportDeliveryPort
       value.state = "verified";
       return { ...value };
     },
-    publish: async (id) => {
+    publish: async (id, replace) => {
       const value = entry(id);
       if (value.state !== "verified" && value.state !== "publishing" && value.state !== "published")
         throw new Error("export intent is not verified");
@@ -421,7 +432,11 @@ export function localDeliveryPort(store: ProjectStoreAccess): ExportDeliveryPort
       const currentState = entry(id).state;
       if (currentState === "cancelled" || currentState === "failed")
         throw new Error("export intent was cancelled or failed");
-      if (staged) await store.rename(value.stage_path, value.dest_path);
+      if (staged) {
+        if (!(replace && replaceable.has(id)) && (await store.exists(value.dest_path)))
+          value.dest_path = await besideName(value.dest_path);
+        await store.rename(value.stage_path, value.dest_path);
+      }
       value.state = "published";
       return { ...value };
     },
@@ -522,6 +537,8 @@ export interface ExportRecord {
   canRetry?: true;
   /** Its film was made and is kept, but could not be checked or saved: Try again looks for it again and makes nothing anew. */
   kept?: true;
+  /** A {@link kept} file is a copy of a library file. */
+  copy?: true;
   /** Try again was pressed and the new export is being started. */
   retrying?: true;
   /** The app is starting this export again by itself (its attempt ended for lack of memory): what the row says in the
@@ -1510,6 +1527,9 @@ export interface ExportSpec {
   /** A library file delivered as it is: no encode, and the delivered row names
    *  this library ref rather than cataloguing the same bytes a second time. */
   copyOf?: string;
+  /** The person chose `destPath` with Save As for this export, the one case in which saving may replace a file there; any
+   *  other export is saved beside what it finds (src-tauri jobs.rs `move_into_place`). */
+  mayReplace?: true;
   /** The account that asked for this export, captured as the request is submitted (before the
    *  confirmation, the native admission or any other wait, in any of which the signed-in account can
    *  change). It is what the export is reported under. A render also carries it in its telemetry meta
@@ -2558,6 +2578,7 @@ async function admitExport(
           spec.copyOf
             ? { kind: "copy", path: copyPath!, media_ref: spec.copyOf }
             : { kind: "render", paths: [...spec.dependencies] },
+          spec.mayReplace,
         );
         lease?.assertCanCommit();
         if (!spec.store.sessionLive() || spec.submissionSignal?.aborted)
@@ -2926,6 +2947,7 @@ async function encode(spec: ExportSpec, ledger: Ledger, jobId: string, key: stri
       ledger,
       supervisor: spec.supervisor,
       copyOf: spec.copyOf,
+      mayReplace: spec.mayReplace,
       batch: spec.batch,
       run,
       story,
@@ -2956,6 +2978,8 @@ interface Settle {
   ledger: Ledger;
   supervisor?: JobSupervisor;
   copyOf?: string;
+  /** {@link ExportSpec.mayReplace}; absent for an adopted export. */
+  mayReplace?: true;
   batch?: string;
   run: RunOutcome;
   /** What happened to this export so far, to be finished and reported (absent for an adopted one). */
@@ -3001,9 +3025,9 @@ async function settle(x: Settle): Promise<void> {
     publishedIdentity = published.identity;
     publicationPending = false;
     await releaseStaging(x.stagePath);
-    // A recovery (a later launch than the one that admitted the export) that found a file at the destination left it as
-    // it was and saved the export beside it (src-tauri jobs.rs `recovered_publication_target`): from here the export is
-    // the file it was saved as, and the person, the assistant and the library are told why its name is not the one asked.
+    // An app process asked to replace nothing, or to finish an export of an earlier launch, saves the export beside a file
+    // it finds at the destination (src-tauri jobs.rs `move_into_place`): from here the export is the file it was saved as,
+    // and the person, the assistant and the library are told why its name is not the one asked.
     const savedAs = published.dest_path.split(/[\\/]/).pop() ?? "";
     const cut = Math.max(x.destPath.lastIndexOf("/"), x.destPath.lastIndexOf("\\"));
     const asked = x.destPath.slice(cut + 1);
@@ -3024,12 +3048,12 @@ async function settle(x: Settle): Promise<void> {
       publicationPending = true;
       let published: ExportDelivery;
       try {
-        published = await port.publish(x.jobId);
+        published = await port.publish(x.jobId, x.mayReplace);
       } catch (error) {
         const receipt = (await port.list()).find((intent) => intent.id === x.jobId);
         if (!receipt?.identity || (receipt.state !== "publishing" && receipt.state !== "published"))
           throw error;
-        published = await port.publish(x.jobId);
+        published = await port.publish(x.jobId, x.mayReplace);
       }
       await saved(published);
     } catch (e) {
@@ -3066,10 +3090,10 @@ async function settle(x: Settle): Promise<void> {
         error = "export cancelled";
         stderrTail = undefined;
       }
-      // A film whose encoder finished, which the app process would not give up, was not found bad: it stays for another look.
+      // A film whose encoder or copy finished, which the app process would not give up, was not found bad: it stays for another
+      // look.
       kept =
         !cancelled &&
-        !x.copyOf &&
         !!receipt?.producer_complete &&
         ["prepared", "verified", "publishing"].includes(receipt.state);
       publicationPending =
@@ -3187,7 +3211,13 @@ async function settle(x: Settle): Promise<void> {
             ...(chipFailure ? { chipFailed: true as const } : {}),
             ...(stderrTail ? { stderrTail } : {}),
             ...(warnings.length ? { warnings } : {}),
-            ...(kept ? { kept: true as const, canRetry: true as const } : {}),
+            ...(kept
+              ? {
+                  kept: true as const,
+                  canRetry: true as const,
+                  ...(x.copyOf ? { copy: true as const } : {}),
+                }
+              : {}),
           },
     );
 
@@ -3705,6 +3735,7 @@ export async function adoptExports(
         ...(current.kept
           ? {
               kept: undefined,
+              copy: undefined,
               canRetry: retries.has(v.id) ? true : undefined,
               retrying: undefined,
               stderrTail: undefined,

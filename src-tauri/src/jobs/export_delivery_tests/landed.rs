@@ -9,15 +9,32 @@ fn verified(jobs: &Supervisor, dir: &Path, id: &str) -> ExportDelivery {
   jobs.verify_delivery(id).unwrap()
 }
 
-/// What an app leaves that stopped at its move: the record says "publishing", and the partial holds the film.
-fn stopped_at_its_move(root: &Path, dir: &Path, id: &str) -> ExportDelivery {
-  let jobs = owner(root);
-  verified(&jobs, dir, id);
+/// An export asked for `name`, made (rendered, or copied from a library file) and checked.
+fn made(jobs: &Supervisor, dir: &Path, name: &str, copy: bool) -> ExportDelivery {
+  let source = dir.join("library.mp4");
+  if copy { std::fs::write(&source, FILM).unwrap(); }
+  let delivery = jobs.prepare_delivery("export".into(), "original-project".into(),
+    dir.join(format!("{name}.partial")).to_string_lossy().into(), dir.join(name).to_string_lossy().into(),
+    if copy { DeliverySource::Copy { path: source.to_string_lossy().into(), media_ref: "media_source".into() } }
+    else { DeliverySource::Render { paths: Vec::new() } }).unwrap();
+  if copy { jobs.copy_delivery(&delivery.id).unwrap(); } else { render_bytes(jobs, &delivery, FILM); }
+  jobs.verify_delivery(&delivery.id).unwrap()
+}
+
+/// The record as an app leaves it that stopped at its move.
+fn at_its_move(jobs: &Supervisor, id: &str) -> ExportDelivery {
   let mut entries = jobs.deliveries.lock().unwrap();
   let entry = entries.get_mut(id).unwrap();
   entry.state = "publishing".into();
   persist_delivery(jobs.journal().unwrap(), entry).unwrap();
   entry.clone()
+}
+
+/// What an app leaves that stopped at its move: the record says "publishing", and the partial holds the film.
+fn stopped_at_its_move(root: &Path, dir: &Path, id: &str) -> ExportDelivery {
+  let jobs = owner(root);
+  verified(&jobs, dir, id);
+  at_its_move(&jobs, id)
 }
 
 fn state(jobs: &Supervisor, id: &str) -> String {
@@ -166,6 +183,124 @@ fn a_film_kept_for_another_try_replaces_nothing() {
   assert_ne!(saved.dest_path, delivery.dest_path);
   assert_eq!(std::fs::read(&delivery.dest_path).unwrap(), b"a newer film");
   assert_eq!(std::fs::read(&saved.dest_path).unwrap(), FILM);
+}
+
+/// A name that was free when the export was admitted can hold a file by the time the film is moved there, so the move itself
+/// refuses to replace one: the film goes to the next free name beside it, and the record says where.
+#[test]
+fn a_file_saved_at_the_destination_while_an_export_is_made_is_left_as_it_is() {
+  for (asked, there, saved) in [
+    ("reel.mp4", &["reel.mp4"][..], "reel 2.mp4"),
+    ("reel.mp4", &["reel.mp4", "reel 2.mp4"][..], "reel 3.mp4"),
+    ("reel 2.mp4", &["reel 2.mp4"][..], "reel 2 2.mp4"),
+  ] {
+    for (copy, restart) in [(false, false), (true, false), (false, true), (true, true)] {
+      let case = format!("{asked}, copy {copy}, restart {restart}");
+      let dir = tempfile::tempdir().unwrap();
+      let root = dir.path().join("journal");
+      let mut jobs = owner(&root);
+      let delivery = made(&jobs, dir.path(), asked, copy);
+      for name in there { std::fs::write(dir.path().join(name), b"another film").unwrap(); }
+      if restart {
+        jobs = owner(&root);
+        jobs.recover_exports();
+      }
+      let published = jobs.publish_delivery(&delivery.id).unwrap();
+      for name in there { assert_eq!(std::fs::read(dir.path().join(name)).unwrap(), b"another film", "{case}: {name}"); }
+      assert_eq!(Path::new(&published.dest_path).file_name().unwrap(), saved, "{case}");
+      assert_eq!(std::fs::read(&published.dest_path).unwrap(), FILM, "{case}");
+      assert!(!Path::new(&delivery.stage_path).exists(), "{case}");
+      let record = owner(&root).delivery_list().remove(0);
+      assert_eq!((record.state.as_str(), record.dest_path.as_str()), ("published", published.dest_path.as_str()), "{case}");
+    }
+  }
+}
+
+/// The move itself refuses to replace: a file saved at the name after the last look at it is kept too, and a name that is
+/// taken before every move ends the try with the film still in its partial.
+#[test]
+fn a_file_saved_at_the_destination_just_before_the_move_is_left_as_it_is() {
+  for every_name in [false, true] {
+    let dir = tempfile::tempdir().unwrap();
+    let mut jobs = owner(&dir.path().join("journal"));
+    let delivery = verified(&jobs, dir.path(), "late");
+    let moves = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = moves.clone();
+    jobs.move_hook = Some(Arc::new(move |to: &Path| {
+      if counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 || every_name {
+        std::fs::write(to, b"saved a moment ago").unwrap();
+      }
+    }));
+    let published = jobs.publish_delivery(&delivery.id);
+    assert_eq!(std::fs::read(&delivery.dest_path).unwrap(), b"saved a moment ago", "every name {every_name}");
+    if every_name {
+      let said = published.unwrap_err();
+      assert!(said.starts_with(SAVE_FAILED), "{said}");
+      assert!(moves.load(std::sync::atomic::Ordering::SeqCst) < 20, "it gives up");
+      assert_eq!(state(&jobs, &delivery.id), "verified");
+      assert_eq!(std::fs::read(&delivery.stage_path).unwrap(), FILM);
+    } else {
+      let published = published.unwrap();
+      assert_ne!(published.dest_path, delivery.dest_path);
+      assert_eq!(std::fs::read(&published.dest_path).unwrap(), FILM);
+    }
+  }
+}
+
+/// What the person chose with Save As is replaced, by the launch that admitted the export and was asked to, and by no other:
+/// not after a restart, not for a film kept for another try, not for a publication or an admission that does not say so.
+#[test]
+fn only_a_fresh_save_as_replaces_what_is_at_its_destination() {
+  for (admitted, asked, kept, restart, replaced) in [
+    (true, true, false, false, true),
+    (false, true, false, false, false),
+    (true, false, false, false, false),
+    (true, true, true, false, false),
+    (true, true, false, true, false),
+  ] {
+    let case = format!("admitted {admitted}, asked {asked}, kept {kept}, restart {restart}");
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("journal");
+    let mut jobs = owner(&root);
+    let delivery = jobs.prepare_delivery_replacing("chosen".into(), "original-project".into(),
+      dir.path().join("chosen.partial").to_string_lossy().into(), dir.path().join("chosen.mp4").to_string_lossy().into(),
+      DeliverySource::Render { paths: Vec::new() }, admitted).unwrap();
+    render_bytes(&jobs, &delivery, FILM);
+    jobs.verify_delivery(&delivery.id).unwrap();
+    std::fs::write(&delivery.dest_path, b"the older export").unwrap();
+    if kept { assert!(!jobs.fail_checked(&delivery.id, Some(true)).unwrap()); }
+    if restart { jobs = owner(&root); }
+    let published = jobs.publish_delivery_replacing(&delivery.id, asked).unwrap();
+    assert_eq!(published.dest_path == delivery.dest_path, replaced, "{case}");
+    assert_eq!(std::fs::read(&published.dest_path).unwrap(), FILM, "{case}");
+    if !replaced { assert_eq!(std::fs::read(&delivery.dest_path).unwrap(), b"the older export", "{case}"); }
+  }
+}
+
+/// A library copy is as finished as a rendered film: while its partial or its destination cannot be read, nothing about it
+/// is found wrong, and it is kept for a later finish.
+#[cfg(windows)]
+#[test]
+fn a_finished_export_is_not_marked_failed_while_a_file_of_it_cannot_be_read() {
+  for (copy, moved) in [(false, false), (true, false), (false, true), (true, true)] {
+    let case = format!("copy {copy}, moved {moved}");
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("journal");
+    let delivery = {
+      let jobs = owner(&root);
+      let delivery = made(&jobs, dir.path(), "reel.mp4", copy);
+      at_its_move(&jobs, &delivery.id)
+    };
+    if moved { std::fs::rename(&delivery.stage_path, &delivery.dest_path).unwrap(); }
+    let jobs = owner(&root);
+    let holder = held(if moved { &delivery.dest_path } else { &delivery.stage_path });
+    assert!(jobs.publish_delivery(&delivery.id).is_err(), "{case}");
+    assert!(!jobs.fail_delivery(&delivery.id).unwrap(), "{case}: not marked failed");
+    assert!(!jobs.fail_checked(&delivery.id, Some(false)).unwrap(), "{case}: nor on the page's word");
+    drop(holder);
+    assert_eq!(jobs.publish_delivery(&delivery.id).unwrap().state, "published", "{case}");
+    assert_eq!(std::fs::read(&delivery.dest_path).unwrap(), FILM, "{case}");
+  }
 }
 
 #[test]

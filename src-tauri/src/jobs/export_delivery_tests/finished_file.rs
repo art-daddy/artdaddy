@@ -176,8 +176,9 @@ fn a_whole_film_is_saved_however_it_was_made() {
     let dir = tempfile::tempdir().unwrap();
     let (jobs, delivery) = rendered(dir.path(), &film);
     jobs.verify_delivery(&delivery.id).unwrap_or_else(|said| panic!("{how}: {said}"));
-    jobs.publish_delivery(&delivery.id).unwrap_or_else(|said| panic!("{how}: {said}"));
-    let saved = std::fs::read(&delivery.dest_path).unwrap();
+    let published = jobs.publish_delivery(&delivery.id).unwrap_or_else(|said| panic!("{how}: {said}"));
+    assert_eq!(std::fs::read(&delivery.dest_path).unwrap(), BEFORE, "{how}: the file already there was touched");
+    let saved = std::fs::read(&published.dest_path).unwrap();
     assert!(saved == film, "{how}: other bytes were saved");
     assert!(played(work.path(), &saved).is_some(), "{how}: what was saved does not play");
 

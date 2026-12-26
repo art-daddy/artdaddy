@@ -6574,6 +6574,9 @@ export async function exportTimelineTool(
       ok: false,
       error: `an export to ${dest.filename} is already queued or running; wait for it or choose another name.`,
     };
+  // Only the person's own Save As for this export may replace the file it names; the app's own restart of such an export
+  // goes on with that leave, a Try again never does. The app process holds to it at the move itself (jobs.rs `move_into_place`).
+  const mayReplace = !noReplace && !folder && !dest.defaulted;
   // The plan is built against the STAGING path, so the destination only ever receives a finished
   // file. Built here, in the turn, because this is what can still refuse the request. Hidden and
   // without a video extension, so a partial left by a crash cannot pass for a video (UJ-022); the
@@ -6635,6 +6638,7 @@ export async function exportTimelineTool(
     {
       // This request owns where its file goes, so the question about its room can offer another folder.
       movable: true,
+      ...(mayReplace ? { mayReplace: true as const } : {}),
       // It is offered the retry below, which the app's own restart runs through (render.ts `planned`).
       restartable: true,
       ...(moved?.story ? { story: moved.story } : {}),
@@ -6857,6 +6861,8 @@ export interface Carried {
   restartable?: true;
   /** The request owns where its file goes (see {@link ExportSpec.movable}). */
   movable?: true;
+  /** See {@link ExportSpec.mayReplace}. */
+  mayReplace?: true;
   /** What happened to the request before it started again at another folder (the one story of both). */
   story?: ExportStory;
   /** What the person already said Start anyway to before the move: not asked again. */
@@ -7268,6 +7274,7 @@ export async function prepareRenderSubmission(
       ? { retry: { ...request.retry, ...(carry?.moved ? { moved: true as const } : {}) } }
       : {}),
     ...(carry?.movable ? { movable: true as const } : {}),
+    ...(carry?.mayReplace ? { mayReplace: true as const } : {}),
     ...(carry?.story ? { story: carry.story } : {}),
     ...(carry?.waived?.length ? { waived: carry.waived } : {}),
     ...(carry?.restart ? { restart: carry.restart } : {}),

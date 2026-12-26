@@ -365,9 +365,9 @@ export function longRunNoteForAssistant(): string {
   return `Waiting for your answer: ${describeLongRunQuestion().toLowerCase()}. ArtDaddy is asking on the export card, in its window, whether to keep going or stop; the export keeps running meanwhile, and the app does not stop it by itself. Pass this on to the person, and do not cancel the export unless their latest message asks you to stop it.`;
 }
 
-/** What the card, the assistant and the library are told when a film the app process saved late (after the app was started again, or
- *  one it kept for another try) found a file at its destination. That save replaces nothing, whatever the file is: it is left as it
- *  was, and the export is saved beside it under the next free name, as a default destination is numbered. */
+/** What the card, the assistant and the library are told when the app process saved a film beside a file it found at its
+ *  destination, which it was not to replace: that file is left as it was, and the export is saved under the next free name,
+ *  as a default destination is numbered. */
 export function savedBesideNote(asked: string, savedAs: string): string {
   return `A file was already at “${asked}”, so this export was saved beside it as “${savedAs}”. That file was not touched.`;
 }
@@ -615,6 +615,10 @@ export const SAVE_ELSEWHERE_LINE =
 /** What the card says of a film that was made and is kept, but could not be checked or saved (exportQueue.ts `kept`). */
 export const KEPT_FILM_LINE =
   "The video is made and kept, but couldn't be checked and saved yet. If a drive was disconnected, connect it, then try again: it is not made again.";
+
+/** The same of a kept copy of a library file. */
+export const KEPT_COPY_LINE =
+  "The file is copied and kept, but couldn't be checked and saved yet. If a drive was disconnected, connect it, then try again: it is not copied again.";
 
 const PLAIN: Record<ExportReasonCode, string> = {
   none: "The export finished.",
