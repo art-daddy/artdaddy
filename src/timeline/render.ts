@@ -2836,9 +2836,11 @@ function buildSingleRenderCommandOnce(
     const ownStack = own ? worksOnOnePicture(r.preAlpha, r.customs) : 0;
     const ownAll = own !== null && ownStack === r.preAlpha.length;
     // The source's decoded pictures, as the decoder gives them (or as its own graph does); a layer asked for its first picture also feeds one branch
-    // that takes it.
+    // that takes it. `scale` first, where the pictures of a clip's own graph come in: it converts their colour to the main graph's, as each clip's
+    // own scale does in one graph. Without it ffmpeg converted every other clip to an untagged file's colour, so all of them came out shifted.
+    // `eval=frame`: it follows their size where that changes (into a zoom), instead of holding the first one.
     const source = own
-      ? `[own${i}]trim=duration=${fmtUs(usOf(inp.so) - usOf(inp.si))},` +
+      ? `[own${i}]scale=eval=frame,trim=duration=${fmtUs(usOf(inp.so) - usOf(inp.si))},` +
         (own.ends === null ? "" : `trim=end=${fmtUs(usOf(own.ends))},`)
       : `[${r.inputIdx}:v]`;
     const decoded = askFirst?.[i] ? `${source}split=2[jin${i}][jpf${i}];[jin${i}]` : source;

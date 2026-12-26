@@ -6,7 +6,7 @@
 // Judged on the pictures the shipped ffmpeg makes of the app's own plan, never on the plan's text. A file that changes is joined from one-second pieces,
 // and so are its two twins that do not change: one of the wide pieces only, one of the square ones. The same edit is exported with all three, so every
 // frame is known: the wide twin's while the file is wide, the square twin's from the change on. They are compared bit for bit, except where a picture
-// has to take its box along (through a zoom, or what remembers pictures, like denoise): there it is near its twin's, to a pixel (`near`).
+// has to take its box along (through a zoom, or what remembers pictures, like denoise): there it is near its twin's, to a pixel or two (`near`).
 //
 //   npx vitest run --config vitest.smoke.config.ts src/timeline/pictureChanges.smoke.e2e.ts
 import { promises as fsp } from "node:fs";
@@ -44,6 +44,9 @@ const HANG_MS = 120_000;
 vi.setConfig({ testTimeout: 5 * HANG_MS });
 const ENGINES = ["file-sequence-v1", "partition-pipes-v1"] as const;
 const TOLERANCE = process.arch === "arm64" ? EXPORT_TOLERANCE.arm64 : EXPORT_TOLERANCE.x64;
+/** A zoom with more to run is built in one more step through the clip's own graph, so its picture lands up to 2 pixels from its twin's, and one that
+ *  is turned too has edges that antialias differently: a block at an edge may differ by much while the whole stays as close as any other. */
+const ZOOM_TOLERANCE = { mean: TOLERANCE.mean, max: 96 };
 
 type Size = "wide" | "square";
 /** The size of a file's picture in each of its seconds. */
@@ -166,8 +169,8 @@ interface Shot {
   from?: number;
   speed?: number;
   look?: Rec;
-  /** Its picture takes its box along: compared in the means of small blocks, wherever in so many pixels its twin's is. */
-  near?: 0 | 1;
+  /** Its picture takes its box along: compared in the means of small blocks, wherever in so many pixels its twin's is (2: a zoom, `ZOOM_TOLERANCE`). */
+  near?: 0 | 1 | 2;
 }
 type Edit = { tracks: Shot[][]; twice?: true };
 
@@ -305,7 +308,8 @@ async function expectTwins(
     if (picture.equals(right)) return [];
     const shot = shotAt(edit, frame);
     const far = apart(picture, right, shot?.near);
-    if (shot?.near !== undefined && within(far, TOLERANCE)) return [];
+    if (shot?.near !== undefined && within(far, shot.near === 2 ? ZOOM_TOLERANCE : TOLERANCE))
+      return [];
     return [
       `frame ${frame} (${shot?.plays}, ${JSON.stringify(shot?.look)}, ${size}): ${told(far)}`,
     ];
@@ -414,7 +418,7 @@ describe("art-daddy/backlog#1100: an export of a video whose picture changes siz
         { ...zoom, opacity: 0.6 },
         { ...zoom, rotate: 12 },
         { ...zoom, effects: [blur, denoise], glow: 40 },
-      ].map((look) => ({ look, near: 1 as const })),
+      ].map((look) => ({ look, near: 2 as const })),
     ),
   ];
   it.each(ENGINES)("keeps each thing done to its picture (%s)", async (engine) => {

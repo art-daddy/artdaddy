@@ -29,6 +29,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { useExportJob } from "../store/exportJob";
 import { FakeJobs } from "../test/fakeJobs";
+import { EXPORT_TOLERANCE, difference, pool, within } from "../test/frameParity";
 import { PICTURE_RULE } from "../test/pictureRule";
 import type { ClientToolContext } from "../tools/context";
 import { __resetJobSupervisor, __setJobSupervisor, type JobSpec } from "../tools/jobSupervisor";
@@ -45,10 +46,11 @@ import {
   resetE2EDocuments,
   runNativeRenderSequence,
 } from "../tools/__e2e";
-import { ensureTimeline } from "./engine";
+import { ensureTimeline, replaceTimeline } from "./engine";
 import { chipVideoArgs, type ChipMaker } from "./exportEncoder";
 import { exportTool } from "./exportItems";
 import { localDeliveryPort, whenExportEnds, whenExportsSettle } from "./exportQueue";
+import type { Timeline } from "./model";
 import { setCanvasTool } from "./ops";
 import { addClipsTool, addTextClipsTool } from "./placement";
 import { setTransitionTool } from "./props";
@@ -434,6 +436,7 @@ async function exportAs(
   ctx: ClientToolContext,
   args: Rec,
   today: boolean,
+  framesOnly = false,
 ): Promise<Exported> {
   const label = `${project.name}-${today ? "today" : "automatic"}`;
   const framesDir = joinPath(ROOT, `${label}-frames`);
@@ -442,7 +445,7 @@ async function exportAs(
   const chipEncodes = project.mode === "fast";
   // The chip encodes here: its own file is delivered, and the lossless job runs beside it. It does not (CI, another maker): the lossless job's
   // file is delivered and is the one compared, so each export runs one job, not two.
-  const chipHere = chipEncodes && REAL && project.maker === "amd";
+  const chipHere = chipEncodes && REAL && project.maker === "amd" && !framesOnly;
   const got: {
     spec?: JobSpec;
     staged?: Record<string, string>;
@@ -958,4 +961,285 @@ describe("an export the rule leaves alone is today's export: the same job, and t
         expect(todays(entry.lossless as Rec), "the lossless file: today's packets").toBe(true);
       expect(todays(entry.delivered as Rec), "the delivered file: today's packets").toBe(true);
     }, 900_000);
+});
+
+// ---- A video whose picture size changes partway (art-daddy/backlog#1137) ----------------------------------------------------------------
+
+/** Two pictures that move in every frame and differ everywhere, one wide and one tall. */
+const SHAPES = { wide: ["640x360", 0], tall: ["360x640", 90] } as const;
+type Shape = keyof typeof SHAPES;
+/** Two seconds of each shape, joined without converting them (a recording whose size changed while it ran): `lp` wide then tall, `pl` the
+ *  other way round, and each shape's twin of one size. */
+const VERSIONS = {
+  lp: ["wide", "tall"],
+  pl: ["tall", "wide"],
+  wide: ["wide", "wide"],
+  tall: ["tall", "tall"],
+} as const satisfies Record<string, readonly [Shape, Shape]>;
+
+async function joined(version: keyof typeof VERSIONS, tagged = true): Promise<string> {
+  const name = tagged ? "" : "-bare";
+  const piece = async (shape: Shape, half: number): Promise<string> => {
+    const file = joinPath(ROOT, `${shape}-${half}${name}.mkv`);
+    if (sources[file]) return sources[file];
+    const [size, hue] = SHAPES[shape];
+    // Tagged as the steady pattern is (a camera's file), or left untagged (a screen recording's).
+    const tags = tagged
+      ? ["-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
+          "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv"]
+      : []; // prettier-ignore
+    await ff([
+      "-y", "-v", "error", "-f", "lavfi", "-i", `testsrc2=s=${size}:r=30:d=4,hue=h=${hue}`,
+      "-ss", String(2 * half), "-t", "2", ...tags, "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18", "-g", "30", "-pix_fmt", "yuv420p", file,
+    ]); // prettier-ignore
+    return (sources[file] = file);
+  };
+  const file = joinPath(ROOT, `${version}${name}.mp4`);
+  if (sources[file]) return sources[file];
+  const list = joinPath(ROOT, `${version}${name}.ffconcat`);
+  const lines = await Promise.all(
+    VERSIONS[version].map(async (shape, half) => `file '${await piece(shape, half)}'\n`),
+  );
+  await fsp.writeFile(list, `ffconcat version 1.0\n${lines.join("duration 2\n")}duration 2\n`);
+  await ff(["-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", list, "-c", "copy", file]);
+  return (sources[file] = file);
+}
+
+/** The same file with a quarter turn in its display matrix, as a phone's recording has. */
+async function turned(version: keyof typeof VERSIONS): Promise<string> {
+  const file = joinPath(ROOT, `turned-${version}.mp4`);
+  if (sources[file]) return sources[file];
+  await ff([
+    "-y",
+    "-v",
+    "error",
+    "-display_rotation",
+    "90",
+    "-i",
+    await joined(version),
+    "-c",
+    "copy",
+    file,
+  ]);
+  return (sources[file] = file);
+}
+
+const CLIP = 54;
+/** The source frame a changing clip starts at: its picture changes size 27 frames into it. */
+const FROM = 33;
+interface Shot {
+  file: "steady" | "lp" | "pl" | "turned" | "untagged";
+  look?: Rec;
+  /** Its picture takes its box along: compared with its twin's to a pixel, in the means of small blocks. */
+  near?: true;
+}
+const zoomed = {
+  transform: {
+    scale: [
+      { t: 0, v: 1 },
+      { t: CLIP - 1, v: 1.5 },
+    ],
+  },
+};
+const grade = { exposure: 0.2, contrast: 1.2, saturation: 1.4 };
+const STEADY_SHOT: Shot = { file: "steady" };
+const CHANGING: Record<number, Shot> = {
+  1: { file: "lp", look: { fit: "cover" } },
+  3: { file: "lp", look: { crop: { left: 0.1, right: 0.2, top: 0.05, bottom: 0.1 } } },
+  5: { file: "lp", look: { flip: { h: true, v: true } } },
+  7: { file: "lp", look: { color: grade } },
+  9: { file: "lp", look: { effects: [{ type: "blur", params: { radius: 6 } }], glow: 40 } },
+  11: { file: "lp", look: { ...zoomed, fade: { in: 10, out: 10 } }, near: true },
+  13: {
+    file: "lp",
+    look: { ...zoomed, transition_in: { kind: "crossfade", duration: 16 } },
+    near: true,
+  },
+  15: { file: "lp", look: { ...zoomed, opacity: 0.6, rotate: 12 }, near: true },
+  // Across the join of the two segments (frame 960): each side reads it from a seek of its own.
+  17: { file: "turned" },
+  19: { file: "lp" },
+  21: { file: "pl", look: { fit: "cover" } },
+  23: { file: "pl" },
+  25: { file: "turned", look: { fit: "cover" } },
+  27: { file: "lp", look: { fit: "cover", color: grade } },
+  29: { file: "lp", look: { fit: "stretch" } },
+  // An untagged file among BT.709 ones: it must not move any other clip's colours.
+  31: { file: "untagged" },
+};
+const SHOTS: Shot[] = Array.from({ length: 36 }, (_, k) => CHANGING[k] ?? STEADY_SHOT);
+
+/** The shape of the changing picture each frame shows: the frames of every other clip are the same whatever it is. */
+function shapeAt(frame: number): Shape {
+  const shot = SHOTS[Math.floor(frame / CLIP)];
+  if (!shot || shot.file === "steady") return "wide";
+  const first = frame % CLIP < 2 * 30 - FROM;
+  return (shot.file === "pl") === first ? "tall" : "wide";
+}
+
+/** Whether a frame holds a clip compared to a pixel: its own frames, and those a transition into it draws before its cut. */
+const nearAt = (frame: number): boolean =>
+  [frame, frame + 8].some((at) => SHOTS[Math.floor(at / CLIP)]?.near === true);
+
+// A zoom with more to run is built in one more step through the clip's own graph: its edges land within a pixel of its twin's, where a
+// block may differ by much while the whole stays as close as any other (measured: mean up to 0.7, max up to 46).
+const ZOOM_TOLERANCE = { mean: EXPORT_TOLERANCE.x64.mean, max: 96 } as const;
+// The untagged file's colour is converted after its own graph has scaled its pictures, in one graph before: hard colour edges differ
+// (measured on testsrc2: mean up to 2.9, max up to 24, with a pixel's allowance), far less than a wrong picture would.
+const UNTAGGED_TOLERANCE = { mean: 4, max: 32 } as const;
+
+/** The edit with its changing files (`changes`), or with their twins of one shape. */
+async function sizedEdit(ctx: ClientToolContext, version: "changes" | Shape): Promise<Timeline> {
+  const changes = version === "changes";
+  const files = {
+    steady: await pattern(30, 12),
+    lp: await joined(changes ? "lp" : version),
+    pl: await joined(changes ? "pl" : version),
+    turned: await turned(changes ? "lp" : version),
+    untagged: await joined(changes ? "lp" : version, false),
+  };
+  const refs: Record<string, string> = {};
+  for (const [name, file] of Object.entries(files)) refs[name] = await libRef(ctx, file, "video");
+  return {
+    units: "frames",
+    canvas: { width: 640, height: 360, fps: 30 },
+    tracks: [
+      {
+        id: "v0",
+        kind: "video",
+        z: 0,
+        clips: SHOTS.map(({ file, look }, k) => {
+          const from = file === "steady" ? 10 + 30 * (k % 5) : FROM;
+          return {
+            id: `c${k}`,
+            kind: "video",
+            media_ref: refs[file],
+            timeline_in: k * CLIP,
+            timeline_out: (k + 1) * CLIP,
+            source_in: from,
+            source_out: from + CLIP,
+            ...look,
+          };
+        }),
+      },
+    ],
+  } as unknown as Timeline;
+}
+
+/** Exported through the door on Automatic, the AMD chip's lookup passing; the twins keep their lossless frames alone. */
+async function sizedExport(version: "changes" | Shape): Promise<Exported> {
+  const project: Project = {
+    name: `picture-size-${version}`,
+    canvas: { width: 640, height: 360, fps: 30 },
+    mode: "fast",
+    maker: "amd",
+    answer: null,
+    build: async () => ({}),
+  };
+  const dir = joinPath(ROOT, project.name);
+  await nodeFs.mkdir(dir);
+  await openE2EDoc(dir);
+  const ctx = mkCtx(dir);
+  await ensureTimeline(ctx.store);
+  chipState.maker = "amd";
+  expect(((await setCanvasTool(project.canvas, ctx)) as Rec).ok).toBe(true);
+  expect(await replaceTimeline(ctx.store, await sizedEdit(ctx, version))).toBe(true);
+  return exportAs(project, ctx, {}, false, version !== "changes");
+}
+
+/** Every frame of `file` at 160x90, each of its pixels the mean of a 4x4 block. */
+async function small(file: string, name: string): Promise<Buffer[]> {
+  const raw = joinPath(ROOT, `${name}.rgb`);
+  await ff(["-y", "-v", "error", "-i", file, "-map", "0:v:0", "-vf", "scale=160:90:flags=area", "-pix_fmt", "rgb24", "-f", "rawvideo", raw]); // prettier-ignore
+  const bytes = await fsp.readFile(raw);
+  const size = 160 * 90 * 3;
+  return Array.from({ length: bytes.length / size }, (_, k) =>
+    bytes.subarray(k * size, (k + 1) * size),
+  );
+}
+
+/** How far a picture is from its twin: each pixel from the nearest value the twin has there when moved by up to one. */
+function fromTwin(picture: Buffer, twin: Buffer) {
+  const moved = [-1, 0, 1].flatMap((dx) =>
+    [-1, 0, 1].map((dy) =>
+      Uint8Array.from(twin, (_, i) => {
+        const p = Math.floor(i / 3);
+        const x = Math.min(159, Math.max(0, (p % 160) - dx));
+        const y = Math.min(89, Math.max(0, Math.floor(p / 160) - dy));
+        return twin[(y * 160 + x) * 3 + (i % 3)];
+      }),
+    ),
+  );
+  const nearest = Uint8Array.from(picture, (v, i) => {
+    const values = moved.map((m) => m[i]);
+    return Math.min(Math.max(v, Math.min(...values)), Math.max(...values));
+  });
+  const as = (rgb: Uint8Array) => pool({ w: 160, h: 90, rgb }, 1);
+  return difference(as(picture), as(nearest));
+}
+
+/** The box around the pixels two pictures differ in, as `x0,y0..x1,y1` of 160x90. */
+function where(a: Buffer, b: Buffer): string {
+  let [x0, y0, x1, y1] = [160, 90, -1, -1];
+  for (let p = 0; p < 160 * 90; p++) {
+    if ([0, 1, 2].every((c) => Math.abs(a[p * 3 + c] - b[p * 3 + c]) <= 8)) continue;
+    const [x, y] = [p % 160, Math.floor(p / 160)];
+    [x0, y0, x1, y1] = [Math.min(x0, x), Math.min(y0, y), Math.max(x1, x), Math.max(y1, y)];
+  }
+  return x1 < 0 ? "nowhere at 160x90" : `${x0},${y0}..${x1},${y1}`;
+}
+
+describe("a segmented export of a video whose picture size changes partway: every frame right, the watermark on each (art-daddy/backlog#1137)", () => {
+  it("is drawn in segments, each frame the picture the file has there, against its twins of one size", async () => {
+    vi.stubEnv("ARTDADDY_QA_RENDER_WAIT_MS", "900000");
+    const changes = await sizedExport("changes");
+    const wide = await sizedExport("wide");
+    const tall = await sizedExport("tall");
+    expect([changes.answer, wide.answer, tall.answer], "drawn in segments").toEqual([
+      null,
+      null,
+      null,
+    ]);
+    const segments = commands(changes.spec).filter((args) => args.at(-1)!.endsWith(".nut"));
+    expect(segments.length).toBeGreaterThan(1);
+    for (const segment of segments)
+      expect(
+        segment.some((arg) => /watermark-16x9\.png$/.test(arg)),
+        "the watermark",
+      ).toBe(true);
+
+    const sums = {
+      changes: await checksums(changes.frames!, "v"),
+      wide: await checksums(wide.frames!, "v"),
+      tall: await checksums(tall.frames!, "v"),
+    };
+    const frames = CLIP * SHOTS.length;
+    expect(sums.wide.length, "the video and the end card").toBeGreaterThan(frames);
+    expect([sums.changes.length, sums.tall.length]).toEqual([sums.wide.length, sums.wide.length]);
+    const pictures = {
+      changes: await small(changes.frames!, "changes"),
+      wide: await small(wide.frames!, "wide"),
+      tall: await small(tall.frames!, "tall"),
+    };
+    // Under the changing clips the twins differ, so a picture of the wrong size, or of another frame, shows.
+    expect(where(pictures.wide[CLIP + 1], pictures.tall[CLIP + 1])).not.toBe("nowhere at 160x90");
+
+    const wrong = new Map<number, number[]>();
+    for (let frame = 0; frame < sums.changes.length; frame++) {
+      const shape = shapeAt(frame);
+      if (sums.changes[frame] === sums[shape][frame]) continue;
+      const near = fromTwin(pictures.changes[frame], pictures[shape][frame]);
+      if (nearAt(frame) && within(near, ZOOM_TOLERANCE)) continue;
+      const clip = Math.floor(frame / CLIP);
+      if (SHOTS[clip]?.file === "untagged" && within(near, UNTAGGED_TOLERANCE)) continue;
+      wrong.set(clip, [...(wrong.get(clip) ?? []), frame]);
+    }
+    const report = [...wrong].map(([clip, at]) => {
+      const worst = at[Math.floor(at.length / 2)];
+      const shot = SHOTS[clip] ?? { file: "end card" };
+      const box = where(pictures.changes[worst], pictures[shapeAt(worst)][worst]);
+      return `clip ${clip} ${shot.file} ${JSON.stringify(shot.look ?? {})}: ${at.length} frames ${at[0]}..${at.at(-1)}, frame ${worst} differs at ${box}`;
+    });
+    expect(report).toEqual([]);
+  }, 2_400_000);
 });
