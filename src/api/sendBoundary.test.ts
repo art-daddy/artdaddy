@@ -22,7 +22,10 @@ import { __testing, holdUntilVerified, sessionSettled } from "./sessionGate";
 
 /** Every `fetch` of the app that is not `accountFetch`: how many the file has, and why nothing of an account is in it. */
 const NOT_FOR_AN_ACCOUNT: Record<string, { calls: number; why: string }> = {
-  "api/sessionGate.ts": { calls: 1, why: "accountFetch itself" },
+  "api/sessionGate.ts": {
+    calls: 2,
+    why: "accountFetch itself, and the build question that may go before the yes (below)",
+  },
   "api/auth.ts": { calls: 1, why: "the check of the session, which everything else waits for" },
   "api/desktopAuth.ts": {
     calls: 2,
@@ -63,6 +66,19 @@ const ASKED_NOW: Record<string, { calls: number; why: string }> = {
     calls: 1,
     why: "an export a person starts; a restart of it keeps theirs",
   },
+  "update/compatibility.ts": {
+    calls: 1,
+    why: "the build question sent beside a sign-in, as it is asked",
+  },
+};
+
+/** The one question that leaves before the server's yes (./sessionGate.ts), and every file with a hand in it. */
+const BEFORE_THE_YES: Record<string, string> = {
+  "api/sessionGate.ts":
+    "lets it out: only the build check of the app's server, with a token, while that sign-in's check is out",
+  "api/auth.ts": "puts the token on it, and does nothing about its answer, a 401 included",
+  "update/compatibility.ts":
+    "asks it: nothing is spent or uploaded, and the answer is used only after the yes",
 };
 
 /** The functions that take "now" when the work is left out, and where the work goes: the argument's place, or a field
@@ -144,6 +160,17 @@ describe("the way out for a request of an account", () => {
         Object.entries(NOT_FOR_AN_ACCOUNT).map(([file, { calls }]) => [file, calls]),
       );
       expect(found).toEqual(listed);
+    },
+    HANG_TIMEOUT_MS,
+  );
+
+  it(
+    "lets one question out before the server's yes, the build check beside a sign-in: its files are listed here",
+    async () => {
+      const found = (await appSources())
+        .filter(([, text]) => /\b(?:buildCheckFetch|fetchBesideSignIn)\b/.test(text))
+        .map(([file]) => file);
+      expect(found.sort()).toEqual(Object.keys(BEFORE_THE_YES).sort());
     },
     HANG_TIMEOUT_MS,
   );

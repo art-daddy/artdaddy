@@ -12,6 +12,7 @@ const platform = vi.hoisted(() => ({ name: "tauri" as "tauri" | "web" }));
 vi.mock("../platform", () => ({ platform }));
 vi.mock("../api/auth", () => ({
   authedFetch: (url: string, init: RequestInit) => fetch(url, init),
+  fetchBesideSignIn: (url: string, init: RequestInit) => fetch(url, init),
 }));
 
 import {
@@ -561,6 +562,19 @@ describe("the question sent beside a sign-in", () => {
     pending[0].reply(verdict(true));
     await settled();
     expect(gate().status, "the first account's answer decides nothing").toBe("checking");
+    pending[1].reply(verdict(false));
+    await checking;
+    expect(gate().status).toBe("required");
+  });
+
+  it("of a sign-in that is over by the time it answers is not used: the check asks again", async () => {
+    const { pending } = hold();
+    askBesideSignIn();
+    const checking = check();
+    identityChanged(); // another account signs in while the check waits for the answer
+    pending[0].reply(verdict(true));
+    await settled();
+    expect(pending).toHaveLength(2);
     pending[1].reply(verdict(false));
     await checking;
     expect(gate().status).toBe("required");
