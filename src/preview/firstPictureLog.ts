@@ -103,12 +103,13 @@ export class FirstPictureLog {
     this.copying(); // it may be in the making
   }
 
-  /** What the look-up found, as the worker is told it: `files` are the originals' paths. In `timeline`
-   *  a still that was stored as a video is a still. */
+  /** What the look-up found, as the worker is told it: `files` are the originals' paths, `lighter` the sources that
+   *  play from a lighter copy (lighterCopy.ts). In `timeline` a still that was stored as a video is a still. */
   found(
     timeline: Timeline,
     urls: Readonly<Record<string, string>>,
     files: ReadonlyMap<string, string>,
+    lighter: Readonly<Record<string, unknown>> = {},
   ): void {
     const videos = videosOf(timeline);
     for (const source of this.unheard)
@@ -120,7 +121,7 @@ export class FirstPictureLog {
       const [url, file] = [urls[source], files.get(source)];
       if (file) this.pictures.knows(source, { file: fileWord(file) });
       if (url) {
-        this.pictures.knows(source, { copy: COPY.test(url) });
+        this.pictures.knows(source, { copy: lighter[source] !== undefined || COPY.test(url) });
         if (!this.addressed.has(source)) this.pictures.waits(source, "start", this.now());
         this.addressed.add(source);
       } else if (this.addressed.delete(source)) {

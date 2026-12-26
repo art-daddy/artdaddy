@@ -199,7 +199,10 @@ export function startPreviewRuntime(scope: PreviewScope): () => void {
    *  pictures the decoders hold, which can sit in the same memory: every one of them is asked for again. */
   function comeBack(): void {
     if (disposed) return;
-    for (const video of videos.values()) video.idle();
+    for (const [source, video] of videos) {
+      video.idle();
+      swap.next(source)?.idle();
+    }
     for (const still of stills.values()) still.forget();
     uploaded.clear();
     posterShown.clear();

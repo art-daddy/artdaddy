@@ -202,6 +202,8 @@ export class VideoSource {
   private pending: Pending | null = null;
   private maxOutputTs = -1; // highest presentation timestamp output in this run
   private keepTs = -1; // ts currently wanted on screen; everything before it is closed
+  private askedAt = NaN; // the moment (seconds) last asked for, and the one keepTs is of
+  private keptAt = NaN;
   private readonly held = new HeldBack(); // the pictures this file's decoder keeps back
   private readonly over = new AbortController(); // aborted by close(): what is still being read is for nobody
 
@@ -241,9 +243,10 @@ export class VideoSource {
     return this.held.count;
   }
 
-  /** The picture the playhead is on, decoded or not: the timestamp it has. */
+  /** The picture the playhead is on, decoded or not: the timestamp it has. A closed decoder (a lighter copy that was
+   *  refused, until the original takes over) knows only the moment it was closed at: after a move none is right. */
   get wants(): number {
-    return this.keepTs;
+    return this.over.signal.aborted && this.askedAt !== this.keptAt ? NaN : this.keepTs;
   }
 
   private load(): Promise<void> {
@@ -433,9 +436,11 @@ export class VideoSource {
    *  Restarts only on a backward seek or a jump into a different GOP. Pair with
    *  nearestFrame() + a render loop instead of awaiting frameAt() during playback. */
   pump(tSec: number): void {
+    this.askedAt = tSec;
     if (!this.config || this.samples.length === 0) return;
     const ti = this.targetIndex(tSec);
     this.keepTs = this.toMicros(this.samples[ti].cts);
+    this.keptAt = tSec;
     this.trimPast(); // free already-shown frames every tick so the decoder pool never fills
     const end = feedUntil(this.samples, ti, this.heldBack() + LOOKAHEAD);
     this.wantedEnd = end;

@@ -440,7 +440,7 @@ export function createPreviewClient(
     const drawn = withStillKinds(timeline, (ref) => kindOf(files.get(ref) ?? ""));
     // The clock for the first picture starts when video was first asked for, which is the render that carries it.
     if (videoAskedAt === null && timelineSources(drawn, "video").length) videoAskedAt = asked;
-    first.found(drawn, urls, files);
+    first.found(drawn, urls, files, lighter);
     checkLighter(!disposed && !failed && Object.keys(lighter).length > 0);
     post({
       type: "render",

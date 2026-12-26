@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createPreviewClient, type PreviewClientDeps } from "./previewClient";
 import type { PictureFacts, Step } from "./firstPicture";
+import { _resetLighterSwitch, setLighterCopies } from "./lighterSwitch";
 import { proxyRel } from "./proxyPaths";
 import type { PreviewFacts } from "../api/editorEvents";
 import { useProxyJobs } from "../store/proxyJobs";
@@ -78,6 +79,7 @@ const DRAWN: PictureFacts = { codec: "avc1", size: "1080p", decoder: "hardware",
 const open: Array<{ dispose(): void }> = [];
 function setup(
   resolve: NonNullable<PreviewClientDeps["resolve"]> = async (_s, id) => original(id),
+  resolveLighter?: PreviewClientDeps["resolveLighter"],
 ) {
   const worker = new FakeWorker();
   const lines: string[] = [];
@@ -86,6 +88,7 @@ function setup(
   const client = createPreviewClient(canvas, {
     createWorker: () => worker as unknown as Worker,
     resolve,
+    resolveLighter,
     resolveAnimation: async () => null,
     log: (line) => lines.push(line),
     report: (facts) => sent.push(facts),
@@ -107,6 +110,8 @@ afterEach(() => {
   for (const client of open.splice(0)) client.dispose();
   expect(vi.getTimerCount(), "a timer is still running").toBe(0);
   vi.useRealTimers();
+  _resetLighterSwitch();
+  localStorage.clear();
 });
 
 describe("a line for the first picture of a video", () => {
@@ -244,6 +249,22 @@ describe("a line for the first picture of a video", () => {
     await settle();
     worker.says("a", "drawn", DRAWN);
     expect(lines).toHaveLength(101);
+  });
+
+  it("says a lighter copy is a copy, wherever it is kept", async () => {
+    setLighterCopies(true);
+    const lighter = `asset://${HOME}/cache/copies/a.lighter.r1.mp4`;
+    const { worker, client, lines, read } = setup(undefined, async () => ({
+      url: lighter,
+      w: 3840,
+      h: 2160,
+      clock: { timescale: 30, start: 0, end: 300 },
+    }));
+    client.setStore(storeOf("one"));
+    client.render(timelineOf("a"), 0);
+    await settle();
+    worker.says("a", "drawn", DRAWN);
+    expect(read(lines[0])).toMatchObject({ file: "mov", copy: true });
   });
 
   it("is not written for a picture that is stored as a video", async () => {

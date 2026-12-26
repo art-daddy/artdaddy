@@ -539,4 +539,15 @@ describe("a picture that is not there yet", () => {
     expect(shown).toBe(10);
     expect([...said]).toEqual(waits);
   });
+
+  // A refused lighter copy is closed while its last picture is still on screen (previewRuntime.ts `refuse`).
+  it("says, once closed, that its picture is right only at the moment it was closed at", () => {
+    const source = clip("twoB");
+    source.pump(during(10));
+    source.close();
+    source.pump(during(10));
+    expect(source.wants).toBe(stamp(10));
+    source.pump(during(20));
+    expect(source.wants).toBeNaN();
+  });
 });
