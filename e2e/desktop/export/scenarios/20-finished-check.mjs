@@ -709,6 +709,33 @@ export const scenarios = [
     }
   }),
 
+  scenario("finished-crash-after-move", async (t) => {
+    await projectWith(t, "crashmoved", [{ file: t.fixtures.busy(6), at: 0 }]);
+    const out = outDir(t);
+    const file = path.join(out, "moved.mp4");
+    let client = await door(t);
+    const hold = await holdIpc(t, ["jobs_publish_export"], { stage: "Response" });
+    let job;
+    try {
+      [job] = await exportOne(client, { output_path: file });
+      await hold.wait("jobs_publish_export", 1, 300_000);
+      t.check("the file is at its destination before the page has heard", existsSync(file));
+    } catch (e) {
+      await hold.stop();
+      throw e;
+    }
+    const made = await sha256(file);
+    await crashApp(t);
+    await t.app.launch("after a crash after the move");
+    client = await door(t);
+    await reopen(t, "crashmoved");
+    const card = await until(t, () => cardRow(t.d, job.name), 120_000, 1000);
+    await t.sleep(5000);
+    const films = readdirSync(out).filter((n) => n.endsWith(".mp4") && !n.startsWith("."));
+    t.check("a crash after the move: the saved file is neither copied nor changed", films.length === 1 && films[0] === "moved.mp4" && (await sha256(file)) === made && partialsIn(out).length === 0, `${readdirSync(out).join(", ")}`);
+    t.check("a crash after the move: the card says exported, not beside another file", /Exported/.test(card ?? "") && !/already at/.test(card ?? ""), card);
+  }),
+
   scenario("finished-kept", async (t) => {
     await projectWith(t, "kept", [{ file: t.fixtures.busy(6), at: 0 }]);
     let client = await door(t);
