@@ -617,6 +617,28 @@ describe("the app starts an export again by itself when the PC ran short of memo
     expect(restartDecisions()).toEqual([]);
   });
 
+  it("gives the export it starts again no leave to replace a file saved while the first one rendered", async () => {
+    const t = await setup();
+    const reel = "C:/Users/test/Downloads/reel.mp4";
+    const first = (await exportTimelineTool(
+      { output_path: reel },
+      agentToolContext(
+        { store: t.store, runner: t.nextPage().runner },
+        new AbortController().signal,
+      ),
+    )) as Any;
+    expect(first.ok, first.error).toBe(true);
+    await flush();
+    await t.fs.writeTextFile(reel, "another app's film");
+    t.jobs.exit(first.job_id, -1, SHORT);
+    await flush(40);
+    expect(t.jobs.submitted).toHaveLength(2);
+    t.jobs.exit(t.jobs.submitted[1].id, 0);
+    await whenExportsSettle();
+    expect(await t.fs.readTextFile(reel)).toBe("another app's film");
+    expect(await t.fs.readTextFile("C:/Users/test/Downloads/reel 2.mp4")).toBe("a whole video");
+  });
+
   it("goes only once: a second failure of the new attempt is final, and the person's Try again is one click from there", async () => {
     const { t, first, second } = await restarted();
     t.jobs.exit(second, -1, SHORT);

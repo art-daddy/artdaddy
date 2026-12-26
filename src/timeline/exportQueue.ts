@@ -202,8 +202,13 @@ const ANSWERED_BY: Readonly<Record<ExportCanceller, number>> = {
   app: ANSWERER_CODE.app,
 };
 
-/** Destinations with an export queued or running, so a second one is refused rather than raced. */
-const reserved = new Set<string>();
+/** Destinations with an export queued or running, by its job id (its admission's own holder until it has one), so a second one
+ *  is refused rather than raced. */
+const reserved = new Map<string, string>();
+let admissions = 0;
+/** The destinations of films kept for another look, by job id. Such a film holds its name against no export: it goes beside what
+ *  is there when it is saved (jobs.rs `move_into_place`). Only the names the app picks itself pass them over. */
+const keptNames = new Map<string, string>();
 
 /** The story of each export in flight, by job id: what happened to it so far (see exportTrace.ts). */
 const stories = new Map<string, ExportStory>();
@@ -1638,7 +1643,17 @@ export class RestartRefusedError extends ExportRunError {
 }
 
 export function isDestinationReserved(destPath: string): boolean {
-  return reserved.has(normalizeDest(destPath));
+  return holds(normalizeDest(destPath));
+}
+
+/** Whether the app must not pick `destPath` for a new export: an export holds it, or a film kept for another look is to have it. */
+export function isNameSpokenFor(destPath: string): boolean {
+  const key = normalizeDest(destPath);
+  return holds(key) || [...keptNames.values()].includes(key);
+}
+
+function holds(key: string): boolean {
+  return [...reserved.values()].includes(key);
 }
 
 function normalizeDest(p: string): string {
@@ -1940,6 +1955,7 @@ export function __resetExportQueue(): void {
   onThePc.clear();
   retries.clear();
   reserved.clear();
+  keptNames.clear();
   inflight.clear();
   beacons.clear();
   controllers.clear();
@@ -2526,7 +2542,7 @@ export async function submitExports(request: readonly ExportSpec[]): Promise<Exp
         "export requires atomic destination-volume staging; direct-output fallback is not supported",
       );
     const key = normalizeDest(spec.destPath);
-    if (reserved.has(key) || destinations.has(key))
+    if (holds(key) || destinations.has(key))
       throw new Error("export destination is already reserved");
     destinations.add(key);
   }
@@ -2573,13 +2589,14 @@ async function admitExport(
       "export requires atomic destination-volume staging; direct-output fallback is not supported",
     );
   const key = normalizeDest(spec.destPath);
-  if (reserved.has(key)) throw new Error("export destination is already reserved");
-  reserved.add(key);
+  if (holds(key)) throw new Error("export destination is already reserved");
+  const holder = `admitting-${++admissions}`;
+  reserved.set(holder, key);
   let supervisor: JobSupervisor | null;
   try {
     supervisor = spec.supervisor ?? (await jobSupervisor());
   } catch (error) {
-    reserved.delete(key);
+    reserved.delete(holder);
     throw error;
   }
   if (
@@ -2598,7 +2615,7 @@ async function admitExport(
     // ends with no deadline (exportReads.ts `checkForExport`); the ledger goes on opening, for the next request.
     ledger = await checkForExport(spec.submissionSignal, () => openProjectJobs(spec.store));
   } catch (error) {
-    reserved.delete(key);
+    reserved.delete(holder);
     throw error;
   }
   // A supervised export lives as long as the app does, not the page: its record says so, or the
@@ -2672,7 +2689,7 @@ async function admitExport(
       { origin: spec.origin, signal: spec.submissionSignal },
     );
   } catch (error) {
-    reserved.delete(key);
+    reserved.delete(holder);
     if (jobId) {
       const retired = await port.cancel(jobId).catch(() => false);
       if (retired) await port.complete(jobId).catch(() => false);
@@ -2697,7 +2714,7 @@ async function admitExport(
   if (notLinked !== null) {
     // A Cancel reached the gap, or the chain has no room for this attempt: the new export's intent is retired through the
     // normal path and nothing is left behind.
-    reserved.delete(key);
+    reserved.delete(holder);
     const retired = await port.cancel(jobId).catch(() => false);
     if (retired) await port.complete(jobId).catch(() => false);
     await ledger.settle(jobId, {
@@ -2706,6 +2723,8 @@ async function admitExport(
     });
     throw new Error("export cancelled before it was started again");
   }
+  reserved.delete(holder);
+  reserved.set(jobId, key);
   deliveryPorts.set(jobId, port);
   controllers.set(jobId, new AbortController());
   // One file of a call that delivers several holds one place in that call's one wake. An attempt the app started again by itself
@@ -3113,6 +3132,8 @@ async function settle(x: Settle): Promise<void> {
   let publicationPending = false;
   // The film was made and is whole, but could not be checked or saved: the app process keeps it, and Try again looks for it again.
   let kept = false;
+  // Such a film holds its name against no export, unless it may be at that name already.
+  let setAside = false;
   let { cancelled, stderrTail } = x.run;
   let warnings = x.run.warnings;
   let besideNote: string | undefined;
@@ -3197,6 +3218,12 @@ async function settle(x: Settle): Promise<void> {
         (publicationPending &&
           !failed &&
           (!receipt || (receipt.state !== "failed" && receipt.state !== "cancelled")));
+      // The same rule as the app process's (jobs.rs `set_aside`): a partial that is surely gone, or a move under way, may mean
+      // that the film is at its name.
+      setAside =
+        kept &&
+        receipt?.state !== "publishing" &&
+        (await x.store.existsSure(x.stagePath).catch(() => true));
       if (!publicationPending) {
         await x.store.remove(x.stagePath).then(
           () => releaseStaging(x.stagePath),
@@ -3331,7 +3358,8 @@ async function settle(x: Settle): Promise<void> {
     ? null
     : (x.copyOf ?? (await registerExportInLibrary(x.store, x, publishedIdentity, besideNote)));
   if (mediaRef) patch(x.jobId, { mediaRef });
-  if (!publicationPending) reserved.delete(x.key);
+  if (setAside) keptNames.set(x.jobId, x.key);
+  if (setAside || !publicationPending) reserved.delete(x.jobId);
 
   // The end of a job in the project's record is best effort by contract (it cannot reject). It is guarded all the same: from the decision to
   // start the export again to its start nothing may throw, or the restart would be registered and never started.
@@ -3817,7 +3845,8 @@ export async function adoptExports(
     }
     adopted++;
     const key = normalizeDest(m.destPath);
-    reserved.add(key);
+    keptNames.delete(v.id);
+    reserved.set(v.id, key);
     const controller = new AbortController();
     controller.signal.addEventListener("abort", () => void sup.kill(v.id).catch(() => false));
     controllers.set(v.id, controller);
