@@ -242,7 +242,7 @@ describe("video_ask — guards & source resolution", () => {
     });
     const r = await runTool("video_ask", { clip_id: "clip1" }, ctxWith(probeRunner(), fs));
     expect(r.ok).toBe(false);
-    expect(String(r.error)).toContain("clip not found");
+    expect(String(r.error)).toContain("Clip 'clip1' isn't on the current timeline");
   });
 
   it("errors when the clip has no source media (e.g. a text clip)", async () => {

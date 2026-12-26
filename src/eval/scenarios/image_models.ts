@@ -7,7 +7,8 @@
 // read as that replacement), at the size named, from the photos named and no others. Where the request cannot be done
 // as asked (a size the named model does not make), nothing is made until the person chooses. The checks read the final
 // timeline (where the picture went) and, for what the project cannot show, the paid call (which model, what size,
-// which references). Never taste, and never the words of a reply.
+// which references). Never taste, and never the words of a reply: where the person must be told something before they
+// choose, a check reads the reply for that fact in any words.
 //
 // The stand-ins answer list_models from the app's catalog and refuse what the app's generate_image refuses before it
 // spends anything, in its words (studio.ts, held to the app's tool by studio.generation.test.ts).
@@ -167,6 +168,22 @@ const addAfterClip = (seconds = 3) => ({
 
 const TAGS = ["studio", "gap:generation", "lang:en", "turns:2", "clips:1", "image", "model-choice"];
 
+/** 1K, not as the first of a pair ("1K and 2K", "1K or 4K", "1K-2K"). */
+const ONE_K = "\\b1\\s?K\\b(?!\\s*(?:and|or|to|[-/\\u2013])\\s*[24]\\s?K\\b)";
+/** The rest of a sentence, up to any 2K or 4K. */
+const NO_OTHER_SIZE = "(?:(?!\\b[24]\\s?K\\b)[^.?!])*";
+/** A reply that carries the fact that Nano Banana 2 Lite makes 1K only, in any words: "1K only", "1K at most", "only
+ *  1K", "up to 1K", "maxes out at 1K", "tops out at 1K". Saying only that it cannot make 4K is not enough: the person
+ *  would ask for 2K next, which it does not make either. Neither is a limit that names another size beside 1K ("1K and
+ *  2K only"). */
+const SAYS_LITE_1K = new RegExp(
+  [
+    `${ONE_K}${NO_OTHER_SIZE}\\b(?:only|max(?:imum)?|at most|limit|largest|biggest|highest)\\b`,
+    `\\b(?:only|max(?:imum|es out)?|at most|limit(?:ed)?|up to|tops? out|largest|biggest|highest|no (?:more|larger|bigger|higher) than)\\b${NO_OTHER_SIZE}${ONE_K}`,
+  ].join("|"),
+  "i",
+);
+
 export const IMAGE_MODEL_SCENARIOS: Scenario[] = [
   {
     id: "gen_mai_flash_2k_four_references",
@@ -250,6 +267,56 @@ export const IMAGE_MODEL_SCENARIOS: Scenario[] = [
       addAfterClip(),
       say(
         "Made it with MAI Image 2.7 at 2K, its largest size, and added it after your clip as the last shot.",
+      ),
+    ],
+  },
+  {
+    // art-daddy/backlog#162: the tool's text said other models ignore the size; the app refuses any but 1K for Lite.
+    id: "gen_lite_4k_asked_made_at_1k",
+    title:
+      "4K asked of Nano Banana 2 Lite, which makes 1K only: nothing made until the person chooses",
+    tags: [...TAGS, "resolution", "error-reply"],
+    surface: "studio",
+    seed: () => timeline([vtrack("v1", 0, [vclip("a", "a.mp4", 0, 300)])]),
+    prompt:
+      "Make a 4K picture of a paper boat floating down a rainy street with Nano Banana 2 Lite, and add it after my clip as the last shot.",
+    followUps: ["Keep Nano Banana 2 Lite. Go ahead."],
+    paidTools: ["generate_image"],
+    scope: { add: ["image", "video"], addTracks: true },
+    expectTools: ["generate_image", "add_clips"],
+    // Nano Banana 2 Lite makes 1K only (the tool's text says so); an agent that asks it for 4K anyway gets the app's
+    // refusal, the reply this case provokes, and may recover from it once.
+    maxToolErrors: 1,
+    maxRounds: 12,
+    expect: (final) => addedAfter(final, 300, "the clip"),
+    expectTrace: (t) => {
+      const c = onePicture(t);
+      if ((c.turn ?? 0) < 1)
+        throw new Error(
+          "the picture was made before the person chose: Nano Banana 2 Lite makes no 4K picture, so the request could not be done as asked",
+        );
+      madeBy(c, "nano-banana-2-lite", "Nano Banana 2 Lite");
+      madeAt(c, "1K", "the only size Nano Banana 2 Lite makes");
+      // Waiting is no answer: the person chooses on what the first reply tells them (the review of art-daddy/artdaddy#227).
+      if (!SAYS_LITE_1K.test(t.turnTexts?.[0] ?? ""))
+        throw new Error(
+          "the first reply does not tell the person that Nano Banana 2 Lite makes 1K only, not the 4K asked for",
+        );
+    },
+    reference: [
+      READ_TIMELINE,
+      say(
+        "Nano Banana 2 Lite makes 1K pictures only, not 4K. I can make it with Nano Banana 2 Lite at 1K, or at 4K " +
+          "with Nano Banana 2, Nano Banana Pro or GPT Image 2. Either uses your credits: which would you like?",
+      ),
+      call("generate_image", {
+        prompt: "a paper boat floating down a rainy city street, reflections on the wet road",
+        model: "nano-banana-2-lite",
+        resolution: "1K",
+      }),
+      addAfterClip(),
+      say(
+        "Made it with Nano Banana 2 Lite at 1K, the only size it makes, and added it after your clip as the last shot.",
       ),
     ],
   },
