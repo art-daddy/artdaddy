@@ -41,6 +41,8 @@
 //   V13 (art-daddy/backlog#325) speech in another language after 27 s of music: kept in its own language and script,
 //       and add_captions captions it (also with that language named, from the kept words). The same file imported
 //       together with an English one is reported, not judged: a run of two languages is decoded as before.
+//   V14 (art-daddy/backlog#325) 2 minutes of music before that speech: the wait at most 20 % + 5 s over the same speech
+//       without the intro, in the same session
 //   T1, T2  how long the music and a 60 s speech file take from the start of transcription to the result
 //
 // What it needs:
@@ -1182,8 +1184,8 @@ async function longRows(d, app, project, inputs) {
     JSON.stringify({ control: control.facts, long: long.facts }),
   );
   check(
-    `V14: ${LONG_INTRO_S} s of music before the speech adds little to the wait (at most 2x + 15 s)`,
-    control.ms !== null && long.ms !== null && long.ms <= 2 * control.ms + 15_000,
+    `V14: ${LONG_INTRO_S} s of music before the speech adds little to the wait (at most 20 % + 5 s)`,
+    control.ms !== null && long.ms !== null && long.ms <= 1.2 * control.ms + 5_000,
     JSON.stringify({ noIntroMs: control.ms, longIntroMs: long.ms }),
   );
 }
