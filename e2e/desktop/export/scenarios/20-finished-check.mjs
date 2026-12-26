@@ -414,41 +414,49 @@ export const scenarios = [
     const file = (n) => path.join(out, n);
     const kinds = [
       { what: "the project's own settings", args: { output_path: file("h0.mp4") }, size: [1920, 1080], fps: 30 },
-      { what: "4K, highest quality", args: { output_path: file("h1.mp4"), resolution: "2160p", quality: "high" }, size: [3840, 2160], fps: 30 },
+      { what: "4K asked of a 1080p project (never made bigger), high quality", args: { output_path: file("h1.mp4"), resolution: "2160p", quality: "high" }, size: [1920, 1080], fps: 30 },
       { what: "720p, high, 60 fps", args: { output_path: file("h2.mp4"), resolution: "720p", quality: "high", fps: 60 }, size: [1280, 720], fps: 60 },
       { what: "480p, low, 24 fps", args: { output_path: file("h3.mp4"), resolution: "480p", quality: "low", fps: 24 }, size: [null, 480], fps: 24 },
-      { what: "1440p", args: { output_path: file("h4.mp4"), resolution: "1440p" }, size: [2560, 1440], fps: 30 },
+      { what: "1440p asked of a 1080p project (never made bigger)", args: { output_path: file("h4.mp4"), resolution: "1440p" }, size: [1920, 1080], fps: 30 },
       { what: "a folder", args: { output_dir: outDir(t, "folder") }, dir: path.join(t.dir, "folder"), size: [1920, 1080], fps: 30 },
       { what: "a clip on its own", args: { clip_ids: [clip.id], output_dir: outDir(t, "clips") }, dir: path.join(t.dir, "clips"), size: [1920, 1080], fps: 30 },
       { what: "library files", args: { media_refs: refs, output_dir: outDir(t, "copies") }, dir: path.join(t.dir, "copies"), sources },
     ];
-    const jobs = [];
-    for (const k of kinds) {
-      const made = await exportOne(client, k.args);
-      made.forEach((j, n) => jobs.push({ ...k, ...j, file: path.join(k.dir ?? out, j.name), source: k.sources?.[n] }));
-      await answerIfAsked(t);
-    }
-    const done = await ended(t, client, jobs.map((j) => j.id), 1_800_000);
-    for (const [i, j] of jobs.entries()) {
-      const row = done[i];
-      let detail = `${row?.state} ${row?.error ?? ""}`;
-      let ok = row?.state === "done" && existsSync(j.file);
-      if (ok && j.source) ok = (await sha256(j.file)) === (await sha256(j.source));
-      else if (ok) {
-        const info = probe(j.file);
-        const decoded = decodesCleanly(j.file);
-        const [w, h] = j.size;
-        ok = decoded.ok && info.video?.height === h && (!w || info.video?.width === w) && Math.abs(info.video.fps - j.fps) < 0.5 && info.duration > 5.9;
-        detail += ` ${info.video?.width}x${info.video?.height}@${info.video?.fps} ${info.duration}s ${decoded.ok ? "decodes" : decoded.errors}`;
+    const judge = async (list) => {
+      const jobs = [];
+      for (const k of list) {
+        const made = await exportOne(client, k.args);
+        made.forEach((j, n) => jobs.push({ ...k, ...j, file: path.join(k.dir ?? out, j.name), source: k.sources?.[n] }));
+        await answerIfAsked(t);
       }
-      t.check(`healthy, ${j.what}: saved and whole (${path.basename(j.file)})`, ok, detail);
-    }
+      const done = await ended(t, client, jobs.map((j) => j.id), 1_800_000);
+      for (const [i, j] of jobs.entries()) {
+        const row = done[i];
+        let detail = `${row?.state} ${row?.error ?? ""}`;
+        let ok = row?.state === "done" && existsSync(j.file);
+        if (ok && j.source) ok = (await sha256(j.file)) === (await sha256(j.source));
+        else if (ok) {
+          const info = probe(j.file);
+          const decoded = decodesCleanly(j.file);
+          const [w, h] = j.size;
+          ok = decoded.ok && info.video?.height === h && (!w || info.video?.width === w) && Math.abs(info.video.fps - j.fps) < 0.5 && info.duration > 5.9;
+          detail += ` ${info.video?.width}x${info.video?.height}@${info.video?.fps} ${info.duration}s ${decoded.ok ? "decodes" : decoded.errors}`;
+        }
+        t.check(`healthy, ${j.what}: saved and whole (${path.basename(j.file)})`, ok, detail);
+      }
+    };
+    await judge(kinds);
     const dialog = file("dialog.mp4");
     await openExportDialog(t.d);
     await startExport(t.d, t.pid, dialog);
     const s = await waitForEnd(t.d, { ms: 600_000 });
     t.check("healthy, the Export dialog with Save As: Done and whole", s.status === "Done" && existsSync(dialog) && decodesCleanly(dialog).ok, `${s.status} ${s.error ?? ""}`);
     await t.d.key("Escape");
+    await call(client, "set_project_settings", { size: "3840x2160" });
+    await judge([
+      { what: "a 4K project at its own size, high quality", args: { output_path: file("u0.mp4"), quality: "high" }, size: [3840, 2160], fps: 30 },
+      { what: "a 4K project at 1440p", args: { output_path: file("u1.mp4"), resolution: "1440p" }, size: [2560, 1440], fps: 30 },
+    ]);
     const left = [out, ...["folder", "clips", "copies"].map((n) => path.join(t.dir, n))].flatMap((d) => partialsIn(d));
     t.check("no partial is left anywhere", left.length === 0, left.join(", "));
   }),
