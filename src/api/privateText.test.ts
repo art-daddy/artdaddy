@@ -363,6 +363,11 @@ const CASES: ReadonlyArray<readonly [string, string, string]> = [
     "see http://myserver?to=a@b.org",
     "see http://myserver/[path]",
   ],
+  [
+    "an @ in the query of a server name with a port and no dot",
+    "see http://nas:5000?to=a@b.org&token=Zqtk",
+    "see http://nas:5000/[path]",
+  ],
 ];
 
 const KEPT = [

@@ -185,9 +185,9 @@ const OUR_HOST = /(?:^|\.)(?:artdaddy\.app|(?:tauri|ipc)\.localhost)(?::\d+)?$/i
 
 /** A web address's login: all up to the last "@" before its path, as a URL is read, a password with a
  *  raw "?" or "#" included. An "@" in the query or fragment of a server name is not one: a name with a
- *  dot, localhost or [::1], or any name whose query starts as key=value. */
+ *  dot, localhost or [::1], or any name, with or without a port, whose query starts as key=value. */
 const LOGIN =
-  /(:(?:\\*\/){2})(?!(?:[^\s/?#:@"<>.]*\.[^\s/?#:@"<>]*|localhost|\[[^\]\s]*\])(?::\d+)?[?#]|[^\s/?#:@"<>]+[?#][^\s/"<>@=]*=)[^\s/"<>]*@/giu;
+  /(:(?:\\*\/){2})(?!(?:[^\s/?#:@"<>.]*\.[^\s/?#:@"<>]*|localhost|\[[^\]\s]*\])(?::\d+)?[?#]|[^\s/?#:@"<>]+(?::\d+)?[?#][^\s/"<>@=]*=)[^\s/"<>]*@/giu;
 const withoutLogins = (text: string) => text.replace(LOGIN, "$1");
 
 /** A cut can leave the end of a login at the start of the line after it, and at the end of the line
