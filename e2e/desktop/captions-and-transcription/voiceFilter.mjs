@@ -886,7 +886,18 @@ const failureCard = (d) =>
   d.eval("document.querySelector('[data-testid=speech-failure]')?.innerText ?? ''");
 
 async function launchApp(app, label, standIn) {
-  const { d, ms } = await app.launch(label);
+  let start;
+  try {
+    start = await app.launch(label);
+  } catch (e) {
+    // The first page load compiles the app's modules; on a slow PC one CDP call can pass scripts/cdp.mjs's 30 s limit,
+    // which closes the driver. The page server keeps what it compiled, so a second start is quick.
+    info(`${label}: the start failed; starting once more`, String(e?.message ?? e));
+    await app.stop();
+    await sleep(5000);
+    start = await app.launch(`${label}, second try`);
+  }
+  const { d, ms } = start;
   time(`captions: voice filter: app start to the menu bar, ${label} (dev build)`, ms);
   await d.eval(PROBE);
   report.build.launches = report.build.launches ?? [];
@@ -1442,15 +1453,7 @@ async function main() {
       mcpCached = null;
       renameSync(FILTER_MODEL, FILTER_MODEL_HIDDEN);
       report.v9 = { hidden: FILTER_MODEL, absentAtLaunch: !existsSync(FILTER_MODEL) };
-      try {
-        d = await launchApp(app, "the filter's model missing", standIn);
-      } catch (e) {
-        // A start whose page never answers (seen once on this busy PC): stop it and start once more.
-        info("V9: the start failed; starting once more", String(e?.message ?? e));
-        await app.stop();
-        await sleep(5000);
-        d = await launchApp(app, "the filter's model missing, second try", standIn);
-      }
+      d = await launchApp(app, "the filter's model missing", standIn);
       check(
         "V9: the switch is on in this session (only the model is missing)",
         (report.build.launches.at(-1).switchOnAfterAsking ??
