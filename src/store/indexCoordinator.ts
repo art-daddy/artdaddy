@@ -10,7 +10,8 @@
 //                  get_transcript (and future search) so the first read is instant; the
 //                  queue is taken in the order transcriptOrder.ts decides: what somebody
 //                  waits for first, then the open timeline's files and the shorter files
-//                  sooner, and no file is passed for ever;
+//                  sooner, and no file is passed for ever; a long file is heard one part at
+//                  a turn, what the open timeline plays of it first (transcriptParts.ts);
 //   • loudness   — each audio/video asset measured whole (owner decision 2026-10-04), so a look
 //                  at a long file finds its loudness kept, plus the long spans looks ask for;
 //   • lighter    — with its switch on (preview/lighterSwitch.ts), a lighter copy of each large video
@@ -39,6 +40,7 @@ import {
   admitWholeFile,
   isOnDemandThisSession,
   isSpeechDeferred,
+  knownAudioLength,
   markCancelledByPerson,
   markOnDemandThisSession,
   noteAudioLength,
@@ -47,7 +49,8 @@ import {
 import { classifyTranscriptFailure, isSpeechCancelled } from "../tools/speechFailure";
 import { cpuOnlyNow } from "../tools/speechBackend";
 import { allowEngineStarts } from "../tools/speechEngineStart";
-import { readPace } from "../tools/speechPace";
+import { currentPaceModel, readPace } from "../tools/speechPace";
+import { isLong, partLengthMs } from "../tools/speechParts";
 import {
   clipAbs,
   isAbsolutePath,
@@ -88,6 +91,14 @@ import { useProxyJobs } from "./proxyJobs";
 import { focusRef, frameAt } from "./proxyOrder";
 import { LighterLane } from "./lighterLane";
 import { orderTranscripts } from "./transcriptOrder";
+import {
+  placeInOrder,
+  playedStretches,
+  stretchesAlone,
+  stretchesFirst,
+  type Left,
+  type Stretches,
+} from "./transcriptParts";
 
 /** Names the entries this indexer shows the chip while an export holds its turn back. */
 let queuedSeq = 0;
@@ -174,6 +185,16 @@ interface TxJob {
   /** The place of the first request for it (1, 2, ...): the requests run in the order they came. Null: nobody
    *  asked for it. */
   asked: number | null;
+  /** A whole file heard one part at a time (transcriptParts.ts): what its last part left, and the length the cap let it
+   *  in at, which holds for the parts after it. */
+  left?: Left;
+  letIn?: number;
+  /** The whole of it is over the cap on this PC: only what the open timeline plays of it is heard, and `done` is what
+   *  needs no more of that. `refusedAt`: what the planner read when the run itself found it so, by its audio, which can be
+   *  longer than its header says; the answer stands while that is unchanged. */
+  overCap?: boolean;
+  done?: Stretches;
+  refusedAt?: string;
 }
 /** A transcript job's identity. A language other than the default is its own job: a Spanish
  *  transcript is not the default one. So is a window: it is not the whole file. */
@@ -189,6 +210,9 @@ const flagsOf = (j: TxJob): BatchFlags => ({
   windowed: !!j.window,
   urgent: !!j.urgent,
 });
+/** Whether files are heard in parts: the remote switch for it is on, and so is the voice filter, which says where a file
+ *  may be cut. */
+const partsOn = (): boolean => exportFlag("speech_in_parts") && exportFlag("speech_voice_filter");
 
 /** One loudness measurement: a source over [start, end) seconds, the whole file when both are null. */
 interface LoudJob {
@@ -218,6 +242,7 @@ interface IndexModules {
   processImportedMedia: typeof import("../preview/mediaProxy").processImportedMedia;
   ensureTranscript: typeof import("../tools/transcribe").ensureTranscript;
   ensureTranscripts: typeof import("../tools/transcribe").ensureTranscripts;
+  hearNextPart: typeof import("../tools/transcribe").hearNextPart;
   runWhisper: typeof import("../tools/transcribe").runWhisper;
   isSpeechEngineUnavailable: typeof import("../tools/transcribe").isSpeechEngineUnavailable;
   adoptTranscriptions: typeof import("../tools/transcribe").adoptTranscriptions;
@@ -260,11 +285,12 @@ export class IndexCoordinator {
   private readonly txQ: TxJob[] = [];
   /** Whole files this PC would take longer than the cap to transcribe, left for the parts a request uses
    *  (S2-02): out of the queue, so they never block what is behind them and never spin it. They come back
-   *  when what the planner reads has changed ({@link replanDeferred}), and not before. */
+   *  when what the planner reads has changed, or the open timeline plays a stretch of one that fits the cap
+   *  ({@link replanDeferred}), and not before. */
   private readonly deferredQ: TxJob[] = [];
   private deferredSignature = "";
   /** The transcript jobs running now, by {@link txKey}: one, or the several that share a run of the engine. */
-  private readonly txCurrent = new Set<string>();
+  private readonly txCurrent = new Map<string, TxJob>();
   /** How many files joined the transcription queue, and how many requests for one came: what each job's `seq` and
    *  `asked` count from. */
   private jobSeq = 0;
@@ -288,9 +314,10 @@ export class IndexCoordinator {
   private askWake: (() => void) | null = null;
   /** The paths whose length was told to the boundary of `runWhisper` for the run under way: forgotten when it ends. */
   private readonly notedNow: string[] = [];
-  /** The files the open timeline's clips use, by {@link absKey}, as the last sweep that read the library saw them:
-   *  the order takes them sooner than the rest of the library. */
-  private onTimeline = new Set<string>();
+  /** The files the open timeline's clips use, by {@link absKey}, as the last sweep that read the library saw them, each
+   *  with the stretches the timeline plays of it: the order takes them sooner than the rest of the library, and of a long
+   *  one those stretches are heard first (transcriptParts.ts). */
+  private onTimeline = new Map<string, Stretches>();
   /** The chip's entry while an export holds the queue's turn back ({@link showWaiting}), and the file it names: the
    *  one that comes first, which a request or a new file can change while it waits. */
   private waitingChip: { id: string; label: string } | null = null;
@@ -414,7 +441,8 @@ export class IndexCoordinator {
     }
     if (this.disposed || mine !== this.sweepSeq) return;
     // Which files the open timeline uses, for the order: from this read of the library, or as the last read had it.
-    if (!unread) this.onTimeline = this.timelineFiles(timeline, byId);
+    if (!unread)
+      this.onTimeline = playedStretches(timeline, (ref) => this.absKey(byId.get(ref) || ref));
     // What waited for its file to come back is tried again, as the default work just queued is.
     this.unpark();
     const videos = new Set<string>();
@@ -454,6 +482,10 @@ export class IndexCoordinator {
     }
     this.focus(timeline, playheadSeconds);
     this.relabelWaiting();
+    // A file left for the cap, of which the timeline now plays a stretch short enough to hear.
+    const idle = !this.txRunning && !this.engineDown;
+    if (idle && this.deferredQ.some((job) => this.stretchesLeft(job).length > 0))
+      void this.drainTranscripts();
     if (!unread) this.lighter.feed(this.watchedFirst(videos, timeline, playheadSeconds));
   }
 
@@ -468,18 +500,19 @@ export class IndexCoordinator {
     return [...new Set(videos.has(watched) ? [watched, ...videos] : videos)];
   }
 
-  /** The files `timeline`'s clips use, by {@link absKey}: a clip names its media by the library id `byId` maps to
-   *  its path, or by the path itself. */
-  private timelineFiles(timeline: Timeline | null, byId: ReadonlyMap<string, string>): Set<string> {
-    const files = new Set<string>();
-    for (const tr of timeline?.tracks ?? []) {
-      for (const c of tr.clips ?? []) {
-        if (c.kind === "text") continue;
-        const ref = typeof c.media_ref === "string" ? c.media_ref : "";
-        if (ref) files.add(this.absKey(byId.get(ref) || ref));
-      }
-    }
-    return files;
+  /** The stretches the open timeline plays of `job`'s file; undefined when no clip on it uses the file. */
+  private stretchesOf(job: TxJob): Stretches | undefined {
+    return this.onTimeline.get(this.absKey(job.source));
+  }
+
+  /** What is still to be heard of the stretches the open timeline plays of a file whose whole is over the cap, when that
+   *  fits the cap by itself: somebody is about to ask for those words, and only for them. Nothing for a file whose length
+   *  could not be told: hearing a part of it needs that. */
+  private stretchesLeft(job: TxJob): Stretches {
+    const played = this.stretchesOf(job);
+    if (!played?.length || !partsOn() || this.keptOutThisSession(job)) return [];
+    if (!this.lengths.get(job.source) || this.slowReads.has(job.source)) return [];
+    return stretchesAlone(played, job.done ?? [], currentPaceModel());
   }
 
   /** What one row says: the path its id names, what the person calls its file, and which row its
@@ -554,7 +587,7 @@ export class IndexCoordinator {
     this.hintsOn = false;
     this.stopReads();
     this.askWake?.();
-    this.onTimeline = new Set();
+    this.onTimeline = new Map();
     this.waitingChip = null;
     this.parked.clear();
     this.settleLooks({ error: "the project was closed before its loudness was measured" });
@@ -582,7 +615,13 @@ export class IndexCoordinator {
   ): boolean {
     if (this.disposed || this.engineDown) return false;
     const key = txKey({ source, language, window: window ?? null });
-    if (this.txCurrent.has(key)) return true;
+    const running = this.txCurrent.get(key);
+    if (running) {
+      // The run may hear one part of it: the parts after that one are waited for from now on.
+      running.urgent = true;
+      running.asked ??= ++this.askSeq;
+      return true;
+    }
     const at = this.txQ.findIndex((j) => txKey(j) === key);
     const queued = at >= 0 ? this.txQ.splice(at, 1)[0] : undefined;
     // A request for it, whole, is the person's or the assistant's own ask: it is no longer left for later.
@@ -595,10 +634,12 @@ export class IndexCoordinator {
     const before = queued ?? left ?? kept ?? this.parked.get(key)?.job;
     this.seen.add(key);
     this.txQ.push({
+      ...before,
       source,
       language,
       window: window ?? null,
       urgent: true,
+      overCap: false, // all of it is asked for
       seq: before?.seq ?? ++this.jobSeq,
       queuedAt: before?.queuedAt ?? queueNow(),
       asked: before?.asked ?? ++this.askSeq,
@@ -620,9 +661,12 @@ export class IndexCoordinator {
   ): QueueStatus | null {
     if (this.disposed) return null;
     const key = txKey({ source, language, window: window ?? null });
-    if (this.txCurrent.has(key)) return { state: "running" };
-    const at = this.ordered().findIndex((j) => txKey(j) === key);
-    if (at >= 0) {
+    // Of a file over the cap only what the open timeline plays is heard: the file itself is left all the same.
+    const running = this.txCurrent.get(key);
+    if (running) return { state: running.overCap ? "left_for_later" : "running" };
+    const order = this.ordered();
+    const at = order.findIndex((j) => txKey(j) === key);
+    if (at >= 0 && !order[at].overCap) {
       const heldBy = exportsBusyNow() ? "export" : lookActiveNow() ? "look" : null;
       return {
         state: "queued",
@@ -630,7 +674,7 @@ export class IndexCoordinator {
         ...(heldBy ? { held_by: heldBy } : {}),
       };
     }
-    if (this.deferredQ.some((j) => txKey(j) === key)) return { state: "left_for_later" };
+    if (at >= 0 || this.deferredQ.some((j) => txKey(j) === key)) return { state: "left_for_later" };
     return this.engineDown ? { state: "unavailable" } : null;
   }
 
@@ -912,6 +956,7 @@ export class IndexCoordinator {
           processImportedMedia: proxy.processImportedMedia,
           ensureTranscript: transcribe.ensureTranscript,
           ensureTranscripts: transcribe.ensureTranscripts,
+          hearNextPart: transcribe.hearNextPart,
           runWhisper: transcribe.runWhisper,
           isSpeechEngineUnavailable: transcribe.isSpeechEngineUnavailable,
           adoptTranscriptions: transcribe.adoptTranscriptions,
@@ -1081,7 +1126,7 @@ export class IndexCoordinator {
         try {
           // Chosen once the turn is held, so a transcript somebody asked for while this waited goes first.
           const batch = await this.takeBatch(ctx, ready.mods);
-          for (const job of batch) this.txCurrent.add(txKey(job));
+          for (const job of batch) this.txCurrent.set(txKey(job), job);
           await this.runJobs(ctx, ready.mods, batch);
         } finally {
           this.txCurrent.clear();
@@ -1173,18 +1218,27 @@ export class IndexCoordinator {
   }
 
   /** The queue in the order it is taken (transcriptOrder.ts): the requests in the order they came, then every
-   *  other file by when it is due, which a clip on the open timeline and a short length bring sooner. */
+   *  other file by when it is due, which a clip on the open timeline and a short length bring sooner. Of a long file, what
+   *  is heard of it next counts (transcriptParts.ts). */
   private ordered(): TxJob[] {
+    const pace = currentPaceModel();
+    const parts = partsOn();
     return orderTranscripts(
-      this.txQ.map((job) => ({
-        key: txKey(job),
-        seq: job.seq,
-        queuedAt: job.queuedAt,
-        asked: job.asked,
-        onTimeline: this.onTimeline.has(this.absKey(job.source)),
-        seconds: this.lengths.get(job.source) ?? null,
-        job,
-      })),
+      this.txQ.map((job) => {
+        const stretches = this.stretchesOf(job);
+        const item = {
+          key: txKey(job),
+          seq: job.seq,
+          queuedAt: job.queuedAt,
+          asked: job.asked,
+          onTimeline: stretches !== undefined,
+          seconds: this.lengths.get(job.source) ?? null,
+          job,
+        };
+        if (job.window || !parts) return item;
+        const { asked, seconds } = item;
+        return { ...item, ...placeInOrder({ asked, seconds, stretches, left: job.left, pace }) };
+      }),
     ).map((item) => item.job);
   }
 
@@ -1226,7 +1280,7 @@ export class IndexCoordinator {
   /** The jobs of the next run: the one that comes first in the order (transcriptOrder.ts), and the clips after it
    *  that share its run of the engine (transcribeBatch.ts). They leave the queue as they are taken. Never throws.
    *
-   *  A file somebody waits for (or a part of one) is taken at once, and alone: no length is read before it. For any
+   *  A file somebody waits for (or a part of one) is taken at once, and alone: no length is read to choose it. For any
    *  other, what decides (the cap that leaves a whole file for later, what shares its run) is the length of each file
    *  as it is now, read here, after the turn, each read within its own limit; a length read for the order never
    *  decides it. The head is read at every pick, even when an earlier read of it did not answer: one that does not
@@ -1333,7 +1387,8 @@ export class IndexCoordinator {
    *  the person cancelled it, or the live check stopped it, this session; or this PC projects it past the
    *  cap on the processor (`admitWholeFile`, the same planner and facts the boundary of `runWhisper`
    *  asks). It leaves the queue: a cancelled or stopped one for good, a planned one into `deferredQ`,
-   *  where it waits for what the planner reads to change. Synchronous and never throws, so choosing a
+   *  where it waits for what the planner reads to change. Of a file past the cap, what the open timeline plays is
+   *  heard first, when that alone fits it ({@link stretchesLeft}). Synchronous and never throws, so choosing a
    *  run takes no longer than it did. */
   private heldBack(head: TxJob, seconds: number | null): boolean {
     if (head.window || head.urgent) return false;
@@ -1345,15 +1400,24 @@ export class IndexCoordinator {
       leave();
       return true;
     }
-    const admission = admitWholeFile({
-      file: head.source.replace(/\\/g, "/").split("/").pop() || head.source,
-      where: "indexer",
-      audioS: seconds,
-    });
-    if (admission?.plan !== "ondemand") return false;
+    head.overCap = this.overTheCap(head, seconds);
+    if (!head.overCap || this.stretchesLeft(head).length > 0) return false;
     leave();
     this.deferJob(head);
     return true;
+  }
+
+  /** Would this PC take longer than the cap to hear all of `job`'s file, `seconds` long? A file heard one part at a time
+   *  is let in once: a pace that reads slower for a minute does not leave it half heard. */
+  private overTheCap(job: TxJob, seconds: number | null): boolean {
+    if (seconds !== null && job.letIn === seconds) return false;
+    if (job.refusedAt !== undefined && job.refusedAt === admissionSignature()) return true;
+    const admission = admitWholeFile({
+      file: fileNameOf(job.source),
+      where: "indexer",
+      audioS: seconds,
+    });
+    return admission?.plan === "ondemand";
   }
 
   /** Leave `job` for the parts a request uses, until what the planner reads changes. */
@@ -1365,12 +1429,17 @@ export class IndexCoordinator {
 
   /** Give the files left for the cap another look, but only when what the planner reads is not what it
    *  read when they were left: asking again with the same answers could only defer them again, and a
-   *  queue that did that on every drain would spin. */
+   *  queue that did that on every drain would spin. One of which the open timeline plays a stretch that is to be heard
+   *  comes back for that ({@link stretchesLeft}): once it is heard, the stretch is done with. */
   private replanDeferred(): void {
     if (this.deferredQ.length === 0 || this.disposed) return;
-    const now = admissionSignature();
-    if (now === this.deferredSignature) return;
-    this.txQ.push(...this.deferredQ.splice(0));
+    const changed = admissionSignature() !== this.deferredSignature;
+    const back = this.deferredQ.filter((job) => changed || this.stretchesLeft(job).length > 0);
+    for (const job of back) {
+      this.deferredQ.splice(this.deferredQ.indexOf(job), 1);
+      if (changed) job.overCap = false; // the cap is asked again when its turn comes
+    }
+    this.txQ.push(...back);
   }
 
   /** One read of a file's length as it is now, the whole of it within one limit ({@link LENGTH_READ_LIMIT_MS}): its path,
@@ -1443,7 +1512,7 @@ export class IndexCoordinator {
           const abs = (await this.store.resolveRef(job.source)) ?? job.source;
           await mods.runWhisper(ctx, abs, undefined, language, job.window);
         } else {
-          await mods.ensureTranscript(ctx, job.source, undefined, language);
+          await this.hearFile(ctx, mods, job, language);
         }
         outcomes = [{ ok: true, existed: false }];
       } else {
@@ -1470,7 +1539,11 @@ export class IndexCoordinator {
       // request uses (the cap, at the boundary or by the live check), or one the person stopped.
       if (isSpeechDeferred(outcome.error)) {
         if (outcome.error.stopped) markOnDemandThisSession(txKey(job));
-        else this.deferJob(job);
+        else {
+          job.overCap = true;
+          job.refusedAt = admissionSignature();
+          this.deferJob(job);
+        }
         continue;
       }
       if (isSpeechCancelled(outcome.error)) {
@@ -1486,6 +1559,66 @@ export class IndexCoordinator {
         this.onJobFailed("transcript", txKey(job), outcome.error, job.source, job);
     }
     if (engineError) this.onEngineUnavailable(engineError.error, engineHit);
+  }
+
+  /** Hear the whole file `job` names. A long one is heard one part at a time, what the open timeline plays of it before
+   *  the rest (transcriptParts.ts): with this turn one part, and the job goes back into the queue with what is left, so
+   *  what waits behind it has its turn. Of a file over the cap, one somebody asked for included, only what the timeline
+   *  plays is heard, and then it is left for the parts a request uses. */
+  private async hearFile(
+    ctx: ClientToolContext,
+    mods: IndexModules,
+    job: TxJob,
+    language: string | undefined,
+  ): Promise<void> {
+    let seconds: number | null = null;
+    if (partsOn()) {
+      seconds = await this.lengthNow(ctx, mods, job);
+      if (this.disposed) return; // closed while its length was read: dropped with the queue
+    }
+    // Chosen with no length read, so nothing has asked the cap about it yet (takeBatch).
+    if (job.urgent) job.overCap = seconds !== null && this.overTheCap(job, seconds);
+    const rest = !job.overCap;
+    const pace = currentPaceModel();
+    if (seconds === null || (rest && !isLong(seconds * 1000, partLengthMs(pace)))) {
+      await mods.ensureTranscript(ctx, job.source, undefined, language);
+      return;
+    }
+    const of = this.stretchesOf(job) ?? [];
+    const first = rest ? stretchesFirst(of, seconds, pace) : this.stretchesLeft(job);
+    const letIn = job.letIn === seconds;
+    const left =
+      rest || first.length > 0
+        ? await mods.hearNextPart(ctx, job.source, language, { first, rest, letIn })
+        : null;
+    if (this.disposed) return;
+    if (rest) job.letIn = seconds;
+    else if (!left) job.done = [...(job.done ?? []), ...first];
+    if (left) {
+      job.left = { of, ahead: first.length > 0, first: left.first, seconds: left.leftS };
+      this.attempts.delete(txKey(job)); // it gets on: what failed before was not for good
+      this.txQ.push(job);
+    } else if (!rest) this.deferJob(job);
+    this.relabelWaiting();
+  }
+
+  /** The length of the file a run is about to hear, as the boundary of `runWhisper` knows it: what was read when the run
+   *  was chosen, and for a file somebody waits for, which is chosen with no length read, read now. */
+  private async lengthNow(
+    ctx: ClientToolContext,
+    mods: IndexModules,
+    job: TxJob,
+  ): Promise<number | null> {
+    if (!job.urgent) {
+      const abs = (await this.store.resolveRef(job.source)) ?? job.source;
+      return knownAudioLength(abs);
+    }
+    const read = await this.readLength(ctx.runner, mods, job.source);
+    this.hear(job.source, read);
+    if (read.abs === null || read.seconds === null) return null;
+    noteAudioLength(read.abs, read.seconds);
+    this.notedNow.push(read.abs);
+    return read.seconds;
   }
 
   /** ONE at a time, on its own drain: a whole file's decode, which a poster must not queue behind,

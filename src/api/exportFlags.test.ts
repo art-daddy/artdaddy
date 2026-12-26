@@ -72,6 +72,7 @@ const LATER_FLAG_NAMES = [
   "segments_nvidia",
   "segments_intel",
   "segments_apple",
+  "speech_in_parts",
 ];
 
 beforeEach(() => __resetExportFlags());

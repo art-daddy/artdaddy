@@ -15,7 +15,7 @@ import type { CommandRunner } from "./command";
 import { joinPath } from "./store";
 import { runWhisper, whisperModelPath } from "./transcribe";
 import { whisperRunFacts } from "./whisperFacts";
-import { mkCtx, nodeRunner, srcTone } from "./__e2e";
+import { ff, mkCtx, nodeRunner, srcTone } from "./__e2e";
 
 // One level under the OS temp dir, where the app's e2e runs keep the whisper model (two levels up).
 const proj = joinPath(os.tmpdir(), `artdaddy-whisper-facts-${Date.now()}`);
@@ -53,6 +53,35 @@ describe("whisper as the app runs it", () => {
       // The run is reported once with what it said about itself, and how it was decoded: a machine with
       // no history decodes at the engine's default beam of 5.
       expect(reportTranscription.mock.calls).toEqual([[facts, undefined, { beam: 5 }]]);
+    },
+    300_000,
+  );
+
+  it.skipIf(!whisper || !existsSync(model))(
+    "hears audio that begins later than its file at its own time",
+    async () => {
+      const file = path.join(proj, "src", "late.mp4");
+      await ff([
+        ...["-y", "-f", "lavfi", "-i", "testsrc=duration=8:size=160x120:rate=25"],
+        ...["-itsoffset", "2", "-f", "lavfi", "-i", "sine=frequency=440:duration=6"],
+        ...["-c:a", "aac", file],
+      ]);
+      const soundFrom: number[] = [];
+      const runner: CommandRunner = {
+        async run(program, args, signal, cwd, onStdout) {
+          if (program === "whisper-cli") {
+            const wav = await fsp.readFile(args[args.indexOf("-f") + 1]);
+            const data = wav.indexOf("data") + 8;
+            let at = data;
+            while (at + 1 < wav.length && Math.abs(wav.readInt16LE(at)) < 1000) at += 2;
+            soundFrom.push((at - data) / 2 / 16_000);
+          }
+          return nodeRunner.run(program, args, signal, cwd, onStdout);
+        },
+      };
+      await runWhisper({ ...mkCtx(proj), runner }, file, "small", undefined, { start: 0, end: 5 });
+      expect(soundFrom.length).toBeGreaterThan(0);
+      for (const seconds of soundFrom) expect(seconds).toBeCloseTo(2, 1);
     },
     300_000,
   );
