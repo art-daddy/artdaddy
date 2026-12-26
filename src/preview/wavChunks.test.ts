@@ -4,7 +4,7 @@
 import fc from "fast-check";
 import { describe, expect, it, vi } from "vitest";
 
-import { wavFile } from "../test/conformDisk";
+import { rf64Head, wavFile } from "../test/conformDisk";
 import {
   type AssetRead,
   FFMPEG_WAV_HEAD,
@@ -165,67 +165,70 @@ describe("findSamples", () => {
   });
 });
 
-// art-daddy/backlog#146: a sound file is reused only when ffmpeg finished it. ffmpeg writes the RIFF size
-// last, so a file cut short, one still holding the placeholders, or one whose start a second run emptied
-// (CI run 46235291514: the whole length, zeros but for the two sizes) is not finished.
+// art-daddy/backlog#146, #289: a sound file is reused only when ffmpeg finished it and nothing was cut off it
+// since. ffmpeg writes the sizes last, so a file cut short, one still holding the placeholders, or one
+// whose start a second run emptied (CI run 46235291514: the whole length, zeros but for the two sizes) is
+// not finished.
 describe("wavFinished", () => {
-  const head = (file: Uint8Array) => file.subarray(0, 4096);
+  /** Of a file whose bytes are `file`, or that starts with them and is `size` bytes long. */
+  const finished = (file: Uint8Array, size = file.length) =>
+    wavFinished(async (from, to) => file.subarray(from, to + 1), size);
 
-  it("a file ffmpeg finished is finished, however many frames it holds", () => {
-    fc.assert(
-      fc.property(fc.integer({ min: 0, max: 30_000 }), (frames) => {
-        const file = wavFile(frames);
-        expect(wavFinished(head(file), file.length)).toBe(true);
+  it("a file ffmpeg finished is finished, however many frames it holds", async () => {
+    await fc.assert(
+      fc.asyncProperty(fc.integer({ min: 0, max: 30_000 }), async (frames) => {
+        expect(await finished(wavFile(frames))).toBe(true);
       }),
     );
   });
 
-  it("one cut short, still holding ffmpeg's placeholders, or with its start emptied is not", () => {
-    fc.assert(
-      fc.property(
+  it("one cut short, still holding ffmpeg's placeholders, or with its start emptied is not", async () => {
+    await fc.assert(
+      fc.asyncProperty(
         fc.integer({ min: 1, max: 30_000 }),
         fc.double({ min: 0, max: 1, noNaN: true, maxExcluded: true }),
-        (frames, at) => {
+        async (frames, at) => {
           const file = wavFile(frames);
           const cut = Math.floor(at * file.length);
-          expect(wavFinished(head(file.subarray(0, cut)), cut)).toBe(false);
-          expect(wavFinished(head(wavFile(frames, false)), file.length)).toBe(false);
+          expect(await finished(file.subarray(0, cut))).toBe(false);
+          expect(await finished(wavFile(frames, false))).toBe(false);
           const emptied = file.slice();
           emptied.fill(0, 0, Math.max(1, cut));
           emptied.set(file.subarray(4, 8), 4);
           emptied.set(file.subarray(74, 78), 74);
-          expect(wavFinished(head(emptied), file.length)).toBe(false);
+          expect(await finished(emptied)).toBe(false);
         },
       ),
     );
   });
 
-  it("past 4 GiB, where ffmpeg leaves the placeholders, it cannot tell and takes the file as finished", () => {
-    fc.assert(
-      fc.property(fc.integer({ min: 2 ** 32 + 8, max: 2 ** 40 }), (size) => {
-        expect(wavFinished(head(wavFile(0, false)), size)).toBe(true);
-      }),
+  it("past 4 GiB, more than RIFF's 32 bits can say, only one whose 64-bit sizes are its own is", async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.integer({ min: 2 ** 32 + 8, max: 2 ** 40 }),
+        fc.integer({ min: 1, max: 2 ** 40 }),
+        async (size, lost) => {
+          expect(await finished(rf64Head(size), size)).toBe(true);
+          expect(await finished(rf64Head(size + lost), size)).toBe(false);
+          expect(await finished(wavFile(0, false), size)).toBe(false);
+          const wrapped = wavFile(0);
+          new DataView(wrapped.buffer).setUint32(4, size - 8, true);
+          new DataView(wrapped.buffer).setUint32(74, size - 78, true);
+          expect(await finished(wrapped, size)).toBe(false);
+        },
+      ),
     );
   });
 
-  it("up to 4 GiB the size is checked, at the very limit too; RF64 keeps its sizes elsewhere", () => {
-    const unfinished = head(wavFile(0, false));
-    expect(wavFinished(unfinished, 2 ** 32)).toBe(false);
-    const other = wavFile(0);
-    other.set([100, 0, 0, 0], 4);
-    expect(wavFinished(head(other), 2 ** 32 + 7)).toBe(false);
-    const rf64 = wavFile(0, false);
-    rf64.set([0x52, 0x46, 0x36, 0x34], 0);
-    expect(wavFinished(head(rf64), 1_000)).toBe(true);
-  });
-
-  it("needs only the first 12 bytes, and only of a WAVE file", () => {
-    const file = wavFile(100);
-    expect(wavFinished(file.subarray(0, 12), file.length)).toBe(true);
-    expect(wavFinished(file.subarray(0, 11), file.length)).toBe(false);
-    const avi = file.slice();
-    avi.set([0x41, 0x56, 0x49, 0x20], 8); // "AVI ": a RIFF file, not a WAV
-    expect(wavFinished(head(avi), avi.length)).toBe(false);
+  it("another kind of file, sizes that are not where they should be, or bytes that cannot be read: none is", async () => {
+    const as = (file: Uint8Array, at: number, text: string) => {
+      for (let i = 0; i < 4; i++) file[at + i] = text.charCodeAt(i);
+      return file;
+    };
+    expect(await finished(as(wavFile(100), 8, "AVI "))).toBe(false);
+    expect(await finished(as(wavFile(100), 0, "RF64"))).toBe(false);
+    expect(await finished(as(rf64Head(2 ** 33), 12, "JUNK"), 2 ** 33)).toBe(false);
+    expect(await wavFinished(async () => new Uint8Array(0), wavFile(100).length)).toBe(false);
   });
 });
 

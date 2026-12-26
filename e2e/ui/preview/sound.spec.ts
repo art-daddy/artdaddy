@@ -10,6 +10,7 @@
 // The real ffmpeg runs (the QA shell's sidecars); the media is made by it (./lib/sound.ts, kept under reports/).
 //
 //   npm run e2e:ui -- e2e/ui/preview/sound.spec.ts
+import { createHash } from "node:crypto";
 import { promises as fsp, readFileSync } from "node:fs";
 import path from "node:path";
 
@@ -209,6 +210,12 @@ async function bigFiles(dir: string, bytes: number): Promise<string[]> {
     else if (e.isFile() && (await fsp.stat(p)).size > bytes) found.push(p);
   }
   return found;
+}
+
+/** What tells one writing of `file` from another: its length, when it was last written and a hash of its bytes. */
+async function identity(file: string): Promise<{ size: number; mtimeMs: number; sha1: string }> {
+  const { size, mtimeMs } = await fsp.stat(file);
+  return { size, mtimeMs, sha1: createHash("sha1").update(await fsp.readFile(file)).digest("hex") };
 }
 
 /** The long tests make a 345 MB sound file and play in real time for minutes: each system runs them once, on the engine
@@ -474,6 +481,21 @@ test.describe("the preview's sound", () => {
     const { id, doc } = await placed(qa, { "counting.mp4": steppedTone() });
     const fps = fpsOf(doc);
     const [video] = videoClips(doc);
+    // The placed clip's sound, extracted before the trim, as the timeline draws it: the trim must read this file and
+    // neither extract its own window nor write this one again (art-daddy/backlog#289).
+    const [placedSound] = audioClips(doc);
+    await expect
+      .poll(() => waveform(qa.page, String(placedSound.id)), { timeout: 30_000 })
+      .not.toBeNull();
+    await sidecarsDone(qa);
+    const extracted = await soundFilesOnDisk(qa, id);
+    expect(
+      extracted.map((f) => f.name),
+      "the placed clip's sound was not extracted once",
+    ).toHaveLength(1);
+    const [first] = extracted;
+    expect(Object.values(previewSoundRuns(qa))).toEqual([1]);
+    const asMade = await identity(first.path);
     // Trim the start to 3 s: select the clip, put the playhead at 3 s, press Q (the start to the playhead).
     await qa.page.locator(`[data-track-id] [data-clip-id="${video.id}"]`).click();
     await qa.page.evaluate(() =>
@@ -496,16 +518,11 @@ test.describe("the preview's sound", () => {
     const clipIn = audio.timeline_in / fps;
     const srcIn = (audio.source_in ?? 0) / fps;
     expect([clipIn, srcIn]).toEqual([3, 3]);
-    // The trimmed window's sound is made (a new file) and drawn before Play, as a person who trims and then plays
-    // sees it.
+    // The trimmed window is drawn before Play, as a person who trims and then plays sees it. It lies inside the
+    // window already extracted, so it is read from that sound file (art-daddy/backlog#289).
     await expect
       .poll(() => waveform(qa.page, String(audio.id)), { timeout: 30_000 })
       .not.toBeNull();
-    await expect
-      .poll(async () => (await soundFilesOnDisk(qa, id)).length, {
-        message: "the trimmed window has no sound file of its own",
-      })
-      .toBe(2);
     await expect.poll(() => playhead(qa.page)).toBe(clipIn);
 
     await tapStart(qa.page);
@@ -513,22 +530,42 @@ test.describe("the preview's sound", () => {
     await expect.poll(() => playhead(qa.page), { timeout: 40_000 }).toBeGreaterThan(clipIn + 12.6);
     await pauseButton(qa.page).click();
     const rec = await tapStop(qa.page);
+    // Drawn and played, and the trim made no sound file and ran no ffmpeg: the placed clip's file, as it was, written by
+    // one run.
+    const runs = previewSoundRuns(qa);
+    expect(Object.values(runs), `the trim ran ffmpeg again: ${JSON.stringify(runs)}`).toEqual([1]);
+    const files = await soundFilesOnDisk(qa, id);
+    expect(
+      files.map((f) => f.name),
+      "the trim made a sound file of its own",
+    ).toEqual([first.name]);
+    expect(await identity(first.path), "the placed clip's sound file was written again").toEqual(
+      asMade,
+    );
+    const [file] = files;
     const judged = await soundJudged(qa);
     expect(rec.errors, "the recording tap could not be set up").toEqual([]);
     if (!judged) return;
 
-    // The sound file the engine read: the trimmed window's (21 s), not the first window's (24 s).
-    const files = await Promise.all(
-      (await soundFilesOnDisk(qa, id)).map(async (f) => ({ f, wav: await readWav(f.path) })),
-    );
-    const played = files.find(
-      ({ wav }) => Math.abs(wav.left.length / wav.rate - (24 - srcIn)) < 0.1,
-    );
+    // The sound the engine read: the part of that file from the trimmed start on (21 s). Its name says which window
+    // of the source it holds.
+    const named = /_(\d+)_\d+_\d+\.wav$/.exec(file.name);
+    expect(named, `a sound file not named by its window: ${file.name}`).toBeTruthy();
+    const whole = await readWav(file.path);
+    const skip = Math.round(((srcIn * 1000 - Number(named![1])) / 1000) * whole.rate);
+    const played = {
+      f: file,
+      wav: {
+        ...whole,
+        left: whole.left.subarray(skip),
+        dataAt: whole.dataAt + skip * 2 * whole.channels,
+      },
+    };
     expect(
-      played,
-      `no sound file of the trimmed window: ${files.map((x) => x.f.name)}`,
-    ).toBeTruthy();
-    const wav = played!.wav;
+      Math.abs(played.wav.left.length / played.wav.rate - (24 - srcIn)),
+      `the sound file does not hold the trimmed window: ${file.name}`,
+    ).toBeLessThan(0.1);
+    const wav = played.wav;
     const steps = stepsHeard(rec, STEP_HZ);
     const heard = steps.map((s) => s.k);
     const r3 = (x: number): number => Math.round(x * 1000) / 1000;
@@ -554,7 +591,7 @@ test.describe("the preview's sound", () => {
       stops: rec.stops.map((s) => ({ at: r3(s.at), when: r3(s.when) })),
       holds: holdsIn(rec).map(([a, b]) => [r3(a), r3(b)]),
       reads: assetReadsOf(qa.page)
-        .filter((r) => path.resolve(r.real) === path.resolve(played!.f.path))
+        .filter((r) => path.resolve(r.real) === path.resolve(played.f.path))
         .map((r) => ({ at: contextAt(rec, r.at), r }))
         .filter(({ at }) => at !== null)
         .map(({ at, r }) => ({
@@ -570,7 +607,7 @@ test.describe("the preview's sound", () => {
       .annotations.push({ type: "engine schedule", description: JSON.stringify(evidence) });
 
     // What was heard: the clip's own seconds from 3 on, one after another, none skipped or repeated, through
-    // second 13, where its sound file's second 10 s piece begins.
+    // second 13, where the second 10 s piece of its part of the sound file begins.
     expect(heard[0], `it did not start at the trimmed start: heard ${heard}`).toBe(srcIn);
     expect(heard, "a second was skipped or repeated").toEqual(heard.map((_, i) => srcIn + i));
     expect(heard, "playback never crossed the 10 s mark").toContain(srcIn + 11);

@@ -5,7 +5,9 @@
 
 /** The first 78 bytes ffmpeg writes for the preview's conform recipe (`-ac 2 -ar 48000 -c:a
  *  pcm_s16le`), copied from the bundled ffmpeg's own output: RIFF, a 16-byte `fmt `, a `LIST`
- *  naming the encoder, then `data`. Its size fields are the ones ffmpeg wrote for a short file. */
+ *  naming the encoder, then `data`. Its size fields are the ones ffmpeg wrote for a short file.
+ *  (With the recipe's `-rf64 auto` ffmpeg also keeps 36 bytes free before the `LIST`: conformDisk.ts,
+ *  rf64Head.) */
 export const FFMPEG_WAV_HEAD = Uint8Array.from(
   (
     "52494646c607000057415645666d7420100000000100020080bb000000ee0200040010004c495354" +
@@ -29,17 +31,24 @@ export interface AssetRead {
   got: number;
 }
 
-/** A 48 kHz stereo 16-bit WAV of `frames` frames whose samples `sample(frame, channel)` gives. */
+/** A 48 kHz stereo 16-bit WAV of `frames` frames whose samples `sample(frame, channel)` gives. With
+ *  `finished`, its header holds its own sizes, as ffmpeg leaves it, not FFMPEG_WAV_HEAD's. */
 export function virtualWav(
   frames: number,
   sample: (frame: number, channel: number) => number,
+  finished = false,
 ): { size: number; bytes(from: number, to: number): Uint8Array } {
   const size = DATA_OFFSET + frames * 4;
+  const head = FFMPEG_WAV_HEAD.slice();
+  if (finished) {
+    new DataView(head.buffer).setUint32(4, size - 8, true);
+    new DataView(head.buffer).setUint32(DATA_OFFSET - 4, size - DATA_OFFSET, true);
+  }
   return {
     size,
     bytes(from, to) {
       const out = new Uint8Array(to - from + 1);
-      for (let p = from; p <= to && p < DATA_OFFSET; p++) out[p - from] = FFMPEG_WAV_HEAD[p];
+      for (let p = from; p <= to && p < DATA_OFFSET; p++) out[p - from] = head[p];
       const first = Math.max(from, DATA_OFFSET);
       for (let f = Math.floor((first - DATA_OFFSET) / 4); DATA_OFFSET + f * 4 <= to; f++) {
         for (let ch = 0; ch < 2; ch++) {

@@ -4,6 +4,8 @@
 // exception the tool layer never catches), live progress that can neither flood
 // the page nor hang a run, and `trash_path` — the only recoverable-delete path a
 // user has.
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 /** Stands in for Tauri's Channel: a test delivers messages by calling `onmessage`. */
@@ -838,6 +840,16 @@ describe("TauriFs", () => {
     expect(fs.copyFile).toHaveBeenCalledWith("/a", "/b");
     expect(invoke).toHaveBeenCalledWith("commit_file", { from: "/a", to: "/b" });
     expect(fs.rename).not.toHaveBeenCalled();
+  });
+
+  // A command the app does not register fails on every ask, and each window of a source would then be
+  // extracted on its own (art-daddy/backlog#289).
+  it("asks the native side for a file's change record, by a command the app registers", async () => {
+    invoke.mockResolvedValueOnce("4:1:2:3:4");
+    await expect(new TauriFs().fileRecord("/a.wav")).resolves.toBe("4:1:2:3:4");
+    expect(invoke.mock.calls).toEqual([["file_record", { path: "/a.wav" }]]);
+    const lib = readFileSync(resolve(__dirname, "../../src-tauri/src/lib.rs"), "utf8");
+    expect(lib).toMatch(/generate_handler!\[[^\]]*\bjobs::file_record\b/);
   });
 
   // The plugin's `exists` is a sync command, run on the window's own thread; linking a folder asked it

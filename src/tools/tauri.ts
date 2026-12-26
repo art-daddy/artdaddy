@@ -375,6 +375,9 @@ export class TauriFs implements FsLike {
   async readRange(path: string, offset: number, maxBytes: number): Promise<Uint8Array> {
     return new Uint8Array(await invoke<number[]>("read_file_range", { path, offset, maxBytes }));
   }
+  fileRecord(path: string): Promise<string> {
+    return invoke<string>("file_record", { path });
+  }
   async readDir(path: string): Promise<DirEntry[]> {
     const entries = await readDir(path);
     return entries.map((e) => ({ name: e.name, isDirectory: e.isDirectory }));

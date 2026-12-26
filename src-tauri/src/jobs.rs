@@ -3692,6 +3692,16 @@ pub fn jobs_launch_id(jobs: tauri::State<'_, Supervisor>) -> String {
 #[tauri::command]
 pub fn jobs_export_protocol() -> u32 { 20 }
 
+/// The file system's record of the file at `path` (fingerprints.rs `record`), by which the page tells whether a file it read
+/// before is still the same one without reading it again (src/preview/conformAudio.ts, art-daddy/backlog#289). Off the main
+/// thread, as opening a cloud-synced placeholder can stall.
+#[tauri::command]
+pub async fn file_record(path: String) -> Result<String, String> {
+  tauri::async_runtime::spawn_blocking(move || fingerprints::record(Path::new(&path)))
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 /// The processor's model name, for the one hint the Export dialog gives about Intel graphics that may be switched off in the BIOS. LOCAL ONLY:
 /// the page shows it to the person and nothing sends it. It is not part of `ExportResources`, and the sendable hardware bands are another command.
 #[tauri::command]
@@ -8162,6 +8172,26 @@ mod export_delivery_tests {
       assert_ne!(UnmapViewOfFile(view), 0, "{}", std::io::Error::last_os_error());
       assert_ne!(CloseHandle(mapping), 0, "{}", std::io::Error::last_os_error());
     }
+  }
+
+  // The record the preview names its extracts by (`file_record`, art-daddy/backlog#289): the same while nothing writes the
+  // file, another after a rewrite that puts its size and write time back, and none for what is not a file.
+  #[test]
+  fn a_file_record_moves_with_a_rewrite_that_puts_the_write_time_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("linked.wav");
+    std::fs::write(&file, b"first take").unwrap();
+    let written = std::fs::metadata(&file).unwrap().modified().unwrap();
+    let record = fingerprints::record(&file).unwrap();
+    assert_eq!(fingerprints::record(&file).unwrap(), record);
+    // Longer than a tick of a coarse change clock (a Linux kernel's is a few ms).
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    std::fs::write(&file, b"other take").unwrap();
+    std::fs::OpenOptions::new().write(true).open(&file).unwrap().set_times(std::fs::FileTimes::new().set_modified(written)).unwrap();
+    assert_eq!(std::fs::metadata(&file).unwrap().modified().unwrap(), written, "the write time was not put back");
+    assert_ne!(fingerprints::record(&file).unwrap(), record);
+    assert!(fingerprints::record(dir.path()).is_err());
+    assert!(fingerprints::record(&dir.path().join("missing.wav")).is_err());
   }
 
   // QA of #162: a source rewritten through a memory-mapped view while the export ran (same size, the same write and change

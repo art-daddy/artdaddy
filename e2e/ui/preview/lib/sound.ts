@@ -182,7 +182,9 @@ const CONTENT_TYPES: Record<string, string> = {
   ".wav": "audio/wav",
 };
 
-/** A preview sound file (`internals/cache/preview/audio_<key>.wav`): the extract ffmpeg makes of a clip's window. */
+/** A preview sound file (`internals/cache/preview/audio_r<recipe>_<source>_<fromMs>_<durMs>_<sureMs>.wav`): the extract
+ *  ffmpeg makes of a window of a source, which a clip whose window lies inside it, and starts in its first sureMs, reads
+ *  its part of (art-daddy/backlog#289). */
 export const SOUND_FILE = /\/cache\/preview\/audio_[^/]+\.wav$/;
 
 const sha1 = (b: Uint8Array): string => createHash("sha1").update(b).digest("hex");
