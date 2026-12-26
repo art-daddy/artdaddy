@@ -60,6 +60,17 @@ describe("graphFromFile", () => {
     );
   });
 
+  it("moves every graph of a command that has several, each into a file of its own", () => {
+    const graphs = ["main", "a clip", "another clip"].map((of) => `${of}${",null".repeat(4_000)}`);
+    const { args, files } = graphFromFile(
+      ["-i", "/a.mp4", ...graphs.flatMap((graph) => ["-filter_complex", graph]), "-map", "[o]"],
+      [],
+    );
+    const names = args.flatMap((arg, k) => (arg === "-/filter_complex" ? [args[k + 1]] : []));
+    expect(names.map((name) => files.find((f) => f.name === name)?.content)).toEqual(graphs);
+    expect(args.join(" ").length).toBeLessThan(200);
+  });
+
   it("a command with no filter graph is left alone however long it is", () => {
     const args = ["-y", "-metadata", `c=${"x".repeat(50_000)}`, "/o.mp4"];
     expect(graphFromFile(args, []).args).toEqual(args);

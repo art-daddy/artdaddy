@@ -100,7 +100,8 @@ export function __resetDecodedFrames(): void {
   known.clear();
 }
 
-async function stampOf(
+/** What the cache knows a file by, its size, or null when nobody can tell. */
+export async function stampOf(
   ctx: Pick<ClientToolContext, "store">,
   path: string,
 ): Promise<string | null> {
@@ -222,15 +223,8 @@ export async function readFramesNow(
   }
 }
 
-/** Keeps each video clip's decoded frame on the render's copy of the timeline (`decoded_frame`): one probe a source, three at a time, after the
- *  sources are resolved to paths, then one fresh read of whether ffmpeg adds a filter of its own to it (`decoded_as_stored`). A clip whose
- *  probe said nothing keeps no field. Every read ends at `stop` (its deadline, which they share, or the export's Cancel; both required): a
- *  source still being read then keeps no field, as one that said nothing, and the export is refused by whoever cancelled it, not here. */
-export async function noteDecodedFrames(
-  ctx: Pick<ClientToolContext, "store" | "runner">,
-  timeline: Timeline,
-  stop: ReadStop,
-): Promise<void> {
+/** The video clips of `timeline` by the source each plays, after the sources are resolved to paths. */
+export function videoSources(timeline: Timeline): Map<string, Clip[]> {
   const byPath = new Map<string, Clip[]>();
   for (const track of timeline.tracks ?? [])
     for (const clip of track.clips ?? []) {
@@ -240,6 +234,17 @@ export async function noteDecodedFrames(
       list.push(clip);
       byPath.set(clip.media_ref, list);
     }
+  return byPath;
+}
+
+/** Runs `read` for each video source of `timeline` with the clips that play it (`videoSources`), three sources at a time. None is begun once
+ *  `stop` has fired. */
+export async function forEachVideoSource(
+  timeline: Timeline,
+  stop: ReadStop,
+  read: (path: string, clips: readonly Clip[]) => Promise<void>,
+): Promise<void> {
+  const byPath = videoSources(timeline);
   const paths = [...byPath.keys()];
   const over = (): boolean => stop.deadline.aborted || stop.cancel?.aborted === true;
   let next = 0;
@@ -248,13 +253,28 @@ export async function noteDecodedFrames(
       if (over()) return;
       const path = paths[next++];
       if (path === undefined) return;
-      // The file's size is read first (the cache's stamp): that wait is a read of the preparation too.
-      const facts = await readForExport(stop, () => readDecodedFrame(ctx, path, stop), null);
-      if (!facts || over()) continue;
-      for (const clip of byPath.get(path) ?? []) clip[DECODED_FRAME_FIELD] = facts;
-      if (!(await readsAsStored(ctx.runner, path, stop)) || over()) continue;
-      for (const clip of byPath.get(path) ?? []) clip[AS_STORED_FIELD] = true;
+      await read(path, byPath.get(path) ?? []);
     }
   };
   await Promise.all(Array.from({ length: Math.min(3, paths.length) }, worker));
+}
+
+/** Keeps each video clip's decoded frame on the render's copy of the timeline (`decoded_frame`): one probe a source, three at a time, after the
+ *  sources are resolved to paths, then one fresh read of whether ffmpeg adds a filter of its own to it (`decoded_as_stored`). A clip whose
+ *  probe said nothing keeps no field. Every read ends at `stop` (its deadline, which they share, or the export's Cancel; both required): a
+ *  source still being read then keeps no field, as one that said nothing, and the export is refused by whoever cancelled it, not here. */
+export async function noteDecodedFrames(
+  ctx: Pick<ClientToolContext, "store" | "runner">,
+  timeline: Timeline,
+  stop: ReadStop,
+): Promise<void> {
+  const over = (): boolean => stop.deadline.aborted || stop.cancel?.aborted === true;
+  await forEachVideoSource(timeline, stop, async (path, clips) => {
+    // The file's size is read first (the cache's stamp): that wait is a read of the preparation too.
+    const facts = await readForExport(stop, () => readDecodedFrame(ctx, path, stop), null);
+    if (!facts || over()) return;
+    for (const clip of clips) clip[DECODED_FRAME_FIELD] = facts;
+    if (!(await readsAsStored(ctx.runner, path, stop)) || over()) return;
+    for (const clip of clips) clip[AS_STORED_FIELD] = true;
+  });
 }

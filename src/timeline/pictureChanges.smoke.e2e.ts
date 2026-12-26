@@ -1,0 +1,484 @@
+// art-daddy/backlog#1100: a video whose picture changes partway (recordings joined into one file without converting them, some call and screen
+// recordings) stopped an export for good when a clip before it had ended by then, and lost frames where the export went on: ffmpeg builds the graph
+// that reads such a file again at the change. An export now gives that clip a graph of its own up to its box (render.ts, the clip loop's `own`;
+// pictureChanges.ts finds the files).
+//
+// Judged on the pictures the shipped ffmpeg makes of the app's own plan, never on the plan's text. A file that changes is joined from one-second pieces,
+// and so are its two twins that do not change: one of the wide pieces only, one of the square ones. The same edit is exported with all three, so every
+// frame is known: the wide twin's while the file is wide, the square twin's from the change on. They are compared bit for bit, except where a picture
+// has to take its box along (through a zoom, or what remembers pictures, like denoise): there it is near its twin's, to a pixel (`near`).
+//
+//   npx vitest run --config vitest.smoke.config.ts src/timeline/pictureChanges.smoke.e2e.ts
+import { promises as fsp } from "node:fs";
+import path from "node:path";
+
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+
+import { useExportJob } from "../store/exportJob";
+import { EXPORT_TOLERANCE, describe as told, difference, pool, within } from "../test/frameParity";
+import {
+  ff,
+  installE2EDocuments,
+  libRef,
+  mkCtx,
+  nodeRunner,
+  openE2EDoc,
+  resetE2EDocuments,
+} from "../tools/__e2e";
+import { joinPath } from "../tools/store";
+import { ensureTimeline, overwriteTimeline } from "./engine";
+import { cancelExport, whenExportEnds } from "./exportQueue";
+import type { Timeline } from "./model";
+import { setCanvasTool } from "./ops";
+import { addClipsTool } from "./placement";
+import { buildLeanRenderCommand, exportTimelineTool, graphFromFile, loadForRender } from "./render";
+
+type Rec = Record<string, unknown>;
+
+const ROOT = path
+  .resolve("reports", "qa", "picture-changes", `smoke-${process.pid}-${Date.now()}`)
+  .replace(/\\/g, "/");
+const [W, H, FPS, SECONDS] = [128, 72, 30, 3];
+/** What one ffmpeg run may take: a second or two is usual, a busy computer can take a minute, and one that waits for ever is ended here. */
+const HANG_MS = 120_000;
+vi.setConfig({ testTimeout: 5 * HANG_MS });
+const ENGINES = ["file-sequence-v1", "partition-pipes-v1"] as const;
+const TOLERANCE = process.arch === "arm64" ? EXPORT_TOLERANCE.arm64 : EXPORT_TOLERANCE.x64;
+
+type Size = "wide" | "square";
+/** The size of a file's picture in each of its seconds. */
+const VERSIONS = {
+  changes: ["wide", "square", "square"],
+  "changes twice": ["wide", "square", "wide"],
+  wide: ["wide", "wide", "wide"],
+  square: ["square", "square", "square"],
+} as const satisfies Record<string, readonly Size[]>;
+type Version = keyof typeof VERSIONS;
+
+interface Kind {
+  ext: string;
+  encode: (size: Size) => string[];
+  /** Frames a second (the export's unless said). */
+  rate?: number;
+  /** Which of its frames are left out, for a rate that varies. */
+  select?: string;
+  /** Seconds of sound beside the three of picture. */
+  sound?: number;
+  /** Its pieces are joined byte by byte, so its clock starts again with each: only a clip from its first frame on knows where it is. */
+  bytes?: true;
+}
+const x264 = (pixels = "yuv420p") => ["-c:v", "libx264", "-g", "15", "-pix_fmt", pixels];
+const KINDS: Record<string, Kind> = {
+  h264: { ext: "mp4", encode: () => x264() },
+  "10-bit from the change on": {
+    ext: "mp4",
+    encode: (size) => x264(size === "wide" ? "yuv420p" : "yuv420p10le"),
+  },
+  "60 fps": { ext: "mp4", encode: () => x264(), rate: 60 },
+  "a pause in every second": {
+    ext: "mp4",
+    encode: () => x264(),
+    select: "not(between(mod(n,30),7,19)+eq(mod(n,30),25))",
+  },
+  "a transport stream": { ext: "ts", encode: () => x264() },
+  "a transport stream joined byte by byte": { ext: "ts", encode: () => x264(), bytes: true },
+  "sound that outlasts its picture": { ext: "mp4", encode: () => x264(), sound: 5 },
+  hevc: {
+    ext: "mp4",
+    // Its headers beside every key frame, as a recorder writes them: a joined file keeps only the first piece's in its own header.
+    encode: () => [
+      ...["-c:v", "libx265", "-pix_fmt", "yuv420p"],
+      ...["-x265-params", "log-level=error:keyint=15:repeat-headers=1"],
+    ],
+  },
+  vp9: {
+    ext: "webm",
+    encode: () => ["-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "8", "-g", "15"],
+  },
+  av1: { ext: "mp4", encode: () => ["-c:v", "libsvtav1", "-preset", "12", "-g", "15"] },
+};
+const fileOf = (kind: string, version: Version): string =>
+  joinPath(ROOT, `${kind.replace(/\W/g, "_")}-${version.replace(" ", "_")}.${KINDS[kind].ext}`);
+/** A clip whose picture never changes: every edit below cuts from it or to it. */
+const STEADY = joinPath(ROOT, "steady.mp4");
+
+async function make(kind: string): Promise<void> {
+  const { encode, rate = FPS, select, sound, bytes } = KINDS[kind];
+  const piece = (size: Size, second: number) =>
+    `${fileOf(kind, size)}.${second}.${bytes ? KINDS[kind].ext : "mkv"}`;
+  const sizes: readonly Size[] = ["wide", "square"];
+  // One picture that moves in every frame; the square one's colours are turned, so the two differ everywhere. Soft, so a picture that sits a part of
+  // a pixel off (`near`) stays near its twin's.
+  const source = (size: string, hue: number) => [
+    ...["-f", "lavfi", "-i"],
+    `testsrc2=s=${size}:r=${rate}:d=${SECONDS},hue=h=${hue},gblur=sigma=4`,
+  ];
+  await ff([
+    ...["-y", ...source("192x108", 120), ...source("108x108", 240)],
+    ...sizes.flatMap((size, k) =>
+      [0, 1, 2].flatMap((second) => [
+        ...["-map", `${k}:v`, "-ss", String(second), "-t", "1"],
+        ...(select ? ["-vf", `select='${select}'`, "-fps_mode", "vfr"] : []),
+        ...encode(size),
+        piece(size, second),
+      ]),
+    ),
+  ]);
+  for (const version of Object.keys(VERSIONS) as Version[]) {
+    const pieces = VERSIONS[version].map(piece);
+    if (bytes) {
+      const read = await Promise.all(pieces.map((file) => fsp.readFile(file)));
+      await fsp.writeFile(fileOf(kind, version), Buffer.concat(read));
+      continue;
+    }
+    const list = `${fileOf(kind, version)}.ffconcat`;
+    const lines = pieces.map((file) => `file '${file}'\nduration 1\n`);
+    await fsp.writeFile(list, `ffconcat version 1.0\n${lines.join("")}`);
+    await ff([
+      ...["-y", "-f", "concat", "-safe", "0", "-i", list],
+      ...(sound ? ["-f", "lavfi", "-i", `sine=d=${sound}`, "-map", "0:v", "-map", "1:a"] : []),
+      ...["-c:v", "copy", "-c:a", "aac", fileOf(kind, version)],
+    ]);
+  }
+}
+
+beforeAll(async () => {
+  installE2EDocuments();
+  await fsp.mkdir(ROOT, { recursive: true });
+  await ff([
+    ...["-y", "-f", "lavfi", "-i", `testsrc2=s=160x90:r=${FPS}:d=${SECONDS}`, ...x264(), STEADY],
+  ]);
+  for (const kind of Object.keys(KINDS)) await make(kind);
+}, 180_000);
+afterAll(async () => {
+  useExportJob.setState({ engine: "auto" });
+  await resetE2EDocuments();
+  await fsp.rm(ROOT, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+});
+
+/** A clip of an edit, in the export's frames. */
+interface Shot {
+  /** The kind of file it plays, or null for the steady one. */
+  plays: string | null;
+  at: number;
+  frames: number;
+  /** The first frame it shows of its file. */
+  from?: number;
+  speed?: number;
+  look?: Rec;
+  /** Its picture takes its box along: compared in the means of small blocks, wherever in so many pixels its twin's is. */
+  near?: 0 | 1;
+}
+type Edit = { tracks: Shot[][]; twice?: true };
+
+const inFrom = (shot: Shot): number => (shot.look?.transition_in ? 6 : 0);
+const come = (kind: string): Rec => ({ transition_in: { kind, duration: 12 } });
+
+function timelineOf({ tracks, twice }: Edit, version: "changes" | Size): Timeline {
+  const played = version === "changes" && twice ? "changes twice" : version;
+  return {
+    units: "frames",
+    canvas: { width: W, height: H, fps: FPS },
+    tracks: tracks.map((shots, z) => ({
+      id: `v${z}`,
+      kind: "video",
+      z,
+      clips: shots.map(({ plays, at, frames, from = 0, speed, look }, k) => ({
+        id: `v${z}c${k}`,
+        kind: "video",
+        media_ref: plays === null ? STEADY : fileOf(plays, played),
+        timeline_in: at,
+        timeline_out: at + frames,
+        source_in: from,
+        source_out: from + frames * (speed ?? 1),
+        ...(speed ? { speed } : {}),
+        ...look,
+      })),
+    })),
+  } as unknown as Timeline;
+}
+
+/** The shot that decides a frame's twin: the last of the changing ones to have come in by then. A transition shows its first picture before its cut,
+ *  and its last one past its end. */
+function shotAt({ tracks }: Edit, frame: number): Shot | undefined {
+  return tracks
+    .flat()
+    .filter((shot) => shot.plays !== null && shot.at - inFrom(shot) <= frame)
+    .pop();
+}
+function sizeAt(edit: Edit, frame: number): Size {
+  const shot = shotAt(edit, frame);
+  if (!shot) return "wide";
+  const into = Math.min(shot.frames - 1, Math.max(0, frame - shot.at));
+  const second = Math.floor(((shot.from ?? 0) + Math.floor(into * (shot.speed ?? 1))) / FPS);
+  return VERSIONS[edit.twice ? "changes twice" : "changes"][Math.min(second, SECONDS - 1)];
+}
+
+let runs = 0;
+/** The pictures of an edit just before the encoder: planned as the Export tool plans it, each command's inputs and graphs run as they stand. */
+async function picturesOf(
+  timeline: Timeline,
+  engine: (typeof ENGINES)[number] = ENGINES[0],
+  graphsInFiles = false,
+): Promise<Buffer[]> {
+  const dir = joinPath(ROOT, `run-${runs++}`);
+  await fsp.mkdir(dir);
+  const ctx = mkCtx(dir);
+  await overwriteTimeline(ctx.store, timeline);
+  const loaded = await loadForRender(ctx, "deliverable");
+  if (!loaded.ok) throw new Error(JSON.stringify(loaded.result));
+  const out = joinPath(dir, "out.mp4");
+  const plan = await buildLeanRenderCommand(ctx, loaded.seconds, out, { engine });
+  const commands = plan.steps?.length
+    ? plan.steps.filter((step) => step.role !== "audio").map((step) => step.args)
+    : [plan.args];
+  const pictures: Buffer[] = [];
+  for (const command of commands) {
+    const { args, files } = graphFromFile(command, plan.assFiles, undefined, graphsInFiles);
+    for (const file of files) await fsp.writeFile(joinPath(dir, file.name), file.content);
+    const raw = joinPath(dir, "pictures.rgb");
+    const run = await nodeRunner.run(
+      "ffmpeg",
+      [...args.slice(0, args.indexOf("-map") + 2), "-f", "rawvideo", "-pix_fmt", "rgb24", raw],
+      AbortSignal.timeout(HANG_MS),
+      dir,
+    );
+    expect(run.code, `ffmpeg ended ${run.stderr.slice(-800)}`).toBe(0);
+    pictures.push(...framesOf(await fsp.readFile(raw)));
+  }
+  return pictures;
+}
+
+function framesOf(raw: Buffer): Buffer[] {
+  const size = W * H * 3;
+  expect(raw.length % size).toBe(0);
+  return Array.from({ length: raw.length / size }, (_, k) =>
+    raw.subarray(k * size, (k + 1) * size),
+  );
+}
+
+/** A picture moved by a few pixels, its edges repeated. */
+function moved(rgb: Buffer, right: number, down: number): Uint8Array {
+  const inside = (at: number, length: number) => Math.min(length - 1, Math.max(0, at));
+  return new Uint8Array(rgb.length).map((_, k) => {
+    const pixel = Math.floor(k / 3);
+    const x = inside((pixel % W) - right, W);
+    const y = inside(Math.floor(pixel / W) - down, H);
+    return rgb[(y * W + x) * 3 + (k % 3)];
+  });
+}
+
+/** How far a picture is from its twin in the means of small blocks: each block from the nearest the twin has there when moved by up to `by` pixels. */
+const apart = (picture: Buffer, twin: Buffer, by = 0) => {
+  const blocks = (rgb: Uint8Array) => pool({ w: W, h: H, rgb }, 4);
+  const steps = by === 0 ? [0] : [-by, 0, by];
+  const there = steps.flatMap((right) => steps.map((down) => blocks(moved(twin, right, down)).rgb));
+  const shown = blocks(new Uint8Array(picture));
+  const nearest = shown.rgb.map((value, k) => {
+    const values = there.map((rgb) => rgb[k]);
+    return Math.min(Math.max(value, Math.min(...values)), Math.max(...values));
+  });
+  return difference(shown, { ...shown, rgb: nearest });
+};
+
+const twins = new Map<string, Promise<Buffer[]>>();
+function twin(edit: Edit, size: Size): Promise<Buffer[]> {
+  const key = `${size} ${JSON.stringify(edit)}`;
+  if (!twins.has(key)) twins.set(key, picturesOf(timelineOf(edit, size)));
+  return twins.get(key)!;
+}
+
+/** Every frame of `edit` is there, and is the picture of the twin whose size the file has there. */
+async function expectTwins(
+  edit: Edit,
+  engine: (typeof ENGINES)[number] = ENGINES[0],
+  graphsInFiles = false,
+): Promise<void> {
+  const shown = await picturesOf(timelineOf(edit, "changes"), engine, graphsInFiles);
+  const wide = await twin(edit, "wide");
+  const square = await twin(edit, "square");
+  const length = Math.max(...edit.tracks.flat().map((shot) => shot.at + shot.frames));
+  expect([shown.length, wide.length, square.length]).toEqual([length, length, length]);
+  const wrong = shown.flatMap((picture, frame) => {
+    const size = sizeAt(edit, frame);
+    const right = { wide, square }[size][frame];
+    if (picture.equals(right)) return [];
+    const shot = shotAt(edit, frame);
+    const far = apart(picture, right, shot?.near);
+    if (shot?.near !== undefined && within(far, TOLERANCE)) return [];
+    return [
+      `frame ${frame} (${shot?.plays}, ${JSON.stringify(shot?.look)}, ${size}): ${told(far)}`,
+    ];
+  });
+  expect(wrong).toEqual([]);
+}
+
+/** The steady clip, then the changing one, which changes a second into itself: long after the first clip's end. */
+const CUT: Edit = {
+  tracks: [
+    [
+      { plays: null, at: 0, frames: 30 },
+      { plays: "h264", at: 30, frames: 80 },
+    ],
+  ],
+};
+
+describe("art-daddy/backlog#1100: an export of a video whose picture changes size partway", () => {
+  it("its twins move in every frame and differ from each other, so a frame that is lost, repeated or of the other size shows", async () => {
+    const wide = await twin(CUT, "wide");
+    const square = await twin(CUT, "square");
+    for (let frame = 31; frame < wide.length; frame++) {
+      expect(wide[frame].equals(wide[frame - 1]), `frame ${frame} repeats`).toBe(false);
+      expect(within(apart(wide[frame], square[frame], 1), TOLERANCE), `frame ${frame}`).toBe(false);
+    }
+  });
+
+  it.each(ENGINES)("plays to its end after a cut (%s)", async (engine) => {
+    await expectTwins(CUT, engine);
+  });
+
+  it("plays to its end with its graphs read from files, as a long command's are", async () => {
+    await expectTwins(CUT, ENGINES[0], true);
+  });
+
+  describe.each(["crossfade", "whip", "wipe-l", "dip-to-black"])("comes in with a %s", (kind) => {
+    // It changes inside the first transition, goes out under the steady clip, comes back and changes long after that transition.
+    const edit: Edit = {
+      tracks: [
+        [
+          { plays: null, at: 0, frames: 30 },
+          { plays: "h264", at: 30, frames: 30, from: 27, look: come(kind) },
+          { plays: null, at: 60, frames: 30, look: come(kind) },
+          { plays: "h264", at: 90, frames: 60, from: 6, look: come(kind) },
+        ],
+      ],
+    };
+    it.each(ENGINES)("%s", async (engine) => {
+      await expectTwins(edit, engine);
+    });
+  });
+
+  it.each(ENGINES)("changes back again, as the first clip and as the last (%s)", async (engine) => {
+    const twice = (at: number): Shot => ({ plays: "h264", at, frames: 90 });
+    await expectTwins(
+      { tracks: [[twice(0), { plays: null, at: 90, frames: 30 }, twice(120)]], twice: true },
+      engine,
+    );
+  });
+
+  it("changes in two layers at the same moment", async () => {
+    const small = { transform: { scale: 0.5, position: { x: 0.3, y: 0.7 } } };
+    await expectTwins({
+      tracks: [
+        [
+          { plays: null, at: 0, frames: 15 },
+          { plays: "h264", at: 15, frames: 60 },
+        ],
+        [
+          { plays: null, at: 0, frames: 20, look: small },
+          { plays: "h264", at: 20, frames: 50, from: 5, look: small },
+        ],
+      ],
+    });
+  });
+
+  const moving = (from: number, to: number) => [
+    { t: 0, v: from },
+    { t: 29, v: to },
+  ];
+  const grows = { transform: { scale: moving(1, 1.5) } };
+  // A box that changes its shape as it zooms.
+  const narrows = { transform: { scale_x: moving(1, 0.5) } };
+  const blur = { type: "blur", params: { radius: 6 } };
+  const denoise = { type: "denoise", params: {} };
+  const LOOKS: Omit<Shot, "plays" | "at" | "frames">[] = [
+    { look: { fit: "cover" } },
+    { look: { fit: "stretch" } },
+    { look: { crop: { left: 0.1, right: 0.2, top: 0.05, bottom: 0.1 } } },
+    { look: { flip: { h: true, v: true } } },
+    { look: { transform: { scale: 0.5, position: { x: 0.3, y: 0.6 } } } },
+    { look: { rotate: 12 } },
+    { look: { opacity: 0.6, fade: { in: 5, out: 5 } } },
+    { from: 9, speed: 1.5 },
+    { from: 24, speed: 0.5 },
+    { look: { color: { exposure: 0.2, contrast: 1.2, saturation: 1.4 }, glow: 40 } },
+    { look: { effects: [blur] } },
+    // Text written for the box with its bars.
+    { look: { effects: [blur, { type: "custom", params: { expr: "crop=100:60" } }, blur] } },
+    { look: { effects: [blur, denoise], glow: 40 }, near: 0 },
+    // A zoom alone, then with more to run on its pictures.
+    ...[grows, narrows, { ...narrows, fit: "stretch" }].map((look) => ({ look })),
+    ...[grows, narrows].flatMap((zoom) =>
+      [
+        { ...zoom, fit: "cover" },
+        { ...zoom, opacity: 0.6 },
+        { ...zoom, rotate: 12 },
+        { ...zoom, effects: [blur, denoise], glow: 40 },
+      ].map((look) => ({ look, near: 1 as const })),
+    ),
+  ];
+  it.each(ENGINES)("keeps each thing done to its picture (%s)", async (engine) => {
+    const shots = LOOKS.map((look, k): Shot => ({
+      ...{ plays: "h264", from: 15, frames: 30, at: 30 * (k + 1) },
+      ...look,
+    }));
+    await expectTwins({ tracks: [[{ plays: null, at: 0, frames: 30 }, ...shots]] }, engine);
+  });
+
+  it("is followed in each kind of file", async () => {
+    const shots = Object.keys(KINDS).map((plays, k): Shot => ({
+      ...{ plays, from: KINDS[plays].bytes ? 0 : 15, at: 30 + 110 * k },
+      frames: KINDS[plays].sound ? 110 : 60,
+    }));
+    await expectTwins({ tracks: [[{ plays: null, at: 0, frames: 30 }, ...shots]] });
+  });
+
+  it("ends as a file of the project, by the Export tool", async () => {
+    const delivered = async (version: "changes" | Size): Promise<Buffer[]> => {
+      const dir = joinPath(ROOT, `project-${version}`);
+      await fsp.mkdir(dir);
+      await openE2EDoc(dir);
+      const ctx = mkCtx(dir);
+      await ensureTimeline(ctx.store);
+      const canvas = (await setCanvasTool({ width: W, height: H, fps: FPS }, ctx)) as Rec;
+      expect(canvas.ok, JSON.stringify(canvas)).toBe(true);
+      const entries = [
+        { media_ref: await libRef(ctx, STEADY), timeline_in: 0, timeline_out: 30 },
+        {
+          media_ref: await libRef(ctx, fileOf("h264", version)),
+          timeline_in: 30,
+          timeline_out: 110,
+        },
+      ];
+      const placed = (await addClipsTool({ entries }, ctx)) as Rec;
+      expect(placed.ok, JSON.stringify(placed)).toBe(true);
+      const started = (await exportTimelineTool({ name: version }, ctx)) as Rec;
+      expect(started.ok, JSON.stringify(started)).toBe(true);
+      const job = String(started.job_id);
+      const late = setTimeout(() => cancelExport(job, "app"), HANG_MS);
+      const ended = await whenExportEnds(job);
+      clearTimeout(late);
+      expect(ended?.state, JSON.stringify(ended)).toBe("done");
+      const raw = joinPath(dir, "delivered.rgb");
+      const file = await ctx.store.exportPath(`${version}.mp4`);
+      await ff(["-y", "-i", file, "-f", "rawvideo", "-pix_fmt", "rgb24", raw]);
+      return framesOf(await fsp.readFile(raw));
+    };
+    const [shown, wide, square] = [
+      await delivered("changes"),
+      await delivered("wide"),
+      await delivered("square"),
+    ];
+    expect([shown.length, wide.length, square.length]).toEqual([110, 110, 110]);
+    // Each file is encoded for itself, which moves every picture a little; the two sizes are far apart.
+    const wrong = shown.flatMap((picture, frame) => {
+      const right = { wide, square }[sizeAt(CUT, frame)][frame];
+      const encoded = apart(picture, right).mean;
+      const sizes = apart(wide[frame], square[frame]).mean;
+      return encoded < 5 && (frame < 30 || sizes > 20)
+        ? []
+        : [`frame ${frame}: ${encoded} from its twin, whose sizes are ${sizes} apart`];
+    });
+    expect(wrong).toEqual([]);
+  });
+});

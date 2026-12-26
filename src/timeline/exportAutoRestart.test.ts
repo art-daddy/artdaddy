@@ -78,6 +78,7 @@ import {
 } from "./exportQueue";
 import { LEAN_FLAG_NAMES } from "./leanOptions";
 import { setCanvasTool } from "./ops";
+import { __resetPictureChanges } from "./pictureChanges";
 import { addClipsTool } from "./placement";
 import { buildRenderCommand, exportTimelineTool, queueRenderJob, stagingPathFor } from "./render";
 import { producedFraction } from "./exportRestart";
@@ -2900,6 +2901,7 @@ describe("an export that joined spans (fix 4) and stopped for memory", () => {
   // that a Cancel did not reach the restart's reads, so a read that never answered held the export for ever: fix 4's read of a source (round 2),
   // then every read of the preparation (round 3: exportReads.ts, exportReadKit.ts).
   describe("is cancelled at once while its restart waits on a read that never answers", () => {
+    beforeEach(() => __resetPictureChanges());
     afterEach(() => __resetExportFlags());
     it.each(READ_KINDS.map((kind) => [READ_NAMES[kind], kind] as const))(
       "%s: the read is told to stop, nothing more starts, and nothing is left on disk",

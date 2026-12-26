@@ -15,6 +15,7 @@ export const READ_KINDS = [
   "lean",
   "source",
   "frames",
+  "changes",
   "audio",
   "loop",
   "bytes",
@@ -28,6 +29,7 @@ export const READ_NAMES: Readonly<Record<ReadKind, string>> = {
   lean: "the lean paths' one-frame probe",
   source: "fix 4's read of a source",
   frames: "the read of what a source decodes to",
+  changes: "the read of where a source's picture changes",
   audio: "the read of whether an audio clip's file has sound",
   loop: "an animated GIF's loop count",
   bytes: "an animated still's own bytes",
@@ -49,6 +51,8 @@ export function readKindOf(
   args: readonly string[],
 ): Exclude<ReadKind, "bytes"> | null {
   const has = (text: string): boolean => args.some((arg) => arg.includes(text));
+  // A file's key frames, and the two questions round them (timeline/pictureChanges.ts).
+  if (args.includes("-discard:v") || args.includes("-read_intervals")) return "changes";
   if (program === "ffmpeg") {
     if (args.includes("-frames:v") && args.at(-2) === "null") return "lean";
     // The decode of a HEIF photo into its picture (media/stillPicture.ts `stillDecodeArgs`).
@@ -96,6 +100,29 @@ export const SOURCE_ANSWER: Readonly<CommandResult> = Object.freeze({
   stderr: "",
 });
 
+/** What the three commands about a file's key frames say: 1920x1080 at 30 fps, and in b.mp4 another picture size from 1 s on. */
+function pictureChangeAnswer(args: readonly string[]): string {
+  if (args.includes("-discard:v")) {
+    const later = String(args.at(args.indexOf("-i") + 1)).endsWith("b.mp4") ? "9c" : "3a";
+    const hash = (first: string): string => first.padEnd(32, "0");
+    return [
+      "#tb 0: 1/1200000",
+      "#codec_id 0: h264",
+      `0,          0,          0,    40000,       27, ${hash("3a")}`,
+      `0,    1200000,    1200000,    40000,       27, ${hash(later)}`,
+    ].join("\n");
+  }
+  if (args.some((arg) => arg.startsWith("packet=pts_time")))
+    return JSON.stringify({
+      packets: ["1.000000", "1.966667", "2.500000"].map((at) => ({ pts_time: at, flags: "___" })),
+    });
+  return JSON.stringify({
+    packets: [{ flags: "K__" }, { flags: "___" }, { flags: "___" }, { flags: "___" }],
+    streams: [{ codec_name: "h264", r_frame_rate: "30/1" }],
+    format: { start_time: "0.000000" },
+  });
+}
+
 /** The answer to a read's command, as ffmpeg gives it. A HEIF photo's decode writes its picture, as ffmpeg does. */
 export async function answerRead(
   fs: MemFs,
@@ -122,6 +149,8 @@ export async function answerRead(
         }),
         stderr: "",
       };
+    case "changes":
+      return { code: 0, stdout: pictureChangeAnswer(args), stderr: "" };
     case "audio":
       // The music clip's file has no sound in it, so the export leaves the clip out, with a warning; every other file has sound.
       return args.at(-1) === EVERY_READ_FILES.audio
