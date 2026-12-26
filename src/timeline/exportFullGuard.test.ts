@@ -132,6 +132,7 @@ import type { MutationOrigin } from "../project/MutationGate";
 import { useAuth } from "../store/auth";
 import { useExportJob } from "../store/exportJob";
 import { setupExport } from "../test/chipExportKit";
+import { withoutKeptGraph } from "../test/keptGraph";
 import { resetTestDocuments } from "../test/timelineKit";
 import { agentToolContext } from "../tools/agentStore";
 import { _resetAppCaches } from "../tools/appCache";
@@ -1864,14 +1865,38 @@ async function runC(
       });
     const plan = (spec?.meta.plan ?? {}) as Any;
     const telemetry = (spec?.meta.telemetry ?? {}) as Any;
+    // art-daddy/backlog#1100: every input the graph draws the clip from keeps it when the file's picture size changes partway, and no other input
+    // gets that option (the clip's sound is read through an input of its own). Checked here, for every call of the table, and then taken out of
+    // the hashed record (keptGraph.ts), so that the fixtures hold the rest byte for byte.
+    for (const [index, command] of (spec ? [spec.args, ...(spec.steps ?? [])] : []).entries()) {
+      const at = command.indexOf("-filter_complex");
+      // A graph staged in a file is not on the command line: there the command keeps the graph for one of its reads of the clip.
+      const graph = at < 0 ? null : command[at + 1];
+      const reads: boolean[] = [];
+      let input = -1;
+      command.forEach((arg, i) => {
+        if (arg !== "-i") return;
+        input += 1;
+        const options = command.slice(i > 0 ? command.lastIndexOf("-i", i - 1) + 1 : 0, i);
+        const kept = options.includes("-reinit_filter:v");
+        const clip = command[i + 1].endsWith("a.mp4");
+        if (clip && graph === null) reads.push(kept);
+        else
+          expect(kept, `${row.key}: command ${index}, input ${input} ${command[i + 1]}`).toBe(
+            clip && graph!.includes(`[${input}:v`),
+          );
+      });
+      if (reads.length && command.includes("-c:v"))
+        expect(reads, `${row.key}: command ${index} keeps its graph`).toContain(true);
+    }
     const record = {
       reply: scrub({ ...reply }),
       submitted: spec
         ? scrub({
             program: spec.program,
             lane: spec.lane,
-            args: spec.args,
-            steps: spec.steps,
+            args: withoutKeptGraph(spec.args),
+            steps: withoutKeptGraph(spec.steps),
             plan: {
               contractVersion: plan.contractVersion,
               selection: plan.selection,
@@ -3952,10 +3977,10 @@ function decoderThreadsOf(options: readonly string[]): { threads: number | null;
   };
 }
 
-/** A plan's frugal build, hashed as the frugal fixture hashes it (`runFrugal`). */
+/** A plan's frugal build, hashed as the frugal fixture hashes it (`runFrugal`), but for what art-daddy/backlog#1100 adds (keptGraph.ts). */
 function frugalHashOf(plan: RenderPlan): string {
   try {
-    return digest(rebuildFrugal(plan) ?? { frugal: "none" }, []).hash;
+    return digest(withoutKeptGraph(rebuildFrugal(plan)) ?? { frugal: "none" }, []).hash;
   } catch (error) {
     return digest({ threw: error instanceof Error ? error.message : String(error) }, ["threw"])
       .hash;
@@ -3987,10 +4012,12 @@ describe("the budget walk: what a memory ceiling moves in every plan of section 
         refused++;
         continue;
       }
-      // Without a ceiling the sources' description is never read: the plan is section A's, byte for byte.
-      expect(hashOf(today), `${key}: the description of its sources alone moved the plan`).toBe(
-        main.hashes[key],
-      );
+      // Without a ceiling the sources' description only keeps their graph (art-daddy/backlog#1100): but for that, the plan is section A's, byte for
+      // byte.
+      expect(
+        hashOf(withoutKeptGraph(today)),
+        `${key}: the description of its sources alone moved the plan`,
+      ).toBe(main.hashes[key]);
       const onePassOnChip =
         (today.encoder ?? "").startsWith("chip-") && !today.transport && !today.steps?.length;
       for (const free of BUDGET_FREE_GIB) {
