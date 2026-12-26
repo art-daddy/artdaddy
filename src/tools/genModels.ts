@@ -119,7 +119,7 @@ export const IMAGE_MODELS: (GenModel & { max_reference_images: number })[] = [
     good_for: "cheaper",
   },
   // The GPT and MAI models have no field for a negative prompt and take no seed. (An older app's negative prompt the server
-  // drops, or refuses for GPT Image 2.5.)
+  // drops, or refuses for GPT Image 2.5 and 2.6.)
   {
     id: "gpt-image-1.5",
     kind: "image",
@@ -151,6 +151,43 @@ export const IMAGE_MODELS: (GenModel & { max_reference_images: number })[] = [
     supports_negative_prompt: false,
     supports_seed: false,
     good_for: "on-screen text and layout",
+    notes: GPT_4K_NOTE,
+  },
+  // GPT Image 2.6 (Azure, version 2026-11-04). Its quality defaults to high, as the server fills it.
+  {
+    id: "gpt-image-2.6-sunburst",
+    kind: "image",
+    provider: "gpt-image",
+    backend_id: "gpt-image-2.6-sunburst",
+    label: "GPT Image 2.6 Sunburst",
+    aspect_ratios: ["9:16", "16:9", "1:1"],
+    resolutions: ["1K", "2K", "4K"],
+    qualities: ["low", "medium", "high", "xhigh", "max"],
+    default_quality: "high",
+    max_images: 4,
+    supports_reference_images: true,
+    max_reference_images: 16,
+    supports_negative_prompt: false,
+    supports_seed: false,
+    good_for: "on-screen text and layout",
+    notes: GPT_4K_NOTE,
+  },
+  {
+    id: "gpt-image-2.6-flare",
+    kind: "image",
+    provider: "gpt-image",
+    backend_id: "gpt-image-2.6-flare",
+    label: "GPT Image 2.6 Flare",
+    aspect_ratios: ["9:16", "16:9", "1:1"],
+    resolutions: ["1K", "2K", "4K"],
+    qualities: ["low", "medium", "high", "xhigh", "max"],
+    default_quality: "high",
+    max_images: 4,
+    supports_reference_images: true,
+    max_reference_images: 16,
+    supports_negative_prompt: false,
+    supports_seed: false,
+    good_for: "quick",
     notes: GPT_4K_NOTE,
   },
   // GPT Image 2.5 (Azure, version 2026-09-08). Its quality defaults to high, as the server fills it for an app that sends none.
@@ -187,7 +224,6 @@ export const IMAGE_MODELS: (GenModel & { max_reference_images: number })[] = [
     max_reference_images: 16,
     supports_negative_prompt: false,
     supports_seed: false,
-    good_for: "quick",
     notes: GPT_4K_NOTE,
   },
   {
@@ -521,7 +557,7 @@ export const DEFAULT_VOICE = "Charon";
 /** The model of each kind a call uses when it names none. The server has no default for a picture or a video: changing one
  *  is this line, and it reaches people with an app release. */
 export const DEFAULTS = {
-  image: "gpt-image-2.5-sunburst",
+  image: "gpt-image-2.6-sunburst",
   video: "gemini-omni-1.2-flash",
   tts: "gemini-3.8-flash-tts",
   music: "lyria",

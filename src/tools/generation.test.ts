@@ -165,7 +165,7 @@ describe("list_models", () => {
     const kinds = new Set((r.models as Any[]).map((m) => m.kind));
     expect(kinds).toEqual(new Set(["image", "video", "audio"]));
     expect(r.defaults).toEqual({
-      image: "gpt-image-2.5-sunburst",
+      image: "gpt-image-2.6-sunburst",
       video: "gemini-omni-1.2-flash",
       tts: "gemini-3.8-flash-tts",
       music: "lyria",
@@ -368,14 +368,14 @@ describe("generate_image — guards & validation", () => {
 
 // ── generate_image: model + param resolution ────────────────────────────────
 describe("generate_image — model & param resolution", () => {
-  it("uses the default model (GPT Image 2.5 Sunburst at high quality) and 9:16 with no project open", async () => {
+  it("uses the default model (GPT Image 2.6 Sunburst at high quality) and 9:16 with no project open", async () => {
     const r = await runTool("generate_image", { prompt: "a cat" }, ctxWith());
     expect(r.ok).toBe(true);
-    expect(r.model).toBe("gpt-image-2.5-sunburst");
+    expect(r.model).toBe("gpt-image-2.6-sunburst");
     const { name, body } = lastCall();
     expect(name).toBe("generate_image");
     expect(body.args.provider).toBe("gpt-image");
-    expect(body.args.backend_id).toBe("gpt-image-2.5-sunburst");
+    expect(body.args.backend_id).toBe("gpt-image-2.6-sunburst");
     expect(body.args.aspect_ratio).toBe("9:16");
     expect(body.args.count).toBe(1);
     expect(body.args.resolution).toBe("1K"); // defaulted to the model's first so the server enforces aspect (R11-1)

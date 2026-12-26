@@ -133,8 +133,13 @@ describe("modelInfo", () => {
     for (const m of VIDEO_MODELS) expect(modelInfo(m), m.id).not.toHaveProperty("audio_always");
   });
 
-  it("names the default quality a GPT Image 2.5 call is sent with when it asks for none", () => {
-    for (const id of ["gpt-image-2.5-sunburst", "gpt-image-2.5-flare"])
+  it("names the default quality a GPT Image 2.5 or 2.6 call is sent with when it asks for none", () => {
+    for (const id of [
+      "gpt-image-2.6-sunburst",
+      "gpt-image-2.6-flare",
+      "gpt-image-2.5-sunburst",
+      "gpt-image-2.5-flare",
+    ])
       expect(modelInfo(GEN_BY_ID[id]), id).toMatchObject({
         qualities: ["low", "medium", "high", "xhigh", "max"],
         default_quality: "high",

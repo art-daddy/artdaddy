@@ -28,7 +28,7 @@ test.describe("generating an image", () => {
     await expect(qa.pane.getByText("This spends your credits.")).toBeVisible();
     // What will be made, with the settings the call left open filled in (the shape is the project's).
     await expect(
-      qa.pane.getByText("GPT Image 2.5 Sunburst · 16:9 · 1K · high · 1 picture"),
+      qa.pane.getByText("GPT Image 2.6 Sunburst · 16:9 · 1K · high · 1 picture"),
     ).toBeVisible();
     await expect(gen.priceLine).toHaveText("About 24 credits · you have 488 left", {
       timeout: 10_000,
@@ -40,7 +40,7 @@ test.describe("generating an image", () => {
     // nothing of the person's travelled with it: not the prompt.
     expect(gen.desk.quotes).toHaveLength(1);
     expect(gen.desk.quotes[0].args).toEqual({
-      backend_id: "gpt-image-2.5-sunburst",
+      backend_id: "gpt-image-2.6-sunburst",
       count: 1,
       quality: "high",
       resolution: "1K",
@@ -65,7 +65,7 @@ test.describe("generating an image", () => {
       aspect_ratio: "16:9",
       count: 1,
       quality: "high",
-      backend_id: "gpt-image-2.5-sunburst",
+      backend_id: "gpt-image-2.6-sunburst",
     });
     expect(body.order_id).toMatch(/^[A-Za-z0-9_-]{16,64}$/);
 
@@ -76,7 +76,7 @@ test.describe("generating an image", () => {
     expect(pending).toMatchObject({
       status: "generating",
       kind: "image",
-      source: { origin: "generated", model: "gpt-image-2.5-sunburst", prompt: IMAGE_PROMPT },
+      source: { origin: "generated", model: "gpt-image-2.6-sunburst", prompt: IMAGE_PROMPT },
     });
     const ref = String(pending.id);
     expect(ref).toMatch(/^media_gen_[0-9a-f]{12}$/);
