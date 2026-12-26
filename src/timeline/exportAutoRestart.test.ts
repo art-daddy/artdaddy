@@ -9,6 +9,7 @@ import { __resetExportFlags, __setExportFlag } from "../api/exportFlags";
 import ExportCard from "../components/ExportCard";
 import ExportDialog from "../components/ExportDialog";
 import { useAuth } from "../store/auth";
+import { useBrandingSwitches } from "../store/brandingSwitches";
 import { useEditor } from "../store/editor";
 import { liveFeedOf, useExportJob } from "../store/exportJob";
 import {
@@ -48,6 +49,7 @@ import {
   type JobSpec,
 } from "../tools/jobSupervisor";
 import { joinPath, ProjectStoreAccess } from "../tools/store";
+import type { BrandingSwitches } from "./brandingChoice";
 import { findChip, markChipSuspect } from "./chipTest";
 import { __resetDecodedFrames } from "./decodedFrames";
 import { ctxApplyOp, ensureTimeline, loadTimeline } from "./engine";
@@ -96,6 +98,12 @@ vi.mock("../api/exportEvents", () => ({
 }));
 // The app's resource folder holds the brand's files (exportReadKit.ts `BRAND_DIR`), and nothing is fetched from the server.
 vi.mock("@tauri-apps/api/path", () => ({ resolveResource: async () => "/res/brand" }));
+// The server's export policy for the signed-in account (null: no answer, the full branding).
+const policy = vi.hoisted(() => ({ answer: null as Record<string, unknown> | null }));
+vi.mock("../api/auth", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../api/auth")>();
+  return { ...real, fetchExportPolicy: vi.fn(async () => policy.answer) };
+});
 vi.mock("./brandRecovery", () => ({ recoverBrandAsset: vi.fn(async () => null) }));
 vi.mock("./chipTest", async (importOriginal) => {
   const real = await importOriginal<typeof import("./chipTest")>();
@@ -195,6 +203,7 @@ beforeEach(() => {
   reported.length = 0;
   decided.length = 0;
   useAuth.setState({ profile: null });
+  policy.answer = null;
   pc.available = 8 * GIB;
   pc.destinationFree = null;
   pc.executionSeconds = null;
@@ -3940,6 +3949,162 @@ describe("a long export drawn in segments, when it stops", () => {
     await flush(40);
     expect(t.jobs.submitted).toHaveLength(1);
     expect(listExportRecords()[0]).toMatchObject({ job_id: first.job_id, state: "failed" });
+  });
+
+  // Review of art-daddy/artdaddy#257, round 2 (F1 and F2): the restart after a full disk is the export the person started. It replaces only the
+  // file that stood at the chosen name when they chose it, and it carries the brand parts their export was started with.
+  describe("started again after a full disk, it keeps what the export was started with", () => {
+    const CHOSEN = "C:/Users/test/Videos/cut.mp4";
+    const DISK_FULL = `native render failed: ${FAILURE_TEXTS.storage_full}\n`;
+    const PAID = "paid";
+
+    /** The one look the app takes at a file to tell whether it changed, its size and last write, which MemFs does not keep. */
+    const lookable = (fs: Fs) => {
+      const written = new Map<string, number>();
+      Object.assign(fs, {
+        stat: async (p: string) => {
+          const value = fs.files.get(joinPath(p));
+          if (value === undefined) throw new Error(`ENOENT ${p}`);
+          const mtimeMs = written.get(joinPath(p)) ?? 0;
+          return { isDirectory: false, size: String(value).length, mtimeMs };
+        },
+      });
+      return written;
+    };
+
+    /** {@link longCuts}, exported with `args` and handed to the app process in segments, stopped in its join by a full disk. */
+    async function fullAtTheJoin(
+      t: Awaited<ReturnType<typeof longCuts>>,
+      args: Record<string, unknown>,
+      meanwhile: () => void | Promise<void>,
+    ) {
+      const first = (await exportTimelineTool(
+        args,
+        agentToolContext(
+          { store: t.store, runner: t.nextPage().runner },
+          new AbortController().signal,
+        ),
+      )) as Any;
+      await flush();
+      expect(first.ok, JSON.stringify(first)).toBe(true);
+      expect((t.jobs.submitted[0].meta.plan as Any).stepRoles).toContain("join");
+      inTheJoin(t, first.job_id);
+      await meanwhile();
+      t.jobs.exit(first.job_id, -1, DISK_FULL);
+      await flush(40);
+      return first.job_id as string;
+    }
+    /** The export failed for the full disk, as it does without a restart: nothing was started again. */
+    const notStartedAgain = async (t: Awaited<ReturnType<typeof longCuts>>, id: string) => {
+      expect(t.jobs.submitted, "not started again").toHaveLength(1);
+      expect(listExportRecords()[0]).toMatchObject({
+        job_id: id,
+        state: "failed",
+        canRetry: true,
+        error: expect.stringContaining("No space left on device"),
+      });
+      await whenExportsSettle();
+    };
+
+    it.each([
+      ["a file arrived at the empty name the person chose", null, "a copy another app put there"],
+      ["the file the person chose to replace changed", "an older cut", "a newer cut!"],
+    ])(
+      "%s while its parts were drawn: not started again, and that file is left as it is",
+      async (_how, chosen, then) => {
+        const t = await longCuts();
+        const written = lookable(t.fs);
+        if (chosen !== null) await t.fs.writeTextFile(CHOSEN, chosen);
+        const id = await fullAtTheJoin(t, { output_path: CHOSEN }, async () => {
+          await t.fs.writeTextFile(CHOSEN, then);
+          written.set(CHOSEN, 1);
+        });
+        await notStartedAgain(t, id);
+        expect(t.fs.files.get(CHOSEN)).toBe(then);
+      },
+    );
+
+    it("the file the person chose to replace, unchanged: started again in one piece, and it replaces that file", async () => {
+      const t = await longCuts();
+      lookable(t.fs);
+      await t.fs.writeTextFile(CHOSEN, "an older cut");
+      const id = await fullAtTheJoin(t, { output_path: CHOSEN }, () => undefined);
+      expect(t.jobs.submitted, "started again").toHaveLength(2);
+      t.jobs.exit(t.jobs.submitted[1].id, 0);
+      expect(await whenExportEnds(id)).toMatchObject({ state: "done" });
+      await whenExportsSettle();
+      expect(t.fs.files.get(CHOSEN)).toBe("a whole video");
+    });
+
+    /** A paid account that may leave either brand part out, with `switches` as the person set them, and the brand's files, the
+     *  end card measured at 2 s. */
+    async function paidWith(t: Awaited<ReturnType<typeof longCuts>>, switches: BrandingSwitches) {
+      useAuth.setState({ status: "unlocked", profile: { user_id: PAID } as Any });
+      useBrandingSwitches.getState().set(PAID, switches);
+      policy.answer = {
+        user_id: PAID,
+        watermark: true,
+        end_card: true,
+        watermark_optional: true,
+        end_card_optional: true,
+      };
+      await t.fs.writeTextFile("/res/brand/endcard-9x16.mp4", "an end card");
+      await t.fs.writeTextFile("/res/brand/watermark-9x16.png", "a watermark");
+      const runner = t.nextPage().runner;
+      const run = runner.run.bind(runner);
+      runner.run = async (program, args, signal) =>
+        program === "ffprobe" &&
+        args.includes("format=duration") &&
+        args.at(-1) === "/res/brand/endcard-9x16.mp4"
+          ? { code: 0, stdout: "2\n", stderr: "" }
+          : run(program, args, signal);
+    }
+    /** What an attempt's file carries of the brand: its length (the end card's 2 s come after the timeline's) and whether
+     *  its commands draw the watermark. */
+    const brandOf = (
+      t: Awaited<ReturnType<typeof longCuts>>,
+      spec: (typeof t.jobs.submitted)[number],
+    ) => {
+      const at = `${joinPath(spec.cwd ?? "?")}/`;
+      const files = [...t.fs.files.entries()].filter(([key]) => key.startsWith(at));
+      return {
+        duration: (spec.meta.plan as Any).duration as number,
+        watermark: JSON.stringify([spec.args, spec.steps, files]).includes("watermark-9x16.png"),
+      };
+    };
+
+    describe("on a paid account", () => {
+      let status: ReturnType<typeof useAuth.getState>["status"];
+      beforeEach(() => void (status = useAuth.getState().status));
+      afterEach(() => {
+        useBrandingSwitches.setState({ saved: {} });
+        localStorage.removeItem("artdaddy:export-branding");
+        useAuth.setState({ status, profile: null });
+      });
+
+      it("the branding switches turned while it ran: started again with the parts it was started with", async () => {
+        const t = await longCuts();
+        await paidWith(t, { watermark: true, endCard: false });
+        const id = await fullAtTheJoin(t, {}, () =>
+          useBrandingSwitches.getState().set(PAID, { watermark: false, endCard: true }),
+        );
+        expect(t.jobs.submitted, "started again").toHaveLength(2);
+        const [first, again] = t.jobs.submitted;
+        expect(brandOf(t, first)).toEqual({ duration: 82, watermark: true });
+        expect(brandOf(t, again)).toEqual({ duration: 82, watermark: true });
+        t.jobs.exit(again.id, 0);
+        expect(await whenExportEnds(id)).toMatchObject({ state: "done" });
+        await whenExportsSettle();
+      });
+
+      it("the server giving no policy as it would start again, so the end card left out would be drawn: not started again", async () => {
+        const t = await longCuts();
+        await paidWith(t, { watermark: true, endCard: false });
+        const id = await fullAtTheJoin(t, {}, () => void (policy.answer = null));
+        expect(brandOf(t, t.jobs.submitted[0])).toEqual({ duration: 82, watermark: true });
+        await notStartedAgain(t, id);
+      });
+    });
   });
 
   // Review of art-daddy/artdaddy#190, round 7 (blocking): the switch of segments was read at the queue's door but not as the render was handed
