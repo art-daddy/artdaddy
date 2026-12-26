@@ -425,7 +425,7 @@ beforeAll(async () => {
   await ff(["-y", ...sticker, "-f", "apng", "-plays", "0", src.apng]);
   src.webp = path.join(dir, "twice.webp");
   await ff(["-y", ...sticker, "-c:v", "libwebp_anim", "-lossless", "1", "-loop", "2", src.webp]);
-});
+}, 180_000);
 
 afterAll(async () => {
   await fsp.rm(dir, { recursive: true, force: true }).catch(() => undefined);

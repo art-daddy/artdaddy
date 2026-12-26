@@ -52,6 +52,7 @@ uniform float u_time;    // seconds; animates grain
 uniform sampler2D u_curve; // 256x1 tone ramp: rgb = per-channel, a = master
 uniform int u_hasCurve;
 uniform vec4 u_orient;   // how u_tex is stored relative to the shown picture (orientation.ts)
+uniform vec2 u_shown;    // the size of the picture u_tex is a smaller copy of; (0,0) = u_tex is the picture
 out vec4 frag;
 const vec3 LUMA = vec3(0.299, 0.587, 0.114);
 
@@ -63,8 +64,13 @@ ${ORIENT_GLSL}
 // frame can be stored turned (a phone's portrait clip), and a read that skipped the turn would
 // sample the frame on its side (UJ-015).
 vec4 src(vec2 uv) { return texture(u_tex, artdaddy_tex_uv(uv, u_orient)); }
-// The shown picture's size in texels: a quarter turn shows the stored height across.
-vec2 srcSize() { vec2 s = vec2(textureSize(u_tex, 0)); return u_orient.x == 0.0 ? s.yx : s; }
+// The shown picture's size in texels: a quarter turn shows the stored height across. A smaller copy
+// counts as the picture it stands for, so an effect measured in pixels is as wide with either.
+vec2 srcSize() {
+  if (u_shown.x > 0.0) return u_shown;
+  vec2 s = vec2(textureSize(u_tex, 0));
+  return u_orient.x == 0.0 ? s.yx : s;
+}
 
 // Two 8-tap rings + centre: a cheap circular blur. The preview targets VISUAL
 // equivalence with ffmpeg's gblur, not identical kernels, so a single-pass
@@ -183,6 +189,9 @@ export class PreviewRenderer {
    *  (already upright) and a decoded frame (maybe turned) share one source key, so the turn must
    *  travel with the pixels, never be looked up from the source. */
   private readonly orientations = new Map<string, Orientation>();
+  /** The size of the picture a texture is a smaller copy of (a lighter copy's frame, lighterCopy.ts), set by the same
+   *  upload too: the original's frames and the copy's share the source's key. */
+  private readonly shownSizes = new Map<string, { w: number; h: number }>();
   private readonly loc: Record<string, WebGLUniformLocation | null>;
   private readonly aPos: number;
 
@@ -226,6 +235,7 @@ export class PreviewRenderer {
       curve: gl.getUniformLocation(this.program, "u_curve"),
       hasCurve: gl.getUniformLocation(this.program, "u_hasCurve"),
       orient: gl.getUniformLocation(this.program, "u_orient"),
+      shown: gl.getUniformLocation(this.program, "u_shown"),
     };
   }
 
@@ -264,6 +274,7 @@ export class PreviewRenderer {
       gl.deleteTexture(tex);
       this.textures.delete(key);
       this.orientations.delete(key);
+      this.shownSizes.delete(key);
     }
   }
 
@@ -284,8 +295,14 @@ export class PreviewRenderer {
 
   /** Upload (or replace) a source's texture. Straight alpha, top-left origin. `orientation` is how
    *  THESE pixels are stored relative to the picture they show: a decoded video frame passes its
-   *  file's (VideoSource.orientation); anything already upright (images, posters, text) leaves it. */
-  setTexture(source: string, image: TexImageSource, orientation: Orientation = UPRIGHT): void {
+   *  file's (VideoSource.orientation); anything already upright (images, posters, text) leaves it.
+   *  `shown` is the size of the picture they are a smaller copy of, and is left out for the picture itself. */
+  setTexture(
+    source: string,
+    image: TexImageSource,
+    orientation: Orientation = UPRIGHT,
+    shown?: { w: number; h: number },
+  ): void {
     const gl = this.gl;
     let tex = this.textures.get(source);
     if (!tex) {
@@ -293,6 +310,8 @@ export class PreviewRenderer {
       this.textures.set(source, tex);
     }
     this.orientations.set(source, orientation);
+    if (shown) this.shownSizes.set(source, shown);
+    else this.shownSizes.delete(source);
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
@@ -344,6 +363,8 @@ export class PreviewRenderer {
       gl.uniform4f(this.loc.src, layer.src.x, layer.src.y, layer.src.w, layer.src.h);
       const o = (!solid && this.orientations.get(layer.source)) || UPRIGHT;
       gl.uniform4f(this.loc.orient, o.m[0], o.m[1], o.m[2], o.m[3]);
+      const shown = solid ? undefined : this.shownSizes.get(layer.source);
+      gl.uniform2f(this.loc.shown, shown?.w ?? 0, shown?.h ?? 0);
       gl.uniform1f(this.loc.rotate, layer.rotate);
       const tr = layer.transition;
       let transMode = 0;
@@ -418,6 +439,7 @@ export class PreviewRenderer {
     for (const t of this.textures.values()) gl.deleteTexture(t);
     this.textures.clear();
     this.orientations.clear();
+    this.shownSizes.clear();
     gl.deleteBuffer(this.quad);
     gl.deleteProgram(this.program);
   }

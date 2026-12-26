@@ -12,6 +12,8 @@
 //   - a job cancelled because a newer push replaced its run ("Canceling since a higher priority waiting
 //     request ... exists"): looks the same in the job list, and re-running it would cancel the newer run,
 //   - anything on Windows or Linux, and any run that also has a problem somewhere else.
+// One failure goes with them: the closing job of a suite CI runs in parts (followsFromParts), which fails when
+// one of its parts never got a runner. It says nothing more than the part does, and it runs again with it.
 //
 // Guard rails, each of them a line of the decision below:
 //   - push runs of this repository only (a fork's pull request never reaches a write token),
@@ -55,6 +57,32 @@ export function classifyJob(job) {
   return { kind: "never-ran" };
 }
 
+const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/** Whether a failed job only says that some of its parts never got a runner. ci.yml runs its two longest suites as parts
+ *  ("<job> (<os>, part <k> of <n>)") and a closing job per OS ("<job> (<os>)", on Linux: scripts/ci/ciParts.mjs) that
+ *  fails when one of its parts did not pass. When each of its parts is in the run once and either passed or never got a
+ *  runner, and at least one never did, the closing job's failure follows from theirs, and re-running the failed jobs
+ *  runs it again after them. A part that failed, was skipped or is missing leaves the closing job's failure a result.
+ *  `classified` is every job of the run with its classifyJob kind. */
+export function followsFromParts(job, classified) {
+  if (job.conclusion !== "failure") return false;
+  const whole = /^(.+) \(([^(),]+)\)$/.exec(job.name ?? "");
+  if (!whole) return false;
+  const name = new RegExp(`^${escapeRegExp(whole[1])} \\(${escapeRegExp(whole[2])}, part (\\d+) of (\\d+)\\)$`);
+  const parts = [];
+  for (const c of classified) {
+    const m = name.exec(c.job.name ?? "");
+    if (m) parts.push({ part: Number(m[1]), of: Number(m[2]), kind: c.kind, conclusion: c.job.conclusion });
+  }
+  const of = parts[0]?.of;
+  if (!of || parts.length !== of || parts.some((p) => p.of !== of)) return false;
+  const numbers = new Set(parts.map((p) => p.part));
+  for (let part = 1; part <= of; part++) if (!numbers.has(part)) return false;
+  if (!parts.every((p) => p.conclusion === "success" || p.kind === "never-ran")) return false;
+  return parts.some((p) => p.kind === "never-ran");
+}
+
 /** Whether to re-run the failed jobs of `run`, and why not when not. Pure: every fact it needs is an argument.
  *   run     the run as it ended (GET runs/{id}/attempts/{n})
  *   live    the run now ({ status, run_attempt })
@@ -65,7 +93,13 @@ export function decideRequeue({ repository, run, live, jobs, tip, active, maxAtt
   const checks = [];
   const check = (name, ok, detail) => checks.push({ name, ok: Boolean(ok), detail });
   const classified = jobs.map((job) => ({ job, ...classifyJob(job) }));
+  // Every closing job is judged on the kinds classifyJob gave, before any job is relabelled.
+  const follow = classified.map((c) => c.kind === "other" && followsFromParts(c.job, classified));
+  classified.forEach((c, i) => {
+    if (follow[i]) c.kind = "follows";
+  });
   const never = classified.filter((c) => c.kind === "never-ran");
+  const follows = classified.filter((c) => c.kind === "follows");
   const others = classified.filter((c) => c.kind === "other");
 
   check("push run", run.event === "push", `it was started by ${run.event}, and only a push is re-queued`);
@@ -96,13 +130,17 @@ export function decideRequeue({ repository, run, live, jobs, tip, active, maxAtt
 
   const rerun = checks.every((c) => c.ok);
   const blocked = checks.find((c) => !c.ok);
+  const along = follows.length
+    ? `, with ${follows.length} closing job${follows.length === 1 ? "" : "s"} that failed only because of ${never.length === 1 ? "it" : "them"} (${follows.map((c) => c.job.name).join(", ")})`
+    : "";
   return {
     rerun,
     checks,
     requeue: never.map((c) => c.job.name),
+    follows: follows.map((c) => c.job.name),
     waitSeconds: rerun ? waitSeconds(run.run_attempt) : 0,
     summary: rerun
-      ? `re-queue ${never.length} macOS job${never.length === 1 ? "" : "s"} that never got a runner, after ${waitSeconds(run.run_attempt)} s`
+      ? `re-queue ${never.length} macOS job${never.length === 1 ? "" : "s"} that never got a runner${along}, after ${waitSeconds(run.run_attempt)} s`
       : `not re-queued: ${blocked.name}: ${blocked.detail}`,
   };
 }
@@ -168,7 +206,7 @@ export async function requeue({ repo, runId, attempt, dryRun, gh, sleep, log }) 
   report(again);
   if (!again.rerun) return { requeued: false, decision: again };
   gh(["api", "--method", "POST", `repos/${repo}/actions/runs/${runId}/rerun-failed-jobs`]);
-  log(`re-ran the failed jobs of run ${runId}: ${again.requeue.join(", ")}`);
+  log(`re-ran the failed jobs of run ${runId}: ${[...again.requeue, ...again.follows].join(", ")}`);
   return { requeued: true, decision: again };
 }
 
@@ -201,7 +239,11 @@ async function main() {
       env.GITHUB_STEP_SUMMARY,
       `### macOS CI re-queue for run ${env.RUN_ID}\n\n${result.requeued ? "**Re-ran the failed jobs.**" : "**Did not re-run anything.**"}\n\n\`\`\`\n${lines.join("\n")}\n\`\`\`\n`,
     );
-  if (result.requeued) console.log(`::notice title=macOS CI re-queued::run ${env.RUN_ID}: ${result.decision.requeue.join(", ")} never got a runner and was queued again`);
+  if (result.requeued) {
+    const { requeue: never, follows } = result.decision;
+    const along = follows.length ? `, with ${follows.join(", ")} that failed because of it` : "";
+    console.log(`::notice title=macOS CI re-queued::run ${env.RUN_ID}: ${never.join(", ")} never got a runner and was queued again${along}`);
+  }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

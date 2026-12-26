@@ -168,7 +168,7 @@ beforeAll(async () => {
   ]); // prettier-ignore
   endcardDuration = Number(probe.stdout.trim());
   expect(endcardDuration, probe.stderr).toBeGreaterThan(0);
-});
+}, 180_000);
 afterAll(async () => {
   await fsp.rm(ROOT, { recursive: true, force: true }).catch(() => undefined);
 });

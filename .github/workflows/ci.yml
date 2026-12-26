@@ -78,15 +78,28 @@ jobs:
           path: reports/qa/signoff/unit.json
           if-no-files-found: warn
 
+  # The real-browser suite runs as 3 parts per OS, each on its own runner at the same time (art-daddy/backlog#1099):
+  # on one runner it took 125 to 130 minutes, the longest wait for a change's answers. Each part lists the whole
+  # suite, takes its share by the time each file took on earlier runs (scripts/ci/ciParts.mjs, ciPartTimes.json
+  # beside it) and checks that its report holds exactly that share. The check that carries this job's name for each
+  # OS is browser-whole, below: it passes only when every part of its OS passed and together they ran every test of
+  # the suite exactly once. The number of parts is written three times, and ciParts.test.mjs holds them equal:
+  # `part:` here, `--of` in this job's commands, and `--of` in browser-whole's.
   browser:
-    name: real-browser UI + compositor pixels (${{ matrix.os }})
+    name: real-browser UI + compositor pixels (${{ matrix.os }}, part ${{ matrix.part }} of 3)
     # The browser step's own limit (below) and room for the setup before it and the uploads after it, so that no
     # step of this job can hold a runner for GitHub's six hours.
-    timeout-minutes: 200
+    timeout-minutes: 120
     strategy:
       fail-fast: false
+      # The organisation has 20 runners, 5 of them macOS, and no run may take more than 18 of them at once. A pull
+      # request starts 18 jobs together (2 unit, 6 browser parts, 4 export parts, 1 cargo test and 5 single jobs);
+      # a push to main or qa/** adds the macOS entries, which wait for one of the 5 macOS runners. At most 9 parts
+      # run at once, in the order of `os:`, so the Ubuntu parts of such a push start when the first parts end.
+      max-parallel: 9
       matrix:
         os: [windows-latest, macos-15, macos-26, ubuntu-22.04]
+        part: [1, 2, 3]
         # When the macOS entries run: the header.
         exclude:
           - os: ${{ (github.event_name == 'pull_request' && !inputs.macos_only && (github.event.action == 'opened' || !contains(github.event.pull_request.labels.*.name, 'mac'))) && 'macos-15' || '' }}
@@ -98,7 +111,7 @@ jobs:
       ARTDADDY_E2E_SKIP_SIDECARS: "whisper-cli,yt-dlp,artdaddy-browser"
       # The browser step's timeout-minutes, for the report that says how much of it a run used
       # (scripts/ci/browserFlakeReport.mjs). browserHangWatch.test.mjs holds that the two agree.
-      ARTDADDY_BROWSER_STEP_MINUTES: "180"
+      ARTDADDY_BROWSER_STEP_MINUTES: "90"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -112,6 +125,16 @@ jobs:
       # Installed with --no-save so the committed lockfile stays authoritative for
       # the app itself; move it into devDependencies once it earns a place there.
       - run: npm i --no-save @playwright/test@1.61.1
+      # Playwright lists the suite as this runner would run it (no browser starts), and the split takes this part's
+      # share: part/tests.txt for --test-list, part/plan.json for the checks after the run.
+      - name: This part's share of the browser suite
+        shell: bash
+        env:
+          PLAYWRIGHT_JSON_OUTPUT_NAME: reports/qa/browser/part/list.json
+        run: |
+          mkdir -p reports/qa/browser/part
+          npm run e2e:ui -- --list --reporter=json
+          node scripts/ci/ciParts.mjs plan browser --list reports/qa/browser/part/list.json --family ${{ runner.os }} --part ${{ matrix.part }} --of 3 --out reports/qa/browser/part
       - run: npx playwright install --with-deps chromium webkit
       - run: node scripts/fetch-sidecars.mjs --only ffmpeg,ffprobe
       # The specs append their waits to ARTDADDY_TIMING_FILE (next step) as they run, and a recorder that does not
@@ -124,20 +147,26 @@ jobs:
         # held its Playwright worker, so the test's own timeout never fired and nothing more was printed, 13 times
         # on macOS between 29 Nov and 6 Dec. The hang watch names a test that has been quiet for 10 minutes and
         # stops the run at 20, the way Ctrl+C does, so Playwright still writes its reports
-        # (scripts/ci/browserHangWatch.mjs); this limit is for what the watch cannot see. It must fit the whole
-        # suite with room to spare: on 13 Dec 2026 (1,204 tests) this step took 90 minutes on Ubuntu, 95 on
-        # Windows and 102 on macOS 15, and macOS 26 was stopped at the old limit of 120 with about 60 tests left,
-        # about 128 minutes in all (art-daddy/backlog#637). 180 leaves room for a slow failing macOS run with its
-        # retries and for the suite to grow; the report after this step says how much of it each run used and
-        # warns past three quarters, so the next growth is seen before it stops a run.
-        timeout-minutes: 180
+        # (scripts/ci/browserHangWatch.mjs); this limit is for what the watch cannot see. It must fit a part with
+        # room to spare: the whole suite took 90 to 128 minutes on one runner on 13 Dec 2026 (1,204 tests,
+        # art-daddy/backlog#637) and 126 on Windows on 23 Dec (1,273 tests), and a third of it is expected to take
+        # about 42 minutes on the slowest runner. 90 leaves room for a slow failing macOS part with its retries and
+        # for the suite to grow; the report after this step says how much of it each part used and warns past three
+        # quarters, so the next growth is seen before it stops a run: then add a part (the job's header says where).
+        timeout-minutes: 90
         env:
           PLAYWRIGHT_JSON_OUTPUT_NAME: reports/qa/browser/results.json
           # The waits the specs time with e2e/lib/timing (uploaded below with the rest of reports/qa/browser).
           ARTDADDY_TIMING_FILE: reports/qa/browser/timing.jsonl
-        run: npm run e2e:ui -- --reporter=list,json,./scripts/ci/browserHangWatch.mjs
+        run: npm run e2e:ui -- --reporter=list,json,./scripts/ci/browserHangWatch.mjs --test-list reports/qa/browser/part/tests.txt
+      # A share that Playwright did not select as written (a test the list names that did not run, or one it did not
+      # name that ran) fails the part here, whatever the tests did.
+      - name: This part ran exactly its share of the browser suite
+        if: always() && hashFiles('reports/qa/browser/part/plan.json') != ''
+        run: node scripts/ci/ciParts.mjs check browser --plan reports/qa/browser/part/plan.json --report reports/qa/browser/results.json
       # The browser waits against the lab PC's budgets. Report only (CI is set): these machines are too uneven to
-      # block on, and the lab PC's nightly run is the check.
+      # block on, and the lab PC's nightly run is the check. A part measures only the waits of its own tests, so
+      # its report lists the others as MISSING; browser-whole compares the waits of all the parts together.
       - name: Browser timings against the lab budgets (report only)
         if: always() && hashFiles('reports/qa/browser/timing.jsonl') != ''
         shell: bash
@@ -147,7 +176,8 @@ jobs:
       # macOS CI runs a failed test again on a fresh page (src/test/browserRunPolicy.ts). A green run
       # that needed one is only honest if it says so: this lists those tests as warnings on the run, and
       # says how much of the browser step's time limit the run used (a warning past three quarters).
-      # Advisory: a bug in the report must not turn a lane red.
+      # Advisory: a bug in the report must not turn a lane red. On macOS a part stops after 10 tests that failed
+      # for good (the policy's maxFailures), so a whole OS stops after at most 30.
       - name: Report browser tests that passed only on a retry
         if: always()
         continue-on-error: true
@@ -158,7 +188,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: exporter-browser-${{ matrix.os }}-${{ github.sha }}-attempt-${{ github.run_attempt }}
+          name: exporter-browser-${{ matrix.os }}-part${{ matrix.part }}-${{ github.sha }}-attempt-${{ github.run_attempt }}
           path: |
             reports/qa/browser/**
             test-results/**
@@ -167,23 +197,119 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: signoff-browser-${{ matrix.os }}
+          name: signoff-browser-${{ matrix.os }}-part${{ matrix.part }}
           path: |
             test-results/**
             playwright-report/**
           if-no-files-found: warn
+      # What browser-whole reads: this part's plan and what it ran, its report and its timings. A part re-run in a
+      # later attempt uploads it again under the same name, and browser-whole takes the newest.
+      - name: This part's record for browser-whole
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-part-browser-${{ matrix.os }}-${{ matrix.part }}
+          path: |
+            reports/qa/browser/part/plan.json
+            reports/qa/browser/part/ran.json
+            reports/qa/browser/results.json
+            reports/qa/browser/timing.jsonl
+          if-no-files-found: warn
+          retention-days: 7
+
+  # The check named as the one browser job was, per OS, so that what reads the checks by name (the merge tool, the
+  # card, a person) sees one answer for the OS. It runs when every part has ended, whatever they did, and passes only
+  # when all of its OS's parts passed in this run and together ran every test of the suite exactly once: a part that
+  # is missing, failed, cancelled or skipped fails it. It runs on Ubuntu for every OS, a macOS-alone run included: it
+  # only reads the parts' records and reports. Its own reports are for the whole OS (the flaky tests, the waits
+  # against the budgets, one results.json); the failure pictures stay in each part's artifact.
+  browser-whole:
+    name: real-browser UI + compositor pixels (${{ matrix.os }})
+    needs: browser
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    # The run's jobs and the parts' artifacts, read through the API.
+    permissions:
+      actions: read
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-15, macos-26, ubuntu-22.04]
+        # When the macOS entries run: the header (the same entries as the parts').
+        exclude:
+          - os: ${{ (github.event_name == 'pull_request' && !inputs.macos_only && (github.event.action == 'opened' || !contains(github.event.pull_request.labels.*.name, 'mac'))) && 'macos-15' || '' }}
+          - os: ${{ (github.event_name == 'pull_request' && !inputs.macos_only && (github.event.action == 'opened' || !contains(github.event.pull_request.labels.*.name, 'mac'))) && 'macos-26' || '' }}
+          - os: ${{ (inputs.macos_only || (github.event_name == 'push' && github.ref == 'refs/heads/staging')) && 'windows-latest' || '' }}
+          - os: ${{ (inputs.macos_only || (github.event_name == 'push' && github.ref == 'refs/heads/staging')) && 'ubuntu-22.04' || '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Every part of this OS passed
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/ci/ciParts.mjs parts --job "real-browser UI + compositor pixels" --os ${{ matrix.os }} --of 3
+      - name: The parts' records
+        if: always()
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ci-part-browser-${{ matrix.os }}-*
+          path: parts
+          run-id: ${{ github.run_id }}
+          github-token: ${{ github.token }}
+      - name: The parts ran the whole browser suite exactly once
+        if: always()
+        run: node scripts/ci/ciParts.mjs whole browser --records parts --of 3 --out reports/qa/browser
+      - name: Browser timings of all the parts against the lab budgets (report only)
+        if: always() && hashFiles('reports/qa/browser/timing.jsonl') != ''
+        shell: bash
+        run: |
+          node scripts/qa/timingBudgets.mjs compare reports/qa/browser/timing.jsonl --report reports/qa/browser/timing-report.txt
+          { echo '```'; cat reports/qa/browser/timing-report.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      # The parts' tests that passed only on a retry, in one table for the OS (each part has listed its own). No time
+      # line: the parts ran side by side, so their reports' times add up to no step's.
+      - name: Report the browser tests of all the parts that passed only on a retry
+        if: always() && hashFiles('reports/qa/browser/results.json') != ''
+        continue-on-error: true
+        shell: bash
+        env:
+          PARTS_OS: ${{ matrix.os }}
+        run: RUNNER_OS="$PARTS_OS, all parts" node scripts/ci/browserFlakeReport.mjs reports/qa/browser/results.json
+      - name: Preserve the browser results of all the parts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: exporter-browser-${{ matrix.os }}-${{ github.sha }}-attempt-${{ github.run_attempt }}
+          path: reports/qa/browser/**
+          if-no-files-found: warn
+          retention-days: 7
 
   # The export suite (vitest.smoke.config.ts: render, export, captions, presets, frames) against
   # the ffmpeg each platform's INSTALLER ships, on that platform. Every earlier run of this suite
   # used the Windows ffmpeg, so a mac- or Linux-only export failure could only be found by a
   # user. Under CI a sidecar the suite needs and cannot find FAILS the run (src/test/sidecars.ts)
   # instead of skipping, so a broken download cannot turn into a green, empty pass.
+  #
+  # It runs as 2 parts per OS at the same time, as the browser job does (its header says how; exports-whole below
+  # carries this job's check name): on one runner the suite took 55 to 75 minutes after a setup of up to 25. The
+  # parts split it by file, each file with --maxWorkers=2 as before. Every part sets up the whole lane, and the four
+  # checks beside the suite (whisper's libraries, real speech, the whisper pins, the speech chip) run in part 1 only.
+  # src/timeline/exportFast.smoke.e2e.ts runs beside other files here as it always has in CI, with its streamed cases
+  # off: vitest.smoke.config.ts says why, and ciParts.test.mjs holds that this file never turns them on.
   exports:
-    name: export suite (${{ matrix.os }})
+    name: export suite (${{ matrix.os }}, part ${{ matrix.part }} of 2)
     strategy:
       fail-fast: false
+      # At most 4 parts at once, in the order of `os:` (the runner count is in the browser job's header).
+      max-parallel: 4
       matrix:
         os: [windows-latest, macos-15, ubuntu-22.04]
+        part: [1, 2]
         # When the macOS entries run: the header.
         exclude:
           - os: ${{ (github.event_name == 'pull_request' && !inputs.macos_only && (github.event.action == 'opened' || !contains(github.event.pull_request.labels.*.name, 'mac'))) && 'macos-15' || '' }}
@@ -199,6 +325,13 @@ jobs:
           node-version: 20
           cache: npm
       - run: npm ci
+      # vitest lists the suite's files as this runner would run them, and the split takes this part's share:
+      # part/files.txt for the run, part/plan.json for the checks after it.
+      - name: This part's share of the export suite
+        shell: bash
+        run: |
+          npx vitest list --config vitest.smoke.config.ts --filesOnly --json=reports/qa/exporter/part/list.json
+          node scripts/ci/ciParts.mjs plan exports --list reports/qa/exporter/part/list.json --family ${{ runner.os }} --part ${{ matrix.part }} --of 2 --out reports/qa/exporter/part
       - name: fetch sidecars
         if: runner.os == 'Windows'
         env:
@@ -230,32 +363,44 @@ jobs:
       # library it imports that is neither staged nor part of Windows kills transcription with no message
       # (src/contract/whisperRuntimeDeps.test.ts). The unit job stages nothing, so the test skips there; here it must run.
       - name: whisper's staged libraries load on a clean Windows
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && matrix.part == 1
         env:
           ARTDADDY_WHISPER_REQUIRED: "1"
         run: npx vitest run src/contract/whisperRuntimeDeps.test.ts
       # The suite's transcription cases (inspectMedia, whisperBatch, whisperFacts, indexClose) skip without the speech model
       # the app downloads, and no runner had it: they ran only on the lab PC, or here only when an earlier case had happened
       # to download it. Whisper is staged on Windows only, so here: fetched from the app's own public source and checked.
+      # In every part, since any part can hold those cases.
       - name: the speech model, where the transcription cases look for it
         if: runner.os == 'Windows'
         run: npx vite-node scripts/ci/speechModel.ts
+      # This part's files only (no glob: they are plain paths, which ciParts.mjs checks).
       - name: export suite (real ffmpeg)
+        shell: bash
         env:
           # The one sidecar this lane deliberately did not stage. Release lanes set nothing here.
           ARTDADDY_E2E_SKIP_SIDECARS: ${{ runner.os != 'Windows' && 'whisper-cli' || '' }}
           # The export boundary cases of bench_render.e2e.ts (duplicate streams refused, a file that does not match its
           # plan refused, stereo kept when the first source is mono): checks, not benchmarks, and no lane ran them before.
           ARTDADDY_EXPORT_BOUNDARY: "1"
-        run: npx vitest run --config vitest.smoke.config.ts --maxWorkers=2 --reporter=default --reporter=json --outputFile=reports/qa/exporter/full-smoke.json
+        run: |
+          set -f
+          files="$(cat reports/qa/exporter/part/files.txt)"
+          test -n "$files"
+          npx vitest run --config vitest.smoke.config.ts --maxWorkers=2 --reporter=default --reporter=json --outputFile=reports/qa/exporter/full-smoke.json $files
+      # A file of this part's share that vitest did not run (a filter that matched nothing is dropped without a word),
+      # or one it ran that is not in the share, fails the part here, whatever the tests did.
+      - name: This part ran exactly its share of the export suite
+        if: always() && hashFiles('reports/qa/exporter/part/plan.json') != ''
+        run: node scripts/ci/ciParts.mjs check exports --plan reports/qa/exporter/part/plan.json --report reports/qa/exporter/full-smoke.json
       # Real speech through the shipped whisper and the model above becomes caption words (scripts/smokeSpeech.mjs).
       - name: real speech becomes captions (npm run smoke:speech)
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && matrix.part == 1
         run: npm run smoke:speech
       # The release fetch-sidecars pins for whisper still exist on GitHub with the asset it downloads: a pin to a release
       # that is gone makes every clean fetch fall back to the processor-only engine without a word (whisperRelease.e2e.ts).
       - name: the pinned whisper releases exist upstream (network)
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && matrix.part == 1
         env:
           ARTDADDY_SMOKE_NET: "1"
           GITHUB_TOKEN: ${{ github.token }}
@@ -264,7 +409,7 @@ jobs:
       # (speechLive.replay.test.ts), which needs a capture with a run through the app; no committed capture has one. The
       # live-speech harness makes one with its stand-in engine (no model, no network), and the replay reads it.
       - name: the speech chip through the app's own path, on a capture made with the stand-in engine
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && matrix.part == 1
         shell: bash
         env:
           ARTDADDY_LIVE_FAKE_ENGINE: "1"
@@ -287,18 +432,75 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: exporter-smoke-${{ matrix.os }}-${{ github.sha }}-attempt-${{ github.run_attempt }}
+          name: exporter-smoke-${{ matrix.os }}-part${{ matrix.part }}-${{ github.sha }}-attempt-${{ github.run_attempt }}
           path: reports/qa/exporter/**
           if-no-files-found: warn
       # The read-shapes case keeps both files when an export run twice delivers two (intermediateReadShapes.smoke.e2e.ts), with its
       # manifest of where they part; the first such Linux run kept neither, so nothing could say why (art-daddy/backlog#1080).
+      # Named for the part, as every upload of a part is (ciParts.test.mjs): only the part that holds that file has one.
       - name: Preserve the read-shapes manifest and both files of an export that differed
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: read-shapes-${{ matrix.os }}-${{ github.sha }}-attempt-${{ github.run_attempt }}
+          name: read-shapes-${{ matrix.os }}-part${{ matrix.part }}-${{ github.sha }}-attempt-${{ github.run_attempt }}
           path: reports/qa/read-shapes/**
           if-no-files-found: ignore
+      # What exports-whole reads: this part's plan and what it ran. A part re-run in a later attempt uploads it again
+      # under the same name, and exports-whole takes the newest.
+      - name: This part's record for exports-whole
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-part-exports-${{ matrix.os }}-${{ matrix.part }}
+          path: |
+            reports/qa/exporter/part/plan.json
+            reports/qa/exporter/part/ran.json
+          if-no-files-found: warn
+          retention-days: 7
+
+  # The check named as the one export job was, per OS: browser-whole's header says what it holds. The reports stay in
+  # each part's artifact (exporter-smoke-<os>-part<k>-...).
+  exports-whole:
+    name: export suite (${{ matrix.os }})
+    needs: exports
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    # The run's jobs and the parts' artifacts, read through the API.
+    permissions:
+      actions: read
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-15, ubuntu-22.04]
+        # When the macOS entries run: the header (the same entries as the parts').
+        exclude:
+          - os: ${{ (github.event_name == 'pull_request' && !inputs.macos_only && (github.event.action == 'opened' || !contains(github.event.pull_request.labels.*.name, 'mac'))) && 'macos-15' || '' }}
+          - os: ${{ (inputs.macos_only || (github.event_name == 'push' && github.ref == 'refs/heads/staging')) && 'windows-latest' || '' }}
+          - os: ${{ (inputs.macos_only || (github.event_name == 'push' && github.ref == 'refs/heads/staging')) && 'ubuntu-22.04' || '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Every part of this OS passed
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/ci/ciParts.mjs parts --job "export suite" --os ${{ matrix.os }} --of 2
+      - name: The parts' records
+        if: always()
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ci-part-exports-${{ matrix.os }}-*
+          path: parts
+          run-id: ${{ github.run_id }}
+          github-token: ${{ github.token }}
+      - name: The parts ran the whole export suite exactly once
+        if: always()
+        run: node scripts/ci/ciParts.mjs whole exports --records parts --of 2
 
   # The Rust shell's unit tests on the platforms the `desktop` job never runs. Some behaviour is
   # Unix-only (the open-file limit every sidecar inherits, UJ-020) and had no test anywhere. This
