@@ -20,6 +20,7 @@ import {
 import type { WhisperRunFacts } from "../tools/whisperFacts";
 import { speechFactTokens, type SpeechRunNotes } from "../tools/speechFacts";
 import { closedWord, IMPORT_DOORS, IMPORT_REASONS } from "./editorEvents";
+import { scrubPrivateText } from "./privateText";
 
 /** The start-up readings as the launch marker carries them, each a whole number inside what the server accepts (a number
  *  outside its range refuses the whole report, so the launch itself would be lost). */
@@ -170,8 +171,8 @@ export async function reportAppEvent(
           shell: platform.name,
           project_id: snapshot.projectId ?? "",
           ...(snapshot.ok === undefined ? {} : { ok: snapshot.ok }),
-          ...(snapshot.reason ? { reason: snapshot.reason.slice(0, 300) } : {}),
-          ...(snapshot.via ? { via: snapshot.via.slice(0, 30) } : {}),
+          ...(snapshot.reason ? { reason: scrubPrivateText(snapshot.reason).slice(0, 300) } : {}),
+          ...(snapshot.via ? { via: scrubPrivateText(snapshot.via).slice(0, 30) } : {}),
           ...(snapshot.errorCode ? { error_code: snapshot.errorCode } : {}),
           ...(snapshot.requestId ? { request_id: snapshot.requestId } : {}),
           ...(snapshot.startup ? startupFields(snapshot.startup) : {}),
