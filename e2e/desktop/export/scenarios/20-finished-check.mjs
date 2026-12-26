@@ -765,7 +765,8 @@ export const scenarios = [
     // A's check is held after its film is made; B renders meanwhile, its encoder suspended as it starts, so it cannot finish
     // while the question is open. (Not by the partial's size: a directory listing shows an open file's size late.)
     const hold = await holdIpc(t, ["jobs_verify_export"]);
-    const encoder = watchDecoders(t, "$cmd -like '*quit-running*' -and $cmd -notlike '*-f null*'");
+    // The encoder writes to the app's own broker (ftp://export:…), so its command line never names the file (journey.mjs).
+    const encoder = watchDecoders(t, "$cmd -like '*ftp://export:*'");
     let made;
     let pid = null;
     try {
