@@ -1,7 +1,7 @@
 import "@testing-library/jest-dom/vitest";
-import { cleanup } from "@testing-library/react";
+import { cleanup, configure } from "@testing-library/react";
 import fc from "fast-check";
-import { afterEach, beforeEach } from "vitest";
+import { afterEach, beforeEach, vi } from "vitest";
 
 import { _resetAppCaches } from "../tools/appCache";
 import { allowEngineStarts } from "../tools/speechEngineStart";
@@ -20,6 +20,14 @@ afterEach(() => new Promise<void>((resolve) => realSetImmediate(resolve)));
 
 // A test that runs the real export reporter would otherwise file a row in production analytics.
 installNetworkGuard();
+
+// testing-library's `waitFor`/`findBy*` and vitest's `vi.waitFor` give up after 1 s by default, and on a full PC the first use of a lazily loaded module alone takes longer (art-daddy/backlog#260).
+// A passing wait still ends at once. 15 s is half of testTimeout, so a wait that never comes true still fails with its own message. A wait that must give up sooner names its own timeout.
+const WAIT_MS = 15_000;
+configure({ asyncUtilTimeout: WAIT_MS });
+const viWaitFor = vi.waitFor;
+vi.waitFor = (callback, options) =>
+  viWaitFor(callback, typeof options === "number" ? options : { timeout: WAIT_MS, ...options });
 
 beforeEach(() => __setExportConfirmationForTests(async () => "continue"));
 afterEach(() => __setExportConfirmationForTests(null));

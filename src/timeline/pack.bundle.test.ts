@@ -1,10 +1,12 @@
 // The bundle a person shares when they pack a project: what goes in it, what it is called, where it
 // lands, and the size limit it must refuse with a number instead of running out of memory or quietly
 // leaving media behind. Read back by unzipping the bytes packProject made, never by inspecting a call.
+import { posix } from "node:path";
 import { strFromU8, unzipSync } from "fflate";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { PACKAGE_EXT } from "../brand";
+import { onMachine } from "../test/machine";
 import { resetTestDocuments } from "../test/timelineKit";
 import type { ClientToolContext } from "../tools/context";
 import type { ClientToolRegistry } from "../tools/registry";
@@ -275,6 +277,25 @@ describe("packing to Downloads", () => {
     expect(path).toBe(joinPath("C:/Users/x/Downloads", `My_Reel_ v2_.${PACKAGE_EXT}`));
     expect(Object.keys(unzip(p.disk.bytes.get(joinPath(path))!))).toContain("library/m.mp4");
     expect(report.bytes).toBe(1);
+  });
+
+  it("makes a removed Linux Downloads folder spelled with // again, and writes the bundle there", async () => {
+    onMachine("linux");
+    const p = project({ media: [{ id: "m", path: "library/m.mp4", bytes: [5] }] });
+    p.disk.downloads = "//mnt/Deliverables";
+    // Linux reads `//mnt/x` as `/mnt/x`, and writes a file only into a folder that is there.
+    const folders = new Set(["/mnt"]);
+    p.disk.mkdir = async (...[dir]: string[]) => void folders.add(posix.normalize(dir));
+    const write = p.disk.writeBytes.bind(p.disk);
+    p.disk.writeBytes = async (file, data) => {
+      if (!folders.has(posix.dirname(posix.normalize(file)))) throw new Error(`ENOENT ${file}`);
+      await write(file, data);
+    };
+
+    const { path } = await packProjectToDownloads(p.store);
+
+    expect(path).toBe(`//mnt/Deliverables/My Reel.${PACKAGE_EXT}`);
+    expect(Object.keys(unzip(p.disk.bytes.get(joinPath(path))!))).toContain("library/m.mp4");
   });
 
   it("falls back to the project folder when the system has no Downloads folder", async () => {

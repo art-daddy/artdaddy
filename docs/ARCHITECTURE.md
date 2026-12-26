@@ -585,22 +585,41 @@ has its own answer. Nothing else is retried: a test or job that ran and failed s
 
 | What happens | Answer | Where |
 | --- | --- | --- |
-| One GPU/compositor test fails on a macOS VM (a pixel read of 0, WebGL2 missing, a probe that never reports) while about 115 others pass | Playwright runs it again on a fresh page, twice at most, **macOS CI only**; the run stops after 10 tests that failed for good | `src/test/browserRunPolicy.ts`, `playwright.config.ts` |
-| A retry is what made the run green | The run says so: a warning per test and a table in the job summary | `scripts/ci/browserFlakeReport.mjs` (the "Report browser tests that passed only on a retry" step) |
+| One GPU/compositor test fails on a macOS VM (a pixel read of 0, WebGL2 missing, a probe that never reports) while about 115 others pass | Playwright runs it again on a fresh page, twice at most, **macOS CI only**; a part of the run (below) stops after 10 tests that failed for good | `src/test/browserRunPolicy.ts`, `playwright.config.ts` |
+| A retry is what made the run green | The run says so: a warning per test and a table in the job summary, for each part and again for the whole OS | `scripts/ci/browserFlakeReport.mjs` (the "Report browser tests that passed only on a retry" step, and browser-whole's) |
 | A sidecar download (macOS ffmpeg comes from martin-riedl.de) drops with a bare `fetch failed` | Network errors and 5xx are tried again, twice. A 404, a bad certificate or bytes that do not match the pin never are | `scripts/sidecarStaging.mjs` (`downloadVerified`) |
 | A macOS job never gets a runner ("The job was not acquired by Runner of type hosted even after multiple attempts": GitHub's capacity) and the run goes red though no code ran | `ci-macos-requeue.yml` re-runs the failed jobs after a wait, three attempts in all | `scripts/ci/macosRequeue.mjs`, `.github/workflows/ci-macos-requeue.yml` |
 
 The requeue acts only on a job that provably never started (cancelled, no step run, a macOS label,
 GitHub's own "not acquired" annotation), in a push run of this repository whose branch has not moved
 and has no other CI run active: CI cancels in-progress runs of the same ref, so re-running an old run
-would cancel the newer one. A pull request's macOS jobs are never re-queued (they run in a pull-request
+would cancel the newer one. The closing job of a suite in parts (below) fails when one of its parts never
+got a runner; that failure follows from the part's, so it does not stop the requeue, which re-runs it with
+the part. A pull request's macOS jobs are never re-queued (they run in a pull-request
 run): re-run them by hand. To see what it would do for a run: Actions, "CI macOS requeue", Run
 workflow with the run's number (a dry run unless you untick it).
 
+**The two longest suites run in parts** (art-daddy/backlog#1099). On one runner the browser suite took 125 to 130
+minutes and the export suite 80, so a change waited two hours for its last answer. `ci.yml` runs the browser suite
+as 3 parts per OS and the export suite as 2, each part on its own runner at the same time. Each part lists the whole
+suite (Playwright's `--list`, `vitest list`), takes its share by the time each piece took on earlier runs
+(`scripts/ci/ciParts.mjs`, the times in `scripts/ci/ciPartTimes.json`: a browser piece is one project's tests of
+one file, an export piece one file) and, after its run, checks that its report holds exactly that share. A
+closing job per OS, `browser-whole` and `exports-whole`, carries the name the one job had, so what reads the checks
+by name sees one answer per OS: it passes only when every part of its OS passed in that run and their records
+show that together they ran every test of the suite exactly once; a part that is missing, failed, cancelled or
+skipped fails it. `browser-whole` also merges the parts' reports and waits into one for the OS (the flaky-test
+table, the waits against the lab budgets, one `results.json`); the failure pictures stay in each part's
+artifact. A stale times table only unbalances the parts; it cannot drop a test. Rebuild it with
+`node scripts/ci/ciParts.mjs times` from the reports the parts upload. At most 9 browser parts and 4 export
+parts run at once, so a run takes at most 18 of the organisation's 20 runners.
+
 **The browser step's time.** The suite only grows: on 13 Dec 2026 the macOS 26 browser job was stopped at the
-step's limit of 120 minutes with no test failed. The limit is 180 minutes now, inside the job's 200, and the
-report after the step (`scripts/ci/browserFlakeReport.mjs`, told the limit by `ARTDADDY_BROWSER_STEP_MINUTES` in
-`ci.yml`) says how much of it each run used, in the log and the job summary, and warns past three quarters.
+step's limit of 120 minutes with no test failed, and the limit became 180 inside the job's 200. Since the suite
+runs in parts, a part's browser step has 90 minutes inside its job's 120, for a share expected to take about 45.
+The report after the step (`scripts/ci/browserFlakeReport.mjs`, told the limit by `ARTDADDY_BROWSER_STEP_MINUTES`
+in `ci.yml`) says how much of it each part used, in the log and the job summary, and warns past three quarters:
+then add a part (the header of the `browser` job in `ci.yml` says where).
 
 **Walking the controls with the keyboard.** On macOS, WebKit's Tab moves only between text fields and lists unless
 the system's Keyboard navigation setting is on, which it is not on a runner, nor on a Mac by default; Option+Tab

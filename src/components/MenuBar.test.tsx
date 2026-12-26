@@ -343,7 +343,7 @@ describe("MenuBar", () => {
       whenExportEnds.mockResolvedValue({ state: "done", destPath: "D:/films/alpha.mp4" });
       await startExport();
 
-      await waitFor(() => expect(useExportJob.getState().savedTo).toBe("D:/films/alpha.mp4"));
+      await waitFor(() => expect(useExportJob.getState().savedTo).toBe("D:\\films\\alpha.mp4"));
     });
 
     // Between the Save As and the tool's answer the queue holds nothing, yet the export is under way: a quit asks first, and its Quit stops the
