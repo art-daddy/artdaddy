@@ -303,9 +303,11 @@ function tone(t, seconds) {
   return file;
 }
 
-/** Suspends the decoder that plays a finished film through (the check of an earlier run's film), as soon as it starts, so
- *  the check is still under way when the app is stopped or quit. */
-const WATCHER = `$ErrorActionPreference = 'SilentlyContinue'
+/** The decoder that plays an earlier run's film through before it may be saved (stop-quit's). */
+const CHECK_DECODER = "$cmd -like '*qa318-stopquit*' -and $cmd -like '*-xerror*' -and $cmd -like '*0:v:0*' -and $cmd -like '*-f null*'";
+/** Suspends the first artdaddy-ffmpeg that passes `when` (a PowerShell test, its command line in $cmd), so what it does
+ *  is still under way when the app is stopped or quit. */
+const watcher = (when) => `$ErrorActionPreference = 'SilentlyContinue'
 Add-Type -Namespace QaWatch -Name Nt -MemberDefinition '[DllImport("ntdll.dll")] public static extern int NtSuspendProcess(System.IntPtr process);'
 $seen = @{}
 'READY'; [Console]::Out.Flush()
@@ -314,8 +316,8 @@ while ($true) {
     if ($seen[$p.Id]) { continue }
     $cmd = (Get-CimInstance Win32_Process -Filter "ProcessId=$($p.Id)").CommandLine
     if (-not $cmd) { continue }
-    $seen[$p.Id] = $true
-    if ($cmd -like '*qa318-stopquit*' -and $cmd -like '*-xerror*' -and $cmd -like '*0:v:0*' -and $cmd -like '*-f null*') {
+    if (${when}) {
+      $seen[$p.Id] = $true
       [void][QaWatch.Nt]::NtSuspendProcess($p.Handle)
       "SUSPENDED $($p.Id)"; [Console]::Out.Flush()
     }
@@ -323,9 +325,9 @@ while ($true) {
   Start-Sleep -Milliseconds 100
 }
 `;
-function watchDecoders(t) {
+function watchDecoders(t, when = CHECK_DECODER) {
   const script = path.join(t.dir, "watch-decoder.ps1");
-  writeFileSync(script, WATCHER);
+  writeFileSync(script, watcher(when));
   const child = spawn("powershell", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script], { windowsHide: true, stdio: ["ignore", "pipe", "ignore"] });
   let out = "";
   child.stdout.on("data", (b) => (out += b));
@@ -682,6 +684,10 @@ export const scenarios = [
         nativeDialog(t.pid, ["-Kind", "close"]);
         const asked = nativeDialog(t.pid, ["-Kind", "message", "-Title", "ArtDaddy", "-Button", "Cancel", "-TimeoutMs", "60000"]);
         t.check("closing during a check asks with the words for a check", asked.ok && flat(asked.text).includes(QUIT_CHECKING), JSON.stringify(asked));
+        if (!asked.ok) {
+          t.note(`no box after the first close; page: ${await t.d.eval("document.body.innerText").then((x) => flat(x).slice(0, 500), (e) => e.message)}`);
+          t.note(`any box, 30 s more: ${JSON.stringify(nativeDialog(t.pid, ["-Kind", "message", "-Title", "*", "-Button", "Cancel", "-TimeoutMs", "30000"]))}`);
+        }
         await t.sleep(2000);
         t.check("Cancel keeps the app and the check going", t.app.running() && alive(a.pid), `running ${t.app.running()}, decoder ${alive(a.pid)}`);
         nativeDialog(t.pid, ["-Kind", "close"]);
@@ -737,21 +743,32 @@ export const scenarios = [
     const a = path.join(out, "quit-checked.mp4");
     const b = path.join(out, "quit-running.mp4");
     let client = await door(t);
-    // A's check is held after its film is made; B renders meanwhile.
+    // A's check is held after its film is made; B renders meanwhile, its encoder suspended once its file has bytes, so it
+    // cannot finish while the question is open.
     const hold = await holdIpc(t, ["jobs_verify_export"]);
+    const encoder = watchDecoders(t, `$cmd -like '*quit-running*' -and $cmd -notlike '*-f null*' -and (Get-ChildItem -LiteralPath '${out}' -Force -Filter '.quit-running.*' | Where-Object Length -gt 0)`);
     let made;
+    let pid = null;
     try {
+      await encoder.ready();
       await exportOne(client, { output_path: a });
       await hold.wait("jobs_verify_export", 1, 900_000);
       made = await sha256(path.join(out, partialsOf(out, path.basename(a))[0]));
       await exportOne(client, { output_path: b, resolution: "2160p" });
-      const rendering = await until(t, () => partialsOf(out, path.basename(b)).some((n) => statSync(path.join(out, n)).size > 0), 300_000, 500);
-      t.check("the second export renders while the first is checked", !!rendering && !existsSync(b), partialsIn(out).join(", "));
+      pid = await until(t, () => encoder.suspended()[0] ?? null, 300_000, 200);
+      t.check("the second export renders while the first is checked", !!pid && alive(pid) && !existsSync(b), `encoder ${pid}; ${partialsIn(out).join(", ")}`);
       nativeDialog(t.pid, ["-Kind", "close"]);
       const asked = nativeDialog(t.pid, ["-Kind", "message", "-Title", "ArtDaddy", "-Button", "OK", "-TimeoutMs", "60000"]);
       t.check("closing with one export running asks with the running words", asked.ok && flat(asked.text).includes("An export is still running. Quit and stop it?"), JSON.stringify(asked));
-      t.check("OK closes the app", await t.app.waitExit(60_000));
+      const q0 = performance.now();
+      const exited = await t.app.waitExit(60_000);
+      t.time("quit.one-rendering.to-exit", performance.now() - q0);
+      t.check("OK closes the app", exited);
+      await t.sleep(1000);
+      t.check("the stopped render's encoder ends with the app", !!pid && !alive(pid), `encoder ${pid}`);
     } finally {
+      encoder.stop();
+      if (pid && alive(pid)) process.kill(pid);
       await hold.stop();
     }
     if (!t.app.running()) await t.app.launch("after quit with one running and one checked");
@@ -816,22 +833,20 @@ export const scenarios = [
     t.check("a crash after the move: the card says exported, not beside another file", /Exported/.test(card ?? "") && !/already at/.test(card ?? ""), card);
   }),
 
+  // A film another program holds when it is checked (a virus scanner, a sync app, a drive that stopped answering).
+  // (A `subst` drive cannot be used: the app resolves it to its real folder at admission.)
   scenario("finished-kept", async (t) => {
     await projectWith(t, "kept", [{ file: t.fixtures.busy(6), at: 0 }]);
     let client = await door(t);
     const ref = await importLinked(client, t.fixtures.green());
-    const drive = "ZYXWVUTSRQ".split("").find((l) => !existsSync(`${l}:\\`));
-    const backing = path.join(t.dir, "drive");
-    const kept = path.join(backing, "kept");
+    const kept = path.join(t.dir, "kept");
     mkdirSync(path.join(kept, "copies"), { recursive: true });
-    const onX = (n) => `${drive}:\\kept\\${n}`;
+    const onX = (n) => path.join(kept, n);
+    let lock = null;
+    const unplug = async (partial) => (lock = await lockFile(partial));
     const plug = () => {
-      spawnSync("subst.exe", [`${drive}:`, backing], { windowsHide: true });
-      if (!existsSync(`${drive}:\\kept`)) throw new Error(`subst ${drive}: failed`);
-    };
-    const unplug = () => {
-      spawnSync("subst.exe", [`${drive}:`, "/D"], { windowsHide: true });
-      if (existsSync(`${drive}:\\`)) throw new Error(`subst ${drive}: /D failed`);
+      lock?.release();
+      lock = null;
     };
     const keptRow = (r, line) => r.row?.state === "failed" && flat(r.card).includes(line) && /Try again/.test(r.card) && !/Save somewhere else|didn't pass/.test(r.card);
     const tryAgain = async (name, id) => {
@@ -843,20 +858,18 @@ export const scenarios = [
     };
     const sameFilm = async (file, made) => existsSync(file) && (await sha256(file)) === made.sha && statSync(file).mtimeMs === made.mtimeMs;
     try {
-      plug();
-      // The drive goes while the film waits for its check.
       const a = await failAtCheck(t, client, { output_path: onX("film.mp4") }, kept, unplug);
       await shot(t, "kept");
-      t.check("drive gone at the check: the film is kept and the card says so, with Try again only", keptRow(a, KEPT_FILM), `${a.row?.state} ${a.row?.error}; ${a.card}`);
+      t.check("held at the check: the film is kept and the card says so, with Try again only", keptRow(a, KEPT_FILM), `${a.row?.state} ${a.row?.error}; ${a.card}`);
       const still1 = await tryAgain("film.mp4", a.job.id);
-      t.note(`Try again with the drive still gone: ${JSON.stringify(still1)}; card ${await cardRow(t.d, "film.mp4")}`);
-      t.check("Try again while the drive is still gone keeps it", still1?.state === "failed" && existsSync(path.join(kept, path.basename(a.partial))), `${still1?.state}`);
+      t.note(`Try again with the film still held: ${JSON.stringify(still1)}; card ${await cardRow(t.d, "film.mp4")}`);
+      t.check("Try again while the film is still held keeps it", still1?.state === "failed" && existsSync(a.partial) && !existsSync(onX("film.mp4")), `${still1?.state}`);
       plug();
       const saved1 = await tryAgain("film.mp4", a.job.id);
-      t.check("with the drive back, Try again saves the same film, not made again", saved1?.state === "done" && (await sameFilm(onX("film.mp4"), a.made)) && partialsIn(kept).length === 0, `${saved1?.state} ${saved1?.error ?? ""}; ${partialsIn(kept).join(", ")}`);
+      t.check("once it can be read, Try again saves the same film, not made again", saved1?.state === "done" && (await sameFilm(onX("film.mp4"), a.made)) && partialsIn(kept).length === 0, `${saved1?.state} ${saved1?.error ?? ""}; ${partialsIn(kept).join(", ")}`);
       t.note(`card after the save: ${await cardRow(t.d, "film.mp4")}`);
 
-      // The same, with the page reloaded while the drive is gone.
+      // The same, with the page reloaded while it is held.
       const b = await failAtCheck(t, client, { output_path: onX("reload.mp4") }, kept, unplug);
       t.check("reload case: kept", keptRow(b, KEPT_FILM), b.card);
       await t.d.cdp.send("Page.reload");
@@ -865,7 +878,7 @@ export const scenarios = [
       await reopen(t, "kept");
       await t.sleep(5000);
       client = await door(t);
-      t.note(`after reload, drive gone: card ${await cardRow(t.d, "reload.mp4")}; rows ${JSON.stringify((await rows(client)).filter((r) => r.filename === "reload.mp4"))}`);
+      t.note(`after reload, still held: card ${await cardRow(t.d, "reload.mp4")}; rows ${JSON.stringify((await rows(client)).filter((r) => r.filename === "reload.mp4"))}`);
       plug();
       if (await t.d.eval(`!!document.querySelector('button[aria-label="try again reload.mp4"]')`)) await t.d.clickText("try again reload.mp4", { sel: '[aria-label="exports"] button' });
       await until(t, () => existsSync(onX("reload.mp4")), 180_000, 1000);
@@ -874,6 +887,7 @@ export const scenarios = [
       // The app is closed with only a kept film.
       const c = await failAtCheck(t, client, { output_path: onX("quit.mp4") }, kept, unplug);
       t.check("quit case: kept", keptRow(c, KEPT_FILM), c.card);
+      plug();
       nativeDialog(t.pid, ["-Kind", "close"]);
       const exited = await t.app.waitExit(15_000);
       if (!exited) {
@@ -882,7 +896,6 @@ export const scenarios = [
         await t.app.waitExit(30_000);
       }
       t.check("closing with only a kept film asks nothing", exited);
-      plug();
       await t.app.launch("after quit with a kept film");
       client = await door(t);
       await reopen(t, "kept");
@@ -892,23 +905,22 @@ export const scenarios = [
 
       // A library file's copy.
       const copies = path.join(kept, "copies");
-      const d = await failAtCheck(t, client, { media_refs: [ref], output_dir: onX("copies") }, copies, unplug);
+      const d = await failAtCheck(t, client, { media_refs: [ref], output_dir: copies }, copies, unplug);
       t.check("a copy: kept and says so", keptRow(d, KEPT_COPY), `${d.row?.state} ${d.row?.error}; ${d.card}`);
       plug();
       const saved4 = await tryAgain(d.job.name, d.job.id);
-      t.check("Try again saves the kept copy, the same bytes", saved4?.state === "done" && (await sha256(onX(`copies\\${d.job.name}`))) === (await sha256(t.fixtures.green())), `${saved4?.state} ${saved4?.error ?? ""}`);
+      t.check("Try again saves the kept copy, the same bytes", saved4?.state === "done" && (await sha256(path.join(copies, d.job.name))) === (await sha256(t.fixtures.green())), `${saved4?.state} ${saved4?.error ?? ""}`);
 
-      // The destination held by another program when the film is saved (on the real disk).
+      // The destination held by another program when the film is saved.
       const out = outDir(t);
       const dest = path.join(out, "locked.mp4");
       copyFileSync(t.fixtures.red(), dest);
       const sentinel = await sha256(dest);
-      let lock = null;
       let e;
       try {
         e = await failAtCheck(t, client, { output_path: dest }, out, async () => (lock = await lockFile(dest)));
       } finally {
-        lock?.release();
+        plug();
       }
       t.check("a destination held by another program: the film is kept and the card says so", keptRow(e, KEPT_FILM), `${e.row?.state} ${e.row?.error}; ${e.card}`);
       const saved5 = await tryAgain("locked.mp4", e.job.id);
@@ -917,7 +929,7 @@ export const scenarios = [
       t.check("Try again saves it beside the held file and does not touch that file", saved5?.state === "done" && (await sha256(dest)) === sentinel && (await sameFilm(beside, e.made)), `${saved5?.state} ${saved5?.error ?? ""} ${saved5?.filename}; ${readdirSync(out).join(", ")}`);
       t.check("the card says why its name is not the one asked", /already at/.test(`${saved5?.note ?? ""} ${card5 ?? ""}`), `${saved5?.note}; ${card5}`);
     } finally {
-      spawnSync("subst.exe", [`${drive}:`, "/D"], { windowsHide: true });
+      plug();
     }
   }),
 
@@ -947,7 +959,7 @@ export const scenarios = [
     await t.sleep(1000);
     const dialogFile = path.join(out, name);
     await openExportDialog(t.d);
-    await startExport(t.d, t.pid, dialogFile);
+    await startExport(t.d, t.pid, dialogFile, existsSync(dialogFile) ? { overwrite: true } : {});
     const s = await waitForEnd(t.d, { ms: 240_000 }).catch(() => dialogState(t.d));
     await shot(t, "dialog-kept-name");
     t.note(`Save As the kept film's name (card dismissed): ${JSON.stringify(s).slice(0, 700)}`);
