@@ -418,8 +418,8 @@ async function exportedOn(
 }
 
 const NOTHING_TOUCHED: Explicit = { size: false, fps: false, quality: false };
-/** The keys of the options the 0.28.0 dialog runs the tool with. */
-const OPTION_KEYS = ["exportMode", "model", "signal", "surface", "transcriptId"];
+/** The keys of the options the 0.28.0 dialog runs the tool with, and `work`: whose export it is (api/sessionGate.ts). */
+const OPTION_KEYS = ["exportMode", "model", "signal", "surface", "transcriptId", "work"];
 const UHD60: Canvas = [3840, 2160, 60];
 const HD30: Canvas = [1920, 1080, 30];
 

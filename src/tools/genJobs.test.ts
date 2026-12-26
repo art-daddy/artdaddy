@@ -113,6 +113,7 @@ describe("async generation", () => {
       await expect(
         submitGeneration({
           store,
+          work: undefined,
           tool,
           label: "media",
           mediaKind: "image",
@@ -158,6 +159,7 @@ describe("async generation", () => {
         const gate = new Promise<void>((resolve) => (release = resolve));
         const submitted = await submitGeneration({
           store,
+          work: undefined,
           tool,
           label: "media",
           mediaKind,
@@ -197,6 +199,7 @@ describe("async generation", () => {
     );
     const submitted = await submitGeneration({
       store,
+      work: undefined,
       tool: "generate_image",
       label: "an image",
       mediaKind: "image",
@@ -217,6 +220,7 @@ describe("async generation", () => {
 
     const out = await submitGeneration({
       store,
+      work: undefined,
       tool: "generate_image",
       label: "an image",
       mediaKind: "image",
@@ -249,6 +253,7 @@ describe("async generation", () => {
     const submits = Array.from({ length: 5 }, (_, i) =>
       submitGeneration({
         store,
+        work: undefined,
         tool: "generate_image",
         label: "an image",
         mediaKind: "image",
@@ -295,6 +300,7 @@ describe("async generation", () => {
     const fire = (model: string) =>
       submitGeneration({
         store,
+        work: undefined,
         tool: "generate_image",
         label: "an image",
         mediaKind: "image",
@@ -343,6 +349,7 @@ describe("async generation", () => {
     const blocked = Array.from({ length: 3 }, () =>
       submitGeneration({
         store,
+        work: undefined,
         tool: "generate_image",
         label: "an image",
         mediaKind: "image",
@@ -356,6 +363,7 @@ describe("async generation", () => {
     await Promise.all(blocked);
     await submitGeneration({
       store,
+      work: undefined,
       tool: "generate_image",
       label: "an image",
       mediaKind: "image",
@@ -375,6 +383,7 @@ describe("async generation", () => {
     const { fs, store } = make();
     const out = await submitGeneration({
       store,
+      work: undefined,
       tool: "generate_image",
       label: "an image",
       mediaKind: "image",
@@ -393,6 +402,7 @@ describe("async generation", () => {
     const { fs, store } = make();
     const out = await submitGeneration({
       store,
+      work: undefined,
       tool: "generate_video",
       label: "a clip",
       mediaKind: "video",
@@ -418,6 +428,7 @@ describe("async generation", () => {
     const { fs, store } = make();
     await submitGeneration({
       store,
+      work: undefined,
       tool: "generate_image",
       label: "two images",
       mediaKind: "image",
@@ -439,6 +450,7 @@ describe("async generation", () => {
     let seen: Any[] = [];
     await submitGeneration({
       store,
+      work: undefined,
       tool: "generate_music",
       label: "a bed",
       mediaKind: "audio",
@@ -458,6 +470,7 @@ describe("async generation", () => {
     const { fs, store } = make();
     const out = await submitGeneration({
       store,
+      work: undefined,
       tool: "generate_image",
       label: "an image",
       mediaKind: "image",
@@ -482,6 +495,7 @@ describe("async generation", () => {
     const { fs, store } = make();
     await submitGeneration({
       store,
+      work: undefined,
       tool: "generate_image",
       label: "an image",
       mediaKind: "image",
@@ -511,6 +525,7 @@ describe("async generation", () => {
     const { fs, store } = make();
     await submitGeneration({
       store,
+      work: undefined,
       tool: "generate_image",
       label: "an image",
       mediaKind: "image",
@@ -526,6 +541,7 @@ describe("async generation", () => {
     const { store } = make();
     await submitGeneration({
       store,
+      work: undefined,
       tool: "generate_image",
       label: "a hero still",
       mediaKind: "image",
@@ -550,6 +566,7 @@ describe("async generation", () => {
     const { store } = make();
     await submitGeneration({
       store,
+      work: undefined,
       tool: "generate_video",
       label: "a clip",
       mediaKind: "video",
@@ -571,6 +588,7 @@ describe("async generation", () => {
     const { fs, store } = make();
     const out = await submitGeneration({
       store,
+      work: undefined,
       tool: "generate_image",
       label: "a hero still",
       mediaKind: "image",
@@ -598,6 +616,7 @@ describe("a generation is not submitted with no credit left", () => {
   const gen = (store: ProjectStoreAccess) =>
     submitGeneration({
       store,
+      work: undefined,
       tool: "generate_image",
       label: "an image",
       mediaKind: "image",

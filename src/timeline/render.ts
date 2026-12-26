@@ -25,7 +25,9 @@ import { undecodableImageReason } from "../tools/imageDims";
 import { runProjectMutation } from "../tools/coordinator";
 import { useExportJob } from "../store/exportJob";
 import { fetchExportPolicy } from "../api/auth";
-import { isSignedOutGate, useAuth } from "../store/auth";
+import { exportOwnerOf } from "../api/exportOwner";
+import { resumedWork, workNow, type Work } from "../api/sessionGate";
+import { isSignedOutGate, useAuth, whenAccountKnown } from "../store/auth";
 import { compileAnim, sampleAnim } from "./anim";
 import { brandRatio, endcardFile, watermarkFile, type Branding } from "./branding";
 import { brandingChoice, MARK_CORNER, markPlacement } from "./brandingChoice";
@@ -966,6 +968,9 @@ export async function bundledBrandDir(): Promise<string | null> {
   return _brandDirCache;
 }
 
+/** The longest an export's branding waits for the account of an editor opened before its session was confirmed. */
+const ACCOUNT_WAIT_MS = 10_000;
+
 /** The watermark + end card for a canvas, recovering missing assets before an explicit
  *  unbranded fallback. Working renders never call this deliverable preflight. */
 export async function exportBranding(
@@ -973,14 +978,22 @@ export async function exportBranding(
   runner: ClientToolContext["runner"],
   canvas: { width: number; height: number },
   cancel: AbortSignal | undefined,
+  work?: Work,
 ): Promise<{ branding: Branding | null; warning?: string }> {
+  // An editor that opened before its saved session was confirmed does not know whose export this is until the check
+  // answers: the account's choice of branding waits for that, briefly, and then goes on with what is known.
+  await whenAccountKnown(ACCOUNT_WAIT_MS, cancel);
+  if (cancel?.aborted) return { branding: null };
   const account = useAuth.getState().profile;
+  // An export is for whoever asked for it (`work`) and can have waited in the queue since: its policy is asked for them, and not at all when
+  // another account is the one signed in by now.
+  const owner = resumedWork(work);
   // The account's export policy is asked first, because it decides what the export carries (art-daddy/backlog#12): a part the person turned
   // off on a paid plan is neither looked for nor waited on. No answer, an answer that comes after the account changed, or a sign-out on the
   // way is the full branding.
   const policy =
-    account?.user_id && !isSignedOutGate()
-      ? await untilAborted(fetchExportPolicy(account.user_id), cancel)
+    account?.user_id && owner !== null && !isSignedOutGate()
+      ? await untilAborted(fetchExportPolicy(account.user_id, owner), cancel)
       : null;
   // A cancelled export is not branded: nothing more is read or fetched for it.
   if (cancel?.aborted) return { branding: null };
@@ -5658,7 +5671,7 @@ export async function loadForRender(
 
   let branding: Branding | undefined;
   if (kind === "deliverable") {
-    const b = await exportBranding(ctx.store, ctx.runner, seconds.canvas, ctx.signal);
+    const b = await exportBranding(ctx.store, ctx.runner, seconds.canvas, ctx.signal, ctx.work);
     branding = b.branding ?? undefined;
     if (b.warning) extraWarnings.push(b.warning);
   }
@@ -6704,7 +6717,8 @@ export async function exportTimelineTool(
  *  after it stays plain, as the folder does. `staysUnsegmented` says the same of an export started again without segments
  *  (exportQueue.ts `startsUnsegmented`): its own plan is not segmented, so its record cannot say so, and no later attempt is drawn in them.
  *  `clip` says the export is one clip of a call that delivered several files (exportItems.ts): that clip alone is started again, to
- *  the file it was to be, never the call's other files. */
+ *  the file it was to be, never the call's other files. A person's press is a request of its own, asked for by whoever is signed in
+ *  then; the app's own restart goes on for the account whose export failed. */
 export function retryOf(
   args: Args,
   ctx: ClientToolContext,
@@ -6730,8 +6744,12 @@ export function retryOf(
     // An export the app starts by itself stops with the signal it is given: a Cancel in the gap before it is admitted
     // reaches every await of its start, as it does for any request.
     const bound: ClientToolContext = options.signal ? { ...alive, signal: options.signal } : alive;
-    const where: ClientToolContext =
-      route && bound.exportRoute === undefined ? { ...bound, exportRoute: route } : bound;
+    const work = options.restart?.kind === "auto" ? ctx.work : workNow();
+    const where: ClientToolContext = {
+      ...bound,
+      work,
+      ...(route && bound.exportRoute === undefined ? { exportRoute: route } : {}),
+    };
     const { exportTool } = await import("./exportItems");
     const folder = options.saveTo ?? placed?.dir;
     const result = await exportTool(
@@ -6761,6 +6779,7 @@ export function retryOf(
               elapsed_ms: Date.now() - started,
               operation: "render",
               error: String(result.error ?? ""),
+              work,
             }),
           ),
         )
@@ -7208,6 +7227,8 @@ export async function prepareRenderSubmission(
     filename: request.filename,
     // Present only when the AGENT called this tool; the Export menu runs it with no origin.
     origin: ctx.origin,
+    // Whoever asked for it: planning it took a while, and another account can have signed in since.
+    owner: exportOwnerOf(ctx.work),
     via: exportVia(ctx),
     ...(request.retry
       ? { retry: { ...request.retry, ...(carry?.moved ? { moved: true as const } : {}) } }

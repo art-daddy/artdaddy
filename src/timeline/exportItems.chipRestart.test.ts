@@ -4,12 +4,15 @@
 // drive the real export tool and the real queue against FakeJobs, which plays the app process; the chip lookup is the test's.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { setClerkTokenProvider } from "../api/auth";
 import { __setExportFlag } from "../api/exportFlags";
+import { __testing as gate, workNow, type Work } from "../api/sessionGate";
 import { useAuth } from "../store/auth";
 import { useExportJob } from "../store/exportJob";
 import { __resetJobNotes, pendingJobNotes } from "../store/jobNotes";
 import { encoderEnd, Fs, flush, SILENT_CRASH, type Any } from "../test/chipExportKit";
 import { FakeJobs } from "../test/fakeJobs";
+import { signInAs } from "../test/signInKit";
 import { registerTestDocument, resetTestDocuments } from "../test/timelineKit";
 import { agentToolContext } from "../tools/agentStore";
 import type { CommandResult, CommandRunner } from "../tools/command";
@@ -131,10 +134,10 @@ async function threeClips() {
     fs.writeTextFile(String(spec.meta.stagePath), `a video from ${spec.id} (${codecOf(spec)})`);
   __setJobSupervisor(jobs);
   const base: ClientToolContext = { store, runner, origin: AGENT };
-  const exportClips = async (clipIds: string[]) =>
+  const exportClips = async (clipIds: string[], work?: Work) =>
     (await exportTool(
       { clip_ids: clipIds, output_dir: "scenes" },
-      agentToolContext(base, new AbortController().signal, AGENT),
+      agentToolContext({ ...base, work }, new AbortController().signal, AGENT),
     )) as Any;
   /** What is in the folder now, by name. */
   const folder = (): Record<string, string> =>
@@ -284,6 +287,76 @@ describe("separate clips on a Mac's chip, when the chip fails some of them", () 
     expect(Object.keys(t.folder()).sort()).toEqual(["01 a.mp4", "02 b.mp4", "03 c.mp4"]);
     expect(t.folder()["02 b.mp4"]).toBe(`a video from ${again.id} (libx264)`);
     expect(t.jobs.submitted, "no other clip was exported again").toHaveLength(4);
+  });
+
+  // Another account can sign in while the export of the one before it still runs (art-daddy/backlog#224).
+  describe("after another account signed in", () => {
+    const signsIn = async (account: string) => {
+      await signInAs(account);
+      useAuth.setState({
+        status: "unlocked",
+        profile: { user_id: account, email: "", display_name: "", image_url: "", metered: true },
+      });
+    };
+    beforeEach(() => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => new Response("{}", { status: 200 })),
+      );
+    });
+    afterEach(() => {
+      gate.reset();
+      setClerkTokenProvider(null);
+      vi.unstubAllGlobals();
+    });
+    /** user_a exports one clip, user_b signs in while it renders, and the chip fails it. */
+    async function failsUnderB() {
+      await signsIn("user_a");
+      const t = await threeClips();
+      const call = await t.exportClips([t.clips.a], workNow());
+      expect(call.ok, call.error).toBe(true);
+      await until(() => expect(t.jobs.started).toHaveLength(1));
+      await signsIn("user_b");
+      t.jobs.exit(t.jobs.started[0], -1, NO_SESSION);
+      return t;
+    }
+    /** The second attempt delivers; whose each attempt was reported to be, and whose ending the chat is told. */
+    async function secondDelivers(t: Awaited<ReturnType<typeof threeClips>>) {
+      await until(() => expect(t.jobs.started).toHaveLength(2));
+      t.jobs.exit(t.jobs.started[1], 0);
+      await whenExportsSettle();
+      return {
+        reports: reported.map((report) => [report.status, report.owner]),
+        told: pendingJobNotes(DIR).map((note) => [note.status, note.work?.account]),
+      };
+    }
+
+    it("the app's own restart goes on for the account whose export failed", async () => {
+      expect(await secondDelivers(await failsUnderB())).toEqual({
+        reports: [
+          ["failed", "user_a"],
+          ["done", "user_a"],
+        ],
+        told: [["done", "user_a"]],
+      });
+    });
+
+    it("Try again is an export of the one who presses it", async () => {
+      __setExportFlag("chip_restart", false);
+      const t = await failsUnderB();
+      await whenExportsSettle();
+      await retryExport(t.jobs.started[0], t.store);
+      expect(await secondDelivers(t)).toEqual({
+        reports: [
+          ["failed", "user_a"],
+          ["done", "user_b"],
+        ],
+        told: [
+          ["failed", "user_a"],
+          ["done", "user_b"],
+        ],
+      });
+    });
   });
 
   it("keeps a failure the chip does not explain as it is: a full disk is not started again, and the call's one wake says so", async () => {

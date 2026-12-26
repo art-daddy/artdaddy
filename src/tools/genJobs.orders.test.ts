@@ -10,20 +10,23 @@ vi.mock("../api/appEvents", async (importOriginal) => ({
   reportAppError: vi.fn(),
 }));
 
-import { setClerkTokenProvider } from "../api/auth";
+import { setClerkTokenProvider, verifyAccess } from "../api/auth";
 import { callAiProxy, toB64 } from "../api/ai";
 import { reportAppError } from "../api/appEvents";
 import { apiBase } from "../api/config";
 import { setSessionUserReader } from "../api/exportOwner";
-import { rateLimitConfig } from "../api/http";
+import { rateLimitConfig, SessionExpiredError } from "../api/http";
+import { identityChanged } from "../api/identity";
 import {
   __resetOrderPolling,
+  LOST_SUBMIT_GRACE_MS,
   orderPolling,
   OrderCollectedError,
   OrderExpiredError,
   OrderFailedError,
   OrderNotFoundError,
 } from "../api/orders";
+import { __testing as gate, holdUntilVerified, sessionSettled } from "../api/sessionGate";
 import { clearUsage, getUsage, refreshUsage } from "../api/usage";
 import billingFixtures from "../billing/fixtures/server.json";
 import { DISCORD_URL } from "../lib/community";
@@ -54,7 +57,7 @@ import {
   type Settled,
 } from "../store/speechWakeHost";
 import { deferred } from "../test/billingKit";
-import { FakeOrderServer } from "../test/orderServer";
+import { FakeOrderServer, STORAGE } from "../test/orderServer";
 import { resetTestDocuments } from "../test/timelineKit";
 import { waysAround } from "../test/waysAround";
 import {
@@ -199,6 +202,7 @@ const imageRun = (ctx: GenerationRunContext) =>
 const submitImage = (extra: Partial<Parameters<typeof submitGeneration>[0]> = {}) =>
   submitGeneration({
     store,
+    work: undefined,
     tool: "generate_image",
     label: "an image",
     mediaKind: "image",
@@ -392,7 +396,7 @@ describe("how long a generation may take", () => {
     expect((await jobs())[0]).toMatchObject({ status: "done" });
   });
 
-  it("is still limited when the server never got the call and the answer never comes: it asks, hears the server has no such order, and gives up", async () => {
+  it("is still limited when the server never got the call and the answer never comes: it asks, hears the server has no such order, asks again after the grace, and gives up", async () => {
     vi.useFakeTimers();
     server.fault(/^POST \/ai/, 1, "hang");
     await submitImage();
@@ -400,7 +404,8 @@ describe("how long a generation may take", () => {
     await whenGenerationsSettle();
     expect((await jobs())[0]).toMatchObject({ status: "failed" });
     expect((await jobs())[0].error).toMatch(/never came back/);
-    expect(server.calls.filter((c) => c.startsWith("GET /orders"))).toHaveLength(1); // it asked the server once, and the server said no
+    expect(server.calls.filter((c) => c.startsWith("GET /orders"))).toHaveLength(2); // the server said no, twice
+    expect(sleeps).toContain(LOST_SUBMIT_GRACE_MS);
     expect(server.orders.size).toBe(0);
     expect(pendingJobNotes(DIR).map((n) => n.status)).toEqual(["failed"]);
   });
@@ -942,6 +947,183 @@ describe("whose generation it is", () => {
     expect((await jobs())[0]).toMatchObject({ status: "failed" });
     expect(await pendingMediaState(store, media_refs[0])).toBe("failed");
   });
+
+  // The app as it runs on the desktop: a request of an account goes out only for the account it belongs to, and only once the
+  // server has confirmed that one as signed in (api/sessionGate.ts).
+  describe("once someone else signs in on this PC", () => {
+    /** Every request about the order, in turn, and whose token it carried ("nobody": the private link takes none). */
+    let asked: string[];
+    /** Long enough for anything that was going to be asked or landed to have been. */
+    const quiet = () => new Promise((resolve) => setTimeout(resolve, 30));
+
+    async function signIn(account: string): Promise<void> {
+      identityChanged();
+      const claims = JSON.stringify({ sub: account, iat: 1, exp: 4_000_000_000 });
+      const token = `h.${Buffer.from(claims).toString("base64url")}.s`;
+      setClerkTokenProvider(async () => token);
+      setSessionUserReader(() => account);
+      await verifyAccess();
+      sessionSettled("verified");
+    }
+
+    beforeEach(() => {
+      asked = [];
+      const orders = server.fetch;
+      vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+        if (url.endsWith("/auth/verify")) return new Response('{"ok":true}');
+        const token = new Headers(init?.headers).get("Authorization");
+        const who = token
+          ? JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString()).sub
+          : "nobody";
+        if (url.startsWith(STORAGE)) asked.push(`download, ${who}`);
+        else if (url.includes("/orders/"))
+          asked.push(`${url.endsWith("/ack") ? "confirm" : "poll"}, ${who}`);
+        return orders(url, init);
+      });
+      holdUntilVerified();
+    });
+    afterEach(() => gate.reset());
+
+    it.each([
+      ["the server still holds", false],
+      ["had landed but was not confirmed when the app closed", true],
+    ])(
+      "leaves a result that %s for its owner, who gets it when they are back",
+      async (_, landed) => {
+        const ids = await stampedClosedOn({ owner: A, api: apiBase() });
+        if (landed) {
+          await fs.writeBytes(joinPath(DIR, `library/${ids[0]}.png`), PNG);
+          const cat = JSON.parse(await fs.readTextFile(joinPath(DIR, "internals/library.json")));
+          delete cat.clips[0].status;
+          await fs.writeTextFile(joinPath(DIR, "internals/library.json"), JSON.stringify(cat));
+        }
+        const order = server.seed(ID, "generate_image", "ready", ANSWERS.generate_image);
+        await signIn(B);
+        await openProjectJobs(store);
+        await quiet();
+        expect(asked).toEqual([]);
+        expect(order.state).toBe("ready");
+        expect((await jobs())[0]).toMatchObject({ status: "running" });
+        expect(pendingJobNotes(DIR)).toEqual([]);
+
+        await signIn(A);
+        await whenGenerationsSettle();
+        expect(asked).toEqual(
+          landed ? [`confirm, ${A}`] : [`poll, ${A}`, "download, nobody", `confirm, ${A}`],
+        );
+        expect(order.state).toBe("collected");
+        expect((await jobs())[0]).toMatchObject({ status: "done", media_refs: ids });
+        expect(await pendingMediaState(store, ids[0])).toBe("ready");
+      },
+    );
+
+    it("stops asking about a generation in the middle of the wait, and collects it for its owner later", async () => {
+      server.behaviour.pollsUntilDone = 3;
+      await signIn(A);
+      let pauses = 0;
+      orderPolling.sleep = async () => {
+        pauses += 1;
+        if (pauses > 20) throw new Error("the code kept asking");
+        if (pauses === 2) await signIn(B);
+      };
+      const { media_refs } = await submitImage();
+      await quiet();
+      expect(asked).toEqual([`poll, ${A}`, `poll, ${A}`]);
+      expect((await jobs())[0]).toMatchObject({ status: "running", owner: A });
+      expect(await pendingMediaState(store, media_refs[0])).toBe("generating");
+
+      await signIn(A);
+      await whenGenerationsSettle();
+      expect(asked.slice(2)).toEqual([`poll, ${A}`, "download, nobody", `confirm, ${A}`]);
+      expect((await jobs())[0]).toMatchObject({ status: "done" });
+      expect(await pendingMediaState(store, media_refs[0])).toBe("ready");
+    });
+
+    /** As the app signs out (useAuth.markLocked): the gate refuses the session and the sign-in moves on. */
+    function signOut(): void {
+      setClerkTokenProvider(async () => null);
+      sessionSettled("refused");
+      clearUsage();
+    }
+
+    it.each([
+      ["generate_image", "image", "png", "generate_image"],
+      ["generate_video", "video", "mp4", "generate_video"],
+      ["generate_voiceover", "audio", "wav", "voiceover"],
+      ["generate_music", "audio", "wav", "music"],
+    ])(
+      "gives a %s whose submit's reply was lost as its owner signed out the grace once they are back, and sends it once",
+      async (tool, kind, ext, proxy) => {
+        await signIn(A);
+        const orders = globalThis.fetch;
+        let order = "";
+        let posts = 0;
+        vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+          if (!url.includes("/ai/")) return orders(url, init);
+          posts += 1;
+          order = JSON.parse(String(init?.body)).order_id;
+          signOut();
+          throw new TypeError("Failed to fetch"); // the reply is lost while the server is still taking the call in
+        });
+        orderPolling.sleep = async (ms) => {
+          if (ms === LOST_SUBMIT_GRACE_MS) server.seed(order, proxy, "ready", ANSWERS[proxy]);
+        };
+        const { media_refs } = await submitImage({
+          tool,
+          mediaKind: kind,
+          filename: () => `out.${ext}`,
+          run: (ctx) =>
+            callAiProxy(proxy, { args: {}, media: {}, order_id: ctx.orderId }).then(() => []),
+        });
+        await quiet();
+        expect((await jobs())[0]).toMatchObject({ status: "running", owner: A });
+
+        await signIn(A);
+        await whenGenerationsSettle();
+        expect(posts).toBe(1);
+        expect(asked).toEqual([`poll, ${A}`, `poll, ${A}`, "download, nobody", `confirm, ${A}`]);
+        expect((await jobs())[0]).toMatchObject({ status: "done" });
+        expect(await pendingMediaState(store, media_refs[0])).toBe("ready");
+        expect(server.orders.get(order)?.state).toBe("collected");
+      },
+    );
+
+    it("starts the grace again for a project come back to when its owner signs out in the middle of it", async () => {
+      const ids = await stampedClosedOn({ owner: A, api: apiBase() }); // the server has not taken the call in yet
+      await signIn(A);
+      let graces = 0;
+      orderPolling.sleep = async (ms) => {
+        if (ms !== LOST_SUBMIT_GRACE_MS) return;
+        graces += 1;
+        if (graces === 1) signOut();
+        else server.seed(ID, "generate_image", "ready", ANSWERS.generate_image);
+      };
+      await openProjectJobs(store);
+      await quiet();
+      expect((await jobs())[0]).toMatchObject({ status: "running" });
+
+      await signIn(A);
+      await whenGenerationsSettle();
+      expect(asked).toEqual([
+        `poll, ${A}`,
+        `poll, ${A}`,
+        `poll, ${A}`,
+        "download, nobody",
+        `confirm, ${A}`,
+      ]);
+      expect((await jobs())[0]).toMatchObject({ status: "done", media_refs: ids });
+    });
+
+    it("records nothing for a generation asked for under a session the server then refuses", async () => {
+      const submitted = submitImage().catch((e: unknown) => e);
+      await quiet();
+      sessionSettled("refused");
+      const outcome = await submitted;
+      expect(server.calls).toEqual([]);
+      expect(fs.files.has(joinPath(DIR, "internals/jobs.json"))).toBe(false);
+      expect(outcome).toBeInstanceOf(SessionExpiredError);
+    });
+  });
 });
 
 // ── what coming back to many finished generations costs ────────────────────────────────────────────────────────────────
@@ -1166,6 +1348,8 @@ describe("coming back after the app was closed", () => {
     expect(job.error).toMatch(/closed before this finished; it may still have been charged/);
     expect(await pendingMediaState(store, ids[0])).toBe("failed");
     expect(pendingJobNotes(DIR).map((n) => n.status)).toEqual(["failed"]);
+    expect(server.calls.filter((c) => c.startsWith("GET /orders"))).toHaveLength(2);
+    expect(sleeps).toContain(LOST_SUBMIT_GRACE_MS);
   });
 
   it("finishes the bookkeeping, and only that, when the app stopped after the file landed and before it said so", async () => {
