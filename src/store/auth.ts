@@ -224,11 +224,15 @@ export function signedInAccount(
   return s.account ?? s.profile?.user_id ?? null;
 }
 
+/** How long a check that never settles can hold an export: longer than any check takes (a renewal and a check of it are
+ *  each given 90 s), so it only ends one that broke. */
+const CHECK_GIVE_UP_MS = 5 * 60_000;
+
 /** An editor that opened before its saved session was confirmed (src/api/earlyStart.ts) does not know whose account it
  *  works for until the check answers. What depends on that (an export's branding, for `work`) waits for a check that is
- *  out for as long as it takes, or until `signal` aborts; `onWait` hears when such a wait starts and ends. With no check
- *  out, what is still due (/me on the web) is waited for at most `ms`. Never rejects. With nothing to wait for, it
- *  resolves at once. */
+ *  out until it answers, `signal` aborts or CHECK_GIVE_UP_MS has passed; `onWait` hears when such a wait starts and ends.
+ *  With no check out, what is still due (/me on the web) is waited for at most `ms`. Never rejects. With nothing to wait
+ *  for, it resolves at once. */
 export function whenAccountKnown(
   ms: number,
   signal?: AbortSignal,
@@ -254,10 +258,12 @@ export function whenAccountKnown(
   onWait?.(true);
   return new Promise<void>((resolve) => {
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let giveUp: ReturnType<typeof setTimeout> | undefined;
     let due = false;
     let unsubscribe = () => {};
     const finish = () => {
       clearTimeout(timer);
+      clearTimeout(giveUp);
       unsubscribe();
       signal?.removeEventListener("abort", finish);
       onWait?.(false);
@@ -272,6 +278,7 @@ export function whenAccountKnown(
       }, ms);
     };
     arm();
+    giveUp = setTimeout(finish, CHECK_GIVE_UP_MS);
     unsubscribe = useAuth.subscribe((s, before) => {
       // A yes has just had /me asked: it gets `ms` of its own, after a check that can have taken longer than that.
       if (s.profileAsked !== null && s.profileAsked !== before.profileAsked) arm();

@@ -53,11 +53,18 @@ async function withTimeout<T>(work: Promise<T>, ms: number): Promise<T> {
   }
 }
 
-async function fetchWithTimeout(url: string, init: RequestInit, ms: number): Promise<Response> {
+/** `fetch`, then `read` on its answer, within `ms`: headers that arrived do not end the allowance, so a body that stalls
+ *  is given up too, as an abort. */
+async function fetchWithTimeout<T>(
+  url: string,
+  init: RequestInit,
+  ms: number,
+  read: (res: Response) => T | Promise<T>,
+): Promise<T> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), ms);
   try {
-    return await fetch(url, { ...init, signal: controller.signal });
+    return await read(await fetch(url, { ...init, signal: controller.signal }));
   } finally {
     clearTimeout(timer);
   }
@@ -609,9 +616,10 @@ async function refreshDesktopSessionOnce(
     }
     desiredRefreshToken = stored;
     hasStoredSession = true;
-    let res: Response;
+    let answered = false;
+    let reply: { res: Response; tokens: TokenReply };
     try {
-      res = await fetchWithTimeout(
+      reply = await fetchWithTimeout(
         `${apiBase()}/auth/desktop/refresh`,
         {
           method: "POST",
@@ -619,14 +627,22 @@ async function refreshDesktopSessionOnce(
           body: JSON.stringify({ refresh_token: stored }),
         },
         REFRESH_TIMEOUT_MS,
+        async (res) => {
+          answered = true;
+          // Whatever it said, a replica answered: the server is awake (the chat's "waking" line reads this,
+          // api/serverContact.ts).
+          if (sessionGeneration === expectedGeneration) noteServerAnswered();
+          return { res, tokens: (res.ok ? await res.json() : undefined) as TokenReply };
+        },
       );
     } catch (e) {
-      // The 90 s allowance ran out (an abort), or the connection never held.
-      return unavailable(e instanceof Error && e.name === "AbortError" ? "timeout" : "network");
+      // The 90 s allowance ran out, before the answer or inside its body (an abort); else the connection never held, or
+      // the body could not be read.
+      if (e instanceof Error && e.name === "AbortError") return unavailable("timeout");
+      return unavailable(answered ? "error" : "network");
     }
     if (sessionGeneration !== expectedGeneration) return superseded();
-    // Whatever it said, a replica answered: the server is awake (the chat's "waking" line reads this, api/serverContact.ts).
-    noteServerAnswered();
+    const { res, tokens } = reply;
     if (res.status === 401) {
       const cleared = await mutateKeychain(async () => {
         if (sessionGeneration !== expectedGeneration) return false;
@@ -649,8 +665,6 @@ async function refreshDesktopSessionOnce(
       return unavailable("keychain");
     }
     if (!res.ok) return unavailable("server_error");
-    const tokens = (await res.json()) as TokenReply;
-    if (sessionGeneration !== expectedGeneration) return superseded();
     // The editor opened for one account and this is someone else's session (art-daddy/backlog#224): it is not taken,
     // so nothing asked for the first account can go out under it, and the sign-in screen comes up. The saved token was
     // spent by this renewal, so it goes too.
@@ -743,6 +757,7 @@ export async function signOutDesktop(): Promise<void> {
         body: JSON.stringify({ refresh_token: stored }),
       },
       5_000,
+      () => undefined,
     );
   } catch {
     // The local session is already gone; an offline revoke remains best-effort.

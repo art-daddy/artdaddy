@@ -970,7 +970,7 @@ export async function bundledBrandDir(): Promise<string | null> {
 }
 
 /** How long an export's branding waits for who is signed in when no check of the sign-in is out; a check that is out is waited for
- *  until it answers or the export is cancelled. */
+ *  until it answers, the export is cancelled or the check is plainly broken (store/auth.ts). */
 const ACCOUNT_WAIT_MS = 10_000;
 
 /** The watermark + end card for a canvas, recovering missing assets before an explicit
