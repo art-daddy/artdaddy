@@ -23,6 +23,7 @@ import {
   exportLaneFiles,
   exportVia,
   FOLDER_REFUSAL,
+  isDestinationReserved,
   openExportLane,
   sealExportBatch,
   submitExport,
@@ -399,6 +400,7 @@ async function exportClipAgain(
     new Set(),
     ctx.signal,
   );
+  if (isDestinationReserved(path)) return busy(filename);
   const stage = stagingPathFor(path);
   const plan = await planClip(
     ctx,
@@ -575,6 +577,7 @@ async function exportItemsTool(args: Args, ctx: ClientToolContext | null): Promi
       taken,
       ctx.signal,
     );
+    if (isDestinationReserved(path)) return busy(filename);
     planned.push({ kind: "media", ref: m.ref, src: m.src, filename, path, stage: stageOf(path) });
   }
   for (const c of clips) {
@@ -586,6 +589,7 @@ async function exportItemsTool(args: Args, ctx: ClientToolContext | null): Promi
       taken,
       ctx.signal,
     );
+    if (isDestinationReserved(path)) return busy(filename);
     const stage = stageOf(path);
     // The same rule as the whole timeline's, decided for this clip's own length and picture.
     const plan = await planClip(ctx, loaded!, args, { from: c.from, to: c.to }, stage);
@@ -728,6 +732,13 @@ function refusalMessage(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
   if (!message.startsWith(FOLDER_REFUSAL)) return message;
   return `${message.replace(/[.\s]+$/, "")}. Nothing was exported. Don't retry that folder: tell the user, and offer to put the files in their Downloads folder instead (leave output_dir out).`;
+}
+
+function busy(filename: string): Result {
+  return {
+    ok: false,
+    error: `an export to ${filename} is already queued or running; wait for it, or check it with manage_exports.`,
+  };
 }
 
 /** What a clip is called: its media's library name, or the words of a caption. */

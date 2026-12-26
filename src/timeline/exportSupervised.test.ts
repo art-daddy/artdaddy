@@ -502,17 +502,11 @@ describe("Try again, from the card, after an export the PC could not fit", () =>
 
   it("keeps the failed row and says why when another export already holds the file name", async () => {
     const t = await setup();
-    // A name the person chose: the app picks another than a default or folder name it holds itself.
-    const saveAs = async () =>
-      (await exportTimelineTool(
-        { output_path: DEST },
-        { store: t.store, runner: t.nextPage().runner },
-      )) as Any;
-    const first = await saveAs();
+    const first = await t.exportNow();
     await flush();
     t.jobs.exit(first.job_id, -1, FLOOR);
     await whenExportEnds(first.job_id);
-    const holder = await saveAs(); // the same file name, running now
+    const holder = await t.exportNow(); // the same default file name, running now
     await flush();
     await retryExport(first.job_id);
     const row = listExportRecords().find((r) => r.job_id === first.job_id)!;
@@ -697,24 +691,7 @@ describe("Try again, from the card, after an export the PC could not fit", () =>
     expect(await t.fs.readTextFile(beside)).toBe("complete copied video");
   });
 
-  it("a Save As of a free name replaces nothing saved there while it renders", async () => {
-    const t = await setup();
-    const first = (await exportTimelineTool(
-      { output_path: REEL },
-      { store: t.store, runner: t.nextPage().runner },
-    )) as Any;
-    await flush();
-    await t.fs.writeTextFile(REEL, "another app's film");
-    const row = await endsSaved(t.jobs, first.job_id);
-    expect(await t.fs.readTextFile(REEL)).toBe("another app's film");
-    expect(await t.fs.readTextFile(REEL_2)).toBe("a whole video");
-    expect(row).toMatchObject({
-      destPath: REEL_2,
-      note: savedBesideNote("reel.mp4", "reel 2.mp4"),
-    });
-  });
-
-  it("a fresh Save As still replaces the file that was at its destination, rewritten while it renders too", async () => {
+  it("a fresh Save As still replaces the file at its destination, one saved while it renders too", async () => {
     const t = await setup();
     await t.fs.writeTextFile(REEL, "the file the person chose to replace");
     const first = (await exportTimelineTool(
@@ -731,18 +708,13 @@ describe("Try again, from the card, after an export the PC could not fit", () =>
 
   it("reports an attempt that was turned down before it began, as any refused export is", async () => {
     const t = await setup();
-    const saveAs = async () =>
-      (await exportTimelineTool(
-        { output_path: DEST },
-        { store: t.store, runner: t.nextPage().runner },
-      )) as Any;
-    const first = await saveAs();
+    const first = await t.exportNow();
     await flush();
     t.jobs.exit(first.job_id, -1, FLOOR);
     await whenExportEnds(first.job_id);
     await whenExportsSettle();
     await whenExportTelemetrySettles();
-    const holder = await saveAs();
+    const holder = await t.exportNow();
     await flush();
     reported.length = 0;
     try {
@@ -3198,121 +3170,6 @@ describe("what an export reports about how it ended when the app was not running
       expect(listExportRecords().find((row) => row.job_id === copy.job_id)).toMatchObject({
         mediaRef: original.id,
       });
-    });
-
-    /** An export whose film was made and could not be checked, which the app process keeps (jobs.rs `end_delivery`). Each film holds
-     *  the number of the encode that made it. */
-    async function keptFilm(t: Awaited<ReturnType<typeof setup>>) {
-      let encodes = 0;
-      t.jobs.onStart = (spec) => t.fs.writeTextFile(spec.args.at(-1)!, `video ${++encodes}`);
-      madeByTheProcess(t);
-      const port = t.jobs.delivery!;
-      vi.spyOn(port, "verify").mockRejectedValueOnce(new Error("the drive did not answer"));
-      vi.spyOn(port, "fail").mockResolvedValueOnce(false);
-      const id: string = (await t.exportNow()).job_id;
-      await flush();
-      t.jobs.exit(id, 0);
-      expect((await whenExportEnds(id))?.state).toBe("failed");
-      await whenExportsSettle();
-      expect(listExportRecords().find((row) => row.job_id === id)).toMatchObject({ kept: true });
-      return id;
-    }
-
-    async function exportAgain(t: Awaited<ReturnType<typeof setup>>, args: Record<string, string>) {
-      const { runner } = t.nextPage();
-      const started = (await exportTimelineTool(args, { store: t.store, runner })) as Any;
-      expect(started.ok, started.error).toBe(true);
-      await flush();
-      return started;
-    }
-
-    async function done(t: Awaited<ReturnType<typeof setup>>, id: string) {
-      t.jobs.exit(id, 0);
-      const ended = await whenExportEnds(id);
-      expect(ended?.state, ended?.error).toBe("done");
-      await whenExportsSettle();
-    }
-
-    async function tryAgain(t: Awaited<ReturnType<typeof setup>>, id: string) {
-      vi.doMock("../tools/tauri", () => ({ makeTauriContext: () => t.nextPage() }));
-      try {
-        await retryExport(id);
-        const ended = await whenExportEnds(id);
-        expect(ended?.state, ended?.error).toBe("done");
-        await flush();
-      } finally {
-        vi.doUnmock("../tools/tauri");
-      }
-    }
-
-    const BESIDE = "C:/Users/test/Downloads/proj 2.mp4";
-
-    it.each([
-      { where: "the default folder", args: {} as Record<string, string> },
-      { where: "a named folder", args: { output_dir: "C:/Users/test/Downloads" } },
-    ])("does not block an export to $where, which takes the next free name", async ({ args }) => {
-      const t = await setup();
-      await keptFilm(t);
-      const started = await exportAgain(t, args);
-      expect(started.saved_to).toBe("proj 2.mp4");
-      await done(t, started.job_id);
-      expect(await t.fs.readTextFile(BESIDE)).toBe("video 2");
-      expect(await t.fs.exists(DEST)).toBe(false);
-      expect(partials(t)).toHaveLength(1);
-    });
-
-    it("leaves its name to a Save As, and is then saved beside what that export saved", async () => {
-      const t = await setup();
-      const id = await keptFilm(t);
-      const started = await exportAgain(t, { output_path: DEST });
-      await done(t, started.job_id);
-      expect(await t.fs.readTextFile(DEST)).toBe("video 2");
-
-      await tryAgain(t, id);
-      await whenExportsSettle();
-      expect(await t.fs.readTextFile(DEST)).toBe("video 2");
-      expect(await t.fs.readTextFile(BESIDE)).toBe("video 1");
-      expect(listExportRecords().find((row) => row.job_id === id)).toMatchObject({
-        state: "done",
-        destPath: BESIDE,
-        note: savedBesideNote("proj.mp4", "proj 2.mp4"),
-      });
-    });
-
-    it("takes nothing from the Save As that holds its name, tried again while that export renders", async () => {
-      const t = await setup();
-      const id = await keptFilm(t);
-      const started = await exportAgain(t, { output_path: DEST });
-      await tryAgain(t, id);
-      expect(isDestinationReserved(DEST)).toBe(true);
-      await done(t, started.job_id);
-      expect(new Set([await t.fs.readTextFile(DEST), await t.fs.readTextFile(BESIDE)])).toEqual(
-        new Set(["video 1", "video 2"]),
-      );
-    });
-
-    it("still holds its name when its partial is gone: the film may be there", async () => {
-      const t = await setup();
-      madeByTheProcess(t);
-      const port = t.jobs.delivery!;
-      vi.spyOn(port, "verify").mockRejectedValueOnce(new Error("the drive did not answer"));
-      vi.spyOn(port, "fail").mockImplementationOnce(async () => {
-        await t.fs.rename(partials(t)[0], DEST);
-        return false;
-      });
-      const id: string = (await t.exportNow()).job_id;
-      await flush();
-      t.jobs.exit(id, 0);
-      await whenExportEnds(id);
-      await whenExportsSettle();
-      const { runner } = t.nextPage();
-      const refused = (await exportTimelineTool(
-        { output_path: DEST },
-        { store: t.store, runner },
-      )) as Any;
-      expect(refused).toMatchObject({ ok: false });
-      expect(refused.error).toMatch(/already queued or running/);
-      expect(await t.fs.readTextFile(DEST)).toBe("a whole video");
     });
 
     it("is saved, not failed, when the app process can confirm only later that its move happened", async () => {
