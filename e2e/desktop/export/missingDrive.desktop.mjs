@@ -164,7 +164,7 @@ async function openExport() {
 }
 
 /** File > Export Video to `file`, as a person does, and what the dialog said at the end. */
-async function exportTo(file, label) {
+async function exportTo(file, label, limitMs = 600_000) {
   let d = await app.alive();
   const t0 = performance.now();
   let end;
@@ -172,11 +172,11 @@ async function exportTo(file, label) {
   try {
     d = await openExport();
     await journey.startExport(d, app.pid, file);
-    const deadline = Date.now() + 600_000;
+    const deadline = Date.now() + limitMs;
     for (;;) {
       end = await journey.dialogState(d);
       if (end.open && ["Done", "Failed", "Cancelled"].includes(end.status)) break;
-      if (Date.now() > deadline) throw new Error("the export did not end within 10 minutes");
+      if (Date.now() > deadline) throw new Error(`the export did not end within ${limitMs / 1000} s`);
       await answerQuestion(d);
       await sleep(250);
     }
@@ -193,9 +193,17 @@ async function exportTo(file, label) {
   note(`export ${path.basename(file)} in ${ms} ms: ${r.said}`);
   return r;
 }
-async function exportWorks(file, label, name) {
-  const r = await exportTo(file, label);
+async function exportWorks(file, label, name, limitMs) {
+  const r = await exportTo(file, label, limitMs);
   return check(name, r.status === "Done" && r.exists, r.said);
+}
+/** What the app's job list and its export card say now. */
+async function jobsAndCard() {
+  const d = await app.alive();
+  return d.eval(`(async () => JSON.stringify({
+    jobs: (await window.__TAURI_INTERNALS__.invoke('jobs_list')).map((j) => [j.id.slice(0, 8), j.state, j.code ?? j.exit_code]),
+    card: (document.querySelector('[aria-label="exports"]')?.innerText ?? '').replace(/\\s+/g, ' ').slice(0, 300),
+  }))()`);
 }
 /** Refused means the app said so (not only that no file appeared). */
 async function exportRefused(file, label, name) {
@@ -606,15 +614,17 @@ await scenario("S3", "the stick is pulled while the app runs, mid-render: other 
   const second = path.join(pc, "s3-mcp.mp4");
   const r = await mcpExport(second);
   check("with the stick pulled, a second export is accepted", r?.ok === true, JSON.stringify(r).slice(0, 600));
-  note(`export encodes running after that: ${encoders().length}`);
-  if (r?.ok) {
-    const landed = await until(() => existsSync(second) && encoders().length === 0, 900_000, 1000);
-    check("and lands", !!landed);
-  } else {
-    await until(() => encoders().length === 0, 900_000, 1000);
+  // 3 s of plain colour: seconds of work once it starts
+  const landed = !!r?.ok && !!(await until(() => existsSync(second) && encoders().length === 0, 180_000, 1000));
+  check("and lands within 3 minutes", landed, landed ? "" : await jobsAndCard());
+  if (!landed) {
+    await shot("S3-stuck");
+    // the person gives up on it and tries again
+    await (await app.alive()).click('[aria-label="cancel s3-mcp.mp4"]').catch((e) => note(`no Cancel on the card: ${e.message}`));
+    await sleep(5000);
+    note(`after Cancel: ${await jobsAndCard()}`);
   }
-  await sleep(3000);
-  await exportWorks(path.join(pc, "s3-dialog.mp4"), "S3-dialog", "an export from the Export dialog works");
+  await exportWorks(path.join(pc, "s3-dialog.mp4"), "S3-dialog", "the next export from the Export dialog works", 120_000);
   note(`the pulled export's record: ${records().map((x) => `${x.name} ${x.data?.state} followups_done=${x.data?.followups_done}`).join("; ") || "gone"}`);
   await quit();
   note(`log: ${journalLines().join(" | ") || "nothing about the journal"}`);
