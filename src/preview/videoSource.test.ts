@@ -122,6 +122,7 @@ it("a paused seek reaches later frames without exhausting a small native frame p
     pending: null,
     maxOutputTs: -1,
     keepTs: -1,
+    over: new AbortController(),
     decoderStarts: 0,
     readRange: async (start: number, end: number) => ({
       bytes: new Uint8Array(end - start + 1),

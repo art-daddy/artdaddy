@@ -7,6 +7,7 @@ import { clipKind } from "../timeline/helpers";
 import type { Timeline } from "../timeline/model";
 import type { StillTiming } from "../media/stillFrames";
 import type { PreviewFailure } from "../api/editorEvents";
+import type { Chip, PictureFacts, Step } from "./firstPicture";
 import type { TextLayer } from "./scene";
 import type { PictureClock } from "./videoSource";
 
@@ -67,13 +68,18 @@ export interface PreviewTextBitmapMsg {
   /** Omitted when rasterization failed; the worker just skips that layer. */
   bitmap?: ImageBitmap;
 }
+/** The end of the preview: close every decoder and every picture, then answer `disposed`. */
+export interface PreviewDispose {
+  type: "dispose";
+}
 export type PreviewInbound =
   | PreviewProbe
   | PreviewInit
   | PreviewRenderMsg
   | PreviewSeekMsg
   | PreviewCaptureMsg
-  | PreviewTextBitmapMsg;
+  | PreviewTextBitmapMsg
+  | PreviewDispose;
 
 export interface PreviewRendered {
   type: "rendered";
@@ -82,6 +88,8 @@ export interface PreviewRendered {
 export interface PreviewCapabilities {
   type: "capabilities";
   webgl2: boolean;
+  /** Who made the graphics chip behind it. */
+  chip?: Chip;
 }
 /** Caption text must be rasterized on the MAIN thread: a FontFace added to a
  *  worker's FontFaceSet loads fine but is NOT applied to OffscreenCanvas text
@@ -120,12 +128,23 @@ export interface PreviewStalled {
   type: "stalled";
   stalled: boolean;
 }
-/** One-shot, the first time a DECODED video frame is uploaded. There was no way to tell how long
- *  the first picture takes -- the black at the start of playback was reported by a user and could
- *  only be guessed at -- and the worker owns the moment it happens. */
+/** A decoded picture of this video is on the stage and none of it was there before: the first time, and
+ *  again after its picture had to go. There was no way to tell how long the first picture takes -- the
+ *  black at the start of playback was reported by a user and could only be guessed at -- and the worker
+ *  owns the moment it happens. */
 export interface PreviewFirstFrame {
   type: "firstFrame";
   source: string;
+}
+/** How far the picture of a video that has come under the playhead has got (firstPicture.ts), each
+ *  step once, for the app's own log on this PC. `at` is on the clock the page and its worker share;
+ *  `facts` come with the last step, `drawn`. */
+export interface PreviewPicture {
+  type: "picture";
+  source: string;
+  step: Step;
+  at: number;
+  facts?: PictureFacts;
 }
 /** A source the preview could not show: why, as a word of PREVIEW_FAILURES, and the codec family of what it was (`avc1`, `hev1`;
  *  empty when the file could not even be read far enough to say). `source` is the library id, used only to tell one source's
@@ -143,6 +162,10 @@ export interface PreviewLighterFailed {
   source: string;
   url: string;
 }
+/** The last thing a preview says, in answer to `dispose`: nothing is open any more, and its worker can be ended. */
+export interface PreviewDisposed {
+  type: "disposed";
+}
 export type PreviewOutbound =
   | PreviewCapabilities
   | PreviewRendered
@@ -152,8 +175,10 @@ export type PreviewOutbound =
   | PreviewDims
   | PreviewStalled
   | PreviewFirstFrame
+  | PreviewPicture
   | PreviewFailureMsg
-  | PreviewLighterFailed;
+  | PreviewLighterFailed
+  | PreviewDisposed;
 
 export interface PreviewEndpoint {
   postMessage(message: PreviewInbound, transfer?: Transferable[]): void;
@@ -162,8 +187,8 @@ export interface PreviewEndpoint {
 }
 
 /** Distinct image/video sources referenced by the timeline, in first-seen
- *  order (audio/text and non-media sources are skipped). */
-export function timelineSources(timeline: Timeline | null | undefined): string[] {
+ *  order (audio/text and non-media sources are skipped), or `only` its videos. */
+export function timelineSources(timeline: Timeline | null | undefined, only?: "video"): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
   for (const tr of timeline?.tracks ?? []) {
@@ -172,7 +197,7 @@ export function timelineSources(timeline: Timeline | null | undefined): string[]
       const src = typeof c.media_ref === "string" ? c.media_ref : "";
       if (!src || seen.has(src)) continue;
       const k = clipKind(c);
-      if (k === "image" || k === "video") {
+      if (k === "video" || (k === "image" && !only)) {
         seen.add(src);
         out.push(src);
       }

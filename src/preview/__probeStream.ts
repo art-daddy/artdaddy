@@ -8,7 +8,8 @@
 // stream back to reorder them, and pump never told it the stream had ended. Not part of the build.
 import { VideoSource } from "./videoSource";
 import { createPreviewClient } from "./previewClient";
-import type { PreviewInbound } from "./protocol";
+import type { OpenPictures } from "./__probeOpenPictures";
+import type { PreviewDisposed, PreviewInbound, PreviewOutbound } from "./protocol";
 import type { Timeline } from "../timeline/model";
 import type { ProjectStoreAccess } from "../tools/store";
 
@@ -24,6 +25,8 @@ export interface WorkerSeekResult {
   shots: WorkerSeekShot[];
   errors: string[];
   backend: "worker" | "main-thread" | "unselected";
+  /** What the worker had said last when it was ended: its pictures, counted. Null when it said nothing of the kind. */
+  lastWord: (PreviewDisposed & OpenPictures) | null;
 }
 
 export interface StreamShot {
@@ -39,6 +42,8 @@ const TICK_MS = 16; // the worker's loop
 // (about 1.5 s plus however long each capture took), and macos-14's decoders stall for seconds at a
 // time: the run of 2026-10-27 captured a blank canvas after a seek and nothing at all after the next.
 const FRAME_DEADLINE_MS = 8_000;
+/** Longer than the client waits for its worker's last word. */
+const END_DEADLINE_MS = 3_000;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -83,11 +88,17 @@ async function seekInWorker(): Promise<WorkerSeekResult> {
         }),
       )
     : null;
+  let lastWord: WorkerSeekResult["lastWord"] = null;
+  let hasEnded = (): void => undefined;
+  const ended = new Promise<void>((resolve) => (hasEnded = resolve));
   const client = createPreviewClient(canvas, {
     createWorker: () => {
       const worker = unavailable
         ? new Worker(unavailable)
-        : new Worker(new URL("./previewWorker.ts", import.meta.url), { type: "module" });
+        : new Worker(new URL("./__probeStreamWorker.ts", import.meta.url), { type: "module" });
+      worker.addEventListener("message", ({ data }: MessageEvent<PreviewOutbound>) => {
+        if (data.type === "disposed") lastWord = data as PreviewDisposed & OpenPictures;
+      });
       return {
         get onmessage() {
           return worker.onmessage;
@@ -107,6 +118,7 @@ async function seekInWorker(): Promise<WorkerSeekResult> {
         },
         terminate() {
           worker.terminate();
+          hasEnded();
         },
       } as unknown as Worker;
     },
@@ -188,12 +200,13 @@ async function seekInWorker(): Promise<WorkerSeekResult> {
       shots.push({ time, pixel, matched, waitedMs: Math.round(performance.now() - started) });
       previousTime = time;
     }
-    return { shots, errors, backend };
   } finally {
     client.dispose();
+    await Promise.race([ended, sleep(END_DEADLINE_MS)]);
     if (unavailable) URL.revokeObjectURL(unavailable);
     canvas.remove();
   }
+  return { shots, errors, backend, lastWord };
 }
 
 void (async () => {

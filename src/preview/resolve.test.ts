@@ -417,6 +417,30 @@ describe("resolvePreviewUrl", () => {
     expect(await resolvePreviewUrl(store, source)).toBe(`asset://${png}`);
   });
 
+  // The first look-up of a session waits for what the checks decode. The app's own log tells that wait
+  // apart from the disk's (firstPictureLog.ts, art-daddy/backlog#277).
+  it("says when it begins to wait for the session's decode checks, and when it no longer does", async () => {
+    let answer!: (right: boolean) => void;
+    vi.mocked(highH264DecodesCorrectly).mockReturnValue(
+      new Promise<boolean>((resolve) => {
+        answer = resolve;
+      }),
+    );
+    const { store } = previewStore(
+      () => false,
+      (ref) => ref,
+    );
+    const told: boolean[] = [];
+    const look = () => resolvePreviewUrl(store, "/proj/library/a.mp4", (w) => told.push(w));
+    const url = look();
+    await vi.waitFor(() => expect(told).toEqual([true]));
+    answer(true);
+    expect(await url).toBe("asset:///proj/library/a.mp4");
+    expect(told).toEqual([true, false]);
+    await look(); // remembered: nothing waits
+    expect(told).toEqual([true, false]);
+  });
+
   it("skips the proxy check for non-video and passthrough sources", async () => {
     const { store, exists } = previewStore(
       () => true,

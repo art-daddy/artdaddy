@@ -9,8 +9,18 @@ import type {
 } from "./protocol";
 import { previewFailureOf } from "./previewFailure";
 import type { PreviewFailure } from "../api/editorEvents";
+import {
+  type Chip,
+  chipMaker,
+  decoderKind,
+  type PictureFacts,
+  PictureSteps,
+  sharedNow,
+  sizeWord,
+} from "./firstPicture";
+import { LastPicture } from "./lastPicture";
 import { PreviewRenderer } from "./renderer";
-import { type AssetDims, buildScene, type Layer, textLayerToImageLayer } from "./scene";
+import { type AssetDims, buildScene, clipOf, type Layer, textLayerToImageLayer } from "./scene";
 import { AnimatedStill } from "./stillAnimation";
 import { textKey } from "./text";
 import { VideoSource } from "./videoSource";
@@ -52,12 +62,27 @@ export function createMainThreadPreview(): PreviewEndpoint {
   return endpoint;
 }
 
+/** The texture of a video's own picture. Its poster has the source's name: each can go and leave the other. */
+const pictureOf = (source: string): string => `${source}\u0000picture`;
+
+/** A video layer of a draw: its clip, that clip's track with the source, and the timestamp of the picture it is to show. */
+interface Film {
+  layer: Layer;
+  clip: string;
+  place: string;
+  wanted: number;
+}
+
 export function startPreviewRuntime(scope: PreviewScope): () => void {
   let renderer: PreviewRenderer | null = null;
   const dims = new Map<string, AssetDims>();
   const videos = new Map<string, VideoSource>();
   const prepared = new Map<string, string>();
-  const uploaded = new Map<string, number>();
+  /** The picture each video's texture holds. */
+  const uploaded = new Map<string, LastPicture>();
+  let onStage = new Map<string, string>(); // the clips of the last draw that show a video, each with its `place`
+  let lastStands = ""; // what each of them showed
+  let movedAt = 0; // when the playhead last moved
   /** Which poster was last stood in for a source, so one poster is loaded once however many render messages repeat it. */
   const posterShown = new Map<string, string>();
   /** The shape (pixels) of the poster standing in for a source, used as the source's shape until the decoder gives the real one. */
@@ -94,6 +119,10 @@ export function startPreviewRuntime(scope: PreviewScope): () => void {
     failureSaid.add(key);
     post({ type: "failure", source, reason, codec });
   };
+  // How far each video that has come under the playhead has got to its first picture, for the page's log.
+  const steps = new PictureSteps((source, step) =>
+    post({ type: "picture", source, step, at: sharedNow() }),
+  );
   const current = (source: string, url: string): boolean =>
     !disposed && prepared.get(source) === url;
 
@@ -105,15 +134,19 @@ export function startPreviewRuntime(scope: PreviewScope): () => void {
     }
     if (message.type === "probe") {
       let webgl2 = false;
+      let chip: Chip = "unknown";
       try {
         const context = new OffscreenCanvas(1, 1).getContext("webgl2");
         webgl2 = Boolean(context);
+        const names = context?.getExtension("WEBGL_debug_renderer_info");
+        if (context && names)
+          chip = chipMaker(String(context.getParameter(names.UNMASKED_RENDERER_WEBGL) ?? ""));
         context?.getExtension("WEBGL_lose_context")?.loseContext();
       } catch {}
-      post({ type: "capabilities", webgl2 });
+      post({ type: "capabilities", webgl2, chip });
     } else if (message.type === "init") {
       try {
-        renderer = new PreviewRenderer(message.canvas);
+        renderer = new PreviewRenderer(message.canvas, comeBack);
       } catch (error) {
         post({ type: "error", message: String(error) });
         return;
@@ -144,6 +177,9 @@ export function startPreviewRuntime(scope: PreviewScope): () => void {
           message.bitmap.close();
         }
       }
+    } else if (message.type === "dispose") {
+      dispose();
+      scope.postMessage({ type: "disposed" });
     }
   };
 
@@ -159,7 +195,43 @@ export function startPreviewRuntime(scope: PreviewScope): () => void {
     }
   }
 
+  /** The web view took the graphics context away and has given it back. All that was on it is gone, and so may be the
+   *  pictures the decoders hold, which can sit in the same memory: every one of them is asked for again. */
+  function comeBack(): void {
+    if (disposed) return;
+    for (const [source, video] of videos) {
+      video.idle();
+      swap.next(source)?.idle();
+    }
+    for (const still of stills.values()) still.forget();
+    uploaded.clear();
+    posterShown.clear();
+    for (const source of [...prepared.keys()]) if (!videos.has(source)) prepared.delete(source);
+    dirty = true;
+    prepare();
+  }
+
+  /** The poster of a file the source does not have any more. */
+  function forgetPoster(source: string): void {
+    if (!prepared.has(source)) dims.delete(source); // they were the poster's
+    for (const known of [posterShown, posterSize]) known.delete(source);
+    renderer?.dropTextures((key) => key === source);
+    dirty = true;
+  }
+
+  /** The source has another file now, or none, or no clip any more: nothing of the one it had is shown or kept. Only a
+   *  poster that is still the right one stays. */
+  function forget(source: string): void {
+    swap.drop(source);
+    videos.get(source)?.close();
+    for (const known of [videos, prepared, uploaded, dims, failed]) known.delete(source);
+    const poster = posterShown.has(source); // without one, the texture of this name is a photo
+    renderer?.dropTextures((key) => key === pictureOf(source) || (key === source && !poster));
+    dirty = true;
+  }
+
   function prepare(): void {
+    const used = new Set<string>();
     for (const [source, still] of stills) {
       if (animations[source]?.url === still.url) continue;
       still.close();
@@ -185,19 +257,22 @@ export function startPreviewRuntime(scope: PreviewScope): () => void {
         if (clip.kind === "audio" || clip.kind === "text" || typeof clip.media_ref !== "string")
           continue;
         const source = clip.media_ref;
+        used.add(source);
         const url = urls[source];
-        if (!url || prepared.get(source) === url) continue;
-        const reloaded = prepared.has(source);
-        prepared.set(source, url);
-        if (handOver(source, url)) continue;
-        if (reloaded) {
-          swap.drop(source);
-          videos.get(source)?.close();
-          videos.delete(source);
-          dims.delete(source);
-          uploaded.delete(source);
-          failed.delete(source);
+        const poster = posterShown.get(source);
+        if (poster !== undefined && poster !== posters[source]) forgetPoster(source);
+        if (prepared.get(source) === url) continue;
+        if (prepared.has(source)) {
+          // From a video's file to its lighter copy or back is no reload: what plays goes on meanwhile.
+          if (url && handOver(source, url)) {
+            prepared.set(source, url);
+            continue;
+          }
+          forget(source);
+          steps.again(source);
         }
+        if (!url) continue;
+        prepared.set(source, url);
         const kind = clipKind(clip);
         if (kind === "image") {
           void loadImage(url)
@@ -222,6 +297,11 @@ export function startPreviewRuntime(scope: PreviewScope): () => void {
           videos.set(source, open(source, url));
         }
       }
+    }
+    for (const source of new Set([...prepared.keys(), ...posterShown.keys()])) {
+      if (used.has(source)) continue;
+      forgetPoster(source);
+      forget(source);
     }
     standInPosters();
   }
@@ -300,14 +380,15 @@ export function startPreviewRuntime(scope: PreviewScope): () => void {
     videos.get(source)?.close();
     videos.set(source, next);
     failed.delete(source);
-    if (uploaded.has(source)) uploaded.set(source, NaN); // drawn again even at the same timestamp
+    const picture = uploaded.get(source);
+    if (picture) picture.replaced = true;
     measured(source, next);
   }
 
-  /** A video's poster stands in for its picture until its first real frame is uploaded. It is tried on EVERY render message, not only when the source is first prepared:
+  /** A video's poster stands in for its picture while it has none to show. It is tried on EVERY render message, not only when the source is first prepared:
    *  the poster of a long clip is made in seconds but its preview copy takes minutes, so the poster arrives AFTER the source was prepared, or for a source that has no URL
-   *  at all yet because its codec cannot be decoded here. Both used to be ignored, which left the stage black for the whole wait (UJ-091). A real frame is never replaced
-   *  by a poster, however late the poster finishes loading, and one poster is loaded once. */
+   *  at all yet because its codec cannot be decoded here. Both used to be ignored, which left the stage black for the whole wait (UJ-091). None is asked for while a real
+   *  frame shows, nor shown in its place, and one poster is loaded once. */
   function standInPosters(): void {
     for (const track of timeline?.tracks ?? []) {
       for (const clip of track.clips ?? []) {
@@ -324,9 +405,8 @@ export function startPreviewRuntime(scope: PreviewScope): () => void {
         void loadImage(poster)
           .then(({ bitmap, dims: size }) => {
             try {
-              if (disposed || uploaded.has(source) || posters[source] !== poster) return;
-              if (!renderer) {
-                if (posterShown.get(source) === poster) posterShown.delete(source); // nothing to draw on yet: a later render tries again
+              if (disposed || !renderer || uploaded.has(source) || posters[source] !== poster) {
+                if (posterShown.get(source) === poster) posterShown.delete(source); // not shown: it is asked for again when it is needed
                 return;
               }
               renderer.setTexture(source, bitmap);
@@ -358,11 +438,41 @@ export function startPreviewRuntime(scope: PreviewScope): () => void {
     timer = setTimeout(loop, 16);
   }
 
+  /** What each video layer shows: its own picture, for a moment the one before it (lastPicture.ts), or else the poster or
+   *  nothing. A picture none of them shows is let go. Answers whether anything else than in the last draw is shown. */
+  function choosePictures(films: Film[], now: number): boolean {
+    const shown = new Set<string>();
+    for (const { layer, clip, place, wanted } of films) {
+      const { source } = layer;
+      const picture = uploaded.get(source);
+      if (!picture) continue;
+      if (picture.timestamp === wanted) picture.isRight(clip, now);
+      const before = onStage.has(clip)
+        ? []
+        : [...onStage.keys()].filter((other) => onStage.get(other) === place);
+      if (!picture.mayStay(clip, before, wanted, now, movedAt)) continue;
+      shown.add(source);
+      layer.source = pictureOf(source);
+    }
+    const gone = [...uploaded.keys()].filter((source) => !shown.has(source));
+    for (const source of gone) {
+      uploaded.delete(source);
+      renderer?.dropTextures((key) => key === pictureOf(source));
+    }
+    if (gone.length) standInPosters();
+    const stands = films.map(({ layer }) => layer.source).join("\n");
+    const other = stands !== lastStands;
+    lastStands = stands;
+    return other;
+  }
+
   function render(): void {
     if (disposed || !renderer || !timeline?.canvas) return;
     const drawn = timeline;
     const at = time;
+    const now = performance.now();
     let changed = dirty || at !== lastTime || drawn !== lastTimeline;
+    if (at !== lastTime) movedAt = now;
     dirty = false;
     lastTime = at;
     lastTimeline = drawn;
@@ -375,6 +485,9 @@ export function startPreviewRuntime(scope: PreviewScope): () => void {
       for (const [source, places] of moments) swap.onScreen(source, places);
     }
     const visible = new Set<string>();
+    const films: Film[] = [];
+    const clips = new Map<string, string>();
+    const came: Array<{ source: string; facts: PictureFacts }> = []; // the first pictures in this draw
     let starving = false;
     const fps = canvasFps(drawn);
     for (const layer of scene.layers) {
@@ -385,23 +498,45 @@ export function startPreviewRuntime(scope: PreviewScope): () => void {
       }
       if (layer.kind !== "video") continue;
       visible.add(layer.source);
+      const { clip, track } = clipOf(layer)!;
+      const place = `${track}\u0000${layer.source}`;
+      clips.set(clip, place);
       const video = videos.get(layer.source);
       if (!video) {
+        // What it drew last may still be there (a copy gave way to an original that does not decode).
+        if (uploaded.has(layer.source)) films.push({ layer, clip, place, wanted: NaN });
         if (!failed.has(layer.source)) starving = true;
+        steps.reached(layer.source, "address");
         continue;
       }
       video.pump(layer.sourceTime ?? 0);
       const frame = video.nearestFrame(layer.sourceTime ?? 0);
-      if (frame && uploaded.get(layer.source) !== frame.timestamp) {
+      films.push({ layer, clip, place, wanted: frame?.timestamp ?? video.wants });
+      if (!uploaded.has(layer.source))
+        steps.reached(layer.source, frame ? "draw" : video.waitsFor, video.decoderStarts);
+      const last = uploaded.get(layer.source);
+      if (frame && (!last || last.replaced || last.timestamp !== frame.timestamp)) {
         const shown = reads.get(video)?.shown;
-        if (shown) renderer.setTexture(layer.source, frame, video.orientation, shown);
-        else renderer.setTexture(layer.source, frame, video.orientation);
-        if (!uploaded.has(layer.source)) post({ type: "firstFrame", source: layer.source });
-        uploaded.set(layer.source, frame.timestamp);
-        changed = true;
+        if (shown) renderer.setTexture(pictureOf(layer.source), frame, video.orientation, shown);
+        else renderer.setTexture(pictureOf(layer.source), frame, video.orientation);
+        if (!renderer.lost) {
+          if (!uploaded.has(layer.source))
+            came.push({
+              source: layer.source,
+              facts: {
+                codec: video.codecFamily,
+                size: sizeWord(video.dims.w, video.dims.h),
+                decoder: decoderKind(frame.format, /Chrome\//.test(navigator.userAgent)),
+                kept: video.keptBack,
+              },
+            });
+          uploaded.set(layer.source, new LastPicture(frame.timestamp));
+          changed = true;
+        }
       }
       if (!frame && !failed.has(layer.source)) starving = true;
     }
+    steps.only(visible);
     if (starving !== stalled) {
       stalled = starving;
       post({ type: "stalled", stalled });
@@ -409,14 +544,15 @@ export function startPreviewRuntime(scope: PreviewScope): () => void {
     for (const [source, video] of videos) {
       if (!visible.has(source)) {
         video.idle();
-        uploaded.delete(source);
         swap.offScreen(source);
       }
     }
+    if (choosePictures(films, now)) changed = true;
+    onStage = clips;
     const textLayers: Layer[] = [];
     for (const text of scene.textLayers) {
       const key = textKey(text);
-      if (!renderer.hasTexture(key) && !textPending.has(key)) {
+      if (!renderer.hasTexture(key) && !textPending.has(key) && !renderer.lost) {
         textPending.add(key);
         post({ type: "needText", key, layer: text });
       }
@@ -425,10 +561,16 @@ export function startPreviewRuntime(scope: PreviewScope): () => void {
     if (!changed) return;
     const layers = [...scene.layers, ...textLayers].sort((left, right) => left.z - right.z);
     renderer.render({ ...scene, layers });
+    if (renderer.lost) return; // nothing was drawn: what the page hears of is what is on the stage
+    for (const { source, facts } of came) {
+      post({ type: "picture", source, step: "drawn", at: sharedNow(), facts });
+      post({ type: "firstFrame", source });
+    }
     post({ type: "rendered", time: at });
   }
 
-  return () => {
+  /** The end: every decoder and every picture is closed, what is still being read is given up, and no more is said. */
+  function dispose(): void {
     if (disposed) return;
     disposed = true;
     if (timer !== null) clearTimeout(timer);
@@ -446,5 +588,6 @@ export function startPreviewRuntime(scope: PreviewScope): () => void {
     failed.clear();
     textPending.clear();
     timeline = null;
-  };
+  }
+  return dispose;
 }

@@ -117,6 +117,8 @@ export default defineConfig({
           ? [
               "preview.spec.ts",
               "chromaKey.spec.ts",
+              "alpha.spec.ts",
+              "lostContext.spec.ts",
               "rotation.spec.ts",
               "stream.spec.ts",
               "parity.spec.ts",

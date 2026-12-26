@@ -36,6 +36,7 @@
       ]
     },
     "dialog:default",
-    "deep-link:default"
+    "deep-link:default",
+    "log:allow-log"
   ]
 }

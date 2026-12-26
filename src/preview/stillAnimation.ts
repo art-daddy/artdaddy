@@ -7,6 +7,7 @@
 // yet never holds anything up: the frame last drawn stands in for it.
 import { splitPngStream, stillFrameShown, type StillTiming } from "../media/stillFrames";
 import type { PreviewRenderer } from "./renderer";
+import { straightBitmap } from "./straightBitmap";
 
 /** Frames decoded ahead of the one on screen, so playback finds them ready. */
 const AHEAD = 3;
@@ -78,7 +79,7 @@ export class AnimatedStill {
     if (!this.frames || this.resident.has(idx) || this.decoding.has(idx)) return;
     if (this.decoding.size >= MAX_DECODES) return;
     this.decoding.add(idx);
-    void createImageBitmap(this.frames[idx])
+    void straightBitmap(this.frames[idx])
       .then((bitmap) => {
         this.decoding.delete(idx);
         const r = this.renderer();
@@ -103,6 +104,12 @@ export class AnimatedStill {
         this.decoding.delete(idx);
         console.warn(`[preview] frame ${idx} of ${this.source} did not decode`, err);
       });
+  }
+
+  /** Its frames are not on the GPU any more (the context was lost and is a new one): each is decoded again when needed. */
+  forget(): void {
+    this.resident.clear();
+    this.lastKey = null;
   }
 
   close(): void {

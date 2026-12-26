@@ -62,9 +62,6 @@ export interface ParityCase {
   /** A mismatch found in one browser engine only (the engine Playwright names): the preview test
    *  is an expected failure in that engine and a plain test in the others. */
   knownIn?: Partial<Record<"chromium" | "webkit", string>>;
-  /** The known mismatch is that the preview never draws this frame at all: its test expects the
-   *  draw itself to fail, where any other case's undrawn picture fails for real. */
-  undrawn?: boolean;
 }
 
 /** The reference file of one compared frame, relative to PARITY_DIR. */
@@ -283,6 +280,28 @@ export const PARITY_CASES: readonly ParityCase[] = [
   lookCase("sharpen", "sharpen (a shader unsharp against unsharp 5x5, row 5)", {
     effects: [{ type: "sharpen", params: { sharpness: 1.5 } }],
   }),
+  {
+    name: "alpha-png",
+    what: "a lower-third banner whose PNG is half transparent, at its own size",
+    frames: [15],
+    timeline: (ref) =>
+      timeline(
+        track("v1", "video", 0, [video("a", "clipA", ref, [0, 30])]),
+        // 640x120 across the bottom third: drawn 1:1, so no scaler stands between the two painters.
+        track("v2", "video", 1, [
+          image("l", "banner", ref, [0, 30], box(0.5, 300 / 360, 1, 120 / 360)),
+        ]),
+      ),
+  },
+  // art-daddy/backlog#119: four samples past the playhead were too few to push this one out of the decoder.
+  lookCase(
+    "held-frame",
+    "a clip of a still scene, paused on a frame its decoder holds back (a P-frame after three B-frames)",
+    {},
+    undefined,
+    [20],
+    "detail",
+  ),
 ];
 
 /** The preview hub's "Known mismatches", each as the case that shows it. Their preview test is an
@@ -312,20 +331,6 @@ export const KNOWN_MISMATCH_CASES: readonly ParityCase[] = [
     { color: { brightness: 0.06, contrast: 1.2, saturation: 1.35 } },
     `${FOUND}: the preview grades in RGB, ffmpeg's eq in YUV; saturated colours come out stronger in the preview`,
   ),
-  {
-    name: "alpha-png",
-    what: "a lower-third banner whose PNG is half transparent, at its own size",
-    frames: [15],
-    known: `${FOUND}: the preview darkens a half-transparent pixel twice (its bitmap is premultiplied, the shader reads it as straight alpha)`,
-    timeline: (ref) =>
-      timeline(
-        track("v1", "video", 0, [video("a", "clipA", ref, [0, 30])]),
-        // 640x120 across the bottom third: drawn 1:1, so no scaler stands between the two painters.
-        track("v2", "video", 1, [
-          image("l", "banner", ref, [0, 30], box(0.5, 300 / 360, 1, 120 / 360)),
-        ]),
-      ),
-  },
   {
     name: "blend",
     what: "a photo blended with screen and a clip blended with multiply over a clip",
@@ -391,17 +396,6 @@ export const KNOWN_MISMATCH_CASES: readonly ParityCase[] = [
     [15],
     "detail",
   ),
-  {
-    ...lookCase(
-      "held-frame",
-      "a clip of a still scene, paused on a frame its decoder holds back (a P-frame after three B-frames)",
-      {},
-      `${FOUND}: paused there, the preview never gets the frame (it feeds the decoder 4 samples past the playhead, too few to push a frame held for reordering out); the export shows it`,
-      [20],
-      "detail",
-    ),
-    undrawn: true,
-  },
   lookCase(
     "glow",
     "glow",
@@ -435,7 +429,7 @@ export const KNOWN_MISMATCH_CASES: readonly ParityCase[] = [
     what: "a photo blended with overlay over a clip",
     frames: [15],
     known:
-      "row 6: fixed-function blending cannot express overlay, so the preview draws it as normal",
+      "row 6: the export blends overlay per YUV plane (colour casts); the preview follows the formula",
     timeline: (ref) =>
       timeline(
         track("v1", "video", 0, [video("a", "clipA", ref, [0, 30])]),

@@ -18,17 +18,19 @@ import { PreviewFailureError } from "./previewFailure";
 
 /** Read [start,end] inclusive: exactly those bytes of the file, fewer only where the file ends. Ranges come back
  *  SHORT by design — Tauri's asset protocol caps a range response at ~1 MB — so this loops until the span is
- *  complete rather than silently decoding a truncated sample. `total` is the file's length once an answer says it. */
+ *  complete rather than silently decoding a truncated sample. `total` is the file's length once an answer says it.
+ *  `signal` ends the read once nobody wants it any more. */
 export async function readRange(
   url: string,
   start: number,
   end: number,
+  signal?: AbortSignal,
 ): Promise<{ bytes: Uint8Array; start: number; total: number }> {
   const out: Uint8Array[] = [];
   let at = start;
   let total = Number.POSITIVE_INFINITY;
   while (at <= end) {
-    const resp = await fetch(url, { headers: { Range: `bytes=${at}-${end}` } });
+    const resp = await fetch(url, { headers: { Range: `bytes=${at}-${end}` }, signal });
     if (!resp.ok) throw new PreviewFailureError("read_failed", `range read failed: ${resp.status}`);
     const contentRange = resp.headers.get("content-range");
     const plan = planRangeAnswer(resp.status, contentRange, at, end);

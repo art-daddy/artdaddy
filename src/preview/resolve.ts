@@ -164,14 +164,16 @@ const PREVIEW_VID_RE = new RegExp(`\\.(${extAlternation("video")})$`, "i");
 export async function resolvePreviewUrl(
   store: ProjectStoreAccess,
   source: string,
+  /** Told when this begins to wait for the session's decode checks, and when it no longer does. */
+  checking?: (waiting: boolean) => void,
 ): Promise<string | null> {
   const s = (source ?? "").trim();
   const key = `${store.projectDir}\u0000${s}`;
   const memo = previewCache.get(key);
   if (memo !== undefined) return memo;
   const revision = resolutionRevision;
-  const url = await resolvePreviewUrlUncached(store, s);
-  if (revision !== resolutionRevision) return resolvePreviewUrl(store, s);
+  const url = await resolvePreviewUrlUncached(store, s, checking);
+  if (revision !== resolutionRevision) return resolvePreviewUrl(store, s, checking);
   previewCache.set(key, url);
   return url;
 }
@@ -179,6 +181,7 @@ export async function resolvePreviewUrl(
 async function resolvePreviewUrlUncached(
   store: ProjectStoreAccess,
   s: string,
+  checking?: (waiting: boolean) => void,
 ): Promise<string | null> {
   if (s && !PASSTHROUGH.test(s)) {
     // Key off the RESOLVED path, not the ref: a clip stores a bare library id, which
@@ -189,7 +192,9 @@ async function resolvePreviewUrlUncached(
     const abs = (await store.resolveRef(s)) ?? s;
     if (PREVIEW_VID_RE.test(abs)) {
       const proxyAbs = joinPath(store.projectDir, proxyRel(abs));
+      checking?.(true);
       const answers = await decodeAnswers();
+      checking?.(false);
       const has = (rel: string): Promise<boolean> => store.exists(joinPath(store.projectDir, rel));
       const copied = await store.exists(proxyAbs);
       // An original approved under this session's answers plays as it is, over a copy made while this web view
