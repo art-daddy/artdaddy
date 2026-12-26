@@ -16,7 +16,9 @@
 //   least 59 frames. When it is on the second frame there is one right film: each frame of those films is also held against the one picture it
 //   must show, with the masks and in today's way, and one wrong picture, one lost frame and a mask that replaces the alpha (#296's first fault)
 //   are each shown to fail that. What ffmpeg does at such a change in today's way too is art-daddy/backlog#1100: with the change on the second
-//   frame the film runs a frame longer, which `faults` writes down as it is, and a later change can leave ffmpeg waiting for ever.
+//   frame the film runs a frame longer, which `faults` writes down as it is, and a later change can leave ffmpeg waiting for ever. An export now
+//   keeps its first graph for the common clip shapes (the #1100 tests at the end); these plans carry no facts from the export's load, so ffmpeg
+//   still rebuilds it here, as it does for the other shapes.
 // - ROUTE CHECKS read the plans and render nothing: which clips and dips took a mask, one for each full-frame geq it replaced. They catch a silent
 //   return to the `geq`, and prove nothing about pixels.
 //   npx vitest run --config vitest.smoke.config.ts src/timeline/leanTransitions.smoke.e2e.ts
@@ -35,6 +37,8 @@ import {
   masksEarly,
   todaysText,
 } from "./__leanTransitions";
+import { noteDecodedFrames } from "./decodedFrames";
+import type { ExportOptions } from "./exportOptions";
 import type { Timeline } from "./model";
 import { buildLeanRenderCommand, graphFromFile, type RenderPlan } from "./render";
 import { TRANSITION_KINDS, type TransitionKind } from "./transition";
@@ -51,9 +55,14 @@ const media = {
   wideB: "",
   b43: "",
   varying: "",
-  resizing: "",
+  turnsSquare: "",
   square: "",
   still: "",
+  tall: "",
+  resizing: "",
+  flipped: "",
+  allWide: "",
+  allTall: "",
   rotated: "",
   alpha: "",
 };
@@ -92,23 +101,24 @@ beforeAll(async () => {
   await make("wideB", "wideB.mp4", "testsrc2=s=320x180:r=30:d=4,hue=h=120");
   // Bars on every frame: a 4:3 picture in the 16:9 box.
   await make("b43", "b43.mp4", "testsrc2=s=144x108:r=30:d=3,hue=h=120");
-  // Two files stream-copied into one, as a capture or a joined recording is.
-  const join = async (name: string, first: string, second: string) => {
-    const list = joinPath(ROOT, `${name}.ffconcat`);
-    await fsp.writeFile(
-      list,
-      `ffconcat version 1.0\nfile '${first.replace(/\\/g, "/")}'\nfile '${second.replace(/\\/g, "/")}'\n`,
-    );
-    const file = joinPath(ROOT, `${name}.mp4`);
-    await ff(["-y", "-f", "concat", "-safe", "0", "-i", list, "-c", "copy", file]);
-    return file;
-  };
   // Review of art-daddy/artdaddy#296 (F1): a recording that changes its frame size mid-stream (16:9 for a second, then square), stream-copied
   // into one file as a capture or a joined recording is. The probe reads its first frame, which fills the box; the square frames have bars.
   await make("varying", "varying-wide.mp4", "testsrc2=s=192x108:r=30:d=1,hue=h=120");
   const wide = media.varying;
   await make("varying", "varying-square.mp4", "testsrc2=s=108x108:r=30:d=2,hue=h=240");
-  media.varying = await join("varying", wide, media.varying);
+  const square = media.varying;
+  // Two files stream-copied into one, as a capture or a joined recording is.
+  const joined = async (file: string, first: string, second: string): Promise<string> => {
+    const list = joinPath(ROOT, `${file}.ffconcat`);
+    await fsp.writeFile(
+      list,
+      `ffconcat version 1.0\nfile '${first.replace(/\\/g, "/")}'\nfile '${second.replace(/\\/g, "/")}'\n`,
+    );
+    const out = joinPath(ROOT, file);
+    await ff(["-y", "-f", "concat", "-safe", "0", "-i", list, "-c", "copy", out]);
+    return out;
+  };
+  media.varying = await joined("varying.mp4", wide, square);
   // The same change after three seconds, for the case that has one right film. Kept without loss (-qp 0), so a square picture is the same here
   // and in `square`, the recording had it been square from its start (its first picture stands for those three seconds). The one key frame in
   // them makes ffmpeg read all 90 wide frames before the first square one, which so comes long after the outgoing clip's first frame: were it
@@ -125,10 +135,38 @@ beforeAll(async () => {
     "square.mp4",
     "testsrc2=s=108x108:r=30:d=2,hue=h=240,tpad=start_mode=clone:start_duration=3",
   );
-  await exact("resizing", "resizing-wide.mp4", "testsrc2=s=192x108:r=30:d=3,hue=h=120");
-  const wide90 = media.resizing;
-  await exact("resizing", "resizing-square.mp4", "testsrc2=s=108x108:r=30:d=2,hue=h=240");
-  media.resizing = await join("resizing", wide90, media.resizing);
+  await exact("turnsSquare", "turns-square-wide.mp4", "testsrc2=s=192x108:r=30:d=3,hue=h=120");
+  const wide90 = media.turnsSquare;
+  await exact("turnsSquare", "turns-square-end.mp4", "testsrc2=s=108x108:r=30:d=2,hue=h=240");
+  media.turnsSquare = await joined("turns-square.mp4", wide90, media.turnsSquare);
+  // art-daddy/backlog#1100: a recording whose size changes in both directions (landscape for a second, then portrait, as a phone
+  // turned during a call), and the two one-size recordings made of the same pieces.
+  await make("tall", "tall.mp4", "testsrc2=s=108x192:r=30:d=2,hue=h=240");
+  media.resizing = await joined("resizing.mp4", wide, media.tall);
+  // The same recording, its picture flipped by a display orientation message in the H.264 frames (nothing on the stream).
+  const flip = async (file: string, out: string): Promise<string> => {
+    const to = joinPath(ROOT, out);
+    await ff([
+      "-y",
+      "-i",
+      file,
+      "-c",
+      "copy",
+      "-bsf:v",
+      "h264_metadata=display_orientation=insert:flip=vertical",
+      to,
+    ]);
+    return to;
+  };
+  media.flipped = await joined(
+    "flipped.mp4",
+    await flip(wide, "flipped-wide.mp4"),
+    await flip(media.tall, "flipped-tall.mp4"),
+  );
+  await make("allWide", "wide2.mp4", "testsrc2=s=192x108:r=30:d=2,hue=h=240");
+  media.allWide = await joined("all-wide.mp4", wide, media.allWide);
+  await make("allTall", "tall1.mp4", "testsrc2=s=108x192:r=30:d=1,hue=h=120");
+  media.allTall = await joined("all-tall.mp4", media.allTall, media.tall);
   // A phone recording: landscape pixels turned a quarter by the file's display matrix, on a 9:16 canvas.
   await make("rotated", "rotated-pixels.mp4", "testsrc2=s=192x108:r=30:d=3,hue=h=120");
   const pixels = media.rotated;
@@ -229,7 +267,7 @@ const VARIANTS: Variant[] = [
     name: "resized on 2nd frame",
     // A still picture: ffmpeg's second graph starts the outgoing clip over from whichever frame that clip had got to.
     a: () => media.still,
-    b: () => media.resizing,
+    b: () => media.turnsSquare,
     // Source frame 90, the first square one, is the second frame the clip shows. ffmpeg gives out no frame of the window before it has read
     // that one, so its second graph draws the whole window. Were the change later, its threads would decide how much of the window the first
     // graph still draws, and it could wait for ever for more of the outgoing clip (art-daddy/backlog#1100).
@@ -376,11 +414,13 @@ const framesOf = (film: Pictures): { at: number; picture: string }[] =>
   });
 
 /** Each command's picture just before the encoder: its inputs and graph (read from a file when the command is long, as runRenderPlan stages it),
- *  its first mapped video to framemd5. `edit` changes the graphs' text first. */
+ *  its first mapped video to framemd5. `edit` changes the graphs' text first; `signal` kills a command that hangs (else each is ended after
+ *  90 s). */
 async function render(
   plan: RenderPlan,
   tag: string,
   edit: (text: string) => string = (text) => text,
+  signal?: AbortSignal,
 ): Promise<Pictures> {
   const dir = joinPath(ROOT, tag);
   await fsp.mkdir(dir, { recursive: true });
@@ -406,7 +446,7 @@ async function render(
     const out = joinPath(dir, `${k}.framemd5`);
     const argv = ["-y", "-benchmark", ...head, "-map", args[map + 1], "-f", "framemd5", out];
     // One that waits for ever (art-daddy/backlog#1100) is ended, so that it fails here and does not outlive the test.
-    const result = await nodeRunner.run("ffmpeg", argv, AbortSignal.timeout(90_000), dir);
+    const result = await nodeRunner.run("ffmpeg", argv, signal ?? AbortSignal.timeout(90_000), dir);
     expect(result.code, result.stderr.slice(-800)).toBe(0);
     const bench = /bench: utime=([\d.]+)s stime=([\d.]+)s/.exec(result.stderr);
     pictures.cpuS += bench ? Number(bench[1]) + Number(bench[2]) : NaN;
@@ -422,7 +462,7 @@ const masksReplaceAlpha = (text: string): string =>
   text.replace(/(\[xfmask\d+\])blend=c3_mode=darken:/g, "$1blend=c3_mode=normal:c3_opacity=0:");
 /** Today's text over the recording as it is when square from its start (see `faults`). */
 const squareAllAlong = (text: string): string =>
-  text === media.resizing ? media.square : todaysText(text);
+  text === media.turnsSquare ? media.square : todaysText(text);
 /** One wrong picture: the clip mask is turned round on the third frame of the window, frame 27 of a film that `faults` reads. */
 const oneTurned = (text: string): string =>
   text.replace(/geq=lum=0:a='255\*([^']+)'/, "geq=lum=0:a='if(eq(N,2),255-255*$1,255*$1)'");
@@ -476,8 +516,8 @@ const RESIZED = SHAPES.filter((shape) => shape.resized);
  *  must have. ffmpeg builds its second graph for square frames only and fills the time before the clip with the first of them, so those
  *  pictures are the ones of a film whose recording is square from its start. The second graph also starts its time again, so they come a frame
  *  late, the film is a frame longer than the timeline, and the wide picture due before the change never shows. None of that is right, but
- *  today's text gives the same (art-daddy/backlog#1100). Once it is repaired this fails: ask then for the timeline's 60 frames, each at its
- *  own time, with the wide picture up to the change. */
+ *  today's text gives the same (art-daddy/backlog#1100). Once the rebuild is repaired for plans like these too this fails: ask then for the
+ *  timeline's 60 frames, each at its own time, with the wide picture up to the change. */
 async function faults(shape: Shape, arm: keyof typeof ARMS): Promise<string[]> {
   const square = framesOf(await pictures(shape, "square")).map((frame) => frame.picture);
   const right = [square[0], ...square];
@@ -588,5 +628,112 @@ describe("art-daddy/backlog#772 route checks: which graph the plan builds (nothi
     },
     // More than a plan's six rounds take, so one that never had its answers fails with that reason.
     90_000,
+  );
+});
+
+// art-daddy/backlog#1100: a recording whose picture size changes partway made ffmpeg rebuild the export's whole graph at the change. The rebuild
+// could wait for ever on an earlier clip that had ended, and the pictures after it came out wrong. The export now keeps its first graph
+// (render.ts `takesNewSizes`). It reads each source as the export's load does (decodedFrames.ts), so these plans are the app's.
+describe("art-daddy/backlog#1100: a recording whose picture size changes partway", () => {
+  /** Two clips on the 96x54 canvas, the second from `b`, as the load leaves them; `change` is the output frame that shows its 30th source frame. */
+  const SHAPES_1100 = [
+    { name: "inside a transition", sourceIn: 27, change: 33, kind: "crossfade" },
+    { name: "mid-clip, after an earlier clip", sourceIn: 6, change: 54, kind: null },
+  ];
+  const timelineOf = (b: string, shape: (typeof SHAPES_1100)[number]): Timeline =>
+    ({
+      units: "frames",
+      canvas: { width: 96, height: 54, fps: 30 },
+      tracks: [
+        {
+          id: "v0",
+          kind: "video",
+          z: 0,
+          clips: [
+            clip(media.a, 0, 30, 0),
+            clip(b, 30, 90, shape.sourceIn, {
+              ...(shape.kind ? { transition_in: { kind: shape.kind, duration: 12 } } : {}),
+            }),
+          ],
+        },
+      ],
+    }) as unknown as Timeline;
+  const loaded = async (timeline: Timeline): Promise<Timeline> => {
+    await noteDecodedFrames(
+      {
+        store: { byteSize: async (file: string) => (await fsp.stat(file)).size },
+        runner: nodeRunner,
+      } as unknown as Parameters<typeof noteDecodedFrames>[0],
+      timeline,
+      { deadline: new AbortController().signal, cancel: undefined },
+    );
+    return timeline;
+  };
+  const framesOf = async (
+    timeline: Timeline,
+    engine: ExportOptions["engine"],
+    tag: string,
+  ): Promise<string[]> => {
+    const plan = await buildLeanRenderCommand(
+      { runner: nodeRunner, signal: undefined },
+      timeline,
+      OUT,
+      { engine },
+    );
+    // A command that hangs is killed, and fails.
+    return (await render(plan, tag, undefined, AbortSignal.timeout(30_000))).frames.flat();
+  };
+
+  it.each(
+    SHAPES_1100.flatMap((shape) =>
+      (["file-sequence-v1", "partition-pipes-v1"] as const).map(
+        (engine) => [shape.name, engine, shape] as const,
+      ),
+    ),
+  )(
+    "%s (%s): it finishes with the pictures of one-size recordings, whose own are as before",
+    async (_name, engine, shape) => {
+      const tag = `1100-${shape.change}-${engine}`;
+      const varying = await framesOf(
+        await loaded(timelineOf(media.resizing, shape)),
+        engine,
+        `${tag}-v`,
+      );
+      const wide = await framesOf(
+        await loaded(timelineOf(media.allWide, shape)),
+        engine,
+        `${tag}-w`,
+      );
+      const tall = await framesOf(
+        await loaded(timelineOf(media.allTall, shape)),
+        engine,
+        `${tag}-h`,
+      );
+      expect(tall.length).toBe(90);
+      expect(wide.slice(shape.change)).not.toEqual(tall.slice(shape.change));
+      expect(varying).toEqual([...wide.slice(0, shape.change), ...tall.slice(shape.change)]);
+      // Without the load's facts the builder makes today's graph: a one-size recording's pictures are the same with them.
+      expect(tall).toEqual(await framesOf(timelineOf(media.allTall, shape), engine, `${tag}-t`));
+    },
+    150_000,
+  );
+
+  // The review of art-daddy/artdaddy#322: ffmpeg flips such a recording with a filter of its own, sized at the first frame, and it crashed
+  // where the graph was kept.
+  it.each(["file-sequence-v1", "partition-pipes-v1"] as const)(
+    "one that ffmpeg flips itself (%s) keeps today's graph, and finishes",
+    async (engine) => {
+      const single = (): Timeline =>
+        ({
+          units: "frames",
+          canvas: { width: 96, height: 54, fps: 30 },
+          tracks: [{ id: "v0", kind: "video", z: 0, clips: [clip(media.flipped, 0, 80, 0)] }],
+        }) as unknown as Timeline;
+      const flipped = await framesOf(await loaded(single()), engine, `1100-flip-${engine}`);
+      // The render helper maps the graph's picture without the command's own length cut, so it can hold one frame more than the clip.
+      expect(flipped.length).toBeGreaterThanOrEqual(80);
+      expect(flipped).toEqual(await framesOf(single(), engine, `1100-flip-today-${engine}`));
+    },
+    150_000,
   );
 });

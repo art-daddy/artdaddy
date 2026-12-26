@@ -82,6 +82,9 @@ const MEASURED = {
   memoryBytes: null,
   temporaryBytes: null,
 };
+/** Three such exports: enough of exactly its kind for its time to be sure (exportOptions.ts `FEW_EXPORTS`, art-daddy/backlog#366). One alone
+ *  makes it a rough guess, which the card leaves out. */
+const SURE = [MEASURED, MEASURED, MEASURED];
 
 /** An encode that only finishes when we say so, so a running and a waiting export can be looked at. */
 function gated() {
@@ -331,7 +334,7 @@ describe("ExportCard", () => {
 
     it("says, under the status line, what it is expected to take, in the words the Export dialog used, and keeps saying it the whole run", async () => {
       vi.useFakeTimers({ now: FAKE_NOW, toFake: ["Date", "setInterval", "clearInterval"] });
-      useExportJob.setState({ calibrations: [MEASURED] });
+      useExportJob.setState({ calibrations: SURE });
       const g = gated();
       await start("one.mp4", g.wait, { described: true });
       render(<ExportCard />);
@@ -339,7 +342,7 @@ describe("ExportCard", () => {
         estimateForDialog(
           WORKLOAD,
           { resolution: "source", quality: "medium", fps: null, mode: "quality" },
-          [MEASURED],
+          SURE,
         ),
       );
       expect(dialogSaid).toBe(
@@ -387,8 +390,10 @@ describe("ExportCard", () => {
 
     // An assistant is told what this card shows (decision of 19 Nov 2026): the card's sentence for a time worked out from this PC's own earlier exports, and
     // nothing where the card shows nothing, which is a guess. The card is the person's own view of the very record the assistant's reply and list are made from.
+    // One export like it is too few for a sure time (art-daddy/backlog#366): a rough guess, which neither of them says.
     it.each([
-      { basis: "earlier exports of this shape", calibrations: [MEASURED], guessed: false },
+      { basis: "earlier exports of this shape", calibrations: SURE, guessed: false },
+      { basis: "one earlier export of this shape", calibrations: [MEASURED], guessed: true },
       { basis: "nothing like it on this PC yet", calibrations: [], guessed: true },
     ])(
       "shows what an assistant is told of how long it is expected to take: $basis",
@@ -415,7 +420,7 @@ describe("ExportCard", () => {
     });
 
     it("is said for the export that is running, not repeated on those waiting behind it or on how one ended", async () => {
-      useExportJob.setState({ calibrations: [MEASURED] });
+      useExportJob.setState({ calibrations: SURE });
       const g = gated();
       await start("one.mp4", g.wait, { described: true });
       await start("two.mp4", g.wait, { described: true });

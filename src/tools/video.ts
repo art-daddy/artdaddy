@@ -246,7 +246,7 @@ async function videoAsk(
       },
       ctx.signal,
       // Idempotent read: a 5xx / provider timeout is worth one re-fire.
-      { transientRetries: 1 },
+      { transientRetries: 1, work: ctx.work },
     );
     const r = dto.result ?? {};
     if (r.ok === false) return { ok: false, error: String(r.error ?? "video model failed") };
@@ -494,7 +494,7 @@ async function videoFindMoment(
       },
       ctx.signal,
       // Idempotent read: a 5xx / provider timeout is worth one re-fire.
-      { transientRetries: 1 },
+      { transientRetries: 1, work: ctx.work },
     );
     const r = dto.result ?? {};
     if (r.ok === false) return { ok: false, error: String(r.error ?? "video model failed") };

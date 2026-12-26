@@ -90,7 +90,8 @@ describe("the credits screens: a sentence for the person is drawn like the reply
         fromLabel="Creator"
         to={null}
         free={{ label: "Free", includes: [] }}
-        renewsAt={1_767_225_600}
+        startsAt={null}
+        replaces={null}
         busy={false}
         onKeep={vi.fn()}
         onDowngrade={vi.fn()}

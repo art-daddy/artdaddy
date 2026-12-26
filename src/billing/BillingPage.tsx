@@ -35,14 +35,23 @@ import {
   freeGrantMessage,
   maxNudgeMessage,
   renewalProcessingMessage,
+  replacedSwitchMessage,
   SUPPORT,
 } from "./messages";
 import { maxNudge, renewalProcessing } from "./nudges";
 import { openBillingLink, RULE_PAGES } from "./openLink";
+import {
+  downgradeQuestion,
+  planDirection,
+  planShape,
+  questionStands,
+  type PlanDirection,
+  type PlanQuestion,
+} from "./planChange";
 import { isUnpaid, planFact, scheduledSwitchSentence, UNPAID_NO_CHANGE } from "./planStatus";
 import { billingGrant } from "./session";
 import { useBilling } from "./store";
-import type { BillingState, PlanInfo, PlanPreviewView, PlansView } from "./types";
+import type { BillingState, PlanInfo, PlansView } from "./types";
 
 type BillingHook = typeof useBilling;
 
@@ -199,6 +208,12 @@ type Offer = {
   working: boolean;
   onPress: () => void;
 } | null;
+
+const DIRECTION_WORDS: Record<PlanDirection, "Upgrade" | "Downgrade" | "Change"> = {
+  upgrade: "Upgrade",
+  downgrade: "Downgrade",
+  change: "Change",
+};
 
 const BEST_VALUE_WHY = "Most credits per dollar";
 
@@ -361,6 +376,14 @@ function TopupBox({
   );
 }
 
+/** What a question about a change of plan says of the switch that is set, or null when there is nothing to say: none is
+ *  set, or it goes to the same plan. */
+function replacedSwitch(question: PlanQuestion, plans: readonly PlanInfo[]): string | null {
+  const to = question.seen.scheduled_plan;
+  if (to === question.to_plan) return null;
+  return replacedSwitchMessage(typeof to === "string" ? planLabel(to, plans) : to);
+}
+
 function PreviewPanel({
   preview,
   plans,
@@ -369,7 +392,7 @@ function PreviewPanel({
   onConfirm,
   onCancel,
 }: {
-  preview: PlanPreviewView;
+  preview: PlanQuestion;
   plans: PlanInfo[];
   busy: boolean;
   working: boolean;
@@ -382,6 +405,9 @@ function PreviewPanel({
     preview.total_amount !== null && preview.currency
       ? formatMoney(preview.total_amount, preview.currency)
       : null;
+  const monthly = `${formatUsd(preview.seen.new_price_cents)}/month`;
+  const replaced = replacedSwitch(preview, plans);
+  const replaces = replaced === null ? "" : ` ${replaced}`;
   let text: string;
   let confirm: string;
   if (preview.kind === "downgrade") {
@@ -389,26 +415,31 @@ function PreviewPanel({
       preview.effective_at === null
         ? "at your next renewal"
         : `on ${formatDate(preview.effective_at)}`;
-    const price =
-      preview.new_price_cents === null ? "" : `, at ${formatUsd(preview.new_price_cents)}/month`;
-    text = `Your plan will switch to ${to} ${when}${price}. You keep ${from} and its credits until then.`;
+    text = `Your plan will switch to ${to} ${when}, at ${monthly}. You keep ${from} and its credits until then.${replaces}`;
     confirm = "Switch plan";
   } else {
     const credits =
       preview.credits_added === null
         ? ""
         : ` You get ${formatCredits(preview.credits_added)} credits right away.`;
+    // The new month starts when the upgrade is paid, so on the payment page's own time only today's payment has this day.
+    const ifToday = preview.collect === "payment_link" ? " if you pay today" : "";
     const renews =
-      preview.renews_at === null ? "" : ` Your plan renews on ${formatDate(preview.renews_at)}.`;
-    const pay = amount ?? "the difference for the rest of this period";
+      preview.renews_at === null
+        ? ""
+        : ` Your plan renews on ${formatDate(preview.renews_at)}${ifToday}.`;
+    const terms = `${credits} ${to} costs ${monthly}.${renews}${replaces}`;
+    const difference = "the difference for the rest of this period";
     if (preview.collect === "payment_link") {
-      text = `You'll pay ${pay} now (tax included) to move from ${from} to ${to}.${credits}${renews}`;
+      // The payment is made up when the page is, so until then the amount is an estimate and the page has the last word.
+      const pay = amount === null ? difference : `about ${amount}`;
+      text = `You'll pay ${pay} now (tax included) to move from ${from} to ${to}. The payment page shows the exact amount.${terms}`;
       confirm = "Continue to payment";
     } else if (preview.collect === "saved_method") {
-      text = `We'll charge ${pay} (tax included) to your saved payment method now, to move from ${from} to ${to}.${credits}${renews}`;
+      text = `We'll charge ${amount ?? difference} (tax included) to your saved payment method now, to move from ${from} to ${to}.${terms}`;
       confirm = "Upgrade now";
     } else {
-      text = `There is nothing to pay now. Your plan changes to ${to} right away.${credits}${renews}`;
+      text = `There is nothing to pay now. Your plan changes to ${to} right away.${terms}`;
       confirm = "Upgrade now";
     }
   }
@@ -457,9 +488,11 @@ export default function BillingPage({
   // nothing and listens for nothing, and the app leaves it (src/App.tsx).
   const grant = useSyncExternalStore(subscribeUsage, billingGrant);
   const s = store();
-  // The move down the person is being asked about: a lower plan's key, or null for Free. Nothing is sent while it is
-  // asked; it belongs to the grant it was asked under.
-  const [asking, setAsking] = useState<{ to: string | null } | null>(null);
+  // The move down the person is being asked about: the question of a lower plan, or null for Free, and what the account
+  // was like when it was asked. Nothing is sent while it is asked; it belongs to the grant it was asked under.
+  const [asking, setAsking] = useState<{ question: PlanQuestion | null; shape: string } | null>(
+    null,
+  );
 
   // Opening the page is the moment the balance needs to be current.
   useEffect(() => {
@@ -554,15 +587,7 @@ export default function BillingPage({
   const sub = state.subscription;
   const fact = sub && planFact(sub);
   const current = plans.plans.find((p) => p.key === sub?.plan) ?? null;
-  const currentRank = current?.rank;
   const ordered = [...plans.plans].sort((a, b) => a.rank - b.rank);
-  // Where another plan stands from the account's: a plan the list cannot place against it is a plain Change.
-  const direction = (plan: PlanInfo): "Upgrade" | "Downgrade" | "Change" =>
-    currentRank === undefined || plan.rank === currentRank
-      ? "Change"
-      : plan.rank > currentRank
-        ? "Upgrade"
-        : "Downgrade";
 
   // The plans side by side, like the website's pricing page: Free first and always there, then the server's plans by
   // rank. An account without a plan is on Free, and buys a plan. A subscriber previews a change up (or one the screen
@@ -580,12 +605,13 @@ export default function BillingPage({
         };
       }
       if (plan.key === sub?.plan) return null;
-      const word = direction(plan);
-      if (word === "Downgrade") {
+      const word = DIRECTION_WORDS[planDirection(sub?.plan, plan, plans.plans)];
+      const question = downgradeQuestion(state, plans, plan.key);
+      if (question !== null) {
         return {
           word,
           working: working(`change:${plan.key}`),
-          onPress: () => setAsking({ to: plan.key }),
+          onPress: () => setAsking({ question, shape: question.shape }),
         };
       }
       return {
@@ -608,7 +634,7 @@ export default function BillingPage({
                 : {
                     word: "Downgrade",
                     working: working("portal"),
-                    onPress: () => setAsking({ to: null }),
+                    onPress: () => setAsking({ question: null, shape: planShape(state) }),
                   }
             }
             busy={busy}
@@ -630,24 +656,39 @@ export default function BillingPage({
     );
   };
 
-  // The question about a move down, while it still stands: the account still has a plan it can change, and a lower
-  // plan is still lower than it. When it no longer stands it is dropped, not shown.
-  const asked =
-    asking === null
-      ? undefined
-      : asking.to === null
-        ? null
-        : plans.plans.find((p) => p.key === asking.to);
+  // The question about a move down, while it still stands: the account is as it was when it was asked, and a lower plan
+  // is still lower than it, at the same price. When it no longer stands it is dropped, not shown.
   const askingStands =
     asking !== null &&
-    sub !== null &&
-    state.can_change_plan &&
-    (asked === null || (asked !== undefined && direction(asked) === "Downgrade"));
+    (asking.question === null
+      ? state.can_change_plan && planShape(state) === asking.shape
+      : questionStands(asking.question, state, plans));
   if (asking !== null && !askingStands) setAsking(null);
 
   return frame(
     <>
-      {s.error && <Banner tone="error">{s.error}</Banner>}
+      {s.error && (
+        <Banner tone="error">
+          {s.unseen ? (
+            <span className="flex flex-wrap items-center gap-3">
+              <span>{s.error}</span>
+              <Button disabled={busy} onClick={() => void store.getState().checkAgain()}>
+                Check again
+              </Button>
+            </span>
+          ) : (
+            s.error
+          )}
+        </Banner>
+      )}
+      {working("check") && (
+        <Banner tone="info">
+          <span className="flex flex-wrap items-center gap-3">
+            <Spinner />
+            <span>Checking your plan again…</span>
+          </span>
+        </Banner>
+      )}
       {s.notice && <Banner tone="info">{s.notice}</Banner>}
       {standing && (
         <Banner tone={standing.tone}>
@@ -716,7 +757,7 @@ export default function BillingPage({
               <ConfirmButton
                 className="mt-2"
                 disabled={busy}
-                question={`keep ${sub.plan}, not ${sub.scheduled_plan}`}
+                question={`keep ${sub.plan}, not ${sub.scheduled_plan} on ${sub.scheduled_at}`}
                 onConfirm={() => void store.getState().keepPlan()}
               >
                 {working("keep") ? <Spinner /> : "Keep my current plan"}
@@ -818,18 +859,19 @@ export default function BillingPage({
         .
       </p>
 
-      {askingStands && sub && (
+      {asking !== null && askingStands && sub && (
         <DowngradeDialog
           from={current}
           fromLabel={planLabel(sub.plan, plans.plans)}
-          to={asked ?? null}
+          to={plans.plans.find((p) => p.key === asking.question?.to_plan) ?? null}
           free={{ label: plans.free?.label ?? "Free", includes: plans.free?.includes ?? [] }}
-          renewsAt={sub.renews_at}
+          startsAt={asking.question?.effective_at ?? null}
+          replaces={asking.question && replacedSwitch(asking.question, plans.plans)}
           busy={busy}
           onKeep={() => setAsking(null)}
           onDowngrade={() => {
             setAsking(null);
-            if (asked) void store.getState().downgrade(asked.key);
+            if (asking.question) void store.getState().downgrade(asking.question);
             else void store.getState().openPortal();
           }}
         />

@@ -445,7 +445,11 @@ describe("over MCP a refusal quoted in a successful reply is the person's text, 
     await host.ready;
     const note = `Example for the edit:\n${USED_UP}\n`;
     await host.store()!.writeText("C:/proj/support-note.md", note);
-    const inApp = await host.run("read_file", { path: "support-note.md" }, { surface: "mcp" });
+    const inApp = await host.run(
+      "read_file",
+      { path: "support-note.md" },
+      { surface: "mcp", work: undefined },
+    );
     expect(inApp).toMatchObject({ ok: true, content: expect.stringContaining(USED_UP) });
 
     const reply = await call("read_file", { path: "support-note.md" });

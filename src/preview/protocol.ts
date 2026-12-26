@@ -8,6 +8,7 @@ import type { Timeline } from "../timeline/model";
 import type { StillTiming } from "../media/stillFrames";
 import type { PreviewFailure } from "../api/editorEvents";
 import type { TextLayer } from "./scene";
+import type { PictureClock } from "./videoSource";
 
 /** An animated still's frames: one fetch of PNGs written back to back, and when each shows. */
 export interface StillAnimation {
@@ -34,6 +35,15 @@ export interface PreviewRenderMsg {
   /** source -> its frames, for an animated still whose frames have been made. Until then (and for
    *  every other still) the picture at `urls` is drawn unmoving. */
   animations?: Record<string, StillAnimation>;
+  /** The sources whose `urls` entry is a lighter copy (lighterCopy.ts) and not the file itself, each with how its file is
+   *  shown: the clip keeps the shape, the effects and the moments it has with the original. Absent when there is none. */
+  lighter?: Record<string, LighterShown>;
+}
+/** How the original of a lighter copy is shown: at this size, by this clock. */
+export interface LighterShown {
+  w: number;
+  h: number;
+  clock: PictureClock;
 }
 /** Lightweight time-only update (playback/scrub). Avoids re-cloning the whole
  *  timeline across the worker boundary every frame; the worker reuses the last
@@ -126,6 +136,13 @@ export interface PreviewFailureMsg {
   reason: PreviewFailure;
   codec: string;
 }
+/** The lighter copy at `url` could not be read or decoded. Not a failure of the source: its original is asked for and
+ *  plays. */
+export interface PreviewLighterFailed {
+  type: "lighterFailed";
+  source: string;
+  url: string;
+}
 export type PreviewOutbound =
   | PreviewCapabilities
   | PreviewRendered
@@ -135,7 +152,8 @@ export type PreviewOutbound =
   | PreviewDims
   | PreviewStalled
   | PreviewFirstFrame
-  | PreviewFailureMsg;
+  | PreviewFailureMsg
+  | PreviewLighterFailed;
 
 export interface PreviewEndpoint {
   postMessage(message: PreviewInbound, transfer?: Transferable[]): void;

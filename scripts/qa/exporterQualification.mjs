@@ -199,9 +199,11 @@ export function temporarySpaceFailures(declared, evidence) {
 }
 
 // The estimate the product states is one fact of a question, "Estimated time", in the words people read: the time ("under a minute",
-// "about 4 min", "about 1 h 20 min") and then where it came from, in brackets: "(from earlier exports on this PC)" for a measurement,
-// "(a rough guess from the size of the video: ...)" when nothing like it has run on this PC yet (src/timeline/exportQuestions.ts).
-const MEASURED_ESTIMATE = /Estimated time: (under a minute|about (?:(\d+) min|(\d+) h(?: (\d+) min)?)) \(from earlier exports on this PC\)/;
+// "about 4 min", "about 1 h 20 min") and then where it came from, in brackets: "(from earlier exports on this PC)" for a time enough
+// exports like it measured, "(a rough guess from earlier exports on this PC: ...)" for one only one or two of them measured (both are
+// this PC's own history), and "(a rough guess from the size of the video: ...)" when nothing like it has run on this PC yet
+// (src/timeline/exportQuestions.ts).
+const MEASURED_ESTIMATE = /Estimated time: (under a minute|about (?:(\d+) min|(\d+) h(?: (\d+) min)?)) \((?:a rough guess )?from earlier exports on this PC[):]/;
 const GUESSED_ESTIMATE = /Estimated time: [^\n]*\(a rough guess from the size of the video/;
 
 // A confirmation is the only place the product prints a time estimate. When it prints one it must be the measured

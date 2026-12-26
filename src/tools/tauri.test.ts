@@ -60,6 +60,8 @@ const fs = {
   writeFile: vi.fn(async () => undefined),
   writeTextFile: vi.fn(async () => undefined),
 };
+/** What the page hears from the app, by the event's name. */
+const heard = new Map<string, (event: { payload: unknown }) => void>();
 const invoke = vi.fn(async (cmd: string, args?: unknown): Promise<unknown> => {
   if (cmd === "sidecar_run")
     return new Promise<RunOutput>((resolve, reject) => {
@@ -83,7 +85,12 @@ vi.mock("@tauri-apps/api/core", () => ({
   invoke: (c: string, a: unknown) => invoke(c, a),
   Channel: FakeChannel,
 }));
-vi.mock("@tauri-apps/api/event", () => ({ listen: async () => () => undefined }));
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: async (name: string, fn: (event: { payload: unknown }) => void) => {
+    heard.set(name, fn);
+    return () => undefined;
+  },
+}));
 // Only `resolveSidecar` is stubbed. BROWSER_BIN keeps its REAL value, because tauri.ts
 // builds the binary and resource paths from it — a stand-in here would let those drift
 // from what actually ships and no test would notice.
@@ -96,11 +103,15 @@ const { TauriCommandRunner, TauriFs, makeTauriContext } = await import("./tauri"
 const { BROWSER_BIN, packagedSidecarName } = await import("./sidecar");
 const { EXPORT_PROTOCOL_VERSION, JOB_PROGRAMS, jobSupervisor, __resetJobSupervisor } =
   await import("./jobSupervisor");
+const { copyRunner } = await import("./command");
+const { __resetWorkGate, backgroundTurn, onCopiesGiveWay } = await import("./workGate");
 
 /** Let the runner's awaits (resource lookups, the invoke) run. */
 const settle = async (): Promise<void> => {
   for (let i = 0; i < 10; i += 1) await Promise.resolve();
 };
+/** Let everything that can happen without another event happen. */
+const quiet = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 5));
 const calls = (cmd: string): unknown[] =>
   invoke.mock.calls.filter(([c]) => c === cmd).map(([, a]) => a);
 
@@ -504,6 +515,165 @@ describe("TauriCommandRunner — cancellation", () => {
     runs[0].args.onStdout.onmessage("a");
     await expect(p).resolves.toMatchObject({ code: 0, stdout: "a" });
     expect(calls("sidecar_kill")).toEqual([]);
+  });
+});
+
+// A lighter copy of a video (preview/lighterMaker.ts) is made in time nobody needs: whatever the app starts ends it, and
+// starts itself once the copy's process is gone, not when it was told to go.
+describe("a lighter copy being made gives way to what the app starts", () => {
+  const page = window as unknown as Record<string, unknown>;
+  beforeEach(() => {
+    __resetWorkGate();
+    autoFinish = null;
+  });
+  afterEach(() => {
+    delete page.__TAURI_INTERNALS__;
+    __resetJobSupervisor();
+    __resetWorkGate();
+  });
+
+  const jobs = async () => {
+    page.__TAURI_INTERNALS__ = {};
+    __resetJobSupervisor();
+    return (await jobSupervisor())!;
+  };
+  const JOB = {
+    id: "export-1",
+    lane: "export",
+    program: "ffmpeg" as const,
+    args: ["-i", "/in/a.mp4", "/out/a.mp4"],
+    meta: {},
+  };
+  /** A copy whose ffmpeg runs, stopped as store/lighterLane.ts stops it. */
+  async function makingACopy() {
+    const stop = new AbortController();
+    onCopiesGiveWay(() => stop.abort());
+    const release = (await backgroundTurn("lighter"))!;
+    const made = { over: false };
+    void copyRunner(new TauriCommandRunner())
+      .run("ffmpeg", ["-i", "/in/a.mp4", "/out/copy.mp4"], stop.signal)
+      .then(() => {
+        made.over = true;
+        release();
+      });
+    await quiet();
+    expect(runs).toHaveLength(1);
+    return { runId: runs[0].args.runId, made, gone: () => runs[0].resolve(done({ code: 1 })) };
+  }
+  /** Whether a copy would be started now. */
+  async function mayBeMade(): Promise<boolean> {
+    const asking = new AbortController();
+    const turn = backgroundTurn("lighter", asking.signal);
+    await quiet();
+    asking.abort();
+    const release = await turn;
+    release?.();
+    return release !== null;
+  }
+
+  it.each(["ffmpeg", "whisper-cli", "yt-dlp", BROWSER_BIN])(
+    "%s starts when the copy's process is gone, and none is made until it has ended",
+    async (program) => {
+      const copy = await makingACopy();
+      const wanted = new TauriCommandRunner().run(program, ["-x"]);
+      await quiet();
+      expect(calls("sidecar_kill")).toEqual([{ runId: copy.runId }]);
+      expect(copy.made.over, "said to be over while its process runs").toBe(false);
+      expect(runs, "it started beside the copy").toHaveLength(1);
+      copy.gone();
+      await quiet();
+      expect(runs).toHaveLength(2);
+      expect(await mayBeMade()).toBe(false);
+      runs[1].resolve(done());
+      expect(await wanted).toMatchObject({ code: 0 });
+      expect(await mayBeMade()).toBe(true);
+    },
+  );
+
+  it("a copy stopped while it is being started is told to end, or never starts", async () => {
+    const started = new Set<number>();
+    for (let steps = 0; steps < 20; steps += 1) {
+      runs.length = 0;
+      invoke.mockClear();
+      const stop = new AbortController();
+      const made = copyRunner(new TauriCommandRunner()).run("ffmpeg", ["/out/c.mp4"], stop.signal);
+      for (let i = 0; i < steps; i += 1) await Promise.resolve();
+      stop.abort();
+      await quiet();
+      started.add(runs.length);
+      expect(calls("sidecar_kill"), `stopped after ${steps} steps`).toEqual(
+        runs.map((run) => ({ runId: run.args.runId })),
+      );
+      for (const run of runs) run.resolve(done({ code: 1 }));
+      expect(await made).toMatchObject({ code: -1, stderr: "cancelled" });
+    }
+    expect([...started], "both must have been tried").toEqual([0, 1]);
+  });
+
+  it("a probe, a short read of a file's head, neither ends it nor waits for it", async () => {
+    await makingACopy();
+    const probe = new TauriCommandRunner().run("ffprobe", ["/in/b.mp4"]);
+    await quiet();
+    expect(runs).toHaveLength(2);
+    runs[1].resolve(done());
+    expect(await probe).toMatchObject({ code: 0 });
+    expect(calls("sidecar_kill")).toEqual([]);
+  });
+
+  it("a Stop while it waits for the copy to end starts nothing, and holds nothing back", async () => {
+    const copy = await makingACopy();
+    const ac = new AbortController();
+    const wanted = new TauriCommandRunner().run("ffmpeg", ["-x"], ac.signal);
+    await quiet();
+    ac.abort();
+    expect(await wanted).toMatchObject({ code: -1, stderr: "cancelled" });
+    copy.gone();
+    await quiet();
+    expect(runs).toHaveLength(1);
+    expect(await mayBeMade()).toBe(true);
+  });
+
+  it("a program that could not be started holds nothing back", async () => {
+    invoke.mockRejectedValueOnce(new Error("spawn failed"));
+    expect(await new TauriCommandRunner().run("ffmpeg", [])).toMatchObject({ code: -1 });
+    expect(await mayBeMade()).toBe(true);
+  });
+
+  it("a job is handed to the app when the copy's process is gone", async () => {
+    const sup = await jobs();
+    const copy = await makingACopy();
+    const handed = sup.submit(JOB);
+    await quiet();
+    expect(calls("sidecar_kill")).toEqual([{ runId: copy.runId }]);
+    expect(calls("jobs_submit")).toEqual([]);
+    copy.gone();
+    await handed;
+    expect(calls("jobs_submit")).toHaveLength(1);
+  });
+
+  it("none is made while a job waits or runs: not before the app says it ended, or it is forgotten", async () => {
+    const sup = await jobs();
+    const says = (state: string) => heard.get("jobs:changed")!({ payload: { id: JOB.id, state } });
+    await sup.submit(JOB);
+    expect(await mayBeMade()).toBe(false);
+    says("running");
+    expect(await mayBeMade()).toBe(false);
+    says("exited");
+    expect(await mayBeMade()).toBe(true);
+
+    await sup.submit(JOB);
+    await sup.submit(JOB); // the same one again: it waits once
+    expect(await mayBeMade()).toBe(false);
+    await sup.forget(JOB.id);
+    expect(await mayBeMade()).toBe(true);
+  });
+
+  it("a job the app did not take holds nothing back", async () => {
+    const sup = await jobs();
+    invoke.mockRejectedValueOnce(new Error("no such lane"));
+    await expect(sup.submit(JOB)).rejects.toThrow("no such lane");
+    await expect(sup.submit(JOB, () => false)).rejects.toThrow();
+    expect(await mayBeMade()).toBe(true);
   });
 });
 

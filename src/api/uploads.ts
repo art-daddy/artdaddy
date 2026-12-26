@@ -10,6 +10,7 @@ import { authedFetch } from "./auth";
 import { apiBase } from "./config";
 import { creditWallFromBody } from "./creditWall";
 import { identityEpoch } from "./identity";
+import { owned, transferFetch, workNow, type Work } from "./sessionGate";
 import { fetchCompatibleClient } from "../update/compatibility";
 
 const CLIP_TYPE = "video/mp4";
@@ -83,19 +84,24 @@ function abortError(): DOMException {
   return new DOMException("Aborted", "AbortError");
 }
 
-async function askForTicket(size: number, signal?: AbortSignal): Promise<Ticket | null> {
+async function askForTicket(
+  size: number,
+  signal: AbortSignal | undefined,
+  work: Work | undefined,
+): Promise<Ticket | null> {
   // Who the ticket is asked for: a refusal for credits heard after that changed is another account's (./creditWall.ts).
   const askedUnder = identityEpoch();
   let res: Response;
   try {
     res = await authedFetch(
       `${apiBase()}/uploads`,
-      {
+      owned(work, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ content_type: CLIP_TYPE, size }),
-      },
-      (u, init) => fetchCompatibleClient(u, { ...init, signal }),
+        signal,
+      }),
+      fetchCompatibleClient,
     );
   } catch (e) {
     if (signal?.aborted) throw e;
@@ -119,41 +125,51 @@ async function askForTicket(size: number, signal?: AbortSignal): Promise<Ticket 
 
 /** Upload one clip straight to the bucket. Resolves to the upload's id, or to null when the clip should be sent inline instead (for
  *  whatever reason: nothing here ever stops a call that could still be made). Rejects only for the credit wall and for the user's
- *  own Stop, in which case anything that may have arrived is taken back out. */
-export async function uploadClip(bytes: Uint8Array, signal?: AbortSignal): Promise<string | null> {
+ *  own Stop, in which case anything that may have arrived is taken back out. `work` is whose clip it is (./sessionGate.ts). */
+export async function uploadClip(
+  bytes: Uint8Array,
+  signal?: AbortSignal,
+  work: Work | undefined = workNow(),
+): Promise<string | null> {
   if (signal?.aborted) throw abortError();
   if (bytes.byteLength === 0 || Date.now() < offUntil) return null;
-  const ticket = await askForTicket(bytes.byteLength, signal);
+  const ticket = await askForTicket(bytes.byteLength, signal, work);
   if (!ticket) return null;
   try {
-    // A plain request to the bucket: the address carries its own permission, so no account token goes with it (the bucket refuses a
-    // request that carries both), and it is not one of our own server's calls.
-    const res = await fetch(ticket.url, {
-      method: "PUT",
-      headers: ticket.headers,
-      body: bytes as Uint8Array<ArrayBuffer>,
-      signal,
-    });
+    // Straight to the bucket: the address carries its own permission, so no account token goes with it (the bucket refuses a request
+    // that carries both). The clip is still its owner's: it leaves only while they are the one signed in (./sessionGate.ts).
+    const res = await transferFetch(
+      ticket.url,
+      owned(work, {
+        method: "PUT",
+        headers: ticket.headers,
+        body: bytes as Uint8Array<ArrayBuffer>,
+        signal,
+      }),
+    );
     await res.body?.cancel().catch(() => undefined);
     return res.status === 200 ? ticket.id : null;
   } catch (e) {
     if (!signal?.aborted) return null;
-    void discardUploads([ticket.id]);
+    void discardUploads([ticket.id], work);
     throw e;
   }
 }
 
 /** Take uploads back out of the bucket. Best effort and never throws: the call it follows has its own outcome to report, and the
  *  bucket sweeps whatever is left within a day. */
-export async function discardUploads(ids: string[]): Promise<void> {
+export async function discardUploads(
+  ids: string[],
+  work: Work | undefined = workNow(),
+): Promise<void> {
   await Promise.allSettled(
     ids
       .filter((id) => UPLOAD_ID.test(id))
       .map(async (id) => {
         const res = await authedFetch(
           `${apiBase()}/uploads/${id}`,
-          { method: "DELETE" },
-          (u, init) => fetchCompatibleClient(u, init),
+          owned(work, { method: "DELETE" }),
+          fetchCompatibleClient,
         );
         await res.body?.cancel().catch(() => undefined);
       }),
