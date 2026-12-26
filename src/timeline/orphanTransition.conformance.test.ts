@@ -581,6 +581,7 @@ describe("no edit leaves a transition without a clip before it (art-daddy/backlo
       expect(findClipById(await loadTimeline(store), "B").transition_in).toBeUndefined();
       expect(r.notes).toEqual([
         expect.stringMatching(/transition_in removed from clip 'B' on track 'v1'/),
+        expect.stringMatching(/^new gap on main track v1: frames 0-30 /),
       ]);
     });
 

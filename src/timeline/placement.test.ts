@@ -654,7 +654,8 @@ describe("a placed clip is never longer than its media", () => {
     )) as Any;
     expect(r.ok).toBe(true);
     expect(await span(store, "v1")).toEqual([30, 90, 0, 60]);
-    const note = String((r.notes ?? []).join(" "));
+    // The clip's own note: the black before it on an empty track is said too (art-daddy/backlog#1109).
+    const note = String((r.notes ?? [])[0]);
     expect(note).toContain("60"); // how long the media is
     expect(note).toContain("90"); // where the clip now ends
     // ...and nothing about loop or stretch, which a video cannot take (it would be refused).
