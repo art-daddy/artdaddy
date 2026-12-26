@@ -8760,16 +8760,19 @@ mod export_delivery_tests {
   fn a_film_open_in_another_program_stays_whole_and_the_export_can_still_take_its_place() {
     let dir = tempfile::tempdir().unwrap();
     let jobs = owner(&dir.path().join("journal"));
-    let delivery = intent(&jobs, dir.path(), "played");
+    // A file is replaced only where the person chose its name with Save As.
+    let delivery = jobs.prepare_delivery_replacing("played".into(), "original-project".into(),
+      dir.path().join("played.partial").to_string_lossy().into(), dir.path().join("played.mp4").to_string_lossy().into(),
+      DeliverySource::Render { paths: Vec::new() }, true).unwrap();
     render_bytes(&jobs, &delivery, b"the new film");
     jobs.verify_delivery(&delivery.id).unwrap();
     std::fs::write(&delivery.dest_path, b"the old film").unwrap();
     let player = CleanupBlocker::open(Path::new(&delivery.dest_path));
-    let refused = jobs.publish_delivery(&delivery.id).unwrap_err();
+    let refused = jobs.publish_delivery_replacing(&delivery.id, true).unwrap_err();
     drop(player);
     assert!(refused.starts_with(&format!("{SAVE_FAILED} [{} ", std::env::consts::OS)), "{refused}");
     assert_eq!(std::fs::read(&delivery.dest_path).unwrap(), b"the old film");
-    jobs.publish_delivery(&delivery.id).unwrap();
+    jobs.publish_delivery_replacing(&delivery.id, true).unwrap();
     assert_eq!(std::fs::read(&delivery.dest_path).unwrap(), b"the new film");
   }
 
