@@ -5,10 +5,11 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 
+import { asIfMeasured } from "../test/asIfMeasured";
 import { parseAvExpr } from "../test/avExpr";
 import { CHIP_MAKERS, chipVideoArgs, type ChipMaker, type Tier } from "./exportEncoder";
 import { SEGMENT_MAKERS } from "./exportSegments";
-import { segmentKeyframeArgs } from "./keyframeGrid";
+import { keyframeInterval, segmentKeyframeArgs } from "./keyframeGrid";
 
 /** The AMD chip's IDR period in its transcoding usage, as measured on an AMD laptop's chip (18 Dec 2026) and as AMD documents it. */
 const CHIP_GRID = 240;
@@ -303,5 +304,81 @@ describe("a command whose grid is not known gets no options, so the export keeps
     // Options before an input are that input's: a `-g` there moves nothing the chip makes.
     const before = ["-g", "240", ...AMD];
     expect(segmentKeyframeArgs(before, before, 1125)).not.toBeNull();
+  });
+});
+
+describe("a maker not measured yet (art-daddy/backlog#603): its grid is unknown until its interval is filled in, and is then its own", () => {
+  const IDR = { nvidia: ["-forced-idr", "1"], intel: ["-forced_idr", "1"] } as const;
+
+  it("whatever the interval, its segments force an IDR on exactly the grid's frames, in its own encoder's words, and AMD's grid stays AMD's", () => {
+    fc.assert(
+      fc.property(
+        fc.constantFrom<"nvidia" | "intel">("nvidia", "intel"),
+        fc.constantFrom(...TIERS),
+        fc.integer({ min: 1, max: 1_000 }),
+        fc.integer({ min: 0, max: 10_000_000 }),
+        fc.integer({ min: 1, max: 2_000 }),
+        (maker, tier, interval, first, length) => {
+          const encode = command(maker, tier);
+          expect(segmentKeyframeArgs(encode, encode, first)).toBeNull();
+          const undo = asIfMeasured(maker, interval);
+          try {
+            expect(keyframeInterval(encode)).toBe(interval);
+            const options = segmentKeyframeArgs(encode, encode, first)!;
+            expect(forced(options, length)).toEqual(
+              Array.from({ length }, (_, n) => n).filter((n) => (first + n) % interval === 0),
+            );
+            expect(options.slice(options.indexOf("-force_key_frames") + 2)).toEqual(IDR[maker]);
+            expect(keyframeInterval(AMD)).toBe(CHIP_GRID);
+          } finally {
+            undo();
+          }
+          expect(segmentKeyframeArgs(encode, encode, first)).toBeNull();
+        },
+      ),
+    );
+  });
+
+  it("filled in, a command that names a usage or sets or moves its key frames in its encoder's own words is still unknown", () => {
+    const settings = [
+      ["-g", "250"],
+      ["-usage", "transcoding"],
+      ["-no-scenecut", "1"],
+      ["-rc-lookahead", "20"],
+      ["-intra-refresh", "1"],
+      ["-single-slice-intra-refresh", "1"],
+      ["-strict_gop", "1"],
+      ["-idr_interval", "0"],
+      ["-adaptive_i", "1"],
+      ["-look_ahead", "1"],
+      ["-look_ahead_depth", "40"],
+      ["-int_ref_type", "1"],
+    ];
+    for (const maker of ["nvidia", "intel"] as const) {
+      const undo = asIfMeasured(maker, 250);
+      try {
+        const encode = command(maker);
+        expect(segmentKeyframeArgs(encode, encode, 1125), maker).not.toBeNull();
+        for (const setting of settings) {
+          const moved = command(maker, "medium", setting);
+          const what = `${maker} ${setting.join(" ")}`;
+          expect(segmentKeyframeArgs(moved, moved, 1125), what).toBeNull();
+          expect(segmentKeyframeArgs(encode, moved, 1125), what).toBeNull();
+          expect(segmentKeyframeArgs(moved, encode, 1125), what).toBeNull();
+        }
+      } finally {
+        undo();
+      }
+    }
+  });
+
+  it("nothing is filled in by an interval that is no whole number of frames, nor for an encoder with no rule here", () => {
+    const encode = command("nvidia");
+    for (const interval of [0, -1, 1.5, Number.NaN, Infinity]) {
+      expect(() => asIfMeasured("nvidia", interval), String(interval)).toThrow(/whole number/);
+      expect(keyframeInterval(encode), String(interval)).toBeNull();
+    }
+    expect(() => asIfMeasured("apple", 250)).toThrow(/h264_videotoolbox/);
+    expect(SEGMENT_MAKERS).toEqual(["amd"]);
   });
 });
