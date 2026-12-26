@@ -51,14 +51,24 @@ function holderOf19787() {
   return Number(r.stdout.trim()) || null;
 }
 
-/** The app's MCP door, once it is this run's app that holds it (after a relaunch it opens a moment later). */
+/** The app's MCP door, once it is this run's app that holds it (after a relaunch it opens a moment later). A client
+ *  kept across a relaunch signs in again to the new app. */
 async function door(t) {
-  const end = Date.now() + 90_000;
-  while (holderOf19787() !== t.pid) {
-    if (Date.now() > end) throw new Error(`MCP port 19787 is not this run's app (holder ${holderOf19787()}, app ${t.pid})`);
-    await t.sleep(1000);
-  }
-  return mcpClient();
+  let pid = null;
+  let inner = null;
+  const connected = async () => {
+    if (pid === t.pid) return inner;
+    const end = Date.now() + 90_000;
+    while (holderOf19787() !== t.pid) {
+      if (Date.now() > end) throw new Error(`MCP port 19787 is not this run's app (holder ${holderOf19787()}, app ${t.pid})`);
+      await t.sleep(1000);
+    }
+    inner = await mcpClient();
+    pid = t.pid;
+    return inner;
+  };
+  await connected();
+  return { call: async (name, args) => (await connected()).call(name, args) };
 }
 
 async function call(client, name, args) {
@@ -136,19 +146,31 @@ async function reopen(t, label) {
 /** Holds the page's own requests to the app process for `cmds` until they are released (every one past `max` of a command
  *  goes on at once). With stage "Response" the app process has done the step and the page has not heard yet. Tauri sends a
  *  page's requests by postMessage, which cannot be held, once one of its fetches to the app process failed (seen on the
- *  start after a crash); such a page is loaded again first. */
+ *  start after a crash); such a page is loaded again, or the app started again, first. */
 async function holdIpc(t, cmds, opts) {
-  if (!(await holdable(t))) {
-    t.note("this page's requests to the app process are not fetches; loading it again");
-    const at = await t.d.eval("location.pathname");
-    await t.d.eval("void setTimeout(() => location.reload(), 100)");
-    await t.sleep(3000);
+  if (!(await holdable(t))) await freshPage(t);
+  return intercept(t, cmds, opts);
+}
+
+async function freshPage(t) {
+  const at = await t.d.eval("location.pathname");
+  const shown = async () => {
     await t.d.waitFor("[...document.querySelectorAll('button')].some((b) => (b.innerText ?? '').trim() === 'File')", 180_000);
     if (at.startsWith("/p/")) await t.d.waitFor("!!document.querySelector('[data-track-id]')", 60_000);
     await t.sleep(3000);
-    if (!(await holdable(t))) throw new Error("the page's requests to the app process cannot be held");
-  }
-  return intercept(t, cmds, opts);
+  };
+  t.note("this page's requests to the app process are not fetches; loading it again");
+  await t.d.eval("void setTimeout(() => location.reload(), 100)");
+  await t.sleep(3000);
+  await shown();
+  if (await holdable(t)) return;
+  t.note("still not fetches after loading it again; starting the app again");
+  nativeDialog(t.pid, ["-Kind", "close"]);
+  if (!(await t.app.waitExit(30_000))) await t.app.stop();
+  await t.app.launch("for requests that can be held");
+  if (at !== "/") await t.d.eval(`(history.pushState(null, '', ${JSON.stringify(at)}), dispatchEvent(new PopStateEvent('popstate')), true)`);
+  await shown();
+  if (!(await holdable(t))) throw new Error("the page's requests to the app process cannot be held");
 }
 
 async function holdable(t) {
