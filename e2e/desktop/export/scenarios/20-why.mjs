@@ -4,7 +4,15 @@
 // writes, a moved clip, a video helper that Windows-style refusals come back from); a short drive is the one native
 // figure rewritten (pcSays).
 import { spawn, spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -41,7 +49,16 @@ function dialogAsync(pid, args) {
   return new Promise((resolve) => {
     const child = spawn(
       "powershell",
-      ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script, "-ProcessId", String(pid), ...args],
+      [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        script,
+        "-ProcessId",
+        String(pid),
+        ...args,
+      ],
       { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] },
     );
     let out = "";
@@ -96,7 +113,9 @@ async function settle(d, ms = 300_000) {
 }
 
 async function clearCard(d) {
-  await d.eval(`(() => { for (const b of document.querySelectorAll('[aria-label="exports"] button[aria-label^="dismiss "]')) b.click(); return 1; })()`);
+  await d.eval(
+    `(() => { for (const b of document.querySelectorAll('[aria-label="exports"] button[aria-label^="dismiss "]')) b.click(); return 1; })()`,
+  );
   await sleep(300);
 }
 
@@ -120,15 +139,20 @@ function whole(file, seconds) {
 
 /** Where the reports of failed exports are filed: without an account on record the outbox keeps nothing. */
 function rememberAccount(d) {
-  return d.eval(`import('/src/api/exportOutbox.ts').then((m) => { m.rememberUser('qa-user-why'); return 'ok'; })`);
+  return d.eval(
+    `import('/src/api/exportOutbox.ts').then((m) => { m.rememberUser('qa-user-why'); return 'ok'; })`,
+  );
 }
 
 /** A program that opens `file` and shares it as `share` says ('None': nothing; 'Read': reading only). */
 async function holdFile(file, share) {
   const child = spawn(
     "powershell",
-    ["-NoProfile", "-Command",
-      `$f = [System.IO.File]::Open('${file.replaceAll("'", "''")}', 'Open', 'Read', '${share}'); 'HELD'; [Console]::Out.Flush(); Start-Sleep -Seconds 900`],
+    [
+      "-NoProfile",
+      "-Command",
+      `$f = [System.IO.File]::Open('${file.replaceAll("'", "''")}', 'Open', 'Read', '${share}'); 'HELD'; [Console]::Out.Flush(); Start-Sleep -Seconds 900`,
+    ],
     { stdio: ["ignore", "pipe", "pipe"], windowsHide: true },
   );
   await new Promise((resolve, reject) => {
@@ -234,13 +258,24 @@ async function pressTryAgain(t, name) {
   const encoders = exportProcesses().length;
   const card = await settle(t.d);
   const ms = performance.now() - t0;
-  t.note(`Try again: ${(ms / 1000).toFixed(1)} s, encoders seen just after: ${encoders}; card: ${short(card)}`);
+  t.note(
+    `Try again: ${(ms / 1000).toFixed(1)} s, encoders seen just after: ${encoders}; card: ${short(card)}`,
+  );
   return { card, encoders, ms };
 }
 
 async function pressElsewhere(t, name, folder, shot) {
   await t.d.click(`button[aria-label="save ${name} somewhere else"]`);
-  const picked = await dialogAsync(t.pid, ["-Kind", "folder", "-Title", "Save the video to", "-Path", folder, "-TimeoutMs", "60000"]);
+  const picked = await dialogAsync(t.pid, [
+    "-Kind",
+    "folder",
+    "-Title",
+    "Save the video to",
+    "-Path",
+    folder,
+    "-TimeoutMs",
+    "60000",
+  ]);
   if (!picked.ok) throw new Error(`the folder dialog: ${picked.reason}`);
   await sleep(700);
   const card = await settle(t.d);
@@ -272,8 +307,16 @@ function cannotSave({ name, base, existing, cause, elsewhereRefusesToo = false }
       try {
         let first = await go();
         let row = first.card.find((r) => r.name === base);
-        t.check("the dialog says Failed", first.end.status === "Failed" && !first.end.saved, first.end.status);
-        t.check("the card says the save failed and why (the folder / open-in-another-program sentence)", !!row?.text.includes(SAYS.storage), row?.text ?? "no row");
+        t.check(
+          "the dialog says Failed",
+          first.end.status === "Failed" && !first.end.saved,
+          first.end.status,
+        );
+        t.check(
+          "the card says the save failed and why (the folder / open-in-another-program sentence)",
+          !!row?.text.includes(SAYS.storage),
+          row?.text ?? "no row",
+        );
         t.check("the card offers Try again", !!row?.tryAgain, row?.text ?? "no row");
         t.check("the card offers Save somewhere else", !!row?.elsewhere, row?.text ?? "no row");
         t.note(`beside the file: ${readdirSync(dir).join(", ")}`);
@@ -285,8 +328,16 @@ function cannotSave({ name, base, existing, cause, elsewhereRefusesToo = false }
             try {
               const r = await pressElsewhere(t, base, also, "elsewhere-refused");
               row = r.card.find((x) => x.name === base);
-              t.check("a second folder that refuses writes says why again, with both buttons", !!row?.text.includes(SAYS.storage) && row.tryAgain && row.elsewhere, row?.text ?? short(r.card));
-              t.check("nothing was written there", readdirSync(also).length === 0, readdirSync(also).join(", "));
+              t.check(
+                "a second folder that refuses writes says why again, with both buttons",
+                !!row?.text.includes(SAYS.storage) && row.tryAgain && row.elsewhere,
+                row?.text ?? short(r.card),
+              );
+              t.check(
+                "nothing was written there",
+                readdirSync(also).length === 0,
+                readdirSync(also).join(", "),
+              );
             } finally {
               await undoAlso();
             }
@@ -295,13 +346,21 @@ function cannotSave({ name, base, existing, cause, elsewhereRefusesToo = false }
             const other = outDir(t, "elsewhere");
             const r = await pressElsewhere(t, base, other, "elsewhere-done");
             const got = whole(path.join(other, base), 30);
-            t.check("Save somewhere else delivers the whole video there", got.ok, `${got.detail}; ${short(r.card)}`);
+            t.check(
+              "Save somewhere else delivers the whole video there",
+              got.ok,
+              `${got.detail}; ${short(r.card)}`,
+            );
           }
           // A second failure of the same kind, for Try again with the cause still on.
           await undo();
           first = await go();
           row = first.card.find((r) => r.name === base);
-          t.check("it fails the same way a second time", !!row?.text.includes(SAYS.storage) && row.tryAgain, row?.text ?? short(first.card));
+          t.check(
+            "it fails the same way a second time",
+            !!row?.text.includes(SAYS.storage) && row.tryAgain,
+            row?.text ?? short(first.card),
+          );
         }
 
         if (row?.tryAgain) {
@@ -318,14 +377,24 @@ function cannotSave({ name, base, existing, cause, elsewhereRefusesToo = false }
             added = mp4s(dir).filter((n) => !before.includes(n));
             t.note(`Try again with the cause gone: new files ${added.join(", ") || "none"}`);
           }
-          const got = added.length ? whole(path.join(dir, added[0]), 30) : { ok: false, detail: "nothing delivered" };
+          const got = added.length
+            ? whole(path.join(dir, added[0]), 30)
+            : { ok: false, detail: "nothing delivered" };
           t.check("Try again delivers the whole video", added.length === 1 && got.ok, got.detail);
           await t.shot("try-again");
         } else t.check("Try again delivers the whole video", false, "no Try again button");
 
         await undo();
-        if (existing) t.check("the old file was never replaced", existsSync(file) && (await sha256(file)) === oldHash);
-        t.check("no partial is left beside it at the end", partialsIn(dir).length === 0, partialsIn(dir).join(", "));
+        if (existing)
+          t.check(
+            "the old file was never replaced",
+            existsSync(file) && (await sha256(file)) === oldHash,
+          );
+        t.check(
+          "no partial is left beside it at the end",
+          partialsIn(dir).length === 0,
+          partialsIn(dir).join(", "),
+        );
       } finally {
         await undo();
       }
@@ -351,8 +420,18 @@ function notices(d) {
 }
 
 export const scenarios = [
-  cannotSave({ name: "why-held-none", base: "Zebra quarterly plan.mp4", existing: true, cause: (file) => holdFile(file, "None") }),
-  cannotSave({ name: "why-held-read", base: "Lakshmi budget review.mp4", existing: true, cause: (file) => holdFile(file, "Read") }),
+  cannotSave({
+    name: "why-held-none",
+    base: "Zebra quarterly plan.mp4",
+    existing: true,
+    cause: (file) => holdFile(file, "None"),
+  }),
+  cannotSave({
+    name: "why-held-read",
+    base: "Lakshmi budget review.mp4",
+    existing: true,
+    cause: (file) => holdFile(file, "Read"),
+  }),
   {
     name: "why-held-before",
     group: "why",
@@ -362,7 +441,10 @@ export const scenarios = [
       await projectWith(t, "why held before", [{ file: t.fixtures.busy(12), at: 0 }]);
       const out = outDir(t);
       // The video is already open in another program when the person exports over it.
-      for (const [share, base] of [["Read", "Harbour promo.mp4"], ["None", "Grandma Ruth 80th.mp4"]]) {
+      for (const [share, base] of [
+        ["Read", "Harbour promo.mp4"],
+        ["None", "Grandma Ruth 80th.mp4"],
+      ]) {
         const file = path.join(out, base);
         copyFileSync(t.fixtures.red(), file);
         const old = await sha256(file);
@@ -370,9 +452,17 @@ export const scenarios = [
         try {
           const a = await attempt(t, file, { overwrite: true, shot: `held-before-${share}` });
           const row = a.card.find((r) => r.name === base);
-          t.check(`held (${share}) before Export: it says why`, (row?.text ?? a.end.error ?? "").includes(SAYS.storage),
-            row?.text ?? `no card; dialog: ${a.end.error}; details: ${(a.end.details ?? "").slice(0, 200)}`);
-          t.check(`held (${share}) before Export: Try again and Save somewhere else`, !!row?.tryAgain && !!row?.elsewhere, row?.text ?? "no card");
+          t.check(
+            `held (${share}) before Export: it says why`,
+            (row?.text ?? a.end.error ?? "").includes(SAYS.storage),
+            row?.text ??
+              `no card; dialog: ${a.end.error}; details: ${(a.end.details ?? "").slice(0, 200)}`,
+          );
+          t.check(
+            `held (${share}) before Export: Try again and Save somewhere else`,
+            !!row?.tryAgain && !!row?.elsewhere,
+            row?.text ?? "no card",
+          );
         } catch (e) {
           t.note(`held (${share}) before Export: ${e.message.slice(0, 600)}`);
           await t.shot(`held-before-${share}-stuck`);
@@ -380,11 +470,19 @@ export const scenarios = [
         } finally {
           await release();
         }
-        t.check(`held (${share}) before Export: the old file is untouched`, (await sha256(file)) === old);
+        t.check(
+          `held (${share}) before Export: the old file is untouched`,
+          (await sha256(file)) === old,
+        );
       }
     },
   },
-  cannotSave({ name: "why-read-only", base: "Grandma Ruth 80th.mp4", existing: true, cause: async (file) => readOnly(file) }),
+  cannotSave({
+    name: "why-read-only",
+    base: "Grandma Ruth 80th.mp4",
+    existing: true,
+    cause: async (file) => readOnly(file),
+  }),
   cannotSave({
     name: "why-folder-refuses",
     base: "Lakshmi wedding film.mp4",
@@ -412,8 +510,11 @@ export const scenarios = [
         },
         shot: "fresh",
       });
-      t.note(`fresh Save As, a file put there ${a.late ? "after the render" : "during the render"}: ${
-        (await sha256(file)) === red ? "kept" : "replaced"}; ${a.end.status}; folder: ${mp4s(dir).join(", ")}`);
+      t.note(
+        `fresh Save As, a file put there ${a.late ? "after the render" : "during the render"}: ${
+          (await sha256(file)) === red ? "kept" : "replaced"
+        }; ${a.end.status}; folder: ${mp4s(dir).join(", ")}`,
+      );
       t.note(`the dialog's details: ${(a.end.all ?? "").replace(/\s+/g, " ").slice(0, 400)}`);
 
       // A failed save, then Try again; while that renders, someone puts a file of the name there.
@@ -421,19 +522,34 @@ export const scenarios = [
       copyFileSync(t.fixtures.red(), second);
       let release = async () => {};
       try {
-        const b = await attempt(t, second, { overwrite: true, during: async () => (release = await holdFile(second, "Read")) });
+        const b = await attempt(t, second, {
+          overwrite: true,
+          during: async () => (release = await holdFile(second, "Read")),
+        });
         await release();
         rmSync(second, { force: true });
         const row = b.card.find((r) => r.name === path.basename(second));
-        if (!row?.tryAgain) return t.check("Try again is offered for the second failure", false, short(b.card));
+        if (!row?.tryAgain)
+          return t.check("Try again is offered for the second failure", false, short(b.card));
         await t.d.click(`button[aria-label="try again ${path.basename(second)}"]`);
-        await t.d.waitFor(`!!document.querySelector('[aria-label="exports"] button[aria-label^="cancel "]')`, 30_000).catch(() => {});
+        await t.d
+          .waitFor(
+            `!!document.querySelector('[aria-label="exports"] button[aria-label^="cancel "]')`,
+            30_000,
+          )
+          .catch(() => {});
         await sleep(500);
         copyFileSync(t.fixtures.green(), second);
         const rendering = exportProcesses().length;
         const card = await settle(t.d);
-        t.note(`the file was put there while ${rendering} encoder(s) ran; card: ${short(card)}; folder: ${mp4s(dir).join(", ")}`);
-        t.check("a file put under the name while Try again renders is not replaced", (await sha256(second)) === green, mp4s(dir).join(", "));
+        t.note(
+          `the file was put there while ${rendering} encoder(s) ran; card: ${short(card)}; folder: ${mp4s(dir).join(", ")}`,
+        );
+        t.check(
+          "a file put under the name while Try again renders is not replaced",
+          (await sha256(second)) === green,
+          mp4s(dir).join(", "),
+        );
       } finally {
         await release();
       }
@@ -453,7 +569,16 @@ export const scenarios = [
       const source = path.join(footage, "Grandma garden take.mp4");
       copyFileSync(t.fixtures.blue(), source);
       await openMenu(t.d, "File", "Import Media…");
-      const picked = await dialogAsync(t.pid, ["-Kind", "save", "-Title", "Link media*", "-Path", source, "-TimeoutMs", "60000"]);
+      const picked = await dialogAsync(t.pid, [
+        "-Kind",
+        "save",
+        "-Title",
+        "Link media*",
+        "-Path",
+        source,
+        "-TimeoutMs",
+        "60000",
+      ]);
       if (!picked.ok) throw new Error(`Import Media: ${picked.reason}`);
       let entry = null;
       for (let i = 0; i < 400 && !entry; i++) {
@@ -469,13 +594,30 @@ export const scenarios = [
       };
       const judge = (label, target, a) => {
         const row = a.card.find((r) => r.name === path.basename(target));
-        t.check(`${label}: the export fails (nothing is delivered)`, a.end.status === "Failed" && !existsSync(target), a.end.status);
-        t.check(`${label}: it says the clips couldn't be read`, (row?.text ?? a.end.error ?? "").includes(SAYS.source), row?.text ?? `no row; dialog: ${a.end.error}`);
+        t.check(
+          `${label}: the export fails (nothing is delivered)`,
+          a.end.status === "Failed" && !existsSync(target),
+          a.end.status,
+        );
+        t.check(
+          `${label}: it says the clips couldn't be read`,
+          (row?.text ?? a.end.error ?? "").includes(SAYS.source),
+          row?.text ?? `no row; dialog: ${a.end.error}`,
+        );
         t.note(`${label}: card buttons: tryAgain=${row?.tryAgain} elsewhere=${row?.elsewhere}`);
         return row;
       };
       try {
-        renameSync(source, away);
+        // The app may still be reading the new clip (thumbnails, waveform): wait until Windows lets it go.
+        for (let i = 0; ; i++) {
+          try {
+            renameSync(source, away);
+            break;
+          } catch (e) {
+            if (!["EBUSY", "EPERM", "EACCES"].includes(e.code) || i >= 120) throw e;
+            await sleep(500);
+          }
+        }
         try {
           const a = await attempt(t, file, { shot: "clip-moved-before" });
           const row = judge("moved before Export", file, a);
@@ -508,7 +650,10 @@ export const scenarios = [
           shot: "clip-moved-during",
         });
         if (moved && !b.late) judge("moved while it renders", during, b);
-        else t.note(`moved while it renders: not judged (${b.late ? "the render was over first" : "Windows would not move a file the render held"}); ${b.end.status}`);
+        else
+          t.note(
+            `moved while it renders: not judged (${b.late ? "the render was over first" : "Windows would not move a file the render held"}); ${b.end.status}`,
+          );
       } finally {
         await restore();
       }
@@ -520,7 +665,10 @@ export const scenarios = [
     named: true,
     async run(t) {
       const staged = process.env.ARTDADDY_QA_EXPORT_EXE;
-      if (!staged) return t.notRun("needs a staged build (ARTDADDY_QA_EXPORT_EXE): the helpers beside it are swapped for a stand-in");
+      if (!staged)
+        return t.notRun(
+          "needs a staged build (ARTDADDY_QA_EXPORT_EXE): the helpers beside it are swapped for a stand-in",
+        );
       await rememberAccount(t.d);
       const stage = path.dirname(staged);
       const tools = ["artdaddy-ffmpeg.exe", "artdaddy-ffprobe.exe"].map((n) => path.join(stage, n));
@@ -554,16 +702,35 @@ export const scenarios = [
           const row = a.card.find((r) => r.name === name);
           const note = await notices(t.d);
           await t.shot(`blocked-${files.length}-card`);
-          t.note(`${label}: dialog "${a.end.error}"; details: ${(a.end.details ?? "").slice(0, 200)}; notices: ${short(note)}`);
-          t.check(`${label}: the dialog names the blocked video helper`, !!a.end.error?.startsWith(SAYS.blocked), a.end.error ?? "");
-          if (row) t.check(`${label}: the card names it and offers no Try again`, row.text.includes(SAYS.blocked) && !row.tryAgain && !row.elsewhere, row.text);
+          t.note(
+            `${label}: dialog "${a.end.error}"; details: ${(a.end.details ?? "").slice(0, 200)}; notices: ${short(note)}`,
+          );
+          t.check(
+            `${label}: the dialog names the blocked video helper`,
+            !!a.end.error?.startsWith(SAYS.blocked),
+            a.end.error ?? "",
+          );
+          if (row)
+            t.check(
+              `${label}: the card names it and offers no Try again`,
+              row.text.includes(SAYS.blocked) && !row.tryAgain && !row.elsewhere,
+              row.text,
+            );
           else t.note(`${label}: no card row for it (failed before it was queued)`);
-          t.check(`${label}: nothing delivered, nothing half-made`, !existsSync(path.join(out, name)) && partialsIn(out).length === 0, readdirSync(out).join(", "));
+          t.check(
+            `${label}: nothing delivered, nothing half-made`,
+            !existsSync(path.join(out, name)) && partialsIn(out).length === 0,
+            readdirSync(out).join(", "),
+          );
           unblock();
           await sleep(1000);
         }
         const ok = await attempt(t, path.join(out, "after unblock.mp4"));
-        t.check("once the helper runs again, an export works without restarting the app", ok.end.status === "Done", ok.end.status);
+        t.check(
+          "once the helper runs again, an export works without restarting the app",
+          ok.end.status === "Done",
+          ok.end.status,
+        );
       } finally {
         unblock();
       }
@@ -578,17 +745,34 @@ export const scenarios = [
       const out = outDir(t);
       await learn(t, out);
       const saved = await t.d.eval(`localStorage.getItem('artdaddy-export-calibration-v4')`);
-      await t.d.eval(`import('/src/store/exportJob.ts').then((m) => { const s = m.useExportJob.getState();
+      await t.d
+        .eval(`import('/src/store/exportJob.ts').then((m) => { const s = m.useExportJob.getState();
         s.rememberCalibration({ ...s.calibrations[s.calibrations.length - 1], finalBytes: 1e9, temporaryBytes: 2e9 }); return s.calibrations.length; })`);
-      const native = await t.d.eval(`window.__TAURI_INTERNALS__.invoke('jobs_export_resources', { destination: ${JSON.stringify(path.join(out, "x.mp4"))} })`);
+      const native = await t.d.eval(
+        `window.__TAURI_INTERNALS__.invoke('jobs_export_resources', { destination: ${JSON.stringify(path.join(out, "x.mp4"))} })`,
+      );
       t.note(`this PC's real figures for the output folder: ${JSON.stringify(native)}`);
       const A = "aaaaaaaaaaaaaaaa";
       const B = "bbbbbbbbbbbbbbbb";
-      const two = (destination, scratch) => ({ destination_volume: A, scratch_volume: B, destination_free_bytes: destination, scratch_free_bytes: scratch });
-      const one = (free) => ({ destination_volume: A, scratch_volume: A, destination_free_bytes: free, scratch_free_bytes: free });
+      const two = (destination, scratch) => ({
+        destination_volume: A,
+        scratch_volume: B,
+        destination_free_bytes: destination,
+        scratch_free_bytes: scratch,
+      });
+      const one = (free) => ({
+        destination_volume: A,
+        scratch_volume: A,
+        destination_free_bytes: free,
+        scratch_free_bytes: free,
+      });
       const cases = [
         ["two drives, each with room for its part", two(1.5e9, 2.5e9), null],
-        ["two drives, the file's drive too small", two(5e8, 2.5e9), "Not enough space for the exported file"],
+        [
+          "two drives, the file's drive too small",
+          two(5e8, 2.5e9),
+          "Not enough space for the exported file",
+        ],
         ["two drives, the working drive too small", two(1.5e9, 1.5e9), "Not enough working space"],
         ["one drive without room for both", one(2.5e9), "Not enough space for the exported file"],
         ["one drive with room for both", one(5e9), null],
@@ -602,9 +786,17 @@ export const scenarios = [
             await startExport(t.d, t.pid, file);
             const q = await waitForQuestion(t.d, null, 10_000);
             t.note(`${label}: ${q ? `${q.title} | ${q.text}` : "no question"}`);
-            t.check(`${label}: ${title ? `asks "${title}" before anything starts` : "no question"}`, (q?.title ?? null) === title, q?.title ?? "no question");
+            t.check(
+              `${label}: ${title ? `asks "${title}" before anything starts` : "no question"}`,
+              (q?.title ?? null) === title,
+              q?.title ?? "no question",
+            );
             if (q) {
-              t.check(`${label}: nothing is encoding and nothing is written while it asks`, exportProcesses().length === 0 && !existsSync(file) && partialsIn(out).length === 0, readdirSync(out).join(", "));
+              t.check(
+                `${label}: nothing is encoding and nothing is written while it asks`,
+                exportProcesses().length === 0 && !existsSync(file) && partialsIn(out).length === 0,
+                readdirSync(out).join(", "),
+              );
               if (i === 1) await t.shot("space-question");
               await answer(t.d, "Cancel");
               await sleep(1000);
@@ -638,8 +830,17 @@ export const scenarios = [
         const end = await waitForEnd(t.d, { ms: 300_000 });
         await pressInDialog(t.d, "Close");
         const got = existsSync(file) ? whole(file, seconds) : { ok: false, detail: "no file" };
-        t.check(`${label}: exported`, end.status === "Done" && got.ok, `${end.status} ${end.error ?? ""} ${got.detail}`);
-        if (size && got.ok) t.check(`${label}: ${size}`, `${probe(file).video.width}x${probe(file).video.height}` === size, got.detail);
+        t.check(
+          `${label}: exported`,
+          end.status === "Done" && got.ok,
+          `${end.status} ${end.error ?? ""} ${got.detail}`,
+        );
+        if (size && got.ok)
+          t.check(
+            `${label}: ${size}`,
+            `${probe(file).video.width}x${probe(file).video.height}` === size,
+            got.detail,
+          );
       };
       await healthy("1080p mp4", path.join(out, "Healthy 1080p.mp4"), 12, "1920x1080");
       const old = path.join(out, "Healthy replace.mp4");
@@ -652,19 +853,40 @@ export const scenarios = [
       const target = outDir(t, "usb stick");
       run("subst.exe", [`${letter}:`, target]);
       try {
-        await healthy(`a drive letter (${letter}:)`, `${letter}:\\To the drive.mp4`, 12, "1920x1080");
+        await healthy(
+          `a drive letter (${letter}:)`,
+          `${letter}:\\To the drive.mp4`,
+          12,
+          "1920x1080",
+        );
       } finally {
         run("subst.exe", [`${letter}:`, "/D"]);
       }
 
       const bundle = path.join(out, "Healthy bundle.zip");
       await openMenu(t.d, "File", "Export Project Bundle (.zip)…");
-      const picked = await dialogAsync(t.pid, ["-Kind", "save", "-Title", "Export project bundle", "-Path", bundle, "-TimeoutMs", "60000"]);
+      const picked = await dialogAsync(t.pid, [
+        "-Kind",
+        "save",
+        "-Title",
+        "Export project bundle",
+        "-Path",
+        bundle,
+        "-TimeoutMs",
+        "60000",
+      ]);
       if (!picked.ok) throw new Error(`the bundle's Save As: ${picked.reason}`);
       for (let i = 0; i < 100 && !existsSync(bundle); i++) await sleep(200);
       await sleep(1000);
-      const listing = spawnSync("tar.exe", ["-tf", bundle], { encoding: "utf8", windowsHide: true });
-      t.check("the project bundle (.zip) is written and lists its files", listing.status === 0 && /timeline\.json/.test(listing.stdout), (listing.stdout || listing.stderr).replace(/\s+/g, " ").slice(0, 300));
+      const listing = spawnSync("tar.exe", ["-tf", bundle], {
+        encoding: "utf8",
+        windowsHide: true,
+      });
+      t.check(
+        "the project bundle (.zip) is written and lists its files",
+        listing.status === 0 && /timeline\.json/.test(listing.stdout),
+        (listing.stdout || listing.stderr).replace(/\s+/g, " ").slice(0, 300),
+      );
 
       await projectWith(t, "why healthy 4k", [{ file: t.fixtures.busy4k(10), at: 0 }]);
       await healthy("4K mp4", path.join(out, "Healthy 4K.mp4"), 10, "3840x2160");
@@ -676,11 +898,14 @@ export const scenarios = [
     named: true,
     async run(t) {
       await rememberAccount(t.d);
-      const bodies = await t.d.eval(`Promise.all([import('/src/api/exportOutbox.ts'), import('/src/api/exportEvents.ts')]).then(([o, e]) =>
+      const bodies = await t.d
+        .eval(`Promise.all([import('/src/api/exportOutbox.ts'), import('/src/api/exportEvents.ts')]).then(([o, e]) =>
         o.pendingReports().map((r) => e.wireBody(e.composeBody(r.body) ?? r.body)))`);
       writeFileSync(path.join(t.dir, "outbox-wire.json"), JSON.stringify(bodies, null, 2));
       const failed = bodies.filter((b) => b.status === "failed");
-      t.note(`${bodies.length} reports wait in the outbox, ${failed.length} failed; reasons: ${[...new Set(failed.map((b) => b.reason_code))].join(", ")}`);
+      t.note(
+        `${bodies.length} reports wait in the outbox, ${failed.length} failed; reasons: ${[...new Set(failed.map((b) => b.reason_code))].join(", ")}`,
+      );
       for (const b of failed) t.note(`${b.reason_code}: ${b.error}`);
       t.check("there are failure reports to read", failed.length > 0, `${failed.length}`);
       const forbidden = new RegExp(
@@ -689,20 +914,33 @@ export const scenarios = [
       );
       // Judged on each text value, not on its JSON: a JSON newline after "failed:" reads like a drive path.
       const leaks = (value) =>
-        typeof value === "string" ? forbidden.test(value) : !!value && typeof value === "object" && Object.values(value).some(leaks);
+        typeof value === "string"
+          ? forbidden.test(value)
+          : !!value && typeof value === "object" && Object.values(value).some(leaks);
       const leaking = bodies.filter(leaks);
-      t.check("no report carries a file name, a folder name or a path", leaking.length === 0, JSON.stringify(leaking.slice(0, 3)).slice(0, 600));
+      t.check(
+        "no report carries a file name, a folder name or a path",
+        leaking.length === 0,
+        JSON.stringify(leaking.slice(0, 3)).slice(0, 600),
+      );
 
       // The same reports as they leave: capture the POSTs (to the loopback stand-in) with a token set for the flush.
       const sent = [];
       t.d.onEvent = (m) => {
-        if (m.method === "Network.requestWillBeSent" && /\/telemetry\/export$/.test(m.params.request.url))
+        if (
+          m.method === "Network.requestWillBeSent" &&
+          /\/telemetry\/export$/.test(m.params.request.url)
+        )
           sent.push({ url: m.params.request.url, body: m.params.request.postData ?? "" });
       };
       try {
         await t.d.cdp.send("Network.enable", { maxPostDataSize: 65536 });
-        await t.d.eval(`import('/src/api/auth.ts').then((m) => { window.__qaUndo = m.setClerkTokenProvider(async () => 'qa-fake-token'); return 'ok'; })`);
-        await t.d.eval(`import('/src/api/exportEvents.ts').then((m) => m.flushExportReports()).then(() => 'ok')`);
+        await t.d.eval(
+          `import('/src/api/auth.ts').then((m) => { window.__qaUndo = m.setClerkTokenProvider(async () => 'qa-fake-token'); return 'ok'; })`,
+        );
+        await t.d.eval(
+          `import('/src/api/exportEvents.ts').then((m) => m.flushExportReports()).then(() => 'ok')`,
+        );
         await sleep(3000);
       } finally {
         await t.d.eval(`(window.__qaUndo?.(), 'ok')`);
@@ -710,7 +948,9 @@ export const scenarios = [
         t.d.onEvent = null;
       }
       writeFileSync(path.join(t.dir, "sent.json"), JSON.stringify(sent, null, 2));
-      t.note(`${sent.length} report POSTs captured, to ${[...new Set(sent.map((s) => new URL(s.url).host))].join(", ")}`);
+      t.note(
+        `${sent.length} report POSTs captured, to ${[...new Set(sent.map((s) => new URL(s.url).host))].join(", ")}`,
+      );
       const parsed = (body) => {
         try {
           return JSON.parse(body);
@@ -718,7 +958,15 @@ export const scenarios = [
           return body;
         }
       };
-      if (sent.length) t.check("what was sent carries no file name, folder name or path", !sent.some((s) => leaks(parsed(s.body))), sent.map((s) => s.body).join(" ").slice(0, 600));
+      if (sent.length)
+        t.check(
+          "what was sent carries no file name, folder name or path",
+          !sent.some((s) => leaks(parsed(s.body))),
+          sent
+            .map((s) => s.body)
+            .join(" ")
+            .slice(0, 600),
+        );
     },
   },
 ];
@@ -726,7 +974,9 @@ export const scenarios = [
 /** The library entry linked to `source`, once the app has saved it. */
 function linkedEntry(project, source) {
   try {
-    const clips = JSON.parse(readFileSync(path.join(project.dir, "internals", "library.json"), "utf8")).clips ?? [];
+    const clips =
+      JSON.parse(readFileSync(path.join(project.dir, "internals", "library.json"), "utf8")).clips ??
+      [];
     return clips.find((c) => path.resolve(String(c.path)) === path.resolve(source)) ?? null;
   } catch {
     return null;
