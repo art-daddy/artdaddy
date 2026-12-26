@@ -57,7 +57,8 @@ const dir = (name) => {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const TOAST = "div.fixed.bottom-9";
 const BUNDLE = "Export Project Bundle (.zip)…";
-const SUGGESTED = "sweep_qa-export paths.zip";
+// The bundle's suggested name (the project's, with brand.ts PACKAGE_EXT); Windows may hide its .zip in the box.
+const SUGGESTED = "sweep_qa-export paths.artdaddy.zip";
 const HOME_PLACES = [path.join(os.homedir(), "Documents"), path.join(os.homedir(), "Downloads")];
 
 const results = [];
@@ -235,6 +236,7 @@ Add-Type -Namespace QaW -Name Win -MemberDefinition @'
 [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern System.IntPtr FindWindowW(string cls, string title);
 [DllImport("user32.dll")] public static extern bool PostMessage(System.IntPtr h, uint m, System.IntPtr w, System.IntPtr l);
 [DllImport("user32.dll")] public static extern bool SetForegroundWindow(System.IntPtr h);
+[DllImport("user32.dll")] public static extern bool ShowWindowAsync(System.IntPtr h, int cmd);
 [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, System.UIntPtr extra);
 '@
 `;
@@ -246,12 +248,15 @@ function ps(script) {
 }
 const FRONT_PID = "$f = [QaW.Win]::GetForegroundWindow(); $p = [uint32]0; [void][QaW.Win]::GetWindowThreadProcessId($f, [ref]$p)";
 function windowState(h, dialog = 0) {
-  const [iconic, visible, front, frontPid, dialogVisible] = ps(
-    `$h = [IntPtr]${h}; ${FRONT_PID}; "$([QaW.Win]::IsIconic($h))|$([QaW.Win]::IsWindowVisible($h))|$($f -eq $h)|$p|$([QaW.Win]::IsWindowVisible([IntPtr]${dialog}))"`,
+  const [iconic, visible, front, frontPid, dialogVisible, dialogFront] = ps(
+    `$h = [IntPtr]${h}; $g = [IntPtr]${dialog}; ${FRONT_PID}; "$([QaW.Win]::IsIconic($h))|$([QaW.Win]::IsWindowVisible($h))|$($f -eq $h)|$p|$([QaW.Win]::IsWindowVisible($g))|$($f -eq $g)"`,
   ).split("|");
-  return { iconic: iconic === "True", visible: visible === "True", front: front === "True", frontPid: Number(frontPid), dialogVisible: dialogVisible === "True" };
+  return { iconic: iconic === "True", visible: visible === "True", front: front === "True", frontPid: Number(frontPid), dialogVisible: dialogVisible === "True", dialogFront: dialogFront === "True" };
 }
+/** The title bar's minimize button. */
 const minimize = (h) => ps(`[void][QaW.Win]::PostMessage([IntPtr]${h}, 0x0112, [IntPtr]0xf020, [IntPtr]::Zero)`);
+/** A window with a modal dialog up is disabled and ignores its title bar; the shell minimizes it with ShowWindow. */
+const shellMinimize = (h) => ps(`[void][QaW.Win]::ShowWindowAsync([IntPtr]${h}, 6)`);
 
 /** A window of this run's own, put in front of everything, as another program a person works in would be. */
 function otherWindow() {
@@ -382,7 +387,7 @@ try {
     const before = entries(b1);
     const r = await bundle(d, "", { cancel: true });
     check("4", "bundle cancelled: the project's name suggested, nothing written, no message left",
-      r.answered.suggested === SUGGESTED && r.toast === null && newEntries(b1, before).length === 0,
+      [SUGGESTED, SUGGESTED.replace(/\.zip$/, "")].includes(r.answered.suggested) && r.toast === null && newEntries(b1, before).length === 0,
       JSON.stringify({ suggested: r.answered.suggested, toast: r.toast, made: newEntries(b1, before) }));
   });
 
@@ -501,7 +506,7 @@ while ($x -eq [IntPtr]::Zero -and [DateTime]::UtcNow -lt $e) { $x = [QaW.Win]::F
 "$([long]$x)"`);
     if (dialog === "0") throw new Error("the Save dialog never opened");
     await sleep(500);
-    minimize(h);
+    shellMinimize(h);
     await sleep(1500);
     const before = windowState(h, dialog);
     const r = await secondStart(h);
@@ -520,6 +525,7 @@ while ($x -eq [IntPtr]::Zero -and [DateTime]::UtcNow -lt $e) { $x = [QaW.Win]::F
     const parent = dir("saveas-parent");
     const dest = path.join(parent, "Saved Project Ünï");
     const clipsIn = (at) => (savedTimeline({ dir: at })?.tracks ?? []).flatMap((t) => t.clips ?? []).length;
+    const placed = clipsIn(projectDir(project.id)); // the video and its audio
     await noToast(d);
     await openMenu(d, "File", "Save Project As…");
     const dialog = saveDialog("Save project as", "-Path", dest);
@@ -529,8 +535,8 @@ while ($x -eq [IntPtr]::Zero -and [DateTime]::UtcNow -lt $e) { $x = [QaW.Win]::F
     await place(d, { id: project.id, dir: dest }, clip, "v1", 4 * 30);
     const stray = strayFolders(dest);
     check("8", "Save Project As: the project goes on in the new folder, the original stays",
-      toast === `Saved to ${dest}` && entries(parent).join() === "Saved Project Ünï\\" && clipsIn(dest) === 2 && clipsIn(projectDir(project.id)) === 1 && stray.length === 0,
-      JSON.stringify({ toast, parent: entries(parent), newClips: clipsIn(dest), original: clipsIn(projectDir(project.id)), stray }));
+      toast === `Saved to ${dest}` && entries(parent).join() === "Saved Project Ünï\\" && placed > 0 && clipsIn(dest) === 2 * placed && clipsIn(projectDir(project.id)) === placed && stray.length === 0,
+      JSON.stringify({ toast, parent: entries(parent), placed, newClips: clipsIn(dest), original: clipsIn(projectDir(project.id)), stray }));
   });
 
   // ── project 2: long enough to reload the page while it exports ──
