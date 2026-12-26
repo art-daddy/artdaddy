@@ -2579,8 +2579,7 @@ impl Supervisor {
 
   /// Whether a film kept for another try holds its name against no export (art-daddy/backlog#545): it waits in its partial, and its
   /// next save replaces nothing at that name (`move_into_place`). One whose partial is gone, or whose move is under way, may be at
-  /// that name, and holds it. The page lets go of a kept film's name unless its move is under way (`setAside`, exportQueue.ts),
-  /// and leaves the look at its partial to this.
+  /// that name, and holds it. The page's `setAside` (exportQueue.ts) is the same rule.
   fn set_aside(&self, delivery: &ExportDelivery) -> bool {
     matches!(delivery.state.as_str(), "prepared" | "verified") && self.films().kept.contains(&delivery.id) &&
       !matches!(entry_at(Path::new(&delivery.stage_path)), Ok(false))
