@@ -9,8 +9,8 @@
       "resources/fonts/*",
       "resources/brand/*",
       "resources/speech/*",
-      "resources/whisper/*",
-      "resources/licences/**/*"
+      "resources/licences/**/*",
+      "resources/whisper/*"
     ]
   }
 }
