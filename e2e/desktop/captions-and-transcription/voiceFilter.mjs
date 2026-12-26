@@ -61,9 +61,9 @@
 // - ARTDADDY_QA_GATE: optional command whose first line of output is kept beside each time (a busy-PC check).
 // - ARTDADDY_QA_VAD_ONLY=V9: only V9 and V10 after a restart (a project with the music, then a start without the filter's model).
 // - ARTDADDY_QA_VAD_ONLY=A: Part A only. ARTDADDY_QA_VAD_ONLY=V11b: only the reload during the filter's own launch, in a
-//   fresh session. ARTDADDY_QA_VAD_ONLY=V13: only V13, in a fresh session.
-// - V13 also needs ARTDADDY_QA_OTHER_SPEECH (without it V13 is "not run"). voiceFilterQa.mjs fetches it, and the speech
-//   model, for a machine that has neither.
+//   fresh session. ARTDADDY_QA_VAD_ONLY=V13 or V14: only that row, in a fresh session.
+// - V13 and V14 also need ARTDADDY_QA_OTHER_SPEECH (without it they are "not run"). voiceFilterQa.mjs fetches it, and
+//   the speech model, for a machine that has neither.
 // - One real-app run at a time on a shared PC: run it inside the PC's real-app slot or lock. It refuses to start
 //   while another ArtDaddy runs.
 // - Projects are named `sweep_qa-export vad84 …` and removed through the app at the end.
@@ -202,6 +202,8 @@ const MUSIC =
   "+0.25*sin(2*PI*t*110*pow(2,mod(floor(t/2),4)*5/12))" +
   "+0.5*sin(2*PI*t*55)*exp(-mod(t,0.5)*18)" +
   "+0.06*(random(0)-0.5)*exp(-mod(t+0.25,0.5)*50)";
+/** V14: the length of a stream's "starting soon" intro. */
+const LONG_INTRO_S = 120;
 const SOUP =
   "Good morning, and welcome back to the channel. Today we are making a simple vegetable soup that takes about " +
   "thirty minutes from start to finish. First, wash two carrots, one onion, and a handful of green beans. Cut the " +
@@ -423,6 +425,10 @@ function makeInputs() {
         "late_batch_en.wav",
       ),
     };
+    // V14: the same speech alone, then after a long intro.
+    const long = concat(p("long.wav"), [music(p("mlong.wav"), LONG_INTRO_S), head]);
+    inputs.longControl = { file: stamped(head, `nointro_${language}.wav`), language };
+    inputs.longIntro = { file: stamped(long, `longintro_${language}.wav`), language };
   }
   inputs.offSpeech = {
     file: stamped(
@@ -1143,6 +1149,45 @@ async function lateRows(d, app, project, inputs) {
   });
 }
 
+/** V14: a long music intro costs little: the engine need not decode music the filter has already heard as no voice.
+ *  Judged against the same speech without the intro, in the same session, so the PC's speed does not matter. */
+async function longRows(d, app, project, inputs) {
+  if (!inputs.longIntro) {
+    report.notRun.push("V14: no non-English ARTDADDY_QA_OTHER_SPEECH");
+    return;
+  }
+  const lang = inputs.longIntro.language;
+  const one = async (input, label) => {
+    const r = await importAndKeep(d, project, [input.file]);
+    const ms = r.fresh.length ? Math.round(Math.max(...r.fresh.map((f) => f.mtime)) - r.t0) : null;
+    if (ms !== null)
+      time(`captions: voice filter: import to transcript kept, ${label} (dev build)`, ms);
+    const e = r.fresh.map(entryFacts);
+    report.launches[label] = r.launches.map(brief);
+    return {
+      ms,
+      ok: e.length === 1 && e[0].language === lang && (scriptShare(e[0].text, lang) ?? 1) >= 0.7,
+      facts: {
+        ms,
+        kept: e.map((x) => ({ language: x.language, text: x.text.slice(0, 120) })),
+        launches: report.launches[label],
+      },
+    };
+  };
+  const control = await one(inputs.longControl, "speech with no intro");
+  const long = await one(inputs.longIntro, `speech after ${LONG_INTRO_S} s of music`);
+  check(
+    `V14: speech after ${LONG_INTRO_S} s of music is kept as ${lang}, in its own script`,
+    control.ok && long.ok,
+    JSON.stringify({ control: control.facts, long: long.facts }),
+  );
+  check(
+    `V14: ${LONG_INTRO_S} s of music before the speech adds little to the wait (at most 2x + 15 s)`,
+    control.ms !== null && long.ms !== null && long.ms <= 2 * control.ms + 15_000,
+    JSON.stringify({ noIntroMs: control.ms, longIntroMs: long.ms }),
+  );
+}
+
 /** Part A, in a session of its own, first: the four rows that failed on 3156e88e (the one-word answers, word-by-word
  *  captions, the switch turned off while a filtered run is in flight, a reload during the decode). A reload that leaves
  *  the session without the filter changes every row after it, so Part B runs after a restart. */
@@ -1545,6 +1590,11 @@ async function main() {
     if (process.env.ARTDADDY_QA_VAD_ONLY === "V13") {
       main = await newProject(d, "vad84 late");
       await lateRows(d, app, main, inputs);
+      return;
+    }
+    if (process.env.ARTDADDY_QA_VAD_ONLY === "V14") {
+      main = await newProject(d, "vad84 long");
+      await longRows(d, app, main, inputs);
       return;
     }
     // ── Part A, first: the rows that failed on 3156e88e, in a session of their own ──
@@ -2239,6 +2289,9 @@ async function main() {
 
     // ── V13: speech that starts after a long intro, in a project of its own ──
     await lateRows(d, app, await newProject(d, "vad84 late"), inputs);
+
+    // ── V14: what a long intro costs, in a project of its own ──
+    await longRows(d, app, await newProject(d, "vad84 long"), inputs);
 
     // ── V9: the filter cannot start: its model is not in the install ──
     await v9Rows();

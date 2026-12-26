@@ -2,9 +2,10 @@
 // language other than English, such as the QA VM: both are fetched (free, pinned downloads), the model the app's way
 // (same file, same checksum as src/tools/modelManifest.ts), and removed again after the run.
 //
-//   node --experimental-websocket e2e/desktop/captions-and-transcription/voiceFilterQa.mjs [late]
+//   node --experimental-websocket e2e/desktop/captions-and-transcription/voiceFilterQa.mjs [late|long]
 //
-// `late` runs only V13 (speech in another language after 27 s of music, art-daddy/backlog#325). The other language is
+// `late` runs only V13 (speech in another language after 27 s of music, art-daddy/backlog#325) and `long` only V14 (what
+// 2 minutes of music before it cost). The other language is
 // Japanese: five FLEURS ja_jp test recordings (Google, CC BY 4.0, huggingface.co/datasets/google/fleurs), joined.
 // The run's report and logs are copied into QA_RUN_DIR when it is set.
 import { spawnSync } from "node:child_process";
@@ -126,6 +127,7 @@ try {
     ARTDADDY_QA_OTHER_LANGUAGE: "ja",
   };
   if (process.argv[2] === "late") env.ARTDADDY_QA_VAD_ONLY = "V13";
+  if (process.argv[2] === "long") env.ARTDADDY_QA_VAD_ONLY = "V14";
   const harness = path.join(
     root,
     "e2e",
