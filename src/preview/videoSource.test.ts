@@ -340,6 +340,100 @@ describe("a file the preview cannot open says why, in a word", () => {
     result.source.close();
   });
 
+  // A lighter copy can be deleted or cut short while it plays (art-daddy/backlog#335). Its reader says so, for the
+  // original to take over: without a word the picture would stand still.
+  it.each([
+    ["comes back short", () => serve(whole.subarray(0, 1200))],
+    ["is refused", () => vi.stubGlobal("fetch", async () => new Response("", { status: 404 }))],
+  ])("a read of frames that %s is told, but not once the source is closed", async (_, spoil) => {
+    vi.stubGlobal(
+      "VideoDecoder",
+      class {
+        state = "configured";
+        configure() {}
+        decode() {}
+        flush() {
+          return Promise.resolve();
+        }
+        close() {
+          this.state = "closed";
+        }
+      },
+    );
+    vi.stubGlobal("EncodedVideoChunk", class {});
+    const open = async () => {
+      serve(whole);
+      const told = vi.fn();
+      const source = new VideoSource("C:/media/lighter.mp4", undefined, told);
+      await source.whenReady();
+      return { source, told };
+    };
+    const quiet = () => new Promise((resolve) => setTimeout(resolve, 20));
+
+    const playing = await open();
+    playing.source.pump(0);
+    await quiet();
+    expect(playing.told).not.toHaveBeenCalled();
+    spoil();
+    playing.source.pump(1);
+    await vi.waitFor(() => expect(playing.told).toHaveBeenCalled());
+    playing.source.close();
+
+    const closed = await open();
+    spoil();
+    closed.source.pump(0);
+    closed.source.close();
+    await quiet();
+    expect(closed.told).not.toHaveBeenCalled();
+  });
+
+  // A lighter copy counts in ticks of its own and may start elsewhere, and on screen it stands for its original.
+  it("shows a lighter copy's pictures at its original's ticks, and ends where the original ends", async () => {
+    serve(new Uint8Array(readFileSync("e2e/ui/fixtures/stream/ten_frames.mp4"))); // from 1024 on, 512 of 15360 each
+    vi.stubGlobal(
+      "VideoDecoder",
+      class {
+        state = "configured";
+        constructor(private readonly init: { output: (frame: unknown) => void }) {}
+        configure() {}
+        decode(chunk: { timestamp: number }) {
+          queueMicrotask(() => this.init.output({ timestamp: chunk.timestamp, close() {} }));
+        }
+        flush() {
+          return Promise.resolve();
+        }
+        close() {
+          this.state = "closed";
+        }
+      },
+    );
+    vi.stubGlobal(
+      "EncodedVideoChunk",
+      class {
+        readonly timestamp: number;
+        constructor(init: { timestamp: number }) {
+          this.timestamp = init.timestamp;
+        }
+      },
+    );
+    // The last picture of the original is shown for less than the others.
+    const clock = { timescale: 30000, start: 7007, end: 7007 + 9600 };
+    const source = new VideoSource("C:/media/lighter.mp4", undefined, undefined, clock);
+    try {
+      await source.whenReady();
+      expect(source.end).toBe(9600 / 30000);
+      const seen: Array<number | undefined> = [];
+      for (let i = 0; i < 10; i++) {
+        seen.push((await source.frameAt((i * 1000) / 30000))?.timestamp);
+        seen.push((await source.frameAt((i * 1000 + 999) / 30000))?.timestamp); // its last tick
+      }
+      const at = (i: number) => Math.round(((7007 + i * 1000) * 1e6) / 30000);
+      expect(seen).toEqual(Array.from({ length: 10 }, (_, i) => [at(i), at(i)]).flat());
+    } finally {
+      source.close();
+    }
+  });
+
   // art-daddy/backlog#294: handed a stream it cannot decode (a 4K HEVC original while its copy was made, in Edge 158),
   // the preview started a decoder that failed on every frame and re-read the file to feed it: 250 to 305 range reads.
   describe("a stream this web view says it cannot decode", () => {

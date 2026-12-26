@@ -3,7 +3,9 @@
 // missing field throws instead of being patched with a default. Two kinds of drift are tolerated
 // because the server and the app ship separately: a field the app does not know is ignored, and a
 // field a newer app expects from an older server (`launch_eligible`, a plan's `includes`, the plans'
-// `free`) has a stated safe default.
+// `free`) has a stated safe default. What an older server does not know about a change of plan (the
+// plans' `seen_fields`, a preview's `scheduled_plan` and `current_renews_at`) stays absent: null would
+// say that no switch is set, and nobody said so.
 import { ArtDaddyError } from "../lib/errors";
 import type {
   AttemptState,
@@ -144,6 +146,10 @@ export function parsePlans(value: unknown): PlansView {
   const o = obj(value, "plans");
   const plans = o.plans;
   if (!Array.isArray(plans)) throw new BillingParseError("plans.plans is not a list");
+  const facts = o.seen_fields;
+  if (facts !== undefined && !(Array.isArray(facts) && facts.every((f) => typeof f === "string"))) {
+    throw new BillingParseError("plans.seen_fields is not a list of names");
+  }
   return {
     mode: oneOf(o, "mode", MODES, "plans"),
     plans: plans.map(plan),
@@ -152,6 +158,7 @@ export function parsePlans(value: unknown): PlansView {
     upgrade_collection: str(o, "upgrade_collection", "plans"),
     // An older server sends no free entry, and the lists then show none. A null one is malformed.
     free: o.free === undefined ? null : freeTier(o.free),
+    ...(facts === undefined ? {} : { seen_fields: facts as string[] }),
   };
 }
 
@@ -240,6 +247,12 @@ export function parsePlanPreview(value: unknown): PlanPreviewView {
     renews_at: numOrNull(o, "renews_at", "preview"),
     effective_at: numOrNull(o, "effective_at", "preview"),
     new_price_cents: numOrNull(o, "new_price_cents", "preview"),
+    ...(o.scheduled_plan === undefined
+      ? {}
+      : { scheduled_plan: strOrNull(o, "scheduled_plan", "preview") }),
+    ...(o.current_renews_at === undefined
+      ? {}
+      : { current_renews_at: numOrNull(o, "current_renews_at", "preview") }),
   };
 }
 

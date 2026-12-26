@@ -96,6 +96,14 @@ export async function appWorkRoot(): Promise<string> {
   return joinPath(await appCacheDir(), "work");
 }
 
+/** The lighter copies of large videos (preview/lighterCopy.ts), beside the cache
+ *  (`%LOCALAPPDATA%\com.artdaddy.app\lighter` on Windows). Not inside it: gigabytes of pictures would push every
+ *  transcript out of its budget. */
+export async function appLighterRoot(): Promise<string> {
+  const { appCacheDir } = await import("@tauri-apps/api/path");
+  return joinPath(await appCacheDir(), "lighter");
+}
+
 // Windows reserves these device names case-insensitively (con, prn, aux, nul,
 // com0-9, lpt0-9) -- a file/dir named one of them doesn't name a real path.
 const RESERVED_DEVICE = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])$/i;

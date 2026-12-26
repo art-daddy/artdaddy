@@ -6,6 +6,7 @@ import { vi } from "vitest";
 
 import { useExportJob } from "../store/exportJob";
 import { findChip, markChipSuspect, type ChipVerdict } from "../timeline/chipTest";
+import { AS_STORED_ENTRIES } from "../timeline/decodedFrames";
 import { ensureTimeline } from "../timeline/engine";
 import {
   dismissExport,
@@ -161,6 +162,10 @@ export async function setupExport() {
   const runner: CommandRunner = {
     run: async (program, args): Promise<CommandResult> => {
       if (program === "ffprobe") {
+        // The load's fresh read of whether ffmpeg adds a filter of its own to the source (decodedFrames.ts): an ordinary file, so the export
+        // keeps the graph of a clip whose picture size changes.
+        if (args.includes(AS_STORED_ENTRIES))
+          return { code: 0, stdout: '{"streams":[{}],"frames":[{"width":1920}]}', stderr: "" };
         const spec = jobs?.submitted.find((submitted) => submitted.meta.stagePath === args.at(-1));
         const unmade = jobs && spec ? unmadeChecks.get(jobs)?.get(spec.id) : undefined;
         if (unmade && checkRunOf(args) === unmade.at) {

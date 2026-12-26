@@ -2,7 +2,8 @@
 // page as a release build serves it (`vite build --mode e2e`, served at the shell's devUrl: no dev server, no dev seam).
 // Judged on what a person sees and on what the app keeps. In the shipped dialog (the new settings view) nothing is said of
 // the time before the click: a person reads it on the export card above the chat ("Expected: …, from earlier exports on
-// this PC", shown only when it is not a guess, and "Using a gentler setting to fit this PC's memory" for the gentle rung)
+// this PC", shown only when it is sure: three exports of exactly its kind on this PC said it, and a rough guess is left
+// out, art-daddy/backlog#366; and "Using a gentler setting to fit this PC's memory" for the gentle rung)
 // and in the questions Export asks ("This export will take many hours"). What the app keeps is the export history in the
 // web view's own storage (localStorage `artdaddy-export-calibration-v4`) and the delivered file. Every export runs on the
 // processor (the Graphics chip switch at Off, as the export lane's stall journeys do), so the encoder a run is learned
@@ -21,14 +22,16 @@
 //   look        a history left by another build loads: the page works and Export opens
 //   backstop    then two exports of P (the app picks the encoder): what they learned, what the history keeps, and what the
 //               second one's card expects
-//   normal      three exports of P: what each learned, and what the third one's card expects
-//   shortstall  an export of P whose encoder is held for under a minute before its first picture (no question: the rule waits 5
-//               min there): what is learned of it, and do the exports of P after it expect P's own time (under a minute)?
+//   normal      four exports of P: what each learned, that the third one's card says no time (two exports of P make a rough
+//               guess, which the card leaves out), and what the fourth one's card expects
+//   shortstall  after three exports of P, an export of P whose encoder is held for under a minute before its first picture (no
+//               question: the rule waits 5 min there): what is learned of it, and do the exports of P after it expect P's own
+//               time (under a minute)?
 //   nearstall   after one normal export of P, an export of P held 4 min before its first picture (no question: the rule waits
 //               5 min there), then Q: is it asked "This export will take many hours", and is its estimate hours?
 //   underrule   a probe of what the rule leaves: after one normal export of P, P held 15 s before its first picture (under the
 //               20 s a standstill must last), two normal exports of P, then Q: what is learned, does it count, what is Q told?
-//   stall       the owner's case: after one normal export of P, an export of P whose encoder stands still (the slow-PC shim
+//   stall       the owner's case: after three normal exports of P, an export of P whose encoder stands still (the slow-PC shim
 //               suspends it), the no-progress question, Keep waiting, it moves again and finishes; then Export again for P,
 //               and for Q, pressing Export to see whether "This export will take many hours" is asked
 //   heavy       an old saved history (a build before the rule): the heavy project's sample, gentle rung, a memory peak the
@@ -273,14 +276,15 @@ function timeSaid(text) {
 /** What Q is told before it runs, held to the card's done-when (art-daddy/backlog#366): one bad sample no longer turns a later
  *  estimate into hours. Q is 400 times P, so P's own pace makes it tens of minutes. When that is over twice Q's length the app
  *  picks the faster setting for Q ("Using light compression to save time"), another kind with no sample yet, so the card shows
- *  no time at all: nothing is said of hours, and the detail says so. */
+ *  no time at all: nothing is said of hours, and the detail says so. From fewer than three exports of P's kind on this PC Q's
+ *  time is a rough guess, which the card leaves out as well: no time, so no hours either. */
 const Q_HOURS_NOT = (row, long) => {
   const seconds = timeSaid(long.asked ? long.asked.text : long.card?.expected);
-  const lighter = !long.asked && !long.card?.expected && /light compression/.test(long.card?.text ?? "");
+  const noTime = !long.asked && !long.card?.expected && !!long.card?.text;
   return check(
     row,
-    "Q is not told hours: the time its question or card names is under an hour (on the faster setting no time is shown)",
-    seconds !== null ? seconds < 3600 : lighter,
+    "Q is not told hours: the time its question or card names is under an hour (no time is shown on the faster setting, or for a rough guess)",
+    seconds !== null ? seconds < 3600 : noTime,
     long.asked ? `${long.asked.title}: ${long.asked.text}` : long.card?.expected ? `card "${long.card.expected}"` : `card "${long.card?.text ?? null}"`,
   );
 };
@@ -506,22 +510,29 @@ async function rowNormal(d) {
   const before = await historyOf(d);
   const p = await projectWith(d, "normal", P());
   const runs = [];
-  for (const n of [1, 2, 3]) runs.push(await exportOnce(d, "normal", `normal-${n}.mp4`));
+  // Four: three exports of P make its time sure (art-daddy/backlog#366: from three of exactly its kind); from two, the third
+  // export's time is a rough guess, which the card leaves out.
+  for (const n of [1, 2, 3, 4]) runs.push(await exportOnce(d, "normal", `normal-${n}.mp4`));
   const after = await historyOf(d);
   const added = after.slice(before.length);
   const files = [];
   for (const r of runs) files.push({ name: path.basename(r.file), sha256: await sha256(r.file), duration: probe(r.file).duration, decodes: decodesCleanly(r.file).ok });
   report.rowsRun.normal = { project: p.id, clip: p.clip, runs, added: brief(added), files };
   check("normal", "the exports finished", runs.every((r) => r.status === "Done"), runs.map((r) => r.status).join(", "));
-  check("normal", "each export added one sample to the history", added.length === 3, `${before.length} -> ${after.length}`);
+  check("normal", "each export added one sample to the history", added.length === 4, `${before.length} -> ${after.length}`);
   const learned = added.map((c) => round1(c.elapsedSeconds));
-  check("normal", "each learned time is a real span of that export (more than 0, at most Export-press-to-Done)", learned.length === 3 && learned.every((e, i) => e > 0 && e <= runs[i].fromPress + 0.5), { learned, fromPress: runs.map((r) => r.fromPress), saveToDone: runs.map((r) => r.took) });
-  check("normal", "the third export's card expects a time near the real one, from this PC's exports", /^Expected: under a minute.*from earlier exports on this PC\.$/.test(runs[2].said ?? ""), `card "${runs[2].said}"; first "${runs[0].said}", second "${runs[1].said}"`);
+  check("normal", "each learned time is a real span of that export (more than 0, at most Export-press-to-Done)", learned.length === 4 && learned.every((e, i) => e > 0 && e <= runs[i].fromPress + 0.5), { learned, fromPress: runs.map((r) => r.fromPress), saveToDone: runs.map((r) => r.took) });
+  check("normal", "the third export's card says no time: two exports of P make a rough guess, which the card leaves out", !runs[2].said, `card "${runs[2].said}"`);
+  check("normal", "the fourth export's card expects a time near the real one, from this PC's exports (three of P make it sure)", /^Expected: under a minute.*from earlier exports on this PC\.$/.test(runs[3].said ?? ""), `card "${runs[3].said}"; first "${runs[0].said}", second "${runs[1].said}", third "${runs[2].said}"`);
 }
 
 async function rowShortStall(d) {
   const p = await projectWith(d, "shortstall", P());
-  const base = await exportOnce(d, "shortstall", "short-base.mp4");
+  // Three exports of P first, so that the card can say P's own time afterwards: from fewer of its kind the time is a rough guess,
+  // which the card leaves out (art-daddy/backlog#366).
+  const bases = [];
+  for (const n of [1, 2, 3]) bases.push(await exportOnce(d, "shortstall", `short-base-${n}.mp4`));
+  const base = bases.at(-1);
   const before = await historyOf(d);
   // Held long enough that the run takes more than 8 times a normal one and stands still past the rule's 20 s, short enough
   // that what it teaches stays under a minute (past a minute the app picks the faster setting for P, another encoder, and
@@ -559,8 +570,11 @@ async function rowShortStall(d) {
 
 async function rowStall(d) {
   const p = await projectWith(d, "stall", P());
-  // A PC that has exported P before, as the owner's had: after the stall the card can then say what P takes, not a guess.
-  const base = await exportOnce(d, "stall", "stall-base.mp4");
+  // A PC that has exported P before, as the owner's had: after the stall the card can then say what P takes, not a guess. Three
+  // times: from fewer exports of its kind the time is a rough guess, which the card leaves out (art-daddy/backlog#366).
+  const bases = [];
+  for (const n of [1, 2, 3]) bases.push(await exportOnce(d, "stall", `stall-base-${n}.mp4`));
+  const base = bases.at(-1);
   const before = await historyOf(d);
   await expected(d);
   const file = path.join(outDir, "stalled.mp4");
@@ -719,7 +733,7 @@ async function rowHeavy(d) {
   writeFileSync(path.join(runDir, "heavy-commands.json"), JSON.stringify({ light: light.commands, heavy: heavy.commands }, null, 1));
   check("heavy", "the light export finished", light.status === "Done", `${light.status}, ${light.took} s, card said "${light.said}"`);
   note("heavy", `after the light export the old heavy sample is ${old ? `kept (timing: ${old.timing ?? "none"})` : "GONE"}: ${JSON.stringify(brief(mid))}`);
-  check("heavy", "the heavy project's estimate is not absurd (the card's Expected line is not over two minutes for an export of seconds)", (secondsSaid(heavy.said) ?? Infinity) <= 120, `card "${heavy.said}", took ${heavy.took} s`);
+  check("heavy", "the heavy project's estimate is not absurd (the card's Expected line, where it says one, is not over two minutes for an export of seconds; a rough guess from fewer than three exports of its kind is left out, art-daddy/backlog#366)", (secondsSaid(heavy.said) ?? 0) <= 120, `card "${heavy.said}", took ${heavy.took} s`);
   check("heavy", "the heavy project's export finished (no memory stop)", heavy.status === "Done", heavy.status);
   check("heavy", "the planner still picked the gentle rung for it (its own sample says rung 1, the card says so)", (newest?.rung ?? 0) === 1 && /gentler setting/.test(heavy.rungLine ?? ""), `${JSON.stringify(brief([newest]))}; card "${heavy.rungLine}"`);
   check("heavy", "the old heavy sample's memory peak is still in the saved history", !!old, JSON.stringify(brief(after)));

@@ -408,7 +408,8 @@ fn a_parallel_contract_the_supervisor_cannot_run_is_refused_before_anything_star
 // decoders' memory is split by), and this supervisor refuses more than PARALLEL_STEPS_MAX at submit. The two numbers live in two
 // languages: were the page to ask for more, every segmented export would be refused before it started. This reads the page's own
 // sources, so they cannot drift apart unnoticed: every `renderParallel` the page builds asks for a width this supervisor runs,
-// written as a number or as an exported constant of the page.
+// written as a number, as an exported constant of the page, or as `segmentsAtOnce(maker, most)` (segmentMakers.ts), whose
+// width is checked for every chip maker and for the processor, which is no maker.
 #[test]
 fn the_page_never_asks_for_more_steps_at_once_than_the_supervisor_runs() {
   let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("src");
@@ -435,19 +436,59 @@ fn the_page_never_asks_for_more_steps_at_once_than_the_supervisor_runs() {
       value[..value.find(|c: char| !c.is_ascii_digit()).unwrap_or(value.len())].parse::<u64>().ok()
     })
   });
+  let number = |written: &str| written.parse::<u64>().ok().or_else(|| constant(written));
+  // A page's source without its line comments, so that a word in a comment is never read as code.
+  let uncommented = |text: &str| text.lines().map(|line| line.split("//").next().unwrap_or("")).collect::<Vec<_>>().join("\n");
+  let code = |wanted: &str| sources.iter().find(|(name, _)| name == wanted).map(|(_, text)| uncommented(text))
+    .unwrap_or_else(|| panic!("the page's {wanted} was not read"));
+  // What `segmentsAtOnce(maker, most)` asks for with each chip maker's row, and with no maker. Its body is pinned, so that it
+  // cannot come to ask for another width unnoticed.
+  let per_maker = |most: u64| {
+    let (makers, encoders) = (code("segmentMakers.ts"), code("exportEncoder.ts"));
+    let body = makers.split_once("export function segmentsAtOnce(")
+      .and_then(|(_, rest)| rest.split_once('{')).and_then(|(_, rest)| rest.split_once('}'))
+      .map(|(body, _)| body.split_whitespace().collect::<String>()).unwrap_or_default();
+    assert_eq!(body, "returnmaker?Math.min(SEGMENT_MAKER_ROWS[maker].atOnce,most):most;",
+      "segmentMakers.ts: segmentsAtOnce works out its width another way now; teach this test what it asks for");
+    let names = encoders.split_once("export const CHIP_MAKERS = [").and_then(|(_, rest)| rest.split_once(']'))
+      .map(|(list, _)| list.split(',').map(|name| name.trim().trim_matches('"')).filter(|name| !name.is_empty()).collect::<Vec<_>>())
+      .unwrap_or_default();
+    assert!(!names.is_empty(), "exportEncoder.ts: CHIP_MAKERS was not read");
+    let rows = makers.split_once("export const SEGMENT_MAKER_ROWS").and_then(|(_, rest)| rest.split_once("\n};"))
+      .map(|(rows, _)| rows).unwrap_or_default();
+    let mut widths = names.iter().map(|maker| {
+      let own = rows.split_once(&format!("\n  {maker}: {{")).and_then(|(_, row)| row.split_once("atOnce:"))
+        .and_then(|(_, rest)| number(rest.split(|c: char| c == ',' || c == '}').next().unwrap_or("").trim()))
+        .unwrap_or_else(|| panic!("segmentMakers.ts: {maker}'s atOnce is not a number or an exported constant"));
+      (maker.to_string(), own.min(most))
+    }).collect::<Vec<_>>();
+    widths.push(("the processor".to_string(), most));
+    widths
+  };
   let mut asked = Vec::new();
   for (file, text) in &sources {
     for (at, _) in text.match_indices("renderParallel: {") {
       let object = &text[at..];
-      let object = &object[..object.find('}').unwrap_or(object.len())];
-      let width = object.find("width:").map(|start| object[start + "width:".len()..].trim_start())
-        .map(|rest| rest[..rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(rest.len())].to_string())
-        .unwrap_or_default();
-      let value = width.parse::<u64>().ok().or_else(|| constant(&width))
-        .unwrap_or_else(|| panic!("{file}: the width its renderParallel asks for ({width:?}) is not a number or an exported constant"));
-      asked.push((file.clone(), value));
+      let object = uncommented(&object[..object.find('}').unwrap_or(object.len())]);
+      let written = object.find("width:").map(|start| object[start + "width:".len()..].trim_start()).unwrap_or_default();
+      // The width as written, to the end of its property: a comma or a line end outside every bracket.
+      let mut open = 0;
+      let end = written.find(|c: char| {
+        open += match c { '(' => 1, ')' => -1, _ => 0 };
+        open == 0 && (c == ',' || c == '\n')
+      }).unwrap_or(written.len());
+      let width = written[..end].trim();
+      if let Some(call) = width.strip_prefix("segmentsAtOnce(").and_then(|call| call.strip_suffix(')')) {
+        let most = call.trim_end().trim_end_matches(',').rsplit_once(',').and_then(|(_, most)| number(most.trim()))
+          .unwrap_or_else(|| panic!("{file}: the most that {width:?} asks for is not a number or an exported constant"));
+        asked.extend(per_maker(most).into_iter().map(|(maker, value)| (format!("{file} ({maker})"), value)));
+      } else {
+        asked.push((file.clone(), number(width).unwrap_or_else(|| panic!(
+          "{file}: the width its renderParallel asks for ({width:?}) is not a number, an exported constant or segmentsAtOnce(maker, most)"))));
+      }
     }
   }
+  assert!(!asked.is_empty(), "no renderParallel was read from the page's sources, so nothing was checked");
   println!("steps at once the page asks for: {asked:?}");
   for (file, width) in &asked {
     assert!((1..=super::parallel::PARALLEL_STEPS_MAX).contains(width),

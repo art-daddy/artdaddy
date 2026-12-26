@@ -1,4 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { setClerkTokenProvider, verifyAccess } from "../api/auth";
+import { apiBase } from "../api/config";
+import { identityChanged } from "../api/identity";
+import { __testing as gate, holdUntilVerified, sessionSettled } from "../api/sessionGate";
 import {
   __resetJobNotes,
   flushJobNotes,
@@ -356,5 +360,42 @@ describe("a job with its own delivery rules is asked at the moment of delivery",
         .sort(),
     ).toEqual(["export-2", "w1"]);
     expect(pendingJobNotes(A)).toHaveLength(0);
+  });
+});
+
+// A wake is a billed round of whoever is signed in. A generation can finish after its account signed out, or before the
+// server has confirmed the saved sign-in (art-daddy/backlog#224).
+describe("work of an account that is not the one signed in", () => {
+  /** Whoever is signed in from now on, confirmed by the server. */
+  async function signIn(account: string): Promise<void> {
+    const claims = Buffer.from(JSON.stringify({ sub: account })).toString("base64url");
+    identityChanged();
+    setClerkTokenProvider(async () => `h.${claims}.s`);
+    await verifyAccess();
+    sessionSettled("verified");
+  }
+
+  afterEach(() => {
+    gate.reset();
+    setClerkTokenProvider(null);
+  });
+
+  it("does not wake the chat on someone else's credits, and does once its account is back", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response('{"ok":true}')),
+    );
+    holdUntilVerified();
+    const s = sink();
+    registerJobSink(A, s);
+    await signIn("user_b");
+    notifyJobSettled(A, job("of-a", { work: { server: apiBase(), account: "user_a" } }));
+    notifyJobSettled(A, job("of-b", { work: { server: apiBase(), account: "user_b" } }));
+    vi.advanceTimersByTime(SETTLE_WINDOW_MS);
+    const told = () => s.deliveries.flat().map((j) => j.id);
+    expect(told()).toEqual(["of-b"]);
+
+    await signIn("user_a");
+    expect(told()).toEqual(["of-b", "of-a"]);
   });
 });

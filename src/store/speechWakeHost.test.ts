@@ -14,7 +14,9 @@ vi.mock("../api/usage", () => ({
 }));
 
 import { __resetExportFlags, __setExportFlag } from "../api/exportFlags";
+import { __testing as sessionGate, workNow } from "../api/sessionGate";
 import { clearFacts, readFacts, WAKE_FACT_EVENTS } from "../lib/localFacts";
+import { signInAs } from "../test/signInKit";
 import type { ClientToolContext } from "../tools/context";
 import { SpeechCancelledError, TranscriptionFailure } from "../tools/speechFailure";
 import { cardView } from "../tools/speechTimeLine";
@@ -141,6 +143,7 @@ beforeEach(() => {
 afterEach(() => {
   __resetWakeHost();
   __resetJobNotes();
+  sessionGate.reset();
   vi.useRealTimers();
   clearFacts();
 });
@@ -453,6 +456,27 @@ describe("a chat that is not the one that was told", () => {
     await landAll(runs);
     expect(sink.words()).toEqual([]);
     expect(wakeViewOf(CHAT)).toMatchObject({ total: 0, ready: null });
+  });
+});
+
+describe("words another account asked for", () => {
+  it("wake the chat only for that account, also once it has signed in again", async () => {
+    const sink = chatSink();
+    registerJobSink(DIR, sink);
+    await signInAs("user_a");
+    wakeBeginTurn(CHAT, 1, false);
+    const a = run();
+    const target = wakeTargetOf(ctxOf(1, { work: workNow() }), "src-a", "m_1")!;
+    registerPendingWords(target, "a", 30, a.promise);
+    wakeEndTurn(CHAT, 1, "done");
+
+    await signInAs("user_b");
+    a.land();
+    await settle(SETTLE_WINDOW_MS + 10);
+    expect(sink.words(), "a wake is a paid round: not in another account's name").toEqual([]);
+
+    await signInAs("user_a", 2);
+    expect(sink.words()).toHaveLength(1);
   });
 });
 

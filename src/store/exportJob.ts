@@ -129,6 +129,8 @@ function calibration(value: unknown): ExportCalibration | null {
     raw.standstillSeconds > 0
       ? raw.standstillSeconds
       : null;
+  // What its time says of this PC's pace (exportOptions.ts): a damaged one is none, so its time says it.
+  const pace = number(raw.paceSeconds);
   return {
     workload: Object.fromEntries(
       keys.map((key) => [key, workload[key]]),
@@ -145,6 +147,7 @@ function calibration(value: unknown): ExportCalibration | null {
     ...(cost === null ? {} : { cost }),
     ...(timing === null ? {} : { timing }),
     ...(standstill === null ? {} : { standstillSeconds: standstill }),
+    ...(pace === null ? {} : { paceSeconds: pace }),
     ...(settings === null ? {} : { settings }),
     ...(stopped ? { stopped: true as const } : {}),
     elapsedSeconds: Number(raw.elapsedSeconds),

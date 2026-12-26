@@ -63,6 +63,7 @@ import {
   openSync,
   readSync,
   closeSync,
+  realpathSync,
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -757,6 +758,15 @@ function resolveSpecLimits(root, specLimits, log) {
     : { problem: `the spec limits file ${file} is malformed: ${problems.join("; ")}` };
 }
 
+/** A spec's path inside the checkout, with "/". Playwright names a spec by its real path, which is not under a `root`
+ *  that holds a link; a link to another Windows drive has no relative path at all, only an absolute one. */
+export function specName(root, realRoot, file, paths = path) {
+  const full = paths.resolve(root, file);
+  const via = paths.relative(root, full);
+  const from = paths.isAbsolute(via) || via.startsWith("..") ? realRoot : root;
+  return paths.relative(from, full).split(paths.sep).join("/");
+}
+
 /** A begun spec's verdict from its tests' last results (a skipped test is fine). */
 function judgeSpec(spec, code) {
   const ids = [...spec.began];
@@ -798,7 +808,8 @@ async function runBrowserRound({
   endBy,
 }) {
   const { cli, specs, limits } = browser;
-  const rel = (file) => path.relative(root, path.resolve(root, file)).split(path.sep).join("/");
+  const realRoot = realpathSync(root);
+  const rel = (file) => specName(root, realRoot, file);
   const keyOf = (file) => (process.platform === "win32" ? rel(file).toLowerCase() : rel(file));
   const clock = `${results.replace(/\.jsonl$/i, "")}.clock-r${round}.jsonl`;
   const state = new Map();

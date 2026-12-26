@@ -52,7 +52,24 @@ const BY_CODE: Record<string, string> = {
   // The app's own: no server sends these.
   billing_account_unknown: "We couldn't confirm your account yet. Please try again in a moment.",
   billing_payment_failed: "That payment didn't go through. You can start a new one.",
+  billing_change_unchecked:
+    "We couldn't check this change with the server, so nothing was changed. Please try again in a moment.",
+  // The next two are said while an earlier try of the same change was never answered, so neither says that nothing was
+  // changed.
+  billing_change_still_unsure:
+    "We couldn't check this change with the server, so it wasn't made this time. We still can't tell whether your earlier try went through: check your plan below before trying again.",
+  billing_change_moved:
+    "Your plan or its price changed after you saw this change. Look at it again before you confirm.",
+  billing_change_not_shown:
+    "Your account doesn't show this change now. Look at it again before you confirm.",
+  // The change was answered, and the account could not be read after it.
+  billing_change_unseen:
+    "We couldn't check whether this change went through. Check your plan again before you try again.",
 };
+
+/** Added to what is said of a lost answer when this computer did not take the request's id (./intents.ts). */
+export const UNSAVED_REQUEST =
+  "This computer couldn't save your request. Check your plan before you close ArtDaddy: after a restart, another try would be a new one.";
 
 /** The sentence for a server error code, or null when the code has none (a test fails on that). */
 export function messageForCode(code: string): string | null {
@@ -69,6 +86,41 @@ export function billingMessage(code: string, status: number): string {
   if (status === 429) return "The service is busy. Please try again in a moment.";
   if (status >= 500) return "The service had a problem. Please try again in a moment.";
   return "Something went wrong with that request. Please try again.";
+}
+
+/** What a question about a change of plan says of the switch the change takes the place of, by the name of the plan that
+ *  one goes to. Null (nothing is said) when none is set. Undefined when the server does not hold the change to the switch
+ *  that is set: another one could be set unseen, so it is only said that a switch would go. */
+export function replacedSwitchMessage(to: string | null | undefined): string | null {
+  if (to === null) return null;
+  return to === undefined
+    ? "This replaces any other switch of plan you have set."
+    : `This replaces your switch to ${to}.`;
+}
+
+/** What is said of a switch of plan that was made otherwise than the person was shown, because the plan renewed just as
+ *  it was being made: it starts on another day (`shownDay` is the day they were shown, null when it is that day), or from
+ *  another plan (`planNow`, null when it is the one they were on). The true day is said, and how to undo it. `inAccount`
+ *  is false while the account does not show the switch yet. */
+export function movedSwitchMessage({
+  to,
+  day,
+  shownDay,
+  planNow,
+  inAccount,
+}: {
+  to: string;
+  day: string | null;
+  shownDay: string | null;
+  planNow: string | null;
+  inAccount: boolean;
+}): string {
+  if (!inAccount)
+    return `Your switch to ${to} went through, for ${day} and not for ${shownDay} as you were shown. It can take a moment to show in your plan below; to undo it, choose "Keep my current plan" there.`;
+  const on = planNow === null ? "" : `You are on ${planNow} now. `;
+  const when = day === null ? "at your next renewal" : `on ${day}`;
+  const instead = shownDay === null ? "" : `, not on ${shownDay} as you were shown`;
+  return `${on}Your plan will switch to ${to} ${when}${instead}. You keep your current plan until then. To undo the switch, choose "Keep my current plan" below.`;
 }
 
 export const FREE_GRANT_REASONS = ["no_device", "device_claimed", "grants_paused", "unavailable"];

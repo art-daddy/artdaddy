@@ -13,10 +13,18 @@ import {
 } from "./chipTest";
 import { amd as amdAdapter, harness } from "../test/chipHarness";
 import { CHIP_WAIT_MS, decideExportEncoder, type ChoiceInput } from "./exportChoice";
-import { CHIP_MAKERS, sizeClassOf, type ChipMaker, type SizeClass } from "./exportEncoder";
+import {
+  CHIP_MAKERS,
+  chooseEncoder,
+  sizeClassOf,
+  type ChipMaker,
+  type SizeClass,
+} from "./exportEncoder";
 import {
   EXPORT_SPEED_REVISION,
+  FEW_EXPORTS,
   deliveredPicture,
+  finalEncoderPolicy,
   promiseLineOf,
   promiseMultipleOf,
   type ExportCalibration,
@@ -81,6 +89,10 @@ const sample = (
   memoryBytes: 1_000_000_000,
   temporaryBytes: 0,
 });
+
+/** `count` exports of exactly one kind, each of one time: FEW_EXPORTS of them make that time sure (exportOptions.ts `sureOfKind`). */
+const samples = (encoder: ExportEncoder, elapsedSeconds: number, count: number = FEW_EXPORTS) =>
+  Array.from({ length: count }, () => sample(encoder, elapsedSeconds));
 
 const FLAGS: ExportFlagName[] = [
   "chip_amd",
@@ -257,7 +269,7 @@ describe("the encoder an export gets", () => {
   });
 
   it("uses the chip even where this PC's own history says it would not save a quarter of the time, and still words the estimate from that history", async () => {
-    const history = [sample("x264-crf", 600), sample("chip-amd", 560)];
+    const history = [...samples("x264-crf", 600), ...samples("chip-amd", 560)];
     const { lookup } = lookupWith(verdict("amd"));
     const decision = await decideExportEncoder(input({ history }), lookup);
     expect(decision).toMatchObject({
@@ -269,7 +281,7 @@ describe("the encoder an export gets", () => {
     // The estimate is what the dialog words; it decided nothing.
     expect(decision.fastSeconds).toBe(560);
     const quick = await decideExportEncoder(
-      input({ history: [sample("x264-crf", 600), sample("chip-amd", 200)] }),
+      input({ history: [...samples("x264-crf", 600), ...samples("chip-amd", 200)] }),
       lookup,
     );
     expect(quick).toMatchObject({
@@ -285,11 +297,14 @@ describe("the encoder an export gets", () => {
   it("estimates Fast from what the processor measured while the chip has not run here: a measured ten minutes is never seconds on the chip", async () => {
     const { lookup } = lookupWith(verdict("amd"));
     const decision = await decideExportEncoder(
-      input({ history: [sample("x264-crf", 600)] }),
+      input({ history: samples("x264-crf", 600) }),
       lookup,
     );
     expect(decision).toMatchObject({ fullSeconds: 600, fullGuessed: false, showRow: true });
     expect(decision.fastSeconds).toBe(400); // 600 over the cautious 1.5, not a fresh guess for the project's size
+    // One export of the kind says the same ten minutes, as a rough guess (art-daddy/backlog#366).
+    const once = await decideExportEncoder(input({ history: samples("x264-crf", 600, 1) }), lookup);
+    expect(once).toMatchObject({ fullSeconds: 600, fullGuessed: true, showRow: true });
   });
 
   it("gives a measured export that is over the promise the processor's faster setting, when no chip can be used", async () => {
@@ -480,6 +495,104 @@ describe("what the decision does to the command that runs", () => {
     expect(faster.decision.faster).toBe(true);
     expect(faster.args).toContain("veryfast");
     expect(faster.encoder).toBe("x264-fast");
+  });
+
+  it("is staging's when this PC's other exports make the time a person reads longer (review of art-daddy/artdaddy#303, F1)", async () => {
+    // 20 s of 1080p30, guessed at 30 s: under a minute, so staging keeps x264's own preset. This PC made 30 s of 720p30, whose own guess is
+    // 23.3 s, in about two minutes: at its pace the export takes about 154 s, and a rough time stays within three times the guess, 90 s.
+    // That is past a minute and past twice the promise line (2 x 20 s x 2), where the faster setting is chosen on a guess, so a choice that
+    // read the time shown would change the command (the first assertion proves it). The choice reads the decision estimate, 30 s; the Mode
+    // row and the facts say this PC's time.
+    const w = workload({ width: 1920, height: 1080, durationSeconds: 20 });
+    const hd = workload({ width: 1280, height: 720, durationSeconds: 30 });
+    const today = buildRenderCommand(oneClip, "/o.mp4", { quality: "medium" });
+    const shown = 90;
+    expect(
+      chooseEncoder({
+        request: "auto",
+        chip: null,
+        chipDefaultOn: true,
+        fasterX264On: true,
+        fullSeconds: shown,
+        fullMeasured: false,
+        fastSeconds: null,
+        durationSeconds: w.durationSeconds,
+        promiseMultiple: promiseMultipleOf(promiseLineOf(w)),
+      }).preset,
+    ).toBe("veryfast");
+    for (const taken of [[120], [120, 118, 125]]) {
+      const said = `${taken.length} earlier exports`;
+      const { decision, args } = await argsFor(
+        { workload: w, history: taken.map((seconds) => sample("x264-crf", seconds, hd)) },
+        null,
+      );
+      expect(decision, said).toMatchObject({
+        mode: "quality",
+        reason: "none",
+        fullSeconds: shown,
+        fullGuessed: true,
+      });
+      expect(decision.faster, said).toBeUndefined();
+      expect(decision.facts, said).toMatchObject({
+        encoder: "x264",
+        reason: "none",
+        fullSeconds: shown,
+      });
+      expect(args, said).toEqual(today.args);
+      expect(args, said).not.toContain("veryfast");
+    }
+  });
+
+  // The render records the picture it delivered, the canvas made even at a whole rate; the decision reads the project as it is, as
+  // staging did, so it never finds these records. Read as the render records it, their 150 s for 30 s of video would turn x264 to
+  // veryfast.
+  it.each<{
+    canvas: { width: number; height: number; fps: number };
+    delivered: ExportCalibration["output"];
+    engine?: ExportCalibration["engine"];
+  }>([
+    {
+      canvas: { width: 1001, height: 563, fps: 30 },
+      delivered: { width: 1002, height: 564, fps: 30 },
+    },
+    {
+      canvas: { width: 1920, height: 1080, fps: 29.97 },
+      delivered: { width: 1920, height: 1080, fps: 29 },
+    },
+    // Over the one-pass size once made even: the render streams it in parts, and records it so.
+    {
+      canvas: { width: 2561, height: 1439, fps: 30 },
+      delivered: { width: 2562, height: 1440, fps: 30 },
+      engine: "partition-pipes-v1",
+    },
+  ])(
+    "is staging's on a canvas of $canvas.width x $canvas.height at $canvas.fps fps, while the Mode row says this PC's time for it (review of art-daddy/artdaddy#303, round 2, F1)",
+    async ({ canvas, delivered, engine = "file-sequence-v1" }) => {
+      const today = buildRenderCommand(oneClip, "/o.mp4", { quality: "medium" });
+      const w = workload({ ...canvas, durationSeconds: 30 });
+      const encoder =
+        engine === "partition-pipes-v1"
+          ? finalEncoderPolicy(delivered, "partition-pipes-v1", "quality").encoder
+          : "x264-crf";
+      const row = { ...sample(encoder, 150, w), output: delivered, engine };
+      const { decision, args } = await argsFor({ workload: w, history: [row, row, row] }, null);
+      expect(decision).toMatchObject({
+        mode: "quality",
+        reason: "none",
+        fullSeconds: 150,
+        fullGuessed: false,
+      });
+      expect(decision.faster).toBeUndefined();
+      expect(decision.facts.encoder).toBe("x264");
+      expect(args).toEqual(today.args);
+    },
+  );
+
+  it("tests the chip at the size of the project as staging did, not at the even size the render composites it at (review of art-daddy/artdaddy#303, round 2, F1)", async () => {
+    // 1537 x 1349 is inside the HD class; made even, 1538 x 1350 is over it.
+    const { lookup, asked } = lookupWith(null);
+    await decideExportEncoder(input({ workload: workload({ width: 1537, height: 1349 }) }), lookup);
+    expect(asked.map((ask) => ask.sizeClass)).toEqual(["hd"]);
   });
 });
 

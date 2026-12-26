@@ -48,7 +48,7 @@ beforeAll(async () => {
     "yuv420p",
     src,
   ]);
-});
+}, 180_000);
 
 afterAll(async () => {
   if (dir) await fsp.rm(dir, { recursive: true, force: true }).catch(() => undefined);

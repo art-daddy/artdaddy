@@ -628,6 +628,213 @@ describe("refreshDesktopSession", () => {
   });
 });
 
+// An editor that opened before its saved session was confirmed opened for the account this PC was signed in with last
+// time (art-daddy/backlog#224, src/api/earlyStart.ts). The renewal must bring back that account's session or none: what
+// was asked for one account must never go out under another's. And a start after any session trouble waits for the
+// check again, so the hint that lets it open early goes with the trouble.
+describe("a renewal for an editor opened for one account", () => {
+  const HINT = "artdaddy.signin-hint:https://api.example.com";
+  /** A token as the server mints it for `sub`. Unsigned: nothing here verifies it. */
+  const tokenFor = (sub: string) =>
+    `h.${Buffer.from(JSON.stringify({ sub, iat: 1, exp: 4_000_000_000 })).toString("base64url")}.s`;
+  const renewedAs = (sub: string, refresh = `rt-${sub}-2`) =>
+    jsonResponse(200, { access_token: tokenFor(sub), refresh_token: refresh, expires_in: 900 });
+
+  function keychain(saved: string | null) {
+    const kc = { saved, writeFails: false, writing: Promise.resolve() };
+    invoke.mockImplementation(async (cmd: string, args?: { token?: string }) => {
+      if (cmd === "load_refresh_token") return kc.saved;
+      if (cmd === "store_refresh_token") {
+        await kc.writing;
+        if (kc.writeFails) throw new Error("keychain write failed");
+        kc.saved = args?.token ?? null;
+      }
+      if (cmd === "clear_refresh_token") kc.saved = null;
+      return undefined;
+    });
+    return kc;
+  }
+
+  it("does not take another account's session: nothing of it is kept, and the sign-in screen comes up", async () => {
+    const kc = keychain("rt-a");
+    localStorage.setItem(HINT, JSON.stringify({ account: "user_a" }));
+    fetchMock.mockResolvedValue(renewedAs("user_b"));
+    const { expectSessionOf, refreshDesktopSession, getAccessToken, getUserId } =
+      await importFresh();
+    expectSessionOf("user_a");
+    await expect(refreshDesktopSession()).resolves.toEqual({
+      status: "invalid",
+      hasStoredSession: false,
+    });
+    expect(getAccessToken()).toBeNull();
+    expect(getUserId()).toBeNull();
+    expect(kc.saved).toBeNull();
+    expect(invoke).not.toHaveBeenCalledWith("store_refresh_token", expect.anything());
+    expect(localStorage.getItem(HINT)).toBeNull();
+  });
+
+  it("takes the session of the account it opened for", async () => {
+    const kc = keychain("rt-a");
+    fetchMock.mockResolvedValue(renewedAs("user_a"));
+    const { expectSessionOf, refreshDesktopSession, getUserId } = await importFresh();
+    expectSessionOf("user_a");
+    await expect(refreshDesktopSession()).resolves.toEqual({
+      status: "refreshed",
+      hasStoredSession: true,
+    });
+    expect(getUserId()).toBe("user_a");
+    expect(kc.saved).toBe("rt-user_a-2");
+  });
+
+  it("takes any account once a session has been current, as a start that did not open early does", async () => {
+    keychain("rt-a");
+    fetchMock.mockResolvedValueOnce(renewedAs("user_a"));
+    const { expectSessionOf, refreshDesktopSession, getUserId } = await importFresh();
+    expectSessionOf("user_a");
+    await refreshDesktopSession();
+    fetchMock.mockResolvedValueOnce(renewedAs("user_b"));
+    await expect(refreshDesktopSession()).resolves.toEqual({
+      status: "refreshed",
+      hasStoredSession: true,
+    });
+    expect(getUserId()).toBe("user_b");
+  });
+
+  // Until the new token is saved the app still holds the one before, so what is asked for meanwhile is that account's
+  // and must not go out with the new token.
+  it("tells what was asked for while a sign-in was being saved from what the new account asks for", async () => {
+    const kc = keychain("rt-a");
+    const { refreshDesktopSession, startDesktopSignIn, handleDeepLinkCallback, getUserId } =
+      await importFresh();
+    const { identityEpoch } = await import("./identity");
+    fetchMock.mockResolvedValueOnce(renewedAs("user_a"));
+    await refreshDesktopSession();
+    const asked = identityEpoch();
+    fetchMock.mockResolvedValueOnce(renewedAs("user_a", "rt-a-3"));
+    await refreshDesktopSession();
+    expect(identityEpoch()).toBe(asked); // a renewal: still the same person
+
+    await startDesktopSignIn();
+    const opened = invoke.mock.calls.find(([cmd]) => cmd === "open_desktop_auth")![1].url;
+    const state = new URL(opened).searchParams.get("state")!;
+    let saved!: () => void;
+    kc.writing = new Promise<void>((resolve) => (saved = resolve));
+    fetchMock.mockResolvedValueOnce(renewedAs("user_b"));
+    const signingIn = handleDeepLinkCallback(`artdaddy://auth/callback?code=c&state=${state}`);
+    await vi.waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("store_refresh_token", { token: "rt-user_b-2" }),
+    );
+    expect(getUserId()).toBe("user_a");
+    const askedMeanwhile = identityEpoch();
+    saved();
+    await expect(signingIn).resolves.toEqual({ ok: true });
+    expect(getUserId()).toBe("user_b");
+    expect(identityEpoch()).not.toBe(askedMeanwhile);
+  });
+
+  // A refused renewal forgets the token, and the keychain can then hold a session that another process saved.
+  it("counts another account's saved session as a new sign-in, also once its own token was forgotten", async () => {
+    const kc = keychain("rt-a");
+    fetchMock.mockResolvedValueOnce(renewedAs("user_a"));
+    const { refreshDesktopSession, getAccessToken, getUserId } = await importFresh();
+    const { identityEpoch } = await import("./identity");
+    await refreshDesktopSession();
+    const asked = identityEpoch();
+
+    fetchMock.mockResolvedValueOnce(jsonResponse(401, { error: "revoked" }));
+    await refreshDesktopSession();
+    expect(getAccessToken()).toBeNull();
+    kc.saved = "rt-b";
+    fetchMock.mockResolvedValueOnce(renewedAs("user_b"));
+    await expect(refreshDesktopSession()).resolves.toMatchObject({ status: "refreshed" });
+    expect(getUserId()).toBe("user_b");
+    expect(identityEpoch()).not.toBe(asked);
+  });
+
+  it("leaves a token another writer saved meanwhile in the keychain", async () => {
+    const kc = keychain("rt-a");
+    let answer!: (value: ReturnType<typeof jsonResponse>) => void;
+    fetchMock.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+    const { expectSessionOf, refreshDesktopSession } = await importFresh();
+    expectSessionOf("user_a");
+    const refreshing = refreshDesktopSession();
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
+    kc.saved = "rt-of-another-writer";
+    answer(renewedAs("user_b"));
+    await expect(refreshing).resolves.toEqual({ status: "invalid", hasStoredSession: false });
+    expect(kc.saved).toBe("rt-of-another-writer");
+  });
+
+  it("forgets the hint when the saved session is refused", async () => {
+    keychain("rt-a");
+    localStorage.setItem(HINT, JSON.stringify({ account: "user_a" }));
+    fetchMock.mockResolvedValue(jsonResponse(401, { error: "revoked" }));
+    const { refreshDesktopSession } = await importFresh();
+    await expect(refreshDesktopSession()).resolves.toEqual({
+      status: "invalid",
+      hasStoredSession: false,
+    });
+    expect(localStorage.getItem(HINT)).toBeNull();
+  });
+
+  // The server's yes was given on the token that goes with the refusal, so it goes too (./sessionGate.ts): what is on its
+  // way with that token stays here, and so does what would go without any.
+  it("lets nothing more of the account leave once its saved session is refused", async () => {
+    keychain("rt-a");
+    fetchMock.mockResolvedValueOnce(renewedAs("user_a"));
+    const { refreshDesktopSession } = await importFresh();
+    const gate = await import("./sessionGate");
+    const { identityEpoch } = await import("./identity");
+    await refreshDesktopSession();
+    gate.holdUntilVerified();
+    gate.sessionConfirmed({
+      server: "https://api.example.com",
+      epoch: identityEpoch(),
+      account: "user_a",
+    });
+    const asked = gate.workNow();
+
+    fetchMock.mockResolvedValueOnce(jsonResponse(401, { error: "revoked" }));
+    await expect(refreshDesktopSession()).resolves.toMatchObject({ status: "invalid" });
+    fetchMock.mockClear();
+    const outcomes = await Promise.allSettled(
+      [{ Authorization: `Bearer ${tokenFor("user_a")}` }, undefined].map((headers) =>
+        gate.accountFetch(
+          "https://api.example.com/inference",
+          gate.owned(asked, { method: "POST", headers, body: "the prompt" }),
+        ),
+      ),
+    );
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(outcomes.map((o) => o.status)).toEqual(["rejected", "rejected"]);
+    expect(gate.isConfirmedAccount("user_a")).toBe(false);
+  });
+
+  it("forgets the hint when the renewed session could not be saved, since the saved token was spent", async () => {
+    const kc = keychain("rt-a");
+    kc.writeFails = true;
+    localStorage.setItem(HINT, JSON.stringify({ account: "user_a" }));
+    fetchMock.mockResolvedValue(renewedAs("user_a"));
+    const { refreshDesktopSession } = await importFresh();
+    await expect(refreshDesktopSession()).resolves.toEqual({
+      status: "unavailable",
+      hasStoredSession: true,
+    });
+    expect(localStorage.getItem(HINT)).toBeNull();
+  });
+
+  it("forgets the hint at a sign-out and when a sign-in starts", async () => {
+    keychain("rt-a");
+    fetchMock.mockResolvedValue(jsonResponse(200, {}));
+    const { signOutDesktop, startDesktopSignIn } = await importFresh();
+    localStorage.setItem(HINT, JSON.stringify({ account: "user_a" }));
+    await signOutDesktop();
+    expect(localStorage.getItem(HINT)).toBeNull();
+    localStorage.setItem(HINT, JSON.stringify({ account: "user_a" }));
+    await startDesktopSignIn();
+    expect(localStorage.getItem(HINT)).toBeNull();
+  });
+});
 // After an update macOS holds the native keychain read behind a permission dialog until a person
 // answers it, and the app (a different build, so a different code identity) is asked every time. The
 // restore stops waiting after a few seconds, but the native call cannot be cancelled: a second read

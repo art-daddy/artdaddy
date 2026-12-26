@@ -1,6 +1,6 @@
 // The platform's folder chooser, for the one place the app asks where a file should go (Save to). It never
 // throws: a picker that cannot open is the same as a person who closed it, and the caller then changes nothing.
-import { displayFolder } from "../timeline/exportQuestions";
+import { dialogPath } from "../tools/store";
 
 /** Ask the person to choose a folder. Resolves with its path, or null when they chose none, when the picker
  *  could not open, or when this is not the desktop app (a browser has no folder chooser to ask). `from` is
@@ -16,7 +16,7 @@ export async function pickFolder(title: string, from?: string): Promise<string |
       directory: true,
       multiple: false,
       title,
-      ...(absolute ? { defaultPath: displayFolder(start) } : {}),
+      ...(absolute ? { defaultPath: dialogPath(start) } : {}),
     });
     const first = Array.isArray(chosen) ? chosen[0] : chosen;
     const path = typeof first === "string" ? first.trim() : "";

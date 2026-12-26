@@ -30,11 +30,13 @@ const decision = (over: Partial<ExportEncoderDecision> = {}): ExportEncoderDecis
   facts: { encoder: "x264", reason: "none", tests: [] },
   ...over,
 });
-/** A chip that has proven itself, so the Mode row is shown. */
+/** A chip that has proven itself, so the Mode row is shown. Its times are from earlier exports like it (a rough guess is the test of its own). */
 const withRow = (over: Partial<ExportEncoderDecision> = {}): ExportEncoderDecision =>
   decision({
     showRow: true,
     fastSeconds: 15,
+    fullGuessed: false,
+    fastGuessed: false,
     facts: { encoder: "x264", chip: "amd", reason: "none", tests: [] },
     ...over,
   });
@@ -47,6 +49,8 @@ const chipChosen = (over: Partial<ExportEncoderDecision> = {}): ExportEncoderDec
     showRow: true,
     defaultMode: "fast",
     fastSeconds: 15,
+    fullGuessed: false,
+    fastGuessed: false,
     facts: { encoder: "amd", chip: "amd", reason: "chip_default", tests: [] },
     ...over,
   });
@@ -182,10 +186,20 @@ describe("ExportDialog estimate", () => {
   });
 
   it("says how long and how big, from what this PC has measured", () => {
-    useExportJob.setState({ calibrations: [measured()] });
+    // Three exports like it: enough of its kind for a sure time (exportOptions.ts `FEW_EXPORTS`).
+    useExportJob.setState({ calibrations: [measured(), measured(), measured()] });
     show(project);
     expect(screen.getByLabelText("export estimate")).toHaveTextContent(
       "Expected: about 3 min, a file of about 48 MB, from earlier exports on this PC.",
+    );
+  });
+
+  // Review of round 2 (art-daddy/artdaddy#303, B2): a time from one export like it read as sure.
+  it("says a time from one export like it is a rough guess, and what it was made from", () => {
+    useExportJob.setState({ calibrations: [measured()] });
+    show(project);
+    expect(screen.getByLabelText("export estimate")).toHaveTextContent(
+      "Expected: about 3 min. A rough guess: only one or two exports like this have run on this PC.",
     );
   });
 
@@ -198,15 +212,13 @@ describe("ExportDialog estimate", () => {
   });
 
   it("follows the settings the person changes", () => {
+    const at720 = measured({
+      output: { width: 1280, height: 720, fps: 30 },
+      elapsedSeconds: 70,
+      finalBytes: 20_000_000,
+    });
     useExportJob.setState({
-      calibrations: [
-        measured(),
-        measured({
-          output: { width: 1280, height: 720, fps: 30 },
-          elapsedSeconds: 70,
-          finalBytes: 20_000_000,
-        }),
-      ],
+      calibrations: [measured(), measured(), measured(), at720, at720, at720],
     });
     show(project);
     expect(screen.getByLabelText("export estimate")).toHaveTextContent("about 3 min");
@@ -214,14 +226,15 @@ describe("ExportDialog estimate", () => {
     expect(screen.getByLabelText("export estimate")).toHaveTextContent(
       "Expected: about 1 min, a file of about 20 MB",
     );
-    // A setting nothing was measured for falls back to the guess instead of a wrong measurement.
+    // A setting nothing was measured for is a rough guess, never another setting's measurement said as its own.
     fireEvent.change(screen.getByLabelText("quality"), { target: { value: "high" } });
     expect(screen.getByLabelText("export estimate")).toHaveTextContent("A rough guess");
   });
 
   it("never gets in the way of the export it describes", async () => {
     const start = vi.fn();
-    useExportJob.setState({ calibrations: [measured({ elapsedSeconds: 90_000 })] });
+    const slow = measured({ elapsedSeconds: 90_000 });
+    useExportJob.setState({ calibrations: [slow, slow, slow] });
     show(project, start);
     expect(screen.getByLabelText("export estimate")).toHaveTextContent("about 25 h");
     await waitFor(() => expect(decideExportEncoder).toHaveBeenCalled());
@@ -313,6 +326,18 @@ describe("ExportDialog", () => {
       fps: null,
       mode: "fast",
     });
+  });
+
+  // Review of round 2 (art-daddy/artdaddy#303): a time made from one or two exports, or from this PC's other kinds, read as sure in the Mode row.
+  it("says a rough guess after each time in the Mode row that is one, and only there", async () => {
+    vi.mocked(decideExportEncoder).mockResolvedValue(
+      withRow({ fullSeconds: 720, fastSeconds: 240, fullGuessed: true, fastGuessed: false }),
+    );
+    render(<ExportDialog open onCancel={() => {}} onStart={() => {}} workload={PROJECT} />);
+    const fast = await screen.findByRole("radio", { name: "Fast" });
+    expect(screen.getByText("Fast would take about 4 min.")).toBeVisible();
+    fireEvent.click(fast);
+    expect(screen.getByText("Full quality would take about 12 min (a rough guess).")).toBeVisible();
   });
 
   it("keeps the over-a-minute wording for a decision that carries the old reason: selects Fast for the person and says why; picking Full quality is sent as their choice", async () => {

@@ -950,10 +950,7 @@ export const scenarios = [
         },
       });
       t.check("reload: the page was reloaded while a later segment ran", !!reloaded, JSON.stringify(reloaded));
-      // The page that took the export over names the file as the job recorded it (forward slashes): the same file, read as a path.
-      const savedPath = String(run.saved ?? "").replace(/^Saved to /, "");
-      t.check("reload: the export finished and names the file", run.status === "Done" && path.resolve(savedPath) === path.resolve(file), `${run.status} ${run.saved ?? run.error ?? ""}`);
-      if (savedPath && savedPath !== file) t.note(`art-daddy/backlog#752: reload: after the reload the dialog names the file "${savedPath}", where an export it started names "${file}"`);
+      t.check("reload: the export finished and names the file", run.status === "Done" && run.saved === `Saved to ${file}`, `${run.status} ${run.saved ?? run.error ?? ""}`);
       if (reloaded) {
         const after = run.series.filter((s) => s.open && typeof s.bar === "number" && s.s * 1000 > reloaded.wall - run.savedWall + reloaded.backMs - 1000);
         const first = after[0];
@@ -1081,7 +1078,7 @@ export const scenarios = [
       );
       t.check("slow first: while nothing moved after the reload, the bar did not jump (within a point of where it stood)", whileHeld.length > 0 && whileHeld.every((x) => x.bar <= reloaded.barBefore + 1), JSON.stringify(whileHeld.map((x) => [x.s, x.bar, x.pace])));
       if (run.questions.length) t.note(`slow first: the app asked ${JSON.stringify(run.questions)}`);
-      t.check("slow first: the export finished and names the file", run.status === "Done" && path.resolve(String(run.saved ?? "").replace(/^Saved to /, "")) === path.resolve(file), `${run.status} ${run.saved ?? run.error ?? ""}`);
+      t.check("slow first: the export finished and names the file", run.status === "Done" && run.saved === `Saved to ${file}`, `${run.status} ${run.saved ?? run.error ?? ""}`);
       judgeProgress(t, "slow first", run, { held: true });
       drawnInSegments(t, "slow first", run, { expect: true, adopted: true });
       let got = null;

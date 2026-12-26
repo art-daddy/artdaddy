@@ -7,14 +7,30 @@
 // transcript, so no breadcrumbs are needed to reconstruct the story.
 import * as Sentry from "@sentry/react";
 
+import {
+  isConfirmedAccount,
+  onSessionConfirmed,
+  resumedWork,
+  workNow,
+  type Work,
+} from "../api/sessionGate";
 import { platform } from "../platform";
 import { hostInfo, hostTag, resolveHostInfo } from "../platform/host";
 import { useAuth } from "../store/auth";
 
 let enabled = false;
-let identity: { id: string; email?: string } | null = null;
+type Person = { id: string; email?: string };
+/** Who the app says is signed in. */
+let named: Person | null = null;
+/** Whom a report may name: `named`, once the server has confirmed them (src/api/sessionGate.ts). */
+let identity: Person | null = null;
 let offAuth: (() => void) | null = null;
-const pendingErrors = new Set<(user: typeof identity) => void>();
+/** A report that waits for its sign-in to be confirmed: the sign-in it was made under, and what lets it go. */
+type Waiting = {
+  work: Work | undefined;
+  settle: (outcome: Person | "unnamed" | "dropped") => void;
+};
+const pendingErrors = new Set<Waiting>();
 
 // The active project/transcript/model ids — set once per turn. Kept independent
 // of `enabled` so the ids are still forwarded to the SERVER (which may run its
@@ -99,22 +115,33 @@ function beforeSend(
   const auth = useAuth.getState();
   if (auth.status === "locked" || (auth.status === "offline" && !auth.hasStoredSession))
     return null;
-  const attach = (user: typeof identity): Sentry.ErrorEvent | null => {
-    if (!user || (event.user?.id && event.user.id !== user.id)) return null;
-    event.user = { ...user };
+  // Every report is somebody's from its first moment, named yet or not: the sign-in it was made under. It is never
+  // given to whoever signs in next.
+  const work = workNow();
+  const settled = (outcome: Person | "unnamed" | "dropped"): Sentry.ErrorEvent | null => {
+    if (outcome === "dropped") return null;
+    if (outcome === "unnamed") {
+      delete event.user;
+      return event;
+    }
+    if (event.user?.id && event.user.id !== outcome.id) return null;
+    event.user = { ...outcome };
     return event;
   };
-  if (identity) return attach(identity);
+  if (identity && isConfirmedAccount(identity.id)) return settled(identity);
   if (pendingErrors.size >= 50) return null;
   return new Promise((resolve) => {
-    const deliver = (user: typeof identity): void => {
-      clearTimeout(timeout);
-      pendingErrors.delete(deliver);
-      resolve(attach(user));
+    const waiting: Waiting = {
+      work,
+      settle: (outcome) => {
+        clearTimeout(timeout);
+        pendingErrors.delete(waiting);
+        resolve(settled(outcome));
+      },
     };
-    const timeout = setTimeout(() => deliver(null), 60_000);
+    const timeout = setTimeout(() => waiting.settle("unnamed"), 60_000);
     (timeout as { unref?: () => void }).unref?.();
-    pendingErrors.add(deliver);
+    pendingErrors.add(waiting);
   });
 }
 
@@ -159,11 +186,16 @@ export function initSentry(): boolean {
   });
   enabled = true;
   offAuth?.();
-  offAuth = useAuth.subscribe((auth) => {
+  const offStatus = useAuth.subscribe((auth) => {
     if (auth.status === "locked" || (auth.status === "offline" && !auth.hasStoredSession)) {
       identifyUser(null);
     }
   });
+  const offConfirmed = onSessionConfirmed(publishIdentity);
+  offAuth = () => {
+    offStatus();
+    offConfirmed();
+  };
   tagHost();
   // The authoritative OS/arch needs an IPC round-trip; tag again once it lands.
   void resolveHostInfo().then(tagHost, () => {});
@@ -214,29 +246,41 @@ export function correlationBody(): { project_id?: string; transcript_id?: string
  *
  *  This is deliberate PII: `sendDefaultPii` stays off (no IPs, no request bodies, no
  *  headers) and user CONTENT is still scrubbed — the identity is the exception, because a
- *  bug report we cannot trace to a person is a bug we cannot follow up. */
+ *  bug report we cannot trace to a person is a bug we cannot follow up.
+ *
+ *  Nobody is named, and no report that waits is given to anyone, before the server has confirmed them. */
 export function identifyUser(userId: string | null, email?: string | null): void {
   if (!enabled) return;
-  if (!userId || (identity && identity.id !== userId)) {
-    for (const deliver of [...pendingErrors]) deliver(null);
-  }
-  if (!userId) {
+  if (!userId || (named && named.id !== userId)) {
     identity = null;
     Sentry.setUser(null);
-    return;
   }
-  identity = {
-    id: userId.slice(0, 200),
-    ...(email ? { email: email.slice(0, 320) } : {}),
-  };
-  Sentry.setUser(identity);
-  for (const deliver of [...pendingErrors]) deliver(identity);
+  // Signed out: a report that waited is not sent, as one made while signed out is not (beforeSend).
+  if (!userId) for (const waiting of [...pendingErrors]) waiting.settle("dropped");
+  named = userId
+    ? { id: userId.slice(0, 200), ...(email ? { email: email.slice(0, 320) } : {}) }
+    : null;
+  publishIdentity();
+}
+
+/** Name the person once the server has confirmed them, and let go each report whose sign-in is settled by now: one of
+ *  theirs with the name, one whose sign-in another has taken the place of (or that had none) without any. */
+function publishIdentity(): void {
+  if (named && isConfirmedAccount(named.id)) {
+    identity = named;
+    Sentry.setUser(identity);
+  }
+  for (const waiting of [...pendingErrors]) {
+    if (resumedWork(waiting.work) === null) waiting.settle("unnamed");
+    else if (identity && isConfirmedAccount(identity.id)) waiting.settle(identity);
+  }
 }
 
 export function __resetSentry(): void {
-  for (const deliver of [...pendingErrors]) deliver(null);
+  for (const waiting of [...pendingErrors]) waiting.settle("dropped");
   offAuth?.();
   offAuth = null;
+  named = null;
   identity = null;
   enabled = false;
 }
