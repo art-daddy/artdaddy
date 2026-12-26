@@ -261,6 +261,26 @@ test("a 29.97 fps project finds its own earlier export", async ({ qa }) => {
   );
 });
 
+test("an odd-sized project finds its exports by the picture the render makes of it", async ({
+  qa,
+}) => {
+  // What an export of this 2561 x 1439 project records, as the app's planner plans it: drawn at 2562 x 1440, over the
+  // one-pass size, so streamed, its x264 on four threads.
+  const saved = {
+    ...sample(170, 2, { width: 2561, height: 1439 }),
+    output: { width: 2562, height: 1440, fps: 30 },
+    engine: "partition-pipes-v1",
+    encoder: "x264-crf-threads4",
+  };
+  const { rig } = await start(qa, [saved, saved, saved], 0, CLASSIC);
+  await setCanvas(qa.page, 2561, 1439, 30);
+  await rig.seed([{ media: "card.png", track: "V1", at: 0, len: 60 }]);
+  const dialog = await openExportDialog(qa.page);
+  await expect(estimate(dialog)).toHaveText(
+    /^Expected: about 3 min, a file of about [\d.]+ [MG]B, from earlier exports on this PC\.$/,
+  );
+});
+
 /** What the app built at tag v0.32.1 saved on a real PC for two exports of a 3 s 1280 x 720 video with sound, as it wrote it. */
 const SAVED_BY_0_32_1 = [
   [2.912, 24477696],
