@@ -27,6 +27,25 @@ const alive = (pid) => {
   }
 };
 
+/** nativeDialog without blocking this process: the page server runs in it (journey.mjs saveAsAsync), and the close handler
+ *  may import a module before it asks, which a blocked server cannot serve until the wait gives up. */
+function dialogAsync(pid, args) {
+  const script = path.join(import.meta.dirname, "..", "nativeDialog.ps1");
+  return new Promise((resolve) => {
+    const child = spawn("powershell", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script, "-ProcessId", String(pid), ...args], { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+    let out = "";
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => (out += chunk));
+    child.on("close", () => {
+      try {
+        resolve(JSON.parse(out.trim().split(/\r?\n/).pop()));
+      } catch {
+        resolve({ ok: false, reason: `nativeDialog.ps1 printed: ${out.slice(0, 400)}` });
+      }
+    });
+  });
+}
+
 async function shot(t, name) {
   try {
     await t.shot(name);
@@ -682,16 +701,16 @@ export const scenarios = [
         t.check("nothing is saved before the check ends", !existsSync(a.file));
         await shot(t, "checking");
         const closed = nativeDialog(t.pid, ["-Kind", "close"]);
-        const asked = nativeDialog(t.pid, ["-Kind", "message", "-Title", "ArtDaddy", "-Button", "Cancel", "-TimeoutMs", "60000"]);
+        const asked = await dialogAsync(t.pid, ["-Kind", "message", "-Title", "ArtDaddy", "-Button", "Cancel", "-TimeoutMs", "60000"]);
         t.check("closing during a check asks with the words for a check", asked.ok && flat(asked.text).includes(QUIT_CHECKING), JSON.stringify(asked));
         if (!asked.ok) {
           t.note(`no box after the first close (${JSON.stringify(closed)}); page: ${await t.d.eval("document.body.innerText").then((x) => flat(x).slice(0, 500), (e) => e.message)}`);
-          t.note(`any box, 30 s more: ${JSON.stringify(nativeDialog(t.pid, ["-Kind", "message", "-Title", "*", "-Button", "Cancel", "-TimeoutMs", "30000"]))}`);
+          t.note(`any box, 30 s more: ${JSON.stringify(await dialogAsync(t.pid, ["-Kind", "message", "-Title", "*", "-Button", "Cancel", "-TimeoutMs", "30000"]))}`);
         }
         await t.sleep(2000);
         t.check("Cancel keeps the app and the check going", t.app.running() && alive(a.pid), `running ${t.app.running()}, decoder ${alive(a.pid)}`);
         nativeDialog(t.pid, ["-Kind", "close"]);
-        const answered = nativeDialog(t.pid, ["-Kind", "message", "-Title", "ArtDaddy", "-Button", "OK", "-TimeoutMs", "60000"]);
+        const answered = await dialogAsync(t.pid, ["-Kind", "message", "-Title", "ArtDaddy", "-Button", "OK", "-TimeoutMs", "60000"]);
         const q0 = performance.now();
         const exited = await t.app.waitExit(30_000);
         const ms = performance.now() - q0;
@@ -761,7 +780,7 @@ export const scenarios = [
       }, 300_000, 200);
       t.check("the second export renders while the first is checked", !!pid && alive(pid) && !existsSync(b), `encoder ${pid}; ${partialsIn(out).join(", ")}`);
       nativeDialog(t.pid, ["-Kind", "close"]);
-      const asked = nativeDialog(t.pid, ["-Kind", "message", "-Title", "ArtDaddy", "-Button", "OK", "-TimeoutMs", "60000"]);
+      const asked = await dialogAsync(t.pid, ["-Kind", "message", "-Title", "ArtDaddy", "-Button", "OK", "-TimeoutMs", "60000"]);
       t.check("closing with one export running asks with the running words", asked.ok && flat(asked.text).includes("An export is still running. Quit and stop it?"), JSON.stringify(asked));
       const q0 = performance.now();
       const exited = await t.app.waitExit(60_000);
