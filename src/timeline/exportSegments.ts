@@ -24,7 +24,11 @@
 // all sit in the export's scratch, which the app process gives one payload of files (jobs.rs), so every picture byte is there twice. An export
 // is segmented only when that, counted from what its maker's chip was measured to write at its quality and a quarter over it, fits the
 // payload. Until then the picture was counted once, at 0.3 bits a pixel whatever the quality, against 12 GB: the report's hour of 4K, 6.35 GB
-// on the AMD chip, was counted at 33.6 GB and never segmented, while High in HD was counted below what the chip writes.
+// on the AMD chip, was counted at 33.6 GB and never segmented, while High in HD was counted below what the chip writes. For now that count
+// is held too (24 Dec 2026, review of art-daddy/artdaddy#257 round 1): an export is segmented only when both counts admit it, so nothing
+// 0.32.x makes in one piece is made in parts while the restart in one piece re-reads the project (F2) and an export queued behind a
+// segmented one can start with less room than its parts leave once removed (F3). The measured count only narrows 0.32.x's door (long High
+// in HD keeps today's path); long 4K, the report's hour among it, is made in parts once both are fixed and the old count goes.
 
 import type { ChipMaker } from "./exportEncoder";
 import type { ExportQuality, FinalEncoderKind } from "./exportOptions";
@@ -257,6 +261,28 @@ export function segmentScratchBytes(
   return Math.ceil(picture + sound);
 }
 
+/** The count 0.32.x held an export's segments and sound to (staging 495cc387): the picture once, at this many bits a delivered pixel whatever
+ *  the quality, and the lossless sound, against SEGMENT_LEGACY_SCRATCH_BYTES. */
+export const SEGMENT_LEGACY_BITS_PER_PIXEL = 0.3;
+export const SEGMENT_LEGACY_SCRATCH_BYTES = 12_000_000_000;
+
+/** The scratch an export is counted at by 0.32.x's count, in bytes: held beside the measured one (`segmentRefusal`) until the restart in one
+ *  piece exports the version captured at Export and an export queued behind a segmented one cannot start with less room than its parts leave
+ *  (review of art-daddy/artdaddy#257 round 1, F2 and F3). Infinity when there is no picture (a side that is not positive), no rate or no
+ *  length to count. */
+export function segmentLegacyScratchBytes(
+  facts: Pick<SegmentFacts, "frames" | "fps" | "width" | "height" | "sound">,
+): number {
+  if (
+    !(facts.width > 0 && facts.height > 0 && facts.fps > 0) ||
+    !(facts.frames >= 0 && facts.frames < Infinity)
+  )
+    return Infinity;
+  const picture = (facts.frames * facts.width * facts.height * SEGMENT_LEGACY_BITS_PER_PIXEL) / 8;
+  const sound = facts.sound ? (facts.frames / facts.fps) * SOUND_BYTES_PER_SECOND : 0;
+  return Math.ceil(picture + sound);
+}
+
 /** Why this export keeps today's path, or null when its streamed parts are each encoded by the chip and joined by copying. Only a long export
  *  (over one part's STREAMED_PART_SECONDS) is segmented: the owner's choice was for long videos, one part has nothing to join, and fix 2
  *  already draws a 4K picture the chip encodes in one pass; a shorter export the streamed engine draws in several parts for its many sources
@@ -264,7 +290,9 @@ export function segmentScratchBytes(
  *  frame-rate change is left alone, because each segment would change its rate from its own start; so is a project whose own rate is not
  *  whole (29.97, 59.94, 23.976), which the render counts at another rate than the one it states (`canvasFps` against `fps`); and so is a
  *  slideshow, a project below SEGMENT_MIN_FPS frames a second (read as the project states it, which by then is the render's rate and the
- *  delivered one). This rule is the one door: the planner draws segments only where it gives null, and the Export dialog reads it too. */
+ *  delivered one). Its files must fit the scratch by the measured count (segmentScratchBytes) and, for now, by 0.32.x's count too
+ *  (segmentLegacyScratchBytes): either refusal is `scratch`. This rule is the one door: the planner draws segments only where it gives null,
+ *  and the Export dialog reads it too. */
 export function segmentRefusal(facts: SegmentFacts): SegmentRefusal | null {
   if (facts.switchedOff) return "switched_off";
   if (facts.policy !== "auto") return "policy";
@@ -289,6 +317,8 @@ export function segmentRefusal(facts: SegmentFacts): SegmentRefusal | null {
   if (!(facts.canvasFps >= SEGMENT_MIN_FPS)) return "slideshow";
   const scratch = segmentScratchBytes(facts);
   if (!(Number.isFinite(scratch) && scratch <= SEGMENT_SCRATCH_BYTES)) return "scratch";
+  const legacy = segmentLegacyScratchBytes(facts);
+  if (!(Number.isFinite(legacy) && legacy <= SEGMENT_LEGACY_SCRATCH_BYTES)) return "scratch";
   return null;
 }
 

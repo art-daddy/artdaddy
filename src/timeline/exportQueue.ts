@@ -3223,6 +3223,18 @@ export function restartWords(
   return words ? { after: words.after, failedAgain: words.failedAgain } : null;
 }
 
+/** What the card says of an attempt the app started again that failed: its reason's own `failedAgain` words when the reason's row
+ *  says this failure is the one they are about (exportRestart.ts `failedAgainOn`, read from the record's error and the end of its
+ *  log), else null, and the failure's own plain sentence stands (review of #257 round 1, F4). */
+export function failedAgainWords(
+  reason: string | undefined,
+  error: string | undefined,
+  stderr: string | undefined,
+): string | null {
+  const row = reason ? restartRow(reason) : null;
+  return row && row.failedAgainOn(error ?? "", stderr ?? "") ? row.words.failedAgain : null;
+}
+
 /** The decision to start a failed export again by itself (exportRestart.ts). One synchronous run, nothing awaited: it
  *  builds the facts, decides, notes the decision in the local record and, when the answer is to restart, registers the
  *  pending restart, so a Cancel from here on finds it. Null when the export is not started again. `chipCaused` is the one

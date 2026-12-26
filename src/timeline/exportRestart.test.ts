@@ -1,8 +1,9 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 
-import { EXPORT_REASON_CODES, type ExportReasonCode } from "../api/exportReason";
+import { EXPORT_REASON_CODES, reasonOfError, type ExportReasonCode } from "../api/exportReason";
 import { EXPORT_LIMITS, type ExportLimit } from "../api/exportVocabulary";
+import { FAILURE_TEXT_ROWS, FAILURE_TEXTS } from "../test/failureTexts";
 import { ENCODER_IDS, type ExportEncoder } from "./exportEncoder";
 import { GIB, ceilingBytes, planRung, type Rung } from "./exportPlan";
 import {
@@ -1155,6 +1156,7 @@ function reasonProblems(row: AutoRestartReason): string[] {
   if (typeof row.owner !== "string" || row.owner.trim() === "") problems.push("owner");
   if (typeof row.flag !== "string" || !name.test(row.flag)) problems.push("flag");
   if (typeof row.trigger !== "function") problems.push("trigger");
+  if (typeof row.failedAgainOn !== "function") problems.push("failedAgainOn");
   if (!among(RESTARTED_AS, row.restarted)) problems.push("restarted");
   if (
     !Array.isArray(row.override) ||
@@ -1253,6 +1255,7 @@ describe("the table of reasons", () => {
       ["owner", { owner: " " }],
       ["flag", { flag: "" }],
       ["trigger", { trigger: undefined }],
+      ["failedAgainOn", { failedAgainOn: undefined }],
       ["restarted", { restarted: "the_same_picture" }],
       ["override", { override: [] }],
       ["override", { override: ["rung", "bitrate"] }],
@@ -1268,6 +1271,38 @@ describe("the table of reasons", () => {
         reasonProblems({ ...good, ...patch } as AutoRestartReason),
         JSON.stringify(patch),
       ).toContain(problem);
+  });
+
+  // Review of art-daddy/artdaddy#257 round 1, F4: the card said a row's words for a restart that failed again whenever it stopped for memory,
+  // so the segments' "did not fit ... even in one piece" was said for a memory stop, and not for the export that really did not fit again.
+  // Each row says which failure its words are about; any other failure is said in its own plain words.
+  it("says a row's words for a restart that failed again only for the failure they are about: not another row's, nor one no restart is about", () => {
+    for (const [code, text] of FAILURE_TEXT_ROWS) expect(reasonOfError(text), text).toBe(code);
+    const MEMORY = FAILURE_TEXTS.memory_limit!;
+    const OUTGREW = [
+      "native render failed: export scratch budget exceeded before write",
+      "native render failed: native output capacity exceeded: offset=10, bytes=20, cap=30",
+    ];
+    // What each row's words are about. A row added to the table needs an entry here.
+    const theirs: Record<string, readonly string[]> = {
+      memory_short: [MEMORY],
+      memory_ceiling: [MEMORY],
+      extra_memory: [MEMORY],
+      // on the processor, what stops it again is not the chip: its words are the plain ones for memory
+      chip_failed: [MEMORY],
+      segments_scratch: OUTGREW,
+    };
+    const every = new Set([
+      ...Object.values(theirs).flat(),
+      ...FAILURE_TEXT_ROWS.map(([, text]) => text),
+      "",
+    ]);
+    for (const row of ROWS) {
+      const own = theirs[row.reason];
+      expect(own, `${row.reason} has an entry`).toBeDefined();
+      for (const text of every)
+        expect(row.failedAgainOn(text, ""), `${row.reason}: ${text}`).toBe(own.includes(text));
+    }
   });
 
   it("keeps every sentence free of a promise about the picture or the speed, and the check can tell one", () => {

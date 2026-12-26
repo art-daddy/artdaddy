@@ -14,6 +14,7 @@ import {
   SEGMENTS_RESTART_REASON,
   SEGMENTS_RESTART_ROW,
   segmentsDidNotFit,
+  segmentsFailedAgain,
   segmentsRestartVerdict,
 } from "./segmentsRestart";
 
@@ -227,12 +228,12 @@ describe("the app process's words for a final file that outgrew its room", () =>
   });
 });
 
-describe("a write that found the disk itself full", () => {
-  // review of art-daddy/artdaddy#257 round 1, F1: the join of a 49-minute busy 4K export ran out of the disk below the room the app left
-  // it, so the account says the file was removed under its room, and only the sink's words say why
-  const WINDOWS_112 =
-    'ffmpeg render failed (code=-1): native output write boundary refused completion: {"cleaned":true,"limit":5418753843,"observed":1485862707,"producer_complete":false,"sink_error":"native output write failed: There is not enough space on the disk. (os error 112)"}\nnative render failed: worker exited with code 1';
+// review of art-daddy/artdaddy#257 round 1, F1: the join of a 49-minute busy 4K export ran out of the disk below the room the app left it,
+// so the account says the file was removed under its room, and only the sink's words say why
+const WINDOWS_112 =
+  'ffmpeg render failed (code=-1): native output write boundary refused completion: {"cleaned":true,"limit":5418753843,"observed":1485862707,"producer_complete":false,"sink_error":"native output write failed: There is not enough space on the disk. (os error 112)"}\nnative render failed: worker exited with code 1';
 
+describe("a write that found the disk itself full", () => {
   function decided(text: string) {
     return decideRestart(
       facts({
@@ -291,5 +292,46 @@ describe("a write that found the disk itself full", () => {
     expect(
       decideRestart(facts({ guard: null, diskFull: true }, { segmented: false })),
     ).toMatchObject({ restart: false });
+  });
+});
+
+// Review of art-daddy/artdaddy#257 round 1, F4: the card said "did not fit the space set aside for exports, even in one piece" for a memory
+// stop of the export this row started again in one piece, and the plain words when it really did not fit again. The row's words are said
+// for the failure they are about, read as the restart reads it, from what the failed export's record keeps: its error and the end of its log.
+describe("the segments' words for an export started again in one piece that failed again", () => {
+  it("are said when in one piece too it did not fit the space set aside for it, read from its error or from the end of its log", () => {
+    for (const text of [
+      "native render failed: export scratch budget exceeded before write",
+      "native render failed: native output capacity exceeded: offset=10, bytes=20, cap=30",
+      "native render failed: export has no temporary capacity for its pending output",
+      `${account(1000, 1000)}\nnative render failed: worker exited with code 1`,
+    ]) {
+      expect(segmentsFailedAgain(text, ""), text).toBe(true);
+      expect(segmentsFailedAgain("ffmpeg render failed (code=-1)", text), `log: ${text}`).toBe(
+        true,
+      );
+      expect(SEGMENTS_RESTART_ROW.failedAgainOn(text, ""), text).toBe(true);
+    }
+  });
+
+  it("are not said for a memory stop, a full disk, a file removed under its room or any other failure", () => {
+    for (const text of [
+      "native render failed: worker exited with signal: 9 (SIGKILL)",
+      "native render failed: worker exited with exit code: 0xc0000017",
+      "native render failed: render resident memory budget exceeded: sampled=2, limit=1",
+      // a limit of its own fired: the room reached is not what stopped it
+      `${account(1000, 1000)}\nnative render failed: render resident memory budget exceeded: sampled=2, limit=1`,
+      WINDOWS_112,
+      "native output write failed: No space left on device (os error 28)",
+      `${account(1000, 999)}\nnative render failed: worker exited with code 1`,
+      "native render failed: [h264_amf @ 0000028f] Error submitting video frame to the encoder",
+      "",
+    ]) {
+      expect(segmentsFailedAgain(text, ""), text).toBe(false);
+      expect(segmentsFailedAgain("ffmpeg render failed (code=-1)", text), `log: ${text}`).toBe(
+        false,
+      );
+      expect(SEGMENTS_RESTART_ROW.failedAgainOn(text, ""), text).toBe(false);
+    }
   });
 });

@@ -3850,6 +3850,58 @@ describe("a long export drawn in segments, when it stops", () => {
     await whenExportsSettle();
   });
 
+  // Review of art-daddy/artdaddy#257 round 1, F4: the card said the segments' words for an export they started again in one piece only when
+  // that stopped for memory, which they are not about, and the plain words when it really did not fit again. Each failure in its own words.
+  const NOT_EVEN_IN_ONE_PIECE =
+    "This export did not fit the space set aside for exports, even in one piece. Export a shorter part or choose a lower quality.";
+  it.each([
+    [
+      "outgrew the room counted for its files in one piece too",
+      SEGMENTS_FULL,
+      NOT_EVEN_IN_ONE_PIECE,
+    ],
+    ["reached the room left for its file in one piece too", JOIN_FULL, NOT_EVEN_IN_ONE_PIECE],
+    ["was removed at the room left for its file", JOIN_REMOVED, NOT_EVEN_IN_ONE_PIECE],
+    [
+      "ran short of memory",
+      SHORT,
+      "Your PC ran short of memory. Close other programs and try again.",
+    ],
+    [
+      "found the disk full",
+      `native render failed: ${FAILURE_TEXTS.storage_full}\n`,
+      "A drive ran out of space. Free up some space and try again.",
+    ],
+  ])(
+    "started again in one piece by itself, then it %s: the card says so in the words for that failure",
+    async (_how, stderr, sentence) => {
+      const { t, first } = await longEdit();
+      early(t, first);
+      useEditor.setState({ projectId: "p", store: t.store });
+      render(createElement(ExportCard));
+      t.jobs.exit(first, -1, SEGMENTS_FULL);
+      await act(async () => {
+        await flush(40);
+      });
+      expect(t.jobs.submitted, "started again by itself").toHaveLength(2);
+      t.jobs.exit(t.jobs.submitted[1].id, -1, stderr);
+      await act(async () => {
+        await flush(40);
+      });
+      expect(t.jobs.submitted, "one restart by itself, never two").toHaveLength(2);
+      expect(listExportRecords()[0]).toMatchObject({
+        state: "failed",
+        attempt: 2,
+        restartReason: "segments_scratch",
+      });
+      expect(screen.getByText("Export stopped")).toBeVisible();
+      expect(screen.getByText(sentence)).toBeVisible();
+      expect(screen.queryAllByText(/even in one piece/)).toHaveLength(
+        sentence === NOT_EVEN_IN_ONE_PIECE ? 1 : 0,
+      );
+    },
+  );
+
   it("with segments switched off while it ran, it is not started again by itself: the failure shows, and Try again is today's command", async () => {
     const { t, first } = await longEdit();
     try {

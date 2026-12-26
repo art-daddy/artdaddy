@@ -37,6 +37,11 @@
 // and the joined file) with the joined file's sound, against what jobs.rs gives an export's files (exportSegments.ts `segmentScratchBytes`);
 // it was 0.3 bits a pixel once whatever the quality, against 12 GB. No case of the golden moves: the 15 it reached fit either count, and none
 // it did not reach was kept out by the scratch, so SEGMENTS_ON_CHIP_CASES and SEGMENTS_ON_CHIP_CHANGED stay as they were.
+//
+// 24 Dec 2026 (review of art-daddy/artdaddy#257 round 1, F2 and F3): the old count is held beside the measured one until a restart in one
+// piece exports the version captured at Export and an export queued behind a segmented one cannot start with less room than its parts leave:
+// an export is segmented only when both counts admit it. No case of the golden moves: the 15 it reached fit either count, so
+// SEGMENTS_ON_CHIP_CASES and SEGMENTS_ON_CHIP_CHANGED stay as they were.
 import { sizeClassOf, type ExportEncoder } from "../exportEncoder";
 import {
   exceedsFileSequencePicture,
@@ -89,7 +94,8 @@ export function onePassOnChip(
  *  the Automatic policy streams (the golden recorded the streamed engine for it, or it has more than 32 sources); longer than one part of the
  *  streamed engine (a minute of its whole frames a second); a whole frame rate of 4 frames a second or more (below it a slideshow keeps
  *  today's path: the owner's choice of 11 Dec 2026), delivered at that rate; and its files within the scratch, as the AMD chip's are counted at
- *  the case's quality, with its sound where sound clips play (an export without them has no sound): exportSegments.ts `segmentScratchBytes`. */
+ *  the case's quality, with its sound where sound clips play (an export without them has no sound): exportSegments.ts `segmentScratchBytes`,
+ *  and for now within 0.32.x's count too (its picture once at 0.3 bits a pixel and its lossless sound, against 12 GB). */
 export function segmentsOnChip(
   entry: {
     call: "dialog" | "export";
@@ -102,6 +108,7 @@ export function segmentsOnChip(
 ): boolean {
   const fps = Math.trunc(workload.fps);
   const frames = Math.round(workload.durationSeconds * fps);
+  const sound = workload.audioClips > 0;
   const scratch = segmentScratchBytes({
     maker: "amd",
     quality: entry.settings.quality,
@@ -109,8 +116,11 @@ export function segmentsOnChip(
     fps,
     width: output.width,
     height: output.height,
-    sound: workload.audioClips > 0,
+    sound,
   });
+  const scratch032 = Math.ceil(
+    (frames * output.width * output.height * 0.3) / 8 + (sound ? (frames / fps) * 768_000 : 0),
+  );
   return (
     entry.call === "dialog" &&
     entry.route.mode === "fast" &&
@@ -121,7 +131,8 @@ export function segmentsOnChip(
     Number.isInteger(workload.fps) &&
     workload.fps >= 4 &&
     output.fps === workload.fps &&
-    scratch <= SEGMENT_SCRATCH_BYTES
+    scratch <= SEGMENT_SCRATCH_BYTES &&
+    scratch032 <= 12_000_000_000
   );
 }
 

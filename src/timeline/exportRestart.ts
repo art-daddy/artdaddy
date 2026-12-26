@@ -20,7 +20,7 @@
 // on is not undone at the restart's door. Its stop is kept as a peak measured
 // with those settings (exportOptions.ts `ExportCalibration.settings`), so the next export of its kind on that PC is built
 // frugal at once while the stop is over what the PC can give it (render.ts `planned`).
-import type { ExportReasonCode } from "../api/exportReason";
+import { reasonOfError, type ExportReasonCode } from "../api/exportReason";
 import type { ExportLimit } from "../api/exportVocabulary";
 import type { ChipMaker, ExportEncoder } from "./exportEncoder";
 import { CHIP_RESTART_ROW } from "./chipRestart";
@@ -266,6 +266,10 @@ export interface AutoRestartReason {
   readonly override: readonly OverrideKey[];
   readonly trigger: (facts: RestartFacts, context: RestartContext) => RowVerdict;
   readonly words: RestartWords;
+  /** Whether a failure of the attempt this row started is the one its `failedAgain` words are about, read from what the failed
+   *  export's record keeps: its error and the end of its log (exportQueue.ts `failedAgainWords`). Any other failure is said in
+   *  its own plain words, so a row never says its failure happened again when another one did (review of #257 round 1, F4). */
+  readonly failedAgainOn: (error: string, stderr: string) => boolean;
   /** Where the row is proven: the ids of the witnesses that exercise it. */
   readonly witnesses: readonly string[];
 }
@@ -681,6 +685,9 @@ const GENTLER_WORDS: RestartWords = Object.freeze({
 });
 const MEMORY_FAILED_AGAIN = GENTLER_WORDS.failedAgain;
 const MEMORY_NOTE = GENTLER_WORDS.assistantNote;
+/** A memory row's restart failed the same way when it stopped for memory again: the one failure its words are about. */
+const STOPPED_FOR_MEMORY_AGAIN = (error: string): boolean =>
+  reasonOfError(error) === "memory_limit";
 
 const REASONS: readonly AutoRestartReason[] = [
   {
@@ -691,6 +698,7 @@ const REASONS: readonly AutoRestartReason[] = [
     override: ["rung"],
     trigger: memoryShort,
     words: GENTLER_WORDS,
+    failedAgainOn: STOPPED_FOR_MEMORY_AGAIN,
     witnesses: ["M2", "M3", "M4", "M5", "M9", "M17"],
   },
   {
@@ -707,6 +715,7 @@ const REASONS: readonly AutoRestartReason[] = [
       failedAgain: MEMORY_FAILED_AGAIN,
       assistantNote: MEMORY_NOTE,
     },
+    failedAgainOn: STOPPED_FOR_MEMORY_AGAIN,
     witnesses: ["M1", "M2b", "M3", "M4", "M9", "M14", "M17", "P1"],
   },
   {
@@ -718,6 +727,7 @@ const REASONS: readonly AutoRestartReason[] = [
     override: ["frugal"],
     trigger: extraMemoryStop,
     words: GENTLER_WORDS,
+    failedAgainOn: STOPPED_FOR_MEMORY_AGAIN,
     witnesses: ["R1", "R2", "R3", "R4", "R5", "R6"],
   },
   CHIP_RESTART_ROW,

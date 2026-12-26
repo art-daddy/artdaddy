@@ -1,7 +1,7 @@
 // The graphics chip's reason to start an export again by itself: a row of the one table of automatic restarts (exportRestart.ts).
 // A chip that fails an export is the one place a PC with a chip still ends in a failure, so it is started again once, on the processor's
 // own encoder, as the same export. The rule is a pure function of the failure's facts: nothing here reads the PC, a switch or a clock.
-import type { ExportReasonCode } from "../api/exportReason";
+import { reasonOfError, type ExportReasonCode } from "../api/exportReason";
 import type { AutoRestartReason, RestartFacts, RowVerdict } from "./exportRestart";
 import { segmentsDidNotFit } from "./segmentsRestart";
 
@@ -57,5 +57,7 @@ export const CHIP_RESTART_ROW: AutoRestartReason = {
     assistantNote:
       "The app restarted this export once by itself because the graphics chip stopped it. It is the same export (same job_id): do not start another.",
   },
+  // Its words are the plain ones for memory, so they are said for a memory stop alone; any other failure in its own plain words.
+  failedAgainOn: (error) => reasonOfError(error) === "memory_limit",
   witnesses: ["C3", "C4", "C5"],
 };
