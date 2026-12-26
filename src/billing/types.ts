@@ -52,6 +52,9 @@ export interface PlansView {
   upgrade_collection: string;
   /** Null from a server that sends no free entry. */
   free: FreeTier | null;
+  /** The facts about the account this server can hold a change of plan to, by their names in `SeenChange`. Absent from a
+   *  server that knows of none: it refuses a request that names one. */
+  seen_fields?: string[];
 }
 
 export interface SubscriptionView {
@@ -60,6 +63,7 @@ export interface SubscriptionView {
   status: string;
   renews_at: number | null;
   cancels_at: number | null;
+  /** The plan the switch that is set goes to. Null beside a `scheduled_at`: to a plan the server has no name for. */
   scheduled_plan: string | null;
   scheduled_at: number | null;
   past_due_until: number | null;
@@ -125,6 +129,33 @@ export interface PlanPreviewView {
   effective_at: number | null;
   /** A downgrade: the new plan's regular price, in US cents. */
   new_price_cents: number | null;
+  /** The plan a switch that is set now goes to (null: none is set), and when the plan the account is on renews. Both
+   *  absent from a server that does not say, which is not the same as null. */
+  scheduled_plan?: string | null;
+  current_renews_at?: number | null;
+}
+
+/** What the person was shown of a change of plan when they agreed to it. It goes with the request, and the server makes
+ *  the change only while all of it still holds. */
+export interface SeenChange {
+  from_plan: string;
+  to_plan: string;
+  kind: "upgrade" | "downgrade";
+  /** The new plan's regular monthly price, in US cents. */
+  new_price_cents: number;
+  /** The switch that is set, which this change takes the place of, and the day the plan renews, which is the day a move
+   *  down starts. Both are there only for a server that compares them (`PlansView.seen_fields`); null says "none". */
+  scheduled_plan?: string | null;
+  current_renews_at?: number | null;
+}
+
+/** The switch of plan that was on screen when the person chose to keep the plan they have. It goes with the request, and
+ *  the server withdraws that switch or none. */
+export interface SeenSwitch {
+  /** The plan the account is on. */
+  plan: string | null;
+  scheduled_plan: string | null;
+  scheduled_at: number | null;
 }
 
 export interface PlanChangeView {

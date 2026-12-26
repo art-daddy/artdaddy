@@ -7,6 +7,9 @@
 // ./store.ts). Time alone never replaces it: an answer that has not come back for an hour is still an answer that may
 // have created something.
 //
+// An id outlives the session only when storage took it. When storage refuses a write the session goes on with the ids it
+// has in memory, and `intentsStored` says that a restart would lose them, so nobody is promised a safe retry after one.
+//
 // Ids belong to the server and the account they were made for: another account on this computer, or another server,
 // never sends (or clears) them. Writing one is billing work, so it is done only under the billing grant (./session.ts),
 // checked right before the write.
@@ -24,28 +27,37 @@ interface Stored {
 }
 
 const memoryItems = new Map<string, string>();
+/** What storage did not take the last time it was written. The copy it may still have is from before that. */
+const refused = new Set<string>();
 
 /** The webview's storage, with the session's memory behind it: when storage refuses a write (full,
- *  or blocked) a retry in the same session still finds its id, rather than getting a new one. */
+ *  or blocked) a retry in the same session still finds its id, rather than getting a new one or the
+ *  one from before. */
 const resilientStorage: IntentStorage = {
   getItem: (key) => {
-    try {
-      const stored = globalThis.localStorage?.getItem(key);
-      if (stored !== null && stored !== undefined) return stored;
-    } catch {
-      /* fall through to memory */
+    if (!refused.has(key)) {
+      try {
+        const stored = globalThis.localStorage?.getItem(key);
+        if (stored !== null && stored !== undefined) return stored;
+      } catch {
+        /* fall through to memory */
+      }
     }
     return memoryItems.get(key) ?? null;
   },
   setItem: (key, value) => {
     memoryItems.set(key, value);
     try {
-      globalThis.localStorage?.setItem(key, value);
+      globalThis.localStorage.setItem(key, value);
+      refused.delete(key);
     } catch {
-      /* the memory copy above is what a retry in this session needs */
+      refused.add(key); // the memory copy above is what a retry in this session needs
     }
   },
 };
+
+/** Whether the ids held now would still be there after a restart. */
+export const intentsStored = (): boolean => refused.size === 0;
 
 /** A version-4 UUID, from the platform when it has one. */
 export function newRequestId(): string {
@@ -108,6 +120,16 @@ export function intentId(
   return id;
 }
 
+/** The id held for this purchase, or null when there is none. It only looks: no id is made for it. */
+export function heldIntent(
+  grant: BillingGrant,
+  account: string,
+  key: string,
+  storage: IntentStorage = resilientStorage,
+): string | null {
+  return read(storage)[slot(grant.server, account, key)]?.id ?? null;
+}
+
 /** Forget an intent whose purchase the server has said is over (paid, refused outright, or failed without taking
  *  money): the next purchase of the same thing is a new one. Only that id: one issued since is left alone. */
 export function clearIntent(
@@ -131,6 +153,7 @@ export const changeIntent = (plan: string): string => `change:${plan}`;
 
 export function __resetIntents(): void {
   memoryItems.clear();
+  refused.clear();
   try {
     globalThis.localStorage?.removeItem(STORED_INTENTS);
   } catch {
