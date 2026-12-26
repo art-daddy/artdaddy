@@ -4,7 +4,8 @@
 // — a stack that flattens to neutral renders nothing, exactly like the glow bug.
 import { describe, expect, it } from "vitest";
 
-import { bakeCurves, effectsOf, NEUTRAL_FX } from "./scene";
+import { bakeCurves } from "../timeline/lookFormula";
+import { effectsOf, NEUTRAL_FX } from "./scene";
 
 describe("effectsOf", () => {
   it("an empty / absent stack is neutral", () => {

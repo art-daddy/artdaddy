@@ -211,8 +211,9 @@ function addLoad(
   } else loads[feature] = { frames: Math.min(MAX_LOAD, frames), windowFrames: window, mp };
 }
 
-/** The knobs of a colour grade as the filters the exporter emits for them (`colorFilters`, render.ts): the ones that stay in the picture's own
- *  format, the ones that force a conversion to RGB and back, and the colour wheels. A filter count, so a bigger grade costs more. */
+/** The knobs of a colour grade as the filters the exporter emitted for them when the prices were measured: the ones that stayed in the picture's
+ *  own format, the ones that forced a conversion to RGB and back, and the colour wheels. A filter count, so a bigger grade costs more. It draws a
+ *  grade in one RGB pass now (`gradeFilters`, lookFormula.ts), so measure the prices again before this estimate is switched on. */
 function gradeFilters(color: unknown): { basic: number; rgb: number; wheels: number } {
   const out = { basic: 0, rgb: 0, wheels: 0 };
   if (!isRecord(color)) return out;

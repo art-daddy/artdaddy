@@ -169,6 +169,7 @@ import {
 import { leanDecoderCap } from "./leanDecoders";
 import { leanGradeOnce } from "./leanGrade";
 import { heldPictureLoop, leanPictureLoop } from "./leanStills";
+import { blendLines, gradeFilters } from "./lookFormula";
 import {
   framesOf,
   onCanvasFrames,
@@ -424,129 +425,14 @@ function transformAnims(
   return { posX: box.x, posY: box.y, sizeW: box.w, sizeH: box.h, posCenter: false };
 }
 
-/** HSV (h,s,v in 0..1) -> RGB 0..1. For colour-wheel hue pushes. */
-function hsvToRgb(h: number, s: number, v: number): [number, number, number] {
-  const i = Math.floor(h * 6);
-  const f = h * 6 - i;
-  const p = v * (1 - s);
-  const q = v * (1 - f * s);
-  const t = v * (1 - (1 - f) * s);
-  switch (((i % 6) + 6) % 6) {
-    case 0:
-      return [v, t, p];
-    case 1:
-      return [q, v, p];
-    case 2:
-      return [p, v, t];
-    case 3:
-      return [p, q, v];
-    case 4:
-      return [t, p, v];
-    default:
-      return [v, p, q];
-  }
-}
-
-/** A tone-curve param ([[x,y]..] in 0..1) -> ffmpeg curves point string, or null. */
-function curveStr(v: unknown): string | null {
-  if (!Array.isArray(v) || v.length === 0) return null;
-  const pts = v
-    .filter((p): p is number[] => Array.isArray(p) && p.length >= 2 && isNum(p[0]) && isNum(p[1]))
-    .map((p) => `${(p[0] as number).toFixed(4)}/${(p[1] as number).toFixed(4)}`);
-  return pts.length ? pts.join(" ") : null;
-}
-
-/** Static colour grade -> ffmpeg filters (mirrors renderer.py::_parse_color for
- *  the common knobs). Values are used in ffmpeg's native ranges. Primaries, then
- *  levels, colour wheels, tone curves, and a LUT last (on top of the grade). Each
- *  one leaves an opaque alpha plane opaque, so a glowing zoom with a grade takes
- *  the lean mask's plain merge (`VRec.preAlphaOpaque`; glowZoom.smoke.e2e.ts renders
- *  every knob against the `geq`). */
-function colorFilters(color: unknown): string[] {
+/** A clip's colour grade -> ffmpeg filters that draw what the preview's shader draws (lookFormula.ts), then its LUT.
+ *  `label` is this clip's alone in the graph; `beforeCustom`: a `custom` effect's text runs after them. */
+function colorFilters(color: unknown, label: string, beforeCustom: boolean): string[] {
   if (!color || typeof color !== "object") return [];
-  const c = color as Record<string, unknown>;
-  const num = (k: string, d: number): number => (isNum(c[k]) ? (c[k] as number) : d);
-  const out: string[] = [];
-  if (isNum(c.exposure)) out.push(`exposure=exposure=${num("exposure", 0).toFixed(4)}`);
-  const b = num("brightness", 0);
-  const con = num("contrast", 1);
-  const sat = num("saturation", 1);
-  const gam = num("gamma", 1);
-  if (b !== 0 || con !== 1 || sat !== 1 || gam !== 1) {
-    out.push(
-      `eq=brightness=${b.toFixed(4)}:contrast=${con.toFixed(4)}:saturation=${sat.toFixed(4)}:gamma=${gam.toFixed(4)}`,
-    );
-  }
-  if (isNum(c.temperature))
-    out.push(`colortemperature=temperature=${filterKelvin(num("temperature", 6500)).toFixed(1)}`);
-  if (isNum(c.tint)) out.push(`colorbalance=gm=${num("tint", 0).toFixed(4)}`);
-  if (isNum(c.vibrance)) {
-    // FFmpeg's shared RGB24/RGB48 copy can overwrite the next slice's first sample.
-    out.push(`vibrance=intensity=${num("vibrance", 0).toFixed(4)}:threads=1`);
-  }
-  // Levels: black/white points (colorlevels). blacks >0 lifts (faded) / <0 crushes;
-  // whites >0 brightens highlights / <0 dims.
-  const blacks = num("blacks", 0);
-  const whites = num("whites", 0);
-  if (blacks !== 0 || whites !== 0) {
-    const imin = (blacks < 0 ? -blacks * 0.5 : 0).toFixed(4);
-    const omin = (blacks > 0 ? blacks * 0.5 : 0).toFixed(4);
-    const imax = (whites > 0 ? 1 - whites * 0.5 : 1).toFixed(4);
-    const omax = (whites < 0 ? 1 + whites * 0.5 : 1).toFixed(4);
-    out.push(
-      `colorlevels=rimin=${imin}:gimin=${imin}:bimin=${imin}:rimax=${imax}:gimax=${imax}:bimax=${imax}:romin=${omin}:gomin=${omin}:bomin=${omin}:romax=${omax}:gomax=${omax}:bomax=${omax}`,
-    );
-  }
-  // Colour wheels: a hue+amount push per tonal zone -> colorbalance shadows/mids/highs.
-  const push = (hKey: string, aKey: string): [number, number, number] => {
-    const amt = num(aKey, 0);
-    if (amt <= 0) return [0, 0, 0];
-    const [r, g, bl] = hsvToRgb((((num(hKey, 0) % 360) + 360) % 360) / 360, 1, 1);
-    const k = amt * 0.5;
-    return [(r - 0.5) * 2 * k, (g - 0.5) * 2 * k, (bl - 0.5) * 2 * k];
-  };
-  const [rs, gs, bs] = push("shadowsHue", "shadowsAmount");
-  const [rm, gm, bm] = push("midsHue", "midsAmount");
-  const [rh, gh, bh] = push("highsHue", "highsAmount");
-  if (rs || gs || bs || rm || gm || bm || rh || gh || bh) {
-    out.push(
-      `colorbalance=rs=${rs.toFixed(4)}:gs=${gs.toFixed(4)}:bs=${bs.toFixed(4)}:rm=${rm.toFixed(4)}:gm=${gm.toFixed(4)}:bm=${bm.toFixed(4)}:rh=${rh.toFixed(4)}:gh=${gh.toFixed(4)}:bh=${bh.toFixed(4)}`,
-    );
-  }
-  // Wheel luminance (shadowsLum lift + highsGain) via a tone curve; midsGamma via eq.
-  const sLum = num("shadowsLum", 0);
-  const hGain = num("highsGain", 1);
-  if (sLum !== 0 || hGain !== 1) {
-    const lo = Math.max(0, Math.min(1, 0.2 + sLum * 0.3)).toFixed(4);
-    const hi = Math.max(0, Math.min(1, 0.8 * hGain)).toFixed(4);
-    out.push(`curves=master='0/0 0.2/${lo} 0.8/${hi} 1/1'`);
-  }
-  const mGamma = num("midsGamma", 1);
-  if (mGamma !== 1) out.push(`eq=gamma=${mGamma.toFixed(4)}`);
-  // Highlights / shadows recovery via a synthesised master curve.
-  const hl = num("highlights", 0);
-  const sh = num("shadows", 0);
-  if (hl !== 0 || sh !== 0) {
-    const p1 = Math.max(0, Math.min(1, 0.25 + sh * 0.15)).toFixed(4);
-    const p2 = Math.max(0, Math.min(1, 0.75 + hl * 0.15)).toFixed(4);
-    out.push(`curves=master='0/0 0.25/${p1} 0.75/${p2} 1/1'`);
-  }
-  // Tone curves (master / R / G / B).
-  const cm = curveStr(c.masterCurve);
-  const cr = curveStr(c.redCurve);
-  const cg = curveStr(c.greenCurve);
-  const cbl = curveStr(c.blueCurve);
-  if (cm || cr || cg || cbl) {
-    const cp: string[] = [];
-    if (cm) cp.push(`master='${cm}'`);
-    if (cr) cp.push(`red='${cr}'`);
-    if (cg) cp.push(`green='${cg}'`);
-    if (cbl) cp.push(`blue='${cbl}'`);
-    out.push(`curves=${cp.join(":")}`);
-  }
-  if (typeof c.lut === "string" && c.lut.trim())
-    out.push(`lut3d=file=${escFilterPath(c.lut.trim())}`);
-  return out;
+  const { lut } = color as Record<string, unknown>;
+  const file = typeof lut === "string" ? lut.trim() : "";
+  const last = file ? [`lut3d=file=${escFilterPath(file)}`] : [];
+  return gradeFilters(color, label, last, beforeCustom);
 }
 
 /** Ordered per-clip effects -> ffmpeg filters (mirrors renderer.py::_compile_effect). `pxScale` is the factor a look drawn
@@ -704,13 +590,16 @@ function barsFill(w: number, h: number, reach: number, clip: number): string {
   const across = `pad=${2 * k - 1}:ih:${k - 1}:0,fillborders=left=${k - 1}:right=${k - 1},crop=${k}:ih:0:0,scale`;
   const down = `pad=iw:${2 * k - 1}:0:${k - 1},fillborders=top=${k - 1}:bottom=${k - 1},crop=iw:${k}:0:0,scale`;
   const n = clip;
+  // Each `split` is written after its ways, as in `blendLines` (lookFormula.ts).
   return (
-    `split=3[bfl${n}][bfp${n}][bfr${n}];` +
+    `null[bfs${n}];` +
     `[bfl${n}]crop=1:ih:0:0:exact=1,${cut},${across}[bfa${n}];` +
     `[bfr${n}]crop=1:ih:iw-1:0:exact=1,${cut},${across}[bfb${n}];` +
-    `[bfa${n}][bfp${n}][bfb${n}]hstack=inputs=3,split=3[bft${n}][bfh${n}][bfu${n}];` +
+    `[bfs${n}]split=3[bfl${n}][bfp${n}][bfr${n}];` +
+    `[bfa${n}][bfp${n}][bfb${n}]hstack=inputs=3[bfm${n}];` +
     `[bft${n}]crop=iw:1:0:0:exact=1,${cut},${down}[bfc${n}];` +
     `[bfu${n}]crop=iw:1:0:ih-1:exact=1,${cut},${down}[bfd${n}];` +
+    `[bfm${n}]split=3[bft${n}][bfh${n}][bfu${n}];` +
     `[bfc${n}][bfh${n}][bfd${n}]vstack=inputs=3,` +
     `pad=${w + 2 * k}:${h + 2 * k}:(ow-iw)/2:(oh-ih)/2:color=black@0,crop=${w}:${h}:${k}:${k}`
   );
@@ -729,10 +618,13 @@ function onTheBox(preAlpha: readonly string[], customs: readonly number[], clip:
   const keepBars = (): void => {
     if (run.length === 0) return;
     const n = `${clip}n${out.length}`;
+    // The `split` after its ways, as in `blendLines` (lookFormula.ts). The `scale`s are the conversions ffmpeg would add itself,
+    // which it puts after the `split`; a run that needs one between its own filters still gets ffmpeg's there.
     out.push(
-      `${BARS_FORMAT},split=2[fxc${n}][fxm${n}];` +
-        `[fxc${n}]format=pix_fmts=${OPAQUE},${run.join(",")},format=pix_fmts=${PLANAR_ALPHA}[fxg${n}];` +
-        `[fxm${n}]format=pix_fmts=${PLANAR_ALPHA}[fxa${n}];[fxg${n}][fxa${n}]blend=c3_mode=multiply`,
+      `${BARS_FORMAT}[fxh${n}];` +
+        `[fxc${n}]scale,format=pix_fmts=${OPAQUE},${run.join(",")},scale,format=pix_fmts=${PLANAR_ALPHA}[fxg${n}];` +
+        `[fxm${n}]format=pix_fmts=${PLANAR_ALPHA}[fxa${n}];` +
+        `[fxh${n}]split=2[fxc${n}][fxm${n}];[fxg${n}][fxa${n}]blend=c3_mode=multiply`,
     );
     run = [];
   };
@@ -833,7 +725,7 @@ function parseGlow(glow: unknown): { sig: number; op: number } | null {
   return { sig, op };
 }
 
-/** The filters of a clip's grade and effects that keep a YUV picture in YUV (each takes 8-bit 4:2:0 YUV). */
+/** The filters of a clip's effects that keep a YUV picture in YUV (each takes 8-bit 4:2:0 YUV). */
 const KEEPS_YUV = new Set([
   "eq",
   "gblur",
@@ -848,10 +740,10 @@ const KEEPS_YUV = new Set([
 /**
  * What a clip's glow runs before its split: a YUV format, or nothing (art-daddy/backlog#869). The bloom's threshold and
  * its screen (`blend`'s first plane) act on luma, and ffmpeg runs the split and the blend in the format of the filters
- * before them: after an RGB one (exposure, temperature, tint, vibrance, levels, the wheels, the curves, a LUT, or a custom
- * effect's text) that was planar RGB, whose first plane is green, so the glow brightened green alone. A grade and effects
- * of YUV filters alone keep the graph they always had; an allow-list, so a new filter is pinned until it is known to keep
- * YUV. A picture with alpha keeps it (`yuva420p`), and the export is 4:2:0 in the end.
+ * before them: after an RGB one (a LUT, or a custom effect's text) that was planar RGB, whose first plane is green, so the
+ * glow brightened green alone. Effects of YUV filters alone keep the graph they always had; an allow-list, so a new filter
+ * is pinned until it is known to keep YUV. A grade is pinned too: it may hand on 4:4:4. A picture with alpha keeps it
+ * (`yuva420p`), and the export is 4:2:0 in the end.
  */
 function glowFormat(preAlpha: readonly string[]): string {
   const yuv = preAlpha.every((filter) => {
@@ -860,53 +752,7 @@ function glowFormat(preAlpha: readonly string[]): string {
     const unquoted = text.replace(/'[^']*'/g, "");
     return name !== undefined && KEEPS_YUV.has(name) && !/[,;[\]]/.test(unquoted);
   });
-  return yuv ? "" : "format=pix_fmts=yuv420p|yuva420p,";
-}
-
-const BLEND_TO_FFMPEG: Record<Exclude<BlendKind, "normal">, string> = {
-  multiply: "multiply",
-  screen: "screen",
-  overlay: "overlay",
-  add: "addition",
-};
-/** Map a clip blend mode to an ffmpeg blend all_mode, or null for normal (plain overlay). The plan
- *  resolves `blend` to the closed BlendKind, so this dispatches exhaustively — assertNever catches a new
- *  contract blend value at compile time. "add" -> ffmpeg's "addition". */
-function parseBlend(blend: BlendKind): string | null {
-  switch (blend) {
-    case "normal":
-      return null;
-    case "multiply":
-    case "screen":
-    case "overlay":
-    case "add":
-      return BLEND_TO_FFMPEG[blend];
-    default:
-      return assertNever(blend);
-  }
-}
-
-/** Neutral white point. Both the contract and the preview treat this as "no change". */
-const NEUTRAL_K = 6500;
-
-/** Translate the contract's `temperature` into the Kelvin ffmpeg's `colortemperature` wants.
- *
- *  They run in OPPOSITE directions and the export was passing the value straight through. The
- *  contract uses the grading-suite convention every NLE uses — a white-balance TARGET, so higher
- *  Kelvin is WARMER — and the preview implements exactly that (`scene.ts colorGrade`: wb red rises
- *  and blue falls as K climbs). ffmpeg's filter models the LIGHT SOURCE instead, so higher Kelvin
- *  is COOLER. Measured on neutral grey with the bundled binary: K=4500 -> V 137 / U 119 (warm),
- *  K=9200 -> V 124 / U 137 (cool).
- *
- *  So a grade authored in the preview inverted itself on export, and an agent following the
- *  documented "higher is warmer" graded every clip the wrong way. Reflect around neutral in
- *  RECIPROCAL space, not linear: a linear reflection reaches the filter's 1000 K floor at only
- *  12000 K, so everything above that exported as the SAME frame — most of the contract's
- *  1000..40000 range was one indistinguishable look. Measured on neutral grey with the bundled
- *  binary, the reciprocal keeps 12 of 13 sampled settings visually distinct against the linear
- *  form's 9. */
-function filterKelvin(kelvin: number): number {
-  return Math.min(40000, Math.max(1000, (NEUTRAL_K * NEUTRAL_K) / kelvin));
+  return yuv ? "" : "format=pix_fmts=yuv420p|yuva420p";
 }
 
 /** Map a clip fit mode to ffmpeg's force_original_aspect_ratio token. Closed FitKind dispatch so a new
@@ -1273,6 +1119,9 @@ interface VRec {
   sizeH: Animatable | undefined;
   posCenter: boolean;
   preAlpha: string[];
+  /** How many filters of `preAlpha`, from the first, are its grade's (`colorFilters`): the lean paths take those by who wrote them and
+   *  only check the text of the rest. They work on each pixel of a frame alone, so they keep its size and an opaque alpha opaque. */
+  graded: number;
   /** Every filter of `preAlpha` is one the builder wrote and knows leaves an opaque alpha plane opaque (`colorFilters`, `effectFilters`): only then
    *  does a glowing zoom's lean mask replace the alpha its bloom carries (art-daddy/backlog#739); otherwise a darken blend keeps that alpha inside
    *  the aperture (art-daddy/backlog#867). */
@@ -2487,9 +2336,9 @@ function buildSingleRenderCommandOnce(
     // resolved — render.ts's old inline scan.
     const holdDur = pc.visibility.holdSec;
     const vfade = (clip.fade ?? {}) as { in?: number; out?: number };
-    const grade = colorFilters(pc.media.color);
     const customs: number[] = [];
     const fx = effectFilters(clip.effects, clip.id, warnings, pxScale, customs);
+    const grade = colorFilters(pc.media.color, String(vrecs.length), customs.length > 0);
     vrecs.push({
       inputIdx: inputs.length - 1,
       ord: vord,
@@ -2513,6 +2362,7 @@ function buildSingleRenderCommandOnce(
       sizeH: ta.sizeH,
       posCenter: ta.posCenter,
       preAlpha: [...grade, ...fx.filters],
+      graded: grade.length,
       preAlphaOpaque: fx.keepsOpaque,
       customs: customs.map((k) => grade.length + k),
       glow: clip.glow ?? glowFromEffects(clip.effects),
@@ -2774,7 +2624,13 @@ function buildSingleRenderCommandOnce(
     // Fix 4b (leanGrade.ts): for a picture that fix 3 holds once, whether its grade and spatial effects run on the one frame, before the repeat.
     const gradeOnce =
       lean !== null && inp.leanStill === true
-        ? leanGradeOnce({ lean, tally: leanTally, preAlpha: r.preAlpha, heldOnce: true })
+        ? leanGradeOnce({
+            lean,
+            tally: leanTally,
+            preAlpha: r.preAlpha,
+            graded: r.graded,
+            heldOnce: true,
+          })
         : false;
     // The source's decoded pictures, as the decoder gives them; a layer asked for its first picture also feeds one branch that takes it.
     const decoded = askFirst?.[i]
@@ -3074,7 +2930,7 @@ function buildSingleRenderCommandOnce(
           isNum(r.posY) &&
           !r.posCenter &&
           !hasRotate &&
-          !parseBlend(r.blend) &&
+          r.blend === "normal" &&
           r.cropExpr === null &&
           !r.flipH &&
           !r.flipV &&
@@ -3107,7 +2963,7 @@ function buildSingleRenderCommandOnce(
             unproven:
               Math.abs(r.speed - 1) > 1e-6 ||
               sizeAnim !== null ||
-              !preAlphaIsLeanSafe(r.preAlpha) ||
+              !preAlphaIsLeanSafe(r.preAlpha.slice(r.graded)) ||
               !r.preAlphaOpaque ||
               (!!inp.loop?.graph && inp.leanStill !== true) ||
               inp.frozenFrame !== undefined ||
@@ -3159,7 +3015,7 @@ function buildSingleRenderCommandOnce(
           // off the allow-list keeps today's `geq`, glow or not.
           unproven:
             dimConst ||
-            !preAlphaIsLeanSafe(r.preAlpha) ||
+            !preAlphaIsLeanSafe(r.preAlpha.slice(r.graded)) ||
             Math.abs(r.speed - 1) > 1e-6 ||
             r.cropExpr !== null ||
             r.flipH ||
@@ -3188,8 +3044,10 @@ function buildSingleRenderCommandOnce(
     // picture kept its first size (measured on the bundled ffmpeg; rotatedPhotos.smoke.e2e.ts checks the size frame by frame).
     const turnAndFit =
       rotationFilter && zoom
-        ? `split=2[rotationSource${i}][fitSource${i}];` +
+        ? // The `split` after its ways, as in `blendLines` (lookFormula.ts).
+          `null[turn${i}];` +
           `[rotationSource${i}]${rotationFilter}[rotated${i}];[fitSource${i}]${zoom}[fitted${i}];` +
+          `[turn${i}]split=2[rotationSource${i}][fitSource${i}];` +
           `[rotated${i}][fitted${i}]scale=w='ceil(hypot(rw,rh)/2)*2+0*n':h=ow:eval=frame[v${i}]`
         : null;
     /** The end of the clip's chain: `filters` after `lead` (a pad label when `fromPad`, else a chain that ends in a filter), then its output [v]. */
@@ -3210,13 +3068,14 @@ function buildSingleRenderCommandOnce(
     if (glow) {
       const highlights = `lutyuv=y='if(gt(val,200),val,16)':u=128:v=128`;
       const blur = `gblur=sigma=${(glow.sig * pxScale).toFixed(4)}`;
-      chains.push(`${picture}[g${i}]`);
-      chains.push(`[g${i}]${glowFormat(r.preAlpha)}split=2[g${i}a][g${i}b]`);
+      chains.push(`${[picture, glowFormat(r.preAlpha)].filter(Boolean).join(",")}[g${i}]`);
       chains.push(
         glowOnBars
           ? `[g${i}b]scale,format=pix_fmts=yuva444p,${highlights},premultiply=inplace=1,${blur},unpremultiply=inplace=1,scale[g${i}bl]`
           : `[g${i}b]${highlights},${blur}[g${i}bl]`,
       );
+      // After the bloom's way, as in `blendLines` (lookFormula.ts).
+      chains.push(`[g${i}]split=2[g${i}a][g${i}b]`);
       chains.push(`[g${i}a][g${i}bl]blend=c0_mode=screen:c0_opacity=${glow.op.toFixed(4)}[g${i}o]`);
       picture = `[g${i}o]`;
     }
@@ -3234,9 +3093,11 @@ function buildSingleRenderCommandOnce(
       // streamed part comes later) and, at the size the mask was drawn for, passes each mask frame on as it is. At any other size the merge and the darken
       // pass the picture on and the aperture `geq` cuts it (above; art-daddy/backlog#965).
       const carry = glow !== null && !r.preAlphaOpaque;
+      // Three ways meet again at the darken blend, so there the `split` is written after them, as in `blendLines` (lookFormula.ts). Two
+      // ways need no such order: the second asks for one frame of the whole film.
       chains.push(
         carry
-          ? `${picture}${alpha[0]},split=3[leanpic${i}][leankeep${i}][leanref${i}]`
+          ? `${picture}${alpha[0]}[leanhead${i}]`
           : `${picture}${glow ? "" : ","}${alpha[0]},split=2[leanpic${i}][leanref${i}]`,
       );
       chains.push(`${leanMask.text}[leanmask${i}]`);
@@ -3245,6 +3106,7 @@ function buildSingleRenderCommandOnce(
       const merge = `[leanpic${i}][leanfit${i}]alphamerge=enable='${leanMask.fits}'`;
       if (carry) {
         chains.push(`${merge}[leanmasked${i}]`);
+        chains.push(`[leanhead${i}]split=3[leanpic${i}][leankeep${i}][leanref${i}]`);
         chains.push(
           finish(`[leankeep${i}][leanmasked${i}]blend=c3_mode=darken`, false, alpha.slice(1)),
         );
@@ -3306,7 +3168,6 @@ function buildSingleRenderCommandOnce(
             Math.ceil(duration * fps),
           )
         : { kind: "keep" };
-    const blendMode = parseBlend(r.blend);
     /** The lines that draw this layer (`input`) over the picture `below`, labelled with `suffix`, its colour layers made by `src`. */
     const draw = (
       below: string,
@@ -3332,28 +3193,28 @@ function buildSingleRenderCommandOnce(
         );
         under = `dipov${i}${suffix}`;
       }
-      if (blendMode) {
-        // Blend the clip onto the accumulated result using its own alpha as a mask.
-        const p = `bl${i}${suffix}`;
-        lines.push(`[${under}]split=2[${p}ca][${p}cb]`);
-        lines.push(`${src("c=black@0")},format=rgba[${p}ct]`);
-        // One thread: overlaying onto this transparent canvas races between slice threads when the
-        // clip is semi-transparent, so two exports of one project differed in 89 of 90 frames.
+      const out = `ov${i}${suffix}`;
+      if (r.blend !== "normal")
         lines.push(
-          `[${p}ct][${input}]overlay=x=${ovX}:y=${ovY}:enable='${enable}':shortest=0:eof_action=pass:threads=1[${p}top]`,
+          ...blendLines({
+            mode: r.blend,
+            below: under,
+            layer: input,
+            out,
+            prefix: `bl${i}${suffix}`,
+            src,
+            x: ovX,
+            y: ovY,
+            gate: enable,
+            end,
+            fps,
+          }),
         );
-        lines.push(`[${p}top]split=2[${p}ta][${p}tb]`);
-        lines.push(`[${p}ca]format=rgba[${p}caf]`);
-        lines.push(`[${p}caf][${p}ta]blend=all_mode=${blendMode}:shortest=1[${p}blr]`);
-        lines.push(`[${p}tb]alphaextract[${p}bal]`);
-        lines.push(`[${p}blr][${p}bal]alphamerge[${p}brg]`);
-        lines.push(`[${p}cb][${p}brg]overlay=x=0:y=0:eof_action=pass[ov${i}${suffix}]`);
-      } else {
+      else
         lines.push(
-          `[${under}][${input}]overlay=x=${ovX}:y=${ovY}:enable='${enable}':eof_action=pass[ov${i}${suffix}]`,
+          `[${under}][${input}]overlay=x=${ovX}:y=${ovY}:enable='${enable}':eof_action=pass[${out}]`,
         );
-      }
-      return { lines, out: `ov${i}${suffix}` };
+      return { lines, out };
     };
     if (joined) drawLayer[i] = draw;
     else {
@@ -3815,7 +3676,7 @@ function joinPlan(args: {
       r.cropExpr === null &&
       (r.opacity == null || (isNum(r.opacity) && r.opacity >= 1)) &&
       r.rotate == null &&
-      parseBlend(r.blend) === null &&
+      r.blend === "normal" &&
       parseGlow(r.glow) === null &&
       r.preAlpha.length === 0 &&
       Math.abs(r.speed - 1) < 1e-6 &&

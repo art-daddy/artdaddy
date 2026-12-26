@@ -277,6 +277,46 @@ export const PARITY_CASES: readonly ParityCase[] = [
   lookCase("grade-levels", "levels: lifted blacks and dimmed whites (approximated, row 3)", {
     color: { blacks: 0.4, whites: -0.4 },
   }),
+  // Known mismatches until 24 Dec 2026 (rows 2, 3 and 6, art-daddy/backlog#116 and #118): the export had formulas of its
+  // own for a grade, and blended YUV planes. It follows timeline/lookFormula.ts now, so these cases need references drawn
+  // by that export.
+  lookCase("grade-primaries", "brightness, contrast and saturation", {
+    color: { brightness: 0.06, contrast: 1.2, saturation: 1.35 },
+  }),
+  lookCase("temperature", "white balance temperature", { color: { temperature: 3200 } }),
+  lookCase("tint", "white balance tint", { color: { tint: 0.6 } }),
+  lookCase("highlights-shadows", "highlights pulled down, shadows lifted", {
+    color: { highlights: -0.8, shadows: 0.8 },
+  }),
+  lookCase("vibrance", "vibrance", { color: { vibrance: 1.5 } }),
+  lookCase("wheels", "colour wheels: a cool push in the shadows, a warm push in the highlights", {
+    color: { shadowsHue: 210, shadowsAmount: 0.8, highsHue: 30, highsAmount: 0.8 },
+  }),
+  lookCase("curves", "an S-curve for contrast", {
+    color: {
+      masterCurve: [
+        [0, 0.05],
+        [0.4, 0.15],
+        [0.6, 0.85],
+        [1, 0.95],
+      ],
+    },
+  }),
+  {
+    name: "blend",
+    what: "a photo blended with screen and a clip blended with multiply over a clip",
+    frames: [15],
+    timeline: (ref) =>
+      timeline(
+        track("v1", "video", 0, [video("a", "clipA", ref, [0, 30])]),
+        track("v2", "video", 1, [
+          image("s", "still", ref, [0, 30], { blend: "screen", ...box(0.28, 0.5, 0.45) }),
+        ]),
+        track("v3", "video", 2, [
+          video("b", "clipB", ref, [0, 30], { blend: "multiply", ...box(0.72, 0.5, 0.45) }),
+        ]),
+      ),
+  },
   lookCase("blur", "blur (a shader blur against gblur, row 5)", {
     effects: [{ type: "blur", params: { radius: 6 } }],
   }),
@@ -294,24 +334,6 @@ export const KNOWN_MISMATCH_CASES: readonly ParityCase[] = [
     { effects: [{ type: "custom", params: { expr: "negate" } }] },
     "row 1: a filter string has no WebGL path; the preview draws the clip as if it had none",
   ),
-  lookCase(
-    "wheels",
-    "colour wheels: a cool push in the shadows, a warm push in the highlights",
-    { color: { shadowsHue: 210, shadowsAmount: 0.8, highsHue: 30, highsAmount: 0.8 } },
-    "row 2: the colour wheels are not in the preview's shader",
-  ),
-  lookCase(
-    "vibrance",
-    "vibrance",
-    { color: { vibrance: 1.5 } },
-    "row 2: vibrance is not in the preview's shader",
-  ),
-  lookCase(
-    "grade-primaries",
-    "brightness, contrast and saturation",
-    { color: { brightness: 0.06, contrast: 1.2, saturation: 1.35 } },
-    `${FOUND}: the preview grades in RGB, ffmpeg's eq in YUV; saturated colours come out stronger in the preview`,
-  ),
   {
     name: "alpha-png",
     what: "a lower-third banner whose PNG is half transparent, at its own size",
@@ -326,55 +348,6 @@ export const KNOWN_MISMATCH_CASES: readonly ParityCase[] = [
         ]),
       ),
   },
-  {
-    name: "blend",
-    what: "a photo blended with screen and a clip blended with multiply over a clip",
-    frames: [15],
-    known: `row 6 and ${FOUND}: the export blends screen and multiply per YUV plane (magenta and green casts); the preview follows the formulas`,
-    timeline: (ref) =>
-      timeline(
-        track("v1", "video", 0, [video("a", "clipA", ref, [0, 30])]),
-        track("v2", "video", 1, [
-          image("s", "still", ref, [0, 30], { blend: "screen", ...box(0.28, 0.5, 0.45) }),
-        ]),
-        track("v3", "video", 2, [
-          video("b", "clipB", ref, [0, 30], { blend: "multiply", ...box(0.72, 0.5, 0.45) }),
-        ]),
-      ),
-  },
-  lookCase(
-    "temperature",
-    "white balance temperature",
-    { color: { temperature: 3200 } },
-    "row 3: temperature is a fixed RGB gain in the preview, colortemperature in the export",
-  ),
-  lookCase(
-    "tint",
-    "white balance tint",
-    { color: { tint: 0.6 } },
-    "row 3: tint is a green gain in the preview, colorbalance in the export",
-  ),
-  lookCase(
-    "highlights-shadows",
-    "highlights pulled down, shadows lifted",
-    { color: { highlights: -0.8, shadows: 0.8 } },
-    "row 3: highlights and shadows are a smoothstep lift in the preview, a curve in the export",
-  ),
-  lookCase(
-    "curves",
-    "an S-curve for contrast",
-    {
-      color: {
-        masterCurve: [
-          [0, 0.05],
-          [0.4, 0.15],
-          [0.6, 0.85],
-          [1, 0.95],
-        ],
-      },
-    },
-    "row 3: the preview joins the curve's points with straight lines (a 256-step ramp); ffmpeg's curves draws a smooth spline through them",
-  ),
   lookCase(
     "motion-blur",
     "motion blur on a clip whose fine stripes stand still",

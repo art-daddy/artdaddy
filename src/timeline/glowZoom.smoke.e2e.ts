@@ -131,8 +131,8 @@ const MASK_START = /setpts=PTS\+\d+\[leanmask\d+\]/g;
 const APERTURE = /gte\(X,\(W-[^']*'(?!:enable='not\(eq\(w,)/g;
 /** A glow's bloom. */
 const BLOOM = /blend=c0_mode=screen/g;
-/** The bloom's output is the picture its mask merges with (copied first where the merge keeps the alpha the clip carries). */
-const AFTER_BLOOM = /\[g\d+o\]format=yuva420p,split=[23]\[leanpic\d+\]/g;
+/** The bloom's output is the picture its mask merges with (held for the merge where it keeps the alpha the clip carries). */
+const AFTER_BLOOM = /\[g\d+o\]format=yuva420p(?:,split=2\[leanpic\d+\]|\[leanhead\d+\])/g;
 /** A mask merged through the darken blend: the picture's own copy keeps every plane but alpha, and alpha is the lower of the two
  *  (art-daddy/backlog#867). */
 const CARRY = /\[leankeep\d+\]\[leanmasked\d+\]blend=c3_mode=darken/g;
@@ -144,8 +144,8 @@ const early = (text: string): string =>
 const plainMerge = (text: string): string =>
   text
     .replace(
-      /,split=3\[leanpic(\d+)\]\[leankeep\d+\]\[leanref(\d+)\]/g,
-      ",split=2[leanpic$1][leanref$2]",
+      /split=3\[leanpic(\d+)\]\[leankeep\d+\]\[leanref(\d+)\]/g,
+      "split=2[leanpic$1][leanref$2]",
     )
     .replace(/\[leankeep\d+\]\[leanmasked(\d+)\]blend=c3_mode=darken/g, "[leanmasked$1]null");
 

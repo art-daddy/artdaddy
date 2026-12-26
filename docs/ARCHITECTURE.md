@@ -243,9 +243,12 @@ constraint).
 - **`scene.ts`** — **`buildScene(timeline, tSeconds, assetDims) → Scene`**: a
   z-ordered draw list. Each `Layer` carries geometry (`dst`/`src` rects via the same
   contain/cover fit math as ffmpeg), `opacity`, `rotate`, `blend`, transition
-  progress, and a **grade approximation** (eq/exposure/wb/levels/hs). Wheels/curves/
-  LUT are **export-only**. `TextLayer` for captions.
-- **`renderer.ts`** — the WebGL draw of a `Scene`. `previewWorker.ts` /
+  progress, and the clip's **colour grade** as numbers. `TextLayer` for captions.
+- **`renderer.ts`** — the WebGL draw of a `Scene`. Its colour grade is the shader text of
+  **`timeline/lookFormula.ts`**, which gives the export its filters for the same controls: change
+  one side there and `lookFormula.smoke.e2e.ts` compares it with the other. The blend modes'
+  equations stand there too (`blendLines`); the export follows them. A LUT is **export-only**.
+  `previewWorker.ts` /
   `previewClient.ts` / `protocol.ts` — the scene is built + drawn in a **worker**;
   `protocol.ts` is the message contract.
 - **Playback**: `transport.ts` + `usePlayback.ts` (the clock / play-head),

@@ -1077,8 +1077,8 @@ describe("Q8: the stack's output feeds the glow, the rotated zoom and the blend 
       });
       expect([...tokens(once[own])].sort()).toEqual([...tokens(held[own])].sort());
       const names = tokens(once[own]);
-      expect(names.filter((x) => x.startsWith("exposure="))).toHaveLength(1);
-      expect(names.findIndex((x) => x.startsWith("exposure="))).toBeLessThan(
+      expect(names.filter((x) => x.startsWith("lutrgb="))).toHaveLength(1);
+      expect(names.findIndex((x) => x.startsWith("lutrgb="))).toBeLessThan(
         names.findIndex((x) => x.startsWith("loop=loop")),
       );
     });
@@ -1282,6 +1282,7 @@ describe("Q12: assertions of the existing unit tests against deliberately wrong 
   });
 
   it("the stack left AFTER the repeat: the regex assertion sees it; the sorted-token property is blind to placement", () => {
+    const right = buildRenderCommand(gradeTree, OUT, { lean: { stills: true, grade: true } });
     vi.spyOn(leanGrade, "leanGradeOnce").mockReturnValue(false);
     const moved = buildRenderCommand(gradeTree, OUT, { lean: { stills: true, grade: true } });
     const held = buildRenderCommand(gradeTree, OUT, { lean: { stills: true } });
@@ -1290,10 +1291,10 @@ describe("Q12: assertions of the existing unit tests against deliberately wrong 
     expect([...tokens(chainOf(moved.filterComplex))].sort()).toEqual(
       [...tokens(chainOf(held.filterComplex))].sort(),
     );
-    // leanGrade.test.ts regex: the stack sits between the fit and the repeat. Violated here, so that test would go red.
-    expect(chainOf(moved.filterComplex)).not.toMatch(
-      /crop=192:108,exposure=exposure=[\d.]+,eq=[^,]*,loop=loop/,
-    );
+    // leanGrade.test.ts placement: the stack sits between the fit and the repeat. Violated here, so that test would go red.
+    const placed = /crop=192:108,format=pix_fmts=gbrp\|gbrap,lutrgb=[^;]*,loop=loop/;
+    expect(chainOf(right.filterComplex)).toMatch(placed);
+    expect(chainOf(moved.filterComplex)).not.toMatch(placed);
     expect(moved.lean?.ran).not.toContain("grade");
   });
 });
