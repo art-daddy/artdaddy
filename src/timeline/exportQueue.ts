@@ -3132,7 +3132,7 @@ async function settle(x: Settle): Promise<void> {
   let publicationPending = false;
   // The film was made and is whole, but could not be checked or saved: the app process keeps it, and Try again looks for it again.
   let kept = false;
-  // Such a film holds its name against no export, unless its move is under way.
+  // Such a film holds its name against no export, unless it may be at that name already.
   let setAside = false;
   let { cancelled, stderrTail } = x.run;
   let warnings = x.run.warnings;
@@ -3218,9 +3218,12 @@ async function settle(x: Settle): Promise<void> {
         (publicationPending &&
           !failed &&
           (!receipt || (receipt.state !== "failed" && receipt.state !== "cancelled")));
-      // Only a move under way keeps the name here: where the film may otherwise be at it (its partial gone), the app process,
-      // which looks at each new export's start, refuses it (jobs.rs `set_aside`). A drive that is away comes back.
-      setAside = kept && receipt?.state !== "publishing";
+      // The same rule as the app process's (jobs.rs `set_aside`): a partial that is surely gone, or a move under way, may mean
+      // that the film is at its name.
+      setAside =
+        kept &&
+        receipt?.state !== "publishing" &&
+        (await x.store.existsSure(x.stagePath).catch(() => true));
       if (!publicationPending) {
         await x.store.remove(x.stagePath).then(
           () => releaseStaging(x.stagePath),

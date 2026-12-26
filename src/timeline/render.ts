@@ -6644,14 +6644,13 @@ export async function exportTimelineTool(
       error: `an export to ${dest.filename} is already queued or running; wait for it or choose another name.`,
     };
   // Only the person's own Save As for this export may replace the file it names, and only a file that was there when they chose
-  // the name: one saved there while this renders is not theirs to lose. A look that cannot tell leaves the leave as it is. The
-  // app's own restart of such an export goes on with that leave, a Try again never does. The app process holds to it at the move
-  // itself (jobs.rs `move_into_place`).
+  // the name: one saved there while this renders is not theirs to lose. The app's own restart of such an export goes on with that
+  // leave, a Try again never does. The app process holds to it at the move itself (jobs.rs `move_into_place`).
   const mayReplace =
     !noReplace &&
     !folder &&
     !dest.defaulted &&
-    (await checkForExport(ctx.signal, () => ctx.store.existsSure(dest.path).catch(() => true)));
+    (await checkForExport(ctx.signal, () => ctx.store.existsSure(dest.path).catch(() => false)));
   // The plan is built against the STAGING path, so the destination only ever receives a finished
   // file. Built here, in the turn, because this is what can still refuse the request. Hidden and
   // without a video extension, so a partial left by a crash cannot pass for a video (UJ-022); the
