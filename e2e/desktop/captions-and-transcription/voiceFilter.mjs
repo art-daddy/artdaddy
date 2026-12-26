@@ -38,6 +38,9 @@
 //   V11b the page reloads while the filter's own launch runs: as V11
 //   V10 close and reopen the project, and after a restart: the no-speech result is kept, no engine launch
 //   V9  the filter cannot start (its model is not in the install): files are decoded as before, no failure card
+//   V13 (art-daddy/backlog#325) speech in another language after 27 s of music: kept in its own language and script,
+//       and add_captions captions it (also with that language named, from the kept words). The same file imported
+//       together with an English one is reported, not judged: a run of two languages is decoded as before.
 //   T1, T2  how long the music and a 60 s speech file take from the start of transcription to the result
 //
 // What it needs:
@@ -58,7 +61,9 @@
 // - ARTDADDY_QA_GATE: optional command whose first line of output is kept beside each time (a busy-PC check).
 // - ARTDADDY_QA_VAD_ONLY=V9: only V9 and V10 after a restart (a project with the music, then a start without the filter's model).
 // - ARTDADDY_QA_VAD_ONLY=A: Part A only. ARTDADDY_QA_VAD_ONLY=V11b: only the reload during the filter's own launch, in a
-//   fresh session.
+//   fresh session. ARTDADDY_QA_VAD_ONLY=V13: only V13, in a fresh session.
+// - V13 also needs ARTDADDY_QA_OTHER_SPEECH (without it V13 is "not run"). voiceFilterQa.mjs fetches it, and the speech
+//   model, for a machine that has neither.
 // - One real-app run at a time on a shared PC: run it inside the PC's real-app slot or lock. It refuses to start
 //   while another ArtDaddy runs.
 // - Projects are named `sweep_qa-export vad84 …` and removed through the app at the end.
@@ -403,6 +408,21 @@ function makeInputs() {
     report.notRun.push(
       "V6 'each in its own language': no ARTDADDY_QA_OTHER_SPEECH; the batch ran English twice",
     );
+  }
+  // V13: the other language after 27 s of music, inside the first 30 s the engine otherwise takes the language from.
+  if (inputs.batchOther.language !== "en") {
+    const head = p("other20.wav");
+    ff(["-i", OTHER, "-t", "20", "-ar", "16000", "-ac", "1", head], "the other speech, 20 s");
+    const late = concat(p("late.wav"), [music(p("m27.wav"), 27), head]);
+    const language = inputs.batchOther.language;
+    inputs.late = { file: stamped(late, `late_${language}.wav`), language, onset: 27 };
+    inputs.lateBatch = { file: stamped(late, `late_batched_${language}.wav`), language };
+    inputs.lateBatchEn = {
+      file: stamped(
+        speak("This English clip is imported together with it.", p("lbe.wav")),
+        "late_batch_en.wav",
+      ),
+    };
   }
   inputs.offSpeech = {
     file: stamped(
@@ -1013,6 +1033,105 @@ async function reloadDuring(d, project, input, when) {
   };
 }
 
+/** The share of `text`'s letters in `language`'s own script, or null for a language not listed here. */
+const SCRIPTS = { ja: /[\u3040-\u30ff\u3400-\u9fff]/u, hi: /[\u0900-\u097f]/u };
+function scriptShare(text, language) {
+  const of = SCRIPTS[language];
+  const letters = String(text).match(/\p{L}/gu) ?? [];
+  return of && letters.length ? letters.filter((c) => of.test(c)).length / letters.length : null;
+}
+
+/** V13 (art-daddy/backlog#325): speech in another language that starts after 27 s of music. */
+async function lateRows(d, app, project, inputs) {
+  if (!inputs.late) {
+    report.notRun.push("V13: no non-English ARTDADDY_QA_OTHER_SPEECH");
+    return;
+  }
+  const lang = inputs.late.language;
+  const own = (e) => e.language === lang && (scriptShare(e.text, lang) ?? 1) >= 0.7;
+  const shown = (e) => ({
+    language: e.language,
+    share: scriptShare(e.text, lang),
+    text: e.text.slice(0, 120),
+  });
+  const r = await importAndKeep(d, project, [inputs.late.file]);
+  const e = r.fresh.map(entryFacts);
+  report.launches.late = r.launches.map(brief);
+  report.kept = { ...(report.kept ?? {}), late: e };
+  if (r.fresh.length)
+    time(
+      "captions: voice filter: import to transcript kept, speech after 27 s of music (dev build)",
+      Math.round(Math.max(...r.fresh.map((f) => f.mtime)) - r.t0),
+    );
+  check(
+    `V13: speech that starts after 27 s of music is kept as ${lang}, in its own script`,
+    e.length === 1 && own(e[0]),
+    JSON.stringify({ kept: e.map(shown), launches: report.launches.late }),
+  );
+
+  const mcp = await mcp0(d, app);
+  if (!mcp) {
+    report.notRun.push("V13 captions: port 19787 is not held by this app");
+    return;
+  }
+  await mcp.call("add_track", { id: "a_late", kind: "audio" });
+  const lib =
+    JSON.parse(readFileSync(path.join(project.dir, "internals", "library.json"), "utf8")).clips ??
+    [];
+  await place(
+    d,
+    project,
+    lib.find((c) => c.filename === inputs.late.name),
+    "a_late",
+    0,
+  );
+  const fps = Number(savedTimeline(project)?.canvas?.fps) || 30;
+  const captionRun = async (textTrack, extra) => {
+    const lb = (await launchesNow(d)).length;
+    const cap = await untilReady(mcp, "add_captions", {
+      track_id: "a_late",
+      text_track_id: textTrack,
+      ...extra,
+    });
+    const caps = await savedCaptions(project, cap.json?.caption_group);
+    const text = caps.map(captionText).join(" ");
+    return {
+      caps,
+      ms: cap.totalMs,
+      launched: (await launchesNow(d)).slice(lb).map(brief),
+      facts: {
+        captions: caps.length,
+        share: scriptShare(text, lang),
+        first: caps.slice(0, 4).map((c) => [captionText(c), c.timeline_in, c.timeline_out]),
+        reply: cap.json?.ok === false ? cap.json : undefined,
+      },
+    };
+  };
+  const inOwnScript = (c) => c.caps.length > 0 && (c.facts.share ?? 1) >= 0.7;
+  const auto = await captionRun("late_captions", {});
+  time(
+    "captions: voice filter: add_captions over MCP, transcript already kept (dev build)",
+    auto.ms,
+  );
+  check(
+    `V13: add_captions captions it in ${lang}, none before the speech`,
+    inOwnScript(auto) && auto.caps.every((c) => Number(c.timeline_in) >= 26 * fps),
+    JSON.stringify({ ...auto.facts, launched: auto.launched }),
+  );
+  const named = await captionRun("late_named", { language: lang });
+  check(
+    `V13: add_captions with ${lang} named answers from the kept words`,
+    inOwnScript(named) && named.launched.length === 0,
+    JSON.stringify({ ...named.facts, launched: named.launched }),
+  );
+
+  const b = await importAndKeep(d, project, [inputs.lateBatch.file, inputs.lateBatchEn.file]);
+  info("V13: the same late file imported together with an English one (decoded as before)", {
+    kept: b.fresh.map(entryFacts).map(shown),
+    launches: b.launches.map(brief),
+  });
+}
+
 /** Part A, in a session of its own, first: the four rows that failed on 3156e88e (the one-word answers, word-by-word
  *  captions, the switch turned off while a filtered run is in flight, a reload during the decode). A reload that leaves
  *  the session without the filter changes every row after it, so Part B runs after a restart. */
@@ -1418,6 +1537,11 @@ async function main() {
     if (process.env.ARTDADDY_QA_VAD_ONLY === "V11b") {
       main = await newProject(d, "vad84 main");
       await reloadRow(d, main, inputs, "V11b", "reloadPrepass", "prepass", "afterReload2");
+      return;
+    }
+    if (process.env.ARTDADDY_QA_VAD_ONLY === "V13") {
+      main = await newProject(d, "vad84 late");
+      await lateRows(d, app, main, inputs);
       return;
     }
     // ── Part A, first: the rows that failed on 3156e88e, in a session of their own ──
@@ -2109,6 +2233,9 @@ async function main() {
         JSON.stringify((await launchesNow(d)).slice(lb).map(brief)),
       );
     }
+
+    // ── V13: speech that starts after a long intro, in a project of its own ──
+    await lateRows(d, app, await newProject(d, "vad84 late"), inputs);
 
     // ── V9: the filter cannot start: its model is not in the install ──
     await v9Rows();
