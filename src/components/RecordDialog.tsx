@@ -15,6 +15,7 @@ import {
 import { saveRecording } from "../media/recordSave";
 import { notifyLibraryChanged } from "../tools/import";
 import { makeTauriContext } from "../tools/tauri";
+import { holdCopiesBack } from "../tools/workGate";
 import { useProjectNotice } from "../store/projectNotice";
 import { Button } from "./ui";
 import { useAskForAttention } from "./useAttention";
@@ -146,6 +147,9 @@ export default function RecordDialog({
       setElapsed(0);
     };
   }, [open, projectDir, openStream, stop]);
+
+  // The web view encodes a take as it comes in: no lighter copy of a video is made beside it.
+  useEffect(() => (open ? holdCopiesBack() : undefined), [open]);
 
   useEffect(() => {
     if (phase !== "recording") return;

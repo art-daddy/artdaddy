@@ -333,23 +333,23 @@ describe("Export from the new view runs the export tool as the 0.28.0 dialog doe
     expect("exportRoute" in quick.options).toBe(false);
   });
 
-  it("before the app has answered about the encoder: Full quality is asked for, in both views", async () => {
+  it("before the app has answered about the encoder: the encoder is still left to the tool, in both views (art-daddy/backlog#750)", async () => {
     vi.mocked(decideExportEncoder).mockReturnValue(new Promise(() => undefined));
     const legacy = await exportedIn(false);
     const quick = await exportedIn(true);
-    expect(legacy.options.exportMode).toBe("quality");
-    expect(quick.options.exportMode).toBe("quality");
+    expect(legacy.options.exportMode).toBeUndefined();
+    expect(quick.options.exportMode).toBeUndefined();
     expect(quick.args).toEqual({ resolution: "source", quality: "medium" });
   });
 
-  it("with no project figures for the dialog to read: the new view still exports, as Full quality, as the 0.28.0 dialog does", async () => {
+  it("with no project figures for the dialog to read: the new view still exports, the encoder left to the tool, as the old dialog does", async () => {
     ed.timeline = null; // the menu bar has no workload to hand over
     const legacy = await exportedIn(false);
     const quick = await exportedIn(true);
     expect(legacy.args).toEqual({ resolution: "source", quality: "medium" });
     expect(quick.args).toEqual(legacy.args);
-    expect(quick.options.exportMode).toBe("quality");
-    expect(legacy.options.exportMode).toBe("quality");
+    expect(quick.options.exportMode).toBeUndefined();
+    expect(legacy.options.exportMode).toBeUndefined();
   });
 });
 
@@ -418,8 +418,8 @@ async function exportedOn(
 }
 
 const NOTHING_TOUCHED: Explicit = { size: false, fps: false, quality: false };
-/** The keys of the options the 0.28.0 dialog runs the tool with. */
-const OPTION_KEYS = ["exportMode", "model", "signal", "surface", "transcriptId"];
+/** The keys of the options the 0.28.0 dialog runs the tool with, and `work`: whose export it is (api/sessionGate.ts). */
+const OPTION_KEYS = ["exportMode", "model", "signal", "surface", "transcriptId", "work"];
 const UHD60: Canvas = [3840, 2160, 60];
 const HD30: Canvas = [1920, 1080, 30];
 
@@ -520,13 +520,13 @@ describe("Fast, picked in the new view, runs the export tool with the route and 
     expect(run.options).toMatchObject({ surface: "app", model: "", transcriptId: "" });
   });
 
-  it("leaves the encoder to the tool also before the app has answered about it, where Quality asks for Full quality", async () => {
+  it("leaves the encoder to the tool also before the app has answered about it, in Quality too (art-daddy/backlog#750)", async () => {
     vi.mocked(decideExportEncoder).mockReturnValue(new Promise(() => undefined));
     const fast = await exportedOn(HD30, true, async (user) => void (await user.click(fastRadio())));
     const quality = await exportedOn(HD30, true);
     expect(fast.options.exportMode).toBeUndefined();
     expect(fast.options.exportRoute).toStrictEqual({ route: "quick", explicit: NOTHING_TOUCHED });
-    expect(quality.options.exportMode).toBe("quality");
+    expect(quality.options.exportMode).toBeUndefined();
     expect("exportRoute" in quality.options).toBe(false);
   });
 

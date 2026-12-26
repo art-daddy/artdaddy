@@ -99,6 +99,7 @@ const wantsRow = (): ExportEncoderDecision => ({
   reason: "over_minute",
   fullSeconds: 720,
   fastSeconds: 240,
+  fullGuessed: false,
   facts: { encoder: "x264", chip: "amd", reason: "none", tests: [] },
 });
 /** The app's answer when a chip has passed for the picture's size, as the rule words it now: the chip is chosen for the person (`chip_default`) whatever the length, so it wants the old Mode row, on Fast, with a note that says only what Fast costs. */
@@ -356,9 +357,9 @@ describe("the Export dialog draws the Graphics chip row or the old Mode row, nev
     await settleAll(); // the app has answered and the chip row has not: neither row is drawn for the chip
     noModeRow();
     expect(screen.queryByTestId("chip-row")).toBeNull();
-    // Export pressed here is not the app's choice for a row nobody saw: Full quality, as for an answer that has not come
+    // Export pressed here sends no choice, as for an answer that has come: the export's own look at the chip decides (art-daddy/backlog#750)
     fireEvent.click(screen.getByRole("button", { name: "Export" }));
-    expect(start).toHaveBeenLastCalledWith(expect.objectContaining({ mode: "quality" }));
+    expect(start).toHaveBeenLastCalledWith(expect.objectContaining({ mode: null }));
 
     await act(async () => answer(resourcesWith([amd])));
     expect(await screen.findByRole("radio", { name: "Fast" })).toBeChecked();
@@ -465,7 +466,7 @@ describe("the Export dialog draws the Graphics chip row or the old Mode row, nev
     expect(await screen.findByRole("radio", { name: "Fast" })).toBeChecked();
   });
 
-  it("prices the estimate for what Export will do: Full in the gap, then the app's own pick, the chip's measured time, where the chip row is drawn and the Mode row is not", async () => {
+  it("prices the estimate for what Export will do: the app's own pick, in the gap too (art-daddy/backlog#750), the chip's measured time, where the chip row is drawn and the Mode row is not", async () => {
     pcWith([amd]);
     useExportJob.setState({
       calibrations: [
@@ -489,8 +490,10 @@ describe("the Export dialog draws the Graphics chip row or the old Mode row, nev
     vi.mocked(decideExportEncoder).mockImplementation(async () => wantsRow());
     show();
     await waitFor(() => expect(decideExportEncoder).toHaveBeenCalled());
-    await settleAll(); // the app has answered and the chip row has not: Export would send Full quality
-    expect(screen.getByLabelText("export estimate")).toHaveTextContent("A rough guess");
+    await settleAll(); // the app has answered and the chip row has not: Export sends no choice, and the export's own look takes the chip as the app's answer does
+    expect(screen.getByLabelText("export estimate")).toHaveTextContent(
+      "Expected: about 1 min, a file of about 70 MB, from earlier exports on this PC.",
+    );
     await act(async () => answer(resourcesWith([amd])));
     await waitFor(() =>
       expect(screen.getByLabelText("export estimate")).toHaveTextContent(

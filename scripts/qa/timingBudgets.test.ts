@@ -2,7 +2,15 @@
 // what they decide. The nightly run trusts both, so each test asserts an outcome a person would act on: the line in
 // the results file, the verdict, the exit code, the budget written.
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -35,6 +43,7 @@ import {
   parseResults,
   parseRuns,
   parseSpecLimits,
+  specName,
   runTimedTests,
   runsFileFor,
   verdictOf,
@@ -1017,6 +1026,42 @@ describe("finding and running the timed tests", () => {
     ]);
   }, 60_000);
 
+  it("stops a desktop lane at the lanes' end time, and begins none after it", async () => {
+    const root = desktopRepo({
+      "a-hangs.desktop.mjs": "setInterval(() => {}, 1000);",
+      "b-plain.desktop.mjs": "",
+    });
+    vi.stubEnv(BUILD_ENV, "test");
+    const results = path.join(dir, "r.jsonl");
+    await runTimedTests({
+      root,
+      runs: 2,
+      lanes: ["desktop"],
+      results,
+      timeoutMs: 15_000,
+      endBy: Date.now() + 4000,
+      log: () => {},
+      stdio: "ignore",
+    });
+    const { tests } = parseRuns(readFileSync(runsFileFor(results), "utf8"));
+    expect(tests.map((test) => [test.round, test.name, test.ran])).toEqual([
+      [1, "e2e/desktop/a-hangs.desktop.mjs", true],
+      [1, "e2e/desktop/b-plain.desktop.mjs", false],
+      [2, "e2e/desktop/a-hangs.desktop.mjs", false],
+      [2, "e2e/desktop/b-plain.desktop.mjs", false],
+    ]);
+    expect(tests[0]).toMatchObject({
+      ok: false,
+      stopped: true,
+      why: expect.stringMatching(/^stopped when the lanes reached their end time \(\d\d:\d\d\)$/),
+    });
+    expect(tests[0].seconds).toBeLessThan(15);
+    for (const test of tests.slice(1))
+      expect(test.why).toMatch(/^the lanes reached their end time \(\d\d:\d\d\)$/);
+    // the lane after the stopped one never began, so it measured nothing
+    expect(readFileSync(results, "utf8")).not.toContain("b-plain.desktop.mjs");
+  }, 60_000);
+
   it("knows the real busy lane rebuilds the app the worked examples start, so it runs after them", () => {
     const late = discoverTimedTests(ROOT)
       .desktop.filter((f) => buildsItsOwnApp(readFileSync(f, "utf8")))
@@ -1031,7 +1076,8 @@ describe("the browser lane's time limits", () => {
   // Playwright's cli.js as the lane sees it: it runs the specs named on its command line, in that order, and tells the
   // reporter given with --reporter=list,<file> what a real run would. A spec's "STANDIN: <what>" line says what it
   // does: pass (records a wait), fail, hang (begins and never ends), exit (Playwright dies in it) or starthang
-  // (Playwright never reaches its first test, as when its page server does not come up).
+  // (Playwright never reaches its first test, as when its page server does not come up). Like Playwright, it names each
+  // spec by its real path.
   const STANDIN = [
     `"use strict";`,
     `const fs = require("node:fs");`,
@@ -1042,7 +1088,7 @@ describe("the browser lane's time limits", () => {
     `const reporters = (args.find((a) => a.startsWith("--reporter=")) || "--reporter=").slice(11).split(",");`,
     `const Reporter = require(reporters.find((r) => r !== "list"));`,
     `const reporter = new Reporter();`,
-    `const files = specs.map((s) => path.resolve(s));`,
+    `const files = specs.map((s) => fs.realpathSync(path.resolve(s)));`,
     `const what = files.map((f) => (/STANDIN: (\\w+)/.exec(fs.readFileSync(f, "utf8")) || [])[1]);`,
     `const forever = () => new Promise(() => setInterval(() => {}, 1000));`,
     `const sleep = (ms) => new Promise((r) => setTimeout(r, ms));`,
@@ -1086,7 +1132,7 @@ describe("the browser lane's time limits", () => {
     return root;
   };
 
-  const lane = async (root: string, specLimits: object | string) => {
+  const lane = async (root: string, specLimits: object | string, endBy?: number) => {
     const results = path.join(dir, "night.jsonl");
     const startsFile = path.join(dir, "playwright-starts.jsonl");
     vi.stubEnv("STANDIN_STARTS", startsFile);
@@ -1098,6 +1144,7 @@ describe("the browser lane's time limits", () => {
       results,
       specLimits,
       pollMs: 50,
+      endBy,
       log: (line: string) => said.push(line),
       stdio: "ignore",
     });
@@ -1180,6 +1227,29 @@ describe("the browser lane's time limits", () => {
     });
   }, 60_000);
 
+  it("ends the round at the lanes' end time when it comes before the lane's limit", async () => {
+    const root = repo({ "a.spec.ts": "pass", "b.spec.ts": "hang", "c.spec.ts": "pass" });
+    const { starts, spec, said } = await lane(
+      root,
+      { default: 5, start: 0.5, lane: 0.5, specs: {} },
+      Date.now() + 5000,
+    );
+    expect(starts, said.join("\n")).toHaveLength(1);
+    expect(spec("a.spec.ts")).toMatchObject({ ran: true, ok: true });
+    expect(spec("b.spec.ts")).toMatchObject({
+      ran: true,
+      ok: false,
+      stopped: true,
+      why: expect.stringMatching(/^stopped when the lanes reached their end time \(\d\d:\d\d\)$/),
+    });
+    expect(spec("b.spec.ts")?.seconds).toBeLessThan(15);
+    expect(spec("c.spec.ts")).toMatchObject({
+      ran: false,
+      ok: false,
+      why: expect.stringMatching(/^the lanes reached their end time \(\d\d:\d\d\)$/),
+    });
+  }, 60_000);
+
   it("ends the round when Playwright does not reach its first spec in time, and the verdict is NOT RUN", async () => {
     const root = repo({ "a.spec.ts": "starthang", "b.spec.ts": "pass" });
     const { starts, runs, results, said } = await lane(root, {
@@ -1218,6 +1288,32 @@ describe("the browser lane's time limits", () => {
       why: "Playwright exited 1 before it began this spec",
     });
   }, 60_000);
+
+  it("knows its specs, and their limits, when the checkout is reached through a link", async () => {
+    const link = path.join(dir, "link");
+    symlinkSync(repo({ "a.spec.ts": "pass", "b.spec.ts": "hang" }), link, "junction");
+    const { runs, said } = await lane(link, {
+      default: 0.2,
+      start: 0.5,
+      lane: 0.2,
+      specs: { "e2e/ui/b.spec.ts": 0.02 },
+    });
+    expect(
+      runs.tests.map((test) => [test.name, test.ran, test.ok, test.why]),
+      said.join("\n"),
+    ).toEqual([
+      ["e2e/ui/a.spec.ts", true, true, undefined],
+      ["e2e/ui/b.spec.ts", true, false, "stopped at its 0.02-minute limit"],
+    ]);
+  }, 60_000);
+
+  it("names a spec by its place in the checkout when the link to it is on another drive", () => {
+    const spec = "D:\\real\\e2e\\ui\\a.spec.ts";
+    expect(specName("C:\\link", "D:\\real", spec, path.win32)).toBe("e2e/ui/a.spec.ts");
+    expect(specName("C:\\link", "D:\\real", "e2e\\ui\\a.spec.ts", path.win32)).toBe(
+      "e2e/ui/a.spec.ts",
+    );
+  });
 
   it("does not run the lane on a malformed limits file, and says which limit is wrong", async () => {
     const root = repo({ "a.spec.ts": "pass" });

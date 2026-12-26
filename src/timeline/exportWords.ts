@@ -2,6 +2,7 @@
 // card, the assistant's export list and the tests all say the same thing, and a number that is not a
 // number never reaches a sentence.
 import { reasonOfError, type ExportReasonCode } from "../api/exportReason";
+import { CHIP_ROW_NOTES } from "./chipRow";
 import { CHIP_MAKERS, type ModeReason } from "./exportEncoder";
 import {
   describeExportSize,
@@ -373,7 +374,8 @@ export function savedBesideNote(asked: string, savedAs: string): string {
 
 /** What an export is expected to take: one sentence for the Export dialog before the click and for the chat card while it runs (the card leaves a guess out).
  *  Nothing when there is no time to say. An assistant is told it through {@link describeExpectedForAssistant}, which says nothing for a guess.
- *  `all` is for several files run one after another: it names the time in all and no size, which is one file's. */
+ *  `all` is for several files run one after another: it names the time in all and no size, which is one file's. A rough guess says what it was made
+ *  from (its `basis`, exportOptions.ts `TimeBasis`): one or two exports like it, this PC's other exports, or nothing at all. */
 export function describeExpected(
   estimate: DialogEstimate | null | undefined,
   scope: "file" | "all" = "file",
@@ -382,10 +384,17 @@ export function describeExpected(
   const time = describeExportTime(estimate.seconds);
   if (!time) return "";
   const span = scope === "all" ? `${time} in all` : time;
-  if (estimate.guessed)
-    return `Expected: ${span}. A rough guess: nothing like this has been exported on this PC yet.`;
+  if (estimate.guessed) return `Expected: ${span}. ${roughGuessFrom(estimate.basis)}`;
   const size = scope === "all" ? "" : describeExportSize(estimate.finalBytes);
   return `Expected: ${span}${size ? `, a file of ${size}` : ""}, from earlier exports on this PC.`;
+}
+
+/** The words after a time that is a rough guess, by what it was made from. */
+function roughGuessFrom(basis: DialogEstimate["basis"]): string {
+  if (basis === "few-of-kind")
+    return "A rough guess: only one or two exports like this have run on this PC.";
+  if (basis === "pc-scaled") return "A rough guess from this PC's other exports.";
+  return "A rough guess: nothing like this has been exported on this PC yet.";
 }
 
 /** What an assistant may be told about how long an export is expected to take: what the chat card shows, which is a time worked out from this PC's own earlier
@@ -436,6 +445,8 @@ export function describeDialogProgress(
     /** What the rule says of the job's own feed (exportTimeLeft.ts), read only where `own` is not there. */
     readonly timeLeft: TimeLeft;
     readonly speed: number;
+    /** The export waits for a test of this PC's graphics chip before it is queued (the job's own, store/exportJob.ts). */
+    readonly checkingChip?: boolean;
   },
   now: number,
 ): DialogProgress {
@@ -453,7 +464,9 @@ export function describeDialogProgress(
   const fraction = unitOrNull(view.fraction);
   return {
     status: !rendering
-      ? "Preparing…"
+      ? view.checkingChip
+        ? CHIP_ROW_NOTES.checking
+        : "Preparing…"
       : fraction === null
         ? "Starting…"
         : `${Math.round(fraction * 100)}%`,
@@ -485,6 +498,10 @@ export interface ModeView {
   readonly faster: boolean;
   readonly fullSeconds: number | null;
   readonly fastSeconds: number | null;
+  /** `fullSeconds` is a rough guess (exportChoice.ts `fullGuessed`): the row says so after it. Absent reads as sure, as before the flag. */
+  readonly fullGuessed?: boolean;
+  /** `fastSeconds` is a rough guess, as `fullGuessed` says of `fullSeconds`. */
+  readonly fastGuessed?: boolean;
 }
 
 export interface ModeLines {
@@ -520,19 +537,21 @@ export function describeModeLines(view: ModeView | null, picked: ExportMode | nu
   const full = describeExportTime(view.fullSeconds);
   const fast = describeExportTime(view.fastSeconds);
   if (!view.showRow) return { ...none, faster: view.faster ? FASTER_SETTING_LINE : null };
+  // A time that is a rough guess says so where it is said, as the dialog's line does (describeExpected).
+  const fullSaid = full && view.fullGuessed ? `${full}, a rough guess` : full;
   const alternative =
     selected === "fast"
       ? full
-        ? `Full quality would take ${full}.`
+        ? `Full quality would take ${full}${view.fullGuessed ? " (a rough guess)" : ""}.`
         : null
       : fast
-        ? `Fast would take ${fast}.`
+        ? `Fast would take ${fast}${view.fastGuessed ? " (a rough guess)" : ""}.`
         : null;
   const note =
     selected !== "fast"
       ? null
       : picked === null && view.reason === "over_minute"
-        ? `Fast is selected because this export would take over a minute on this PC${full ? ` (${full})` : ""}. The file will be larger. Choose Full quality for the smallest file.`
+        ? `Fast is selected because this export would take over a minute on this PC${fullSaid ? ` (${fullSaid})` : ""}. The file will be larger. Choose Full quality for the smallest file.`
         : "The file will be larger.";
   return { selected, hint: FAST_HINT, note, alternative, faster: null };
 }

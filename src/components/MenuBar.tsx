@@ -6,6 +6,7 @@ import { useLocation } from "react-router-dom";
 
 import { apiBase, defaultApiBase, isApiBaseOverridden, setApiBase } from "../api/config";
 import { exportFlag } from "../api/exportFlags";
+import { workNow } from "../api/sessionGate";
 import { BRAND, PACKAGE_EXT } from "../brand";
 import AccountMenu from "./AccountMenu";
 import { useContractVersion } from "../contract/useContractVersion";
@@ -14,17 +15,19 @@ import { openDiscord } from "../lib/community";
 import { desktopStore } from "../lib/desktop";
 import { lastExportDir, rememberExportDir, savedToPath } from "../lib/exportDir";
 import { copyIntoProject } from "../lib/mediaLink";
-import { importFileByReference, MEDIA_EXTS, uploadFiles } from "../lib/upload";
+import { importFileByReference, leaveOutAppleDouble, MEDIA_EXTS, uploadFiles } from "../lib/upload";
 import { platform } from "../platform";
 import { useChat } from "../store/chat";
 import { useProjectSwitch, useCloseCoordinator } from "../store/closeCoordinator";
 import { useEditor } from "../store/editor";
-import { exportRunning, useExportJob } from "../store/exportJob";
+import { exportRunning, saysCheckingChip, useExportJob } from "../store/exportJob";
 import { useMcpPanel } from "../store/mcpPanel";
 import { usePanes, type PaneId } from "../store/panes";
 import { useProjectNotice } from "../store/projectNotice";
 import { withImportBatch, withImportJob } from "../store/importJobs";
 import { useProjects } from "../store/projects";
+import { CHIP_ROW_NOTES } from "../timeline/chipRow";
+import { holdExportPreparation } from "../timeline/exportPreparation";
 import { frameAtSeconds } from "../timeline/frames";
 import { summarizeRenderWorkload, type RenderWorkload } from "../timeline/renderPlan";
 import ExportDialog, { type ExportSettings } from "./ExportDialog";
@@ -166,12 +169,12 @@ export default function MenuBar() {
     if (!store) return null;
     const { defaultExportStemOf } = await import("../timeline/render");
     const { save } = await import("@tauri-apps/plugin-dialog");
-    const { joinPath } = await import("../tools/store");
+    const { dialogPath, joinPath } = await import("../tools/store");
     const name = `${await defaultExportStemOf(store)}.mp4`;
     const dir = lastExportDir() ?? (await store.downloadDir());
     return await save({
       title: "Export video",
-      defaultPath: dir ? joinPath(dir, name) : name,
+      defaultPath: dir ? dialogPath(joinPath(dir, name)) : name,
       filters: [{ name: "MP4 video", extensions: ["mp4"] }],
     });
   };
@@ -183,6 +186,8 @@ export default function MenuBar() {
     // Two renders would race for the same output path and interleave their progress. The dialog
     // shows the running one instead of starting a second.
     if (exportRunning()) return;
+    // Whose export this is: whoever pressed. The save dialog below can stay open while another account signs in.
+    const work = workNow();
     // Ask WHERE before starting the job: cancelling the save dialog must leave nothing behind —
     // no render, and no job stuck in "preparing" with no ffmpeg attached to it.
     let outputPath: string | null = null;
@@ -208,6 +213,13 @@ export default function MenuBar() {
     let landedAt: string | null = null;
     const cancelQueued = (id: string) =>
       void import("../timeline/exportQueue").then((q) => q.cancelExport(id, "person_dialog"));
+    // From the Save As on, until the tool has answered, the export prepares (exportPreparation.ts): a quit asks first, and its Quit
+    // stops it here. One that got queued as it stopped is the quit's own to cancel (exportQueue.ts `stopExportsForQuit`), not the dialog's.
+    let quitting = false;
+    const release = holdExportPreparation(() => {
+      quitting = true;
+      controller.abort();
+    });
     job.begin(() => {
       controller.abort();
       if (jobId) cancelQueued(jobId);
@@ -225,6 +237,7 @@ export default function MenuBar() {
         {
           surface: "app",
           signal: controller.signal,
+          work,
           model: "",
           transcriptId: "",
           // What the person picked in the Mode row; nothing picked is the app's own choice (exportChoice.ts).
@@ -240,11 +253,12 @@ export default function MenuBar() {
         warnings?: string[];
         declined?: boolean;
       } | null;
+      release();
       if (res?.job_id) {
         jobId = res.job_id;
         // The dialog now follows this export's own feed (its stage, its place in line), not whichever export is rendering.
         useExportJob.getState().attach(res.job_id);
-        if (controller.signal.aborted) cancelQueued(res.job_id); // cancelled while it was queuing
+        if (controller.signal.aborted && !quitting) cancelQueued(res.job_id); // cancelled while it was queuing
         // The person may have chosen another folder for it (the Save to box of the question about the room for the
         // file): that is where it goes, and where the next Save As should open, not the folder that had no room.
         landedAt =
@@ -285,6 +299,7 @@ export default function MenuBar() {
         }
       }
     } catch (e) {
+      release();
       useExportJob
         .getState()
         .finish({ phase: "failed", error: e instanceof Error ? e.message : String(e) });
@@ -331,7 +346,13 @@ export default function MenuBar() {
         filters: [{ name: "Media", extensions: [...MEDIA_EXTS] }],
       });
       if (!picked) return [];
-      const paths = Array.isArray(picked) ? picked : [picked];
+      // A Mac's hidden `._` files picked with the clips are left out, and the person is told once (lib/upload.ts).
+      const paths = leaveOutAppleDouble(
+        Array.isArray(picked) ? picked : [picked],
+        projectId,
+        "reference",
+      );
+      if (!paths.length) return [];
       setToast(`Importing ${paths.length} file(s)…`);
       const ids: string[] = [];
       // The whole pick is known to the agent from this instant (store/importJobs.ts), not one file at a time as the loop reaches each.
@@ -726,10 +747,12 @@ export default function MenuBar() {
 }
 
 /** A live percentage while a render runs, so a dismissed dialog still leaves the job visible.
- *  Without it, "non-blocking" would mean "invisible". */
+ *  Without it, "non-blocking" would mean "invisible". While the export waits for the app's look at the graphics chip to
+ *  answer, it says so, as the dialog does (art-daddy/backlog#750). */
 function ExportBadge({ onClick }: { onClick: () => void }): JSX.Element | null {
   const phase = useExportJob((s) => s.phase);
   const fraction = useExportJob((s) => s.fraction);
+  const checkingChip = useExportJob(saysCheckingChip);
   if (phase !== "preparing" && phase !== "rendering") return null;
   return (
     <button
@@ -739,7 +762,11 @@ function ExportBadge({ onClick }: { onClick: () => void }): JSX.Element | null {
       className="flex items-center gap-1 rounded px-2 py-0.5 text-[11px] text-accent hover:bg-neutral-800"
     >
       <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-accent" aria-hidden />
-      {fraction === null ? "Exporting…" : `Exporting ${Math.round(fraction * 100)}%`}
+      {checkingChip
+        ? CHIP_ROW_NOTES.checking
+        : fraction === null
+          ? "Exporting…"
+          : `Exporting ${Math.round(fraction * 100)}%`}
     </button>
   );
 }

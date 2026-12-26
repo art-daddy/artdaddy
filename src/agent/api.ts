@@ -3,7 +3,9 @@
 import { authedFetch, notifyAuthFailure } from "../api/auth";
 import { api } from "../api/client";
 import { creditWall, creditWallFromBody } from "../api/creditWall";
+import { identityEpoch } from "../api/identity";
 import { noteServerAnswered } from "../api/serverContact";
+import { owned, type Work } from "../api/sessionGate";
 import {
   fetchRound,
   fetchWithRetry,
@@ -18,15 +20,24 @@ import type { CompactRequestBody } from "./compactor";
 import { catalogIdentity } from "../contract";
 import { ClientUpdateRequiredError } from "../update/updater";
 import { RoundHttpError, serverCodeOf } from "./failureCopy";
+import { withShownText } from "./cutReply";
 
-async function postJson<T>(url: string, body: unknown, signal?: AbortSignal): Promise<T> {
+async function postJson<T>(
+  url: string,
+  body: unknown,
+  signal?: AbortSignal,
+  work?: Work,
+): Promise<T> {
+  // Who the round is asked for: a refusal for credits heard after that changed is another account's (../api/creditWall.ts).
+  const askedUnder = identityEpoch();
   const res = await authedFetch(
     url,
-    {
+    owned(work, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
-    },
+      signal,
+    }),
     (u, init) => fetchWithRetry(u, init, signal),
   );
   if (!res.ok) {
@@ -34,7 +45,7 @@ async function postJson<T>(url: string, body: unknown, signal?: AbortSignal): Pr
     if (res.status === 401) notifyAuthFailure();
     const text = await res.text().catch(() => "");
     if (res.status === 401) throw failedCall(new SessionExpiredError(), res);
-    if (res.status === 402) throw failedCall(creditWallFromBody(text), res);
+    if (res.status === 402) throw failedCall(creditWallFromBody(text, askedUnder), res);
     // Retries exhausted: a clean, non-Sentry error the turn surfaces to the user.
     if (res.status === 429) throw failedCall(new RateLimitError(), res);
     throw failedCall(
@@ -101,8 +112,13 @@ function withClientInfo(body: InferBody): InferBody & Record<string, unknown> {
 }
 
 /** Run ONE model round on the stateless proxy. Returns the round result plus a
- *  refreshed continuity token (the caller stores it for the next round). */
-export async function inferRound(body: InferBody, signal?: AbortSignal): Promise<RoundResultDTO> {
+ *  refreshed continuity token (the caller stores it for the next round). `work` is whose
+ *  round it is (api/sessionGate.ts): by default, whoever is signed in when it is asked for. */
+export async function inferRound(
+  body: InferBody,
+  signal?: AbortSignal,
+  work?: Work,
+): Promise<RoundResultDTO> {
   // Same deadline as the streaming path: a POST that never answers hangs the turn exactly
   // as a silent stream does, and this is also the fallback an older server lands on.
   const deadline = withDeadline(signal, ROUND_TIMEOUT_MS);
@@ -111,6 +127,7 @@ export async function inferRound(body: InferBody, signal?: AbortSignal): Promise
       api.inferenceUrl(),
       withClientInfo(body),
       deadline.signal,
+      work,
     );
   } catch (e) {
     return deadline.rethrow(e);
@@ -126,6 +143,7 @@ export async function inferRound(body: InferBody, signal?: AbortSignal): Promise
 export async function compactConversation(
   body: CompactRequestBody,
   signal?: AbortSignal,
+  work?: Work,
 ): Promise<unknown> {
   const deadline = withDeadline(signal, ROUND_TIMEOUT_MS);
   try {
@@ -141,6 +159,7 @@ export async function compactConversation(
         surface: "app",
       },
       deadline.signal,
+      work,
     );
   } catch (e) {
     return deadline.rethrow(e);
@@ -237,13 +256,14 @@ export async function inferRoundStreaming(
   onDelta: (d: RoundDelta) => void,
   signal?: AbortSignal,
   observer?: RoundObserver,
+  work?: Work,
 ): Promise<RoundResultDTO> {
   const base = api.base;
-  if (noStreamRoute.has(base)) return inferRound(body, signal);
+  if (noStreamRoute.has(base)) return inferRound(body, signal, work);
 
   const deadline = withDeadline(signal, ROUND_TIMEOUT_MS);
   try {
-    return await streamRound(base, body, onDelta, deadline.signal, signal, observer);
+    return await streamRound(base, body, onDelta, deadline.signal, signal, observer, work);
   } catch (e) {
     return deadline.rethrow(e);
   } finally {
@@ -258,12 +278,14 @@ async function streamRound(
   signal: AbortSignal,
   userSignal: AbortSignal | undefined,
   observer: RoundObserver | undefined,
+  work: Work | undefined,
 ): Promise<RoundResultDTO> {
+  const askedUnder = identityEpoch();
   const payload = JSON.stringify(withClientInfo(body));
   observer?.sent?.(new TextEncoder().encode(payload).length);
   const res = await authedFetch(
     api.inferenceStreamUrl(),
-    {
+    owned(work, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -271,7 +293,7 @@ async function streamRound(
       },
       body: payload,
       signal,
-    },
+    }),
     // The server's typed busy answers (account_busy, server_busy) mean nothing ran: wait them out, bounded. A connection
     // that never answered, or a 502/503/504, is tried once more (http.ts fetchRound); nothing after the first byte is.
     (u, init) => fetchRound(u, init, signal, observer?.wait),
@@ -282,14 +304,14 @@ async function streamRound(
     // An older server. Nothing ran, so re-issuing the round is free and correct -- and it
     // goes through inferRound rather than a second copy of the non-streaming request.
     noStreamRoute.add(base);
-    return inferRound(body, userSignal);
+    return inferRound(body, userSignal, work);
   }
   if (!res.ok) {
     if (res.status === 426) throw failedCall(new ClientUpdateRequiredError(), res);
     if (res.status === 401) notifyAuthFailure();
     const text = await res.text().catch(() => "");
     if (res.status === 401) throw failedCall(new SessionExpiredError(), res);
-    if (res.status === 402) throw failedCall(creditWallFromBody(text), res);
+    if (res.status === 402) throw failedCall(creditWallFromBody(text, askedUnder), res);
     if (res.status === 429) throw failedCall(new RateLimitError(), res);
     throw failedCall(
       new RoundHttpError(res.status, serverCodeOf(text), text || res.statusText),
@@ -299,22 +321,32 @@ async function streamRound(
   if (!res.body) throw new Error("no response body for the inference stream");
 
   let result: RoundResultDTO | null = null;
-  await readSSE(
-    res.body,
-    ({ event, data }) => {
-      if (event === "delta") onDelta(data as RoundDelta);
-      else if (event === "timing") {
-        try {
-          observer?.timing?.(data);
-        } catch {
-          /* a stopwatch must never cost a round its answer */
-        }
-      } else if (event === "result") result = data as RoundResultDTO;
-    },
-    { idleMs: STREAM_IDLE_MS },
-  );
+  try {
+    await readSSE(
+      res.body,
+      ({ event, data }) => {
+        if (event === "delta") onDelta(data as RoundDelta);
+        else if (event === "timing") {
+          try {
+            observer?.timing?.(data);
+          } catch {
+            /* a stopwatch must never cost a round its answer */
+          }
+        } else if (event === "result") result = data as RoundResultDTO;
+      },
+      { idleMs: STREAM_IDLE_MS },
+    );
+  } catch (e) {
+    // The round's whole answer arrived before the connection failed (it dropped, stalled or ran out of time after the
+    // last frame): the server has settled the round, so its answer stands, a credit refusal included. Reported as the
+    // connection's failure instead, the round was sent again by Auto or Try again and paid for twice
+    // (art-daddy/backlog#899). Only the person's own Stop still ends it. A failure before that frame is still a failure.
+    if (!result || userSignal?.aborted) throw e;
+  }
   if (!result) throw new Error("the inference stream ended without a result");
   const terminal = result as RoundResultDTO;
-  if (terminal.credit_limit) throw creditWall(terminal.credit_limit);
+  // The credit wall can stop a round part-way: what it showed goes with the refusal, for the turn to keep.
+  if (terminal.credit_limit)
+    throw withShownText(creditWall(terminal.credit_limit, askedUnder), terminal.final_text);
   return withRequestId(terminal, res);
 }

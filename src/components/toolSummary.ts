@@ -8,6 +8,7 @@
 // tool clamped, coerced or partially applied.
 import type { TranscriptPart } from "../api/types";
 import { isStoppedAnswer } from "../lib/stopped";
+import { displayFolder } from "../timeline/exportQuestions";
 import { SPEECH_NONE } from "../tools/noSpeechReply";
 
 type Args = Record<string, unknown>;
@@ -360,7 +361,7 @@ const PHRASES: Record<string, Phrase> = {
     done: (_a, r) => {
       const files = Array.isArray(r.exports) ? (r.exports as Array<{ saved_to?: unknown }>) : null;
       if (files && files.length > 1)
-        return `Exporting ${plural(files.length, "file")} to ${s(r.folder) || "your Downloads folder"}`;
+        return `Exporting ${plural(files.length, "file")} to ${displayFolder(s(r.folder)) || "your Downloads folder"}`;
       const name = fileName(files ? files[0]?.saved_to : r.saved_to);
       return r.status === "queued"
         ? `Queued ${name || "the video"} for export`

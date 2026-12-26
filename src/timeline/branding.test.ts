@@ -1,7 +1,7 @@
 // The PLAN a branded export produces. The pixels are proved separately, by
 // `branding.smoke.e2e.ts` against real ffmpeg output — a filtergraph that merely mentions
 // `overlay` is the exact assertion that passed while captions composited nothing.
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { brandRatio, endcardFile, watermarkFile, type Branding } from "./branding";
 import { MARK_CORNER, type BrandingSwitches } from "./brandingChoice";
@@ -10,9 +10,11 @@ import { MAKE_DEADLINE_MS, READ_DEADLINE_MS } from "./exportReads";
 import type { Timeline } from "./model";
 import { buildRenderCommand, exportBranding } from "./render";
 import { recoverBrandAsset } from "./brandRecovery";
-import { fetchExportPolicy, type ExportPolicy } from "../api/auth";
+import { fetchExportPolicy, setClerkTokenProvider, type ExportPolicy } from "../api/auth";
+import { __testing as gate, sessionHeld, workNow } from "../api/sessionGate";
 import { useAuth } from "../store/auth";
 import { useBrandingSwitches } from "../store/brandingSwitches";
+import { signInAs } from "../test/signInKit";
 
 vi.mock("@tauri-apps/api/path", () => ({ resolveResource: async () => "/res/brand" }));
 vi.mock("./brandRecovery", () => ({ recoverBrandAsset: vi.fn(async () => null) }));
@@ -418,6 +420,99 @@ describe("a paid plan's branding", () => {
       undefined,
     );
     expect(result).toStrictEqual({ branding: BRAND });
+  });
+
+  // An export can wait in the queue while someone else signs in (art-daddy/backlog#224): what it carries is up to the plan and the switches
+  // of the account it was asked for.
+  describe("for an export that was asked for before another account signed in", () => {
+    afterEach(() => {
+      gate.reset();
+      setClerkTokenProvider(null);
+    });
+    /** "paid" asks for an export, "other" signs in, and then `now`; the branding the export is made with. */
+    async function brandedOnce(now: "paid" | "other") {
+      await signInAs("paid");
+      const work = workNow();
+      await signInAs("other");
+      if (now === "paid") await signInAs("paid", 2);
+      signIn(now);
+      useBrandingSwitches.getState().set(now, { watermark: false });
+      vi.mocked(fetchExportPolicy).mockResolvedValue({ ...PAID, user_id: now });
+      return exportBranding(
+        { exists: async () => true },
+        { run: async () => ({ code: 0, stdout: "2", stderr: "" }) },
+        { width: 1920, height: 1080 },
+        undefined,
+        work,
+      );
+    }
+
+    it("draws the full branding, and asks nothing about the account that is signed in by then", async () => {
+      expect(await brandedOnce("other")).toStrictEqual({ branding: BRAND });
+      expect(fetchExportPolicy).not.toHaveBeenCalled();
+    });
+
+    it("keeps what its own person turned off once they are the one signed in again", async () => {
+      expect(await brandedOnce("paid")).toStrictEqual({
+        branding: { watermark: null, endcard: BRAND.endcard, endcardDuration: 2 },
+      });
+      const [[account, work]] = vi.mocked(fetchExportPolicy).mock.calls;
+      expect(account).toBe("paid");
+      expect(sessionHeld(work), "it is asked under their new sign-in").toBe(false);
+    });
+  });
+
+  // An editor opened before its saved sign-in was confirmed (art-daddy/backlog#224) does not know whose export it is until
+  // the check answers: what the person chose for the branding is waited for, briefly, not guessed.
+  describe("from an editor opened before its sign-in was confirmed", () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
+      useBrandingSwitches.getState().set("paid", { watermark: false });
+      vi.mocked(fetchExportPolicy).mockResolvedValue(PAID);
+      useAuth.setState({ early: true, status: "checking", profile: null });
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+      useAuth.setState({ early: false });
+    });
+    /** An export's preparation started now; what it came to, once it has. */
+    function exportNow(cancel?: AbortSignal) {
+      let prepared: Awaited<ReturnType<typeof exportBranding>> | undefined;
+      void exportBranding(
+        { exists: async () => true },
+        { run: async () => ({ code: 0, stdout: "2", stderr: "" }) },
+        { width: 1920, height: 1080 },
+        cancel,
+      ).then((result) => (prepared = result));
+      return () => prepared;
+    }
+
+    it("keeps what the person turned off once the check names the account", async () => {
+      const prepared = exportNow();
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(prepared()).toBeUndefined();
+      signIn("paid");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(prepared()).toStrictEqual({
+        branding: { watermark: null, endcard: BRAND.endcard, endcardDuration: 2 },
+      });
+    });
+
+    it("goes on with the full branding when the account is not known in time", async () => {
+      const prepared = exportNow();
+      await vi.advanceTimersByTimeAsync(9_999);
+      expect(prepared()).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(prepared()).toStrictEqual({ branding: BRAND });
+    });
+
+    it("ends at once, unbranded, when the export is cancelled while it waits", async () => {
+      const cancel = new AbortController();
+      const prepared = exportNow(cancel.signal);
+      cancel.abort();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(prepared()).toStrictEqual({ branding: null });
+    });
   });
 });
 

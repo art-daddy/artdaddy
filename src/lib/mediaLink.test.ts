@@ -11,6 +11,8 @@ import { registerLibraryClip } from "../tools/import";
 import { writeLibraryCatalog } from "../tools/libraryCatalog";
 import { INTERNAL_DIR, joinPath, ProjectStoreAccess } from "../tools/store";
 import { MemFs, registerTestDocument, resetTestDocuments } from "../test/timelineKit";
+import { appleDoubleBytes } from "../test/appleDoubleFixture";
+import { appleDoubleText } from "../media/appleDouble";
 
 const DIR = "C:/proj";
 const CATALOG = joinPath(DIR, INTERNAL_DIR, "library.json");
@@ -240,6 +242,48 @@ describe("relinkMedia", () => {
     expect((await relinkMedia(store, "media_a", "E:/moved/a.mp3")).ok).toBe(false);
     expect((await relinkMedia(store, "media_c", "E:/moved/c.mp3")).ok).toBe(false);
     expect(fs.files.get(CATALOG)).toBe(before);
+  });
+
+  // art-daddy/backlog#746: a card copied on a Mac holds a hidden `._C0001.MP4` beside each clip; the file dialog shows
+  // them on Windows, and one picked by mistake made the clip a file nothing could read.
+  describe("a Mac's hidden companion file", () => {
+    const companion = new TextDecoder().decode(appleDoubleBytes());
+
+    it("is refused when picked for a clip, by its name or by what it holds, and nothing changes", async () => {
+      const { fs, store } = project([linked("media_a", "D:/shoot/C0001.MP4", "C0001.MP4")], []);
+      fs.files.set(joinPath("E:/card/._C0001.MP4"), companion);
+      fs.files.set(joinPath("E:/card/C0001.MP4"), companion); // what it holds, under the clip's own name
+      const before = fs.files.get(CATALOG);
+      expect(await relinkMedia(store, "media_a", "E:/card/._C0001.MP4")).toEqual({
+        ok: false,
+        error: appleDoubleText("._C0001.MP4"),
+      });
+      expect(await relinkMedia(store, "media_a", "E:/card/C0001.MP4")).toEqual({
+        ok: false,
+        error: appleDoubleText("C0001.MP4"),
+      });
+      expect(fs.files.get(CATALOG)).toBe(before);
+    });
+
+    it("is passed over by the folder sweep, and a row an older version took in for one stays offline", async () => {
+      const { fs, store } = project(
+        [
+          linked("media_a", "D:/shoot/C0001.MP4", "C0001.MP4"),
+          linked("media_old", "D:/shoot/._C0001.MP4", "._C0001.MP4"),
+          linked("media_b", "D:/shoot/C0002.MP4", "C0002.MP4"),
+        ],
+        ["E:/card/C0001.MP4"],
+      );
+      fs.files.set(joinPath("E:/card/._C0001.MP4"), companion);
+      fs.files.set(joinPath("E:/card/C0002.MP4"), companion);
+      expect(await relinkMedia(store, "media_a", "E:/card/C0001.MP4")).toEqual({
+        ok: true,
+        relinked: ["media_a"],
+        remaining: 2,
+      });
+      expect(row(fs, "media_old")?.path).toBe("D:/shoot/._C0001.MP4");
+      expect(row(fs, "media_b")?.path).toBe("D:/shoot/C0002.MP4");
+    });
   });
 
   // Whether a file is an SVG is told from what is in it, and every reader tells an SVG by its file's name

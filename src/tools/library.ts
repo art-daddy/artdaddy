@@ -29,6 +29,7 @@ import type { Timeline } from "../timeline/model";
 import { settleTransitions } from "../timeline/settleTransitions";
 import type { ProjectDocument } from "../project/ProjectDocument";
 import { VIDEO_EXTS } from "../media/formats";
+import { isAppleDoubleHead, isAppleDoubleName } from "../media/appleDouble";
 import { writeLibraryCatalog } from "./libraryCatalog";
 import { fileIdentity, nameKey, presenceOf, removeLibraryFiles } from "./libraryRemove";
 import { projectReferences, type ProjectReferences } from "./mediaGc";
@@ -522,6 +523,9 @@ async function runLibraryOp(
           if (e.isDirectory) continue;
           const ext = extOf(e.name);
           if (!VIDEO_EXT.has(ext)) continue;
+          // The hidden `._` file a Mac leaves beside each file in a folder it opens (media/appleDouble.ts) is never media: it
+          // is left where it is, neither taken in nor renamed, by its name or, under any name, by what it holds.
+          if (isAppleDoubleName(e.name)) continue;
           let abs = joinPath(dir, e.name);
           // What the file held, from one read between two looks at it: a file that changed while it was read is left
           // for the next rescan, and its hash is bound to when it was written (art-daddy/backlog#824).
@@ -532,6 +536,7 @@ async function runLibraryOp(
           } catch {
             continue;
           }
+          if (isAppleDoubleHead(bytes)) continue;
           const after = await store.fileStamp(abs).catch(() => null);
           if (
             (before === null) !== (after === null) ||

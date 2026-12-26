@@ -284,6 +284,58 @@ describe("a request the server has not begun to answer (UJ-082)", () => {
   });
 });
 
+// Auto tries a failed round again by itself (art-daddy/backlog#899): the small grey line says so, from the wait before the
+// retry until its answer begins to arrive.
+describe("Auto trying a failed round again", () => {
+  const retry = (attempt: number, sinceS = 0) => ({ attempt, of: 3, since: at(sinceS) });
+
+  it("says which retry it is while it waits, with nothing else running", () => {
+    expect(status({ retry: retry(1) }, 1)).toMatchObject({
+      kind: "model",
+      label: "Retrying (1 of 3)",
+    });
+    expect(status({ retry: retry(3) }, 1)?.label).toBe("Retrying (3 of 3)");
+  });
+
+  it("keeps saying it while the retry's round gets ready and waits, and stops once its answer is being written", () => {
+    expect(status({ retry: retry(2), round: round("preparing", 5) }, 6)?.label).toBe(
+      "Retrying (2 of 3)",
+    );
+    expect(status({ retry: retry(2), round: round("waiting", 5) }, 6)?.label).toBe(
+      "Retrying (2 of 3)",
+    );
+    expect(status({ retry: retry(2), round: round("writing", 5) }, 6)?.label).toBe("Writing");
+  });
+
+  it("times the whole retry from the start of its wait, not from the round it sent", () => {
+    const s = status({ retry: retry(1, 0), round: round("waiting", 2) }, 12);
+    expect(s?.elapsedS).toBe(12);
+    expect(s?.showElapsed).toBe(true);
+  });
+
+  it("says it is still going, and that Stop is there, when the retry drags on", () => {
+    expect(status({ retry: retry(1) }, SLOW_AFTER_S - 1)?.hint).toBeNull();
+    expect(status({ retry: retry(1) }, SLOW_AFTER_S)?.hint).toMatch(/Stop/);
+  });
+
+  it("leaves the request's own notes alone, and the person's answer and a running tool first", () => {
+    const noted = (note: "reconnecting" | "busy"): LiveRound => ({ ...round("waiting"), note });
+    expect(status({ retry: retry(1), round: noted("reconnecting") }, 1)?.label).toBe(
+      "Reconnecting",
+    );
+    expect(status({ retry: retry(1), round: noted("busy") }, 1)?.label).toBe(
+      "Waiting for your last request",
+    );
+    expect(status({ retry: retry(1), approvalSince: at(0) }, 1)?.kind).toBe("approval");
+    expect(status({ retry: retry(1), calls: [call("video_ask")] }, 1)?.kind).toBe("tool");
+  });
+
+  it("says nothing of a retry once there is none", () => {
+    expect(status({ retry: null }, 1)).toBeNull();
+    expect(status({ retry: null, round: round("waiting") }, 1)?.label).toBe("Thinking");
+  });
+});
+
 describe("a phrase for every tool the model can call (the registry walk)", () => {
   const tools = toolNames();
 

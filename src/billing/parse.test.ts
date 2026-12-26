@@ -330,6 +330,45 @@ describe("a field that may be empty", () => {
   });
 });
 
+describe("what a change of plan is held to, and what its preview says of the account", () => {
+  const facts = ["scheduled_plan", "current_renews_at"];
+  const { seen_fields: _held, ...plans } = samples.plans;
+  const previews = [samples.preview_upgrade, samples.preview_downgrade].map((sample) => {
+    const { scheduled_plan: _switch, current_renews_at: _renewal, ...preview } = sample;
+    return preview;
+  });
+
+  it("is left out when the server says nothing of it: null would say that no switch is set", () => {
+    expect(parsePlans(plans)).not.toHaveProperty("seen_fields");
+    for (const preview of previews)
+      for (const fact of facts) expect(parsePlanPreview(preview)).not.toHaveProperty(fact);
+  });
+
+  it("is read as the server says it, null too", () => {
+    for (const seen_fields of [[], facts, [...facts, "of_a_later_server"]])
+      expect(parsePlans({ ...plans, seen_fields }).seen_fields).toEqual(seen_fields);
+    for (const preview of previews)
+      for (const said of [
+        { scheduled_plan: "starter", current_renews_at: 1_766_534_400.25 },
+        { scheduled_plan: null, current_renews_at: null },
+      ])
+        expect(parsePlanPreview({ ...preview, ...said })).toMatchObject(said);
+  });
+
+  it("is refused in any other shape", () => {
+    for (const seen_fields of [null, "scheduled_plan", { scheduled_plan: true }, [facts], [null]])
+      expect(() => parsePlans({ ...plans, seen_fields })).toThrow(BillingParseError);
+    for (const preview of previews) {
+      for (const scheduled_plan of [7, false, {}, ["starter"]])
+        expect(() => parsePlanPreview({ ...preview, scheduled_plan })).toThrow(BillingParseError);
+      for (const current_renews_at of ["1766534400", true, {}, Number.NaN, Infinity])
+        expect(() => parsePlanPreview({ ...preview, current_renews_at })).toThrow(
+          BillingParseError,
+        );
+    }
+  });
+});
+
 describe("a checkout's kind", () => {
   it("is a plan, a top-up or not said; anything else is refused", () => {
     const sample = samples.checkout_plan_ready;

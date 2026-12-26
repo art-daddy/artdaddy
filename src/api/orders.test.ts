@@ -10,9 +10,11 @@ vi.mock("../update/compatibility", async (io) => {
   return { ...actual, fetchCompatibleClient: vi.fn(actual.fetchCompatibleClient) };
 });
 
-import { notifyAuthFailure, setClerkTokenProvider } from "./auth";
+import { notifyAuthFailure, setClerkTokenProvider, verifyAccess } from "./auth";
 import orderViews from "./__fixtures__/orderViews.json";
+import { apiBase } from "./config";
 import { rateLimitConfig } from "./http";
+import { identityChanged } from "./identity";
 import { clearUsage, CreditLimitError, getUsage, refreshUsage } from "./usage";
 import { RateLimitError } from "./http";
 import { fetchCompatibleClient } from "../update/compatibility";
@@ -31,6 +33,7 @@ import {
   OrderExpiredError,
   OrderFailedError,
   OrderNotFoundError,
+  OrderOwnerAwayError,
   orderKnownToServer,
   OrderResultUnavailableError,
   OrderResultUnreadableError,
@@ -42,6 +45,7 @@ import {
   waitForOrder,
 } from "./orders";
 import { FakeOrderServer } from "../test/orderServer";
+import { __testing as gate, holdUntilVerified, sessionSettled } from "./sessionGate";
 
 let server: FakeOrderServer;
 let sleeps: number[];
@@ -281,6 +285,7 @@ describe("asking about an order", () => {
       { used: -1 },
       { used: "12" },
       { email: "a@b.c", error: "x" },
+      { balance_seq: 41 },
     ])("leave no detail at all when there is nothing usable in %j", async (detail) => {
       vi.stubGlobal("fetch", async () => failedWith(detail));
       const view = await getOrder(ID);
@@ -288,21 +293,26 @@ describe("asking about an order", () => {
       expect("detail" in (view.error ?? {})).toBe(false);
     });
 
-    it("are never anything but finite non-negative credit numbers and a known scope, whatever the server sends", async () => {
+    it("are never anything but finite non-negative credit numbers, a known scope and the server's whole number on the verdict, whatever the server sends", async () => {
       const responses: Response[] = [];
       await fc.assert(
         fc.asyncProperty(
           fc.jsonValue(),
-          fc.dictionary(fc.constantFrom(...allowed, "email", "x"), fc.jsonValue()),
+          fc.dictionary(fc.constantFrom(...allowed, "balance_seq", "email", "x"), fc.jsonValue()),
           async (junk, mixed) => {
             for (const detail of [junk, mixed]) {
               vi.stubGlobal("fetch", async () => failedWith(detail));
               const found = (await getOrder(ID)).error?.detail as
                 Record<string, unknown> | undefined;
               if (!found) continue;
-              expect(Object.keys(found).every((k) => allowed.has(k))).toBe(true);
+              expect(Object.keys(found).every((k) => allowed.has(k) || k === "balance_seq")).toBe(
+                true,
+              );
+              expect(Object.keys(found).some((k) => allowed.has(k))).toBe(true);
               for (const [key, value] of Object.entries(found)) {
                 if (key === "scope") expect(["user", "global"]).toContain(value);
+                else if (key === "balance_seq")
+                  expect(Number.isSafeInteger(value) && (value as number) >= 0).toBe(true);
                 else
                   expect(typeof value === "number" && Number.isFinite(value) && value >= 0).toBe(
                     true,
@@ -325,6 +335,7 @@ describe("asking about an order", () => {
             requested: fc.double({ min: 0, max: 1e6, noNaN: true }),
             remaining: fc.double({ min: 0, max: 1e6, noNaN: true }),
             scope: fc.constantFrom("user", "global"),
+            balance_seq: fc.integer({ min: 0, max: Number.MAX_SAFE_INTEGER }),
           }),
           async (detail) => {
             vi.stubGlobal("fetch", async () => failedWith(detail));
@@ -333,6 +344,14 @@ describe("asking about an order", () => {
         ),
         { numRuns: 60 },
       );
+    });
+
+    // art-daddy/backlog#1020: the server's number on a refusal for credits is how the app places it against the balance it
+    // shows, so it reaches the caller with the numbers, exactly as the server sends it.
+    it("keep the server's number on the verdict, as the server's order view carries it", async () => {
+      const failed = orderViews.failed_for_credit;
+      vi.stubGlobal("fetch", async () => new Response(JSON.stringify({ order: failed })));
+      expect((await getOrder(failed.order_id)).error).toEqual(failed.error);
     });
 
     // The caller that sent the call and waits on it reads a refusal for credits itself, into the balance (./ai.ts): it is given
@@ -581,6 +600,114 @@ describe("waiting for an order", () => {
     const asked = server.calls.length;
     await Promise.resolve();
     expect(server.calls).toHaveLength(asked);
+  });
+});
+
+// Everything about an order goes out for the account that placed it, or not at all (./sessionGate.ts). A project asks about the
+// orders of its last run while the saved sign-in may still be unconfirmed (art-daddy/backlog#224), and someone else may be the
+// one who is signed in. The orders are paid for: neither says anything about them.
+describe("an order and the account it belongs to", () => {
+  const A = "user_a";
+  const B = "user_b";
+  const OF_A = { server: apiBase(), account: A };
+  const turn = () => new Promise((resolve) => setTimeout(resolve, 0));
+  /** Whose token each request about the order carried ("nobody" for the private link, which takes none). */
+  let sentAs: string[];
+
+  function tokenOf(account: string): string {
+    const claims = JSON.stringify({ sub: account, iat: 1, exp: 4_000_000_000 });
+    return `h.${Buffer.from(claims).toString("base64url")}.s`;
+  }
+
+  /** The server confirms the session `account` holds on this PC. */
+  async function confirm(account: string): Promise<void> {
+    setClerkTokenProvider(async () => tokenOf(account));
+    await verifyAccess();
+    sessionSettled("verified");
+  }
+
+  /** `account` signs in, and the server confirms it. */
+  async function signIn(account: string): Promise<void> {
+    identityChanged();
+    await confirm(account);
+  }
+
+  beforeEach(() => {
+    sentAs = [];
+    setClerkTokenProvider(async () => tokenOf(A)); // the saved session, not confirmed yet
+    const orders = server.fetch;
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/auth/verify")) return new Response('{"ok":true}');
+      const token = new Headers(init?.headers).get("Authorization");
+      sentAs.push(
+        token ? JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString()).sub : "nobody",
+      );
+      return orders(url, init);
+    });
+    holdUntilVerified();
+  });
+  afterEach(() => gate.reset());
+
+  it("is asked about only once the session is confirmed, through a check that cannot reach the server", async () => {
+    server.seed(ID, "generate_image", "ready");
+    let outcome = "waiting";
+    const waiting = waitForOrder(ID, { work: OF_A });
+    void waiting.then(
+      () => (outcome = "ready"),
+      () => (outcome = "ended"),
+    );
+    await turn();
+    sessionSettled("unreachable");
+    await turn();
+    expect(server.calls).toEqual([]);
+    expect(outcome).toBe("waiting");
+
+    await confirm(A);
+    expect((await waiting).state).toBe("ready");
+    expect(server.calls).toEqual([`GET /orders/${ID}`]);
+    expect(sentAs).toEqual([A]);
+  });
+
+  it("is left for its owner, unasked, when the server refuses the saved session", async () => {
+    server.seed(ID, "generate_image", "ready");
+    let ended: unknown = "waiting";
+    void waitForOrder(ID, { work: OF_A }).catch((e: unknown) => (ended = e));
+    await turn();
+    sessionSettled("refused");
+    await turn();
+    expect(server.calls).toEqual([]);
+    expect(ended).toBeInstanceOf(OrderOwnerAwayError);
+  });
+
+  it("is not asked about, downloaded or confirmed while someone else is signed in", async () => {
+    const order = server.seed(ID, "generate_image", "ready");
+    await signIn(A);
+    const ready = await waitForOrder(ID, { work: OF_A });
+    await signIn(B);
+    const outcomes = await Promise.all([
+      waitForOrder(ID, { work: OF_A }).catch((e: unknown) => e),
+      orderKnownToServer(ID, undefined, OF_A).catch((e: unknown) => e),
+      downloadOrderResult(ready, undefined, OF_A).catch((e: unknown) => e),
+      ackOrder(ID, OF_A),
+    ]);
+    expect(server.calls).toEqual([`GET /orders/${ID}`]); // the one from before
+    expect(sentAs).toEqual([A]);
+    expect(order.state).toBe("ready");
+    const away = expect.any(OrderOwnerAwayError);
+    expect(outcomes).toEqual([away, away, away, false]);
+  });
+
+  it("stops being asked about when someone else signs in between two polls", async () => {
+    server.behaviour.pollsUntilDone = 99;
+    server.seed(ID, "generate_image", "running");
+    await signIn(A);
+    orderPolling.sleep = async () => {
+      if (sentAs.length > 5) throw new Error("the code kept asking");
+      if (sentAs.length === 2) await signIn(B);
+    };
+    const ended = await waitForOrder(ID).catch((e: unknown) => e); // asked for on the screen, by A
+    expect(sentAs).toEqual([A, A]);
+    expect(ended).toBeInstanceOf(OrderOwnerAwayError);
   });
 });
 

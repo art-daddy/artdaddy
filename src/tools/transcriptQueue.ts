@@ -1,7 +1,9 @@
 // The project's background index, as the tools see it. A long whole-file transcript is never
 // waited on inside a look (owner decision 2026-10-02, UJ-012), nor more than 10 minutes of audio
-// measured for loudness (2026-10-04, 4g): the look returns at once and the work goes to the FRONT
-// of the project's background queue, which runs one whisper, and one loudness pass, at a time.
+// measured for loudness (2026-10-04, 4g): the look returns at once and the work goes to the
+// project's background queue, which runs one whisper, and one loudness pass, at a time. A loudness
+// measurement goes to its FRONT; a transcript goes before every file nobody asked for, the requests
+// in the order they came (store/transcriptOrder.ts).
 // That queue is owned by the project's IndexCoordinator; it registers itself here, keyed by the
 // project's directory (the stable identity both the editor and the agent's tool host share), so a
 // tool can reach it without holding the editor's store.
@@ -25,7 +27,9 @@ export interface QueueStatus {
    *  itself; the parts a tool asks for are transcribed when asked. `unavailable`: nothing will transcribe it
    *  now (the speech engine cannot start on this PC, or the project is closing). */
   state: "running" | "queued" | "left_for_later" | "unavailable";
-  /** Queued: the transcriptions that run before it. One that is running counts. */
+  /** Queued: the transcriptions that run before it, as the queue is ordered now. One that is running counts. For
+   *  a file nobody asked for it can still grow: a request, or a file queued later that is due sooner (one on the
+   *  open timeline, a shorter one), goes before it until it is due (store/transcriptOrder.ts). */
   ahead?: number;
   /** Queued: something other than the work ahead holds the turn back: an export that is queued or running, or a
    *  transcription somebody asked for and is waiting on (those go first). */
@@ -33,8 +37,9 @@ export interface QueueStatus {
 }
 
 export interface BackgroundTranscriber {
-  /** Put `source` (an absolute path) in `language` ("" = the default) at the front of the queue,
-   *  or report that it is already running: the whole file, or only `window` (source seconds).
+  /** Queue `source` (an absolute path) in `language` ("" = the default) before every file nobody asked for and
+   *  after the requests already waiting, or report that it is already running: the whole file, or only `window`
+   *  (source seconds). Asking again for one already queued keeps its place.
    *  False when nothing will transcribe it: the project is closing, or this machine cannot run the
    *  speech engine at all. */
   prioritize(source: string, language: string, window?: TranscribeWindow | null): boolean;
@@ -65,8 +70,8 @@ export function registerBackgroundTranscriber(
   };
 }
 
-/** Ask `projectDir`'s background transcriber to do `source` (or only `window` of it) next. False
- *  when there is none. */
+/** Ask `projectDir`'s background transcriber to do `source` (or only `window` of it) before the files nobody
+ *  asked for. False when there is none. */
 export function prioritizeTranscript(
   projectDir: string,
   source: string,

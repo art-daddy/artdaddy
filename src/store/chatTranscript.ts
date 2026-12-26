@@ -2,6 +2,7 @@
 // turns<->transcript-requests transforms. Mirrors the backend turn/transcript.py
 // (the transcript is the durable conversation; turns are its UI projection).
 import type { Attachment, TranscriptPart, TranscriptRequest } from "../api/types";
+import { wordedNow } from "../api/usage";
 import { attachmentRef } from "../agent/attachmentRef";
 import { composeModelText } from "../agent/compose";
 import {
@@ -11,6 +12,7 @@ import {
   isCutReply,
   type CompactionRequest,
 } from "../agent/compaction";
+import { isContinuePrompt } from "../agent/cutReply";
 import type { RoundInput, ToolResultItem } from "../agent/types";
 import type { Mention } from "../timeline/mentions";
 import type { Timeline } from "../timeline/model";
@@ -71,12 +73,39 @@ export function isRestoreRecord(v: unknown): v is RestoreRecord {
   );
 }
 
-/** Where the turns hidden at the chat's end begin, or -1 when its last turn is shown. Only those can come back: a
- *  message sent after a restore moves the chat on, and what it hid is then gone for good. */
-function hiddenEndStart(turns: readonly Turn[]): number {
+/** Whether a turn holds a summary in force. The model reads only what comes after the summary in force (historyView in
+ *  agent/compaction.ts), so a turn shown before it is never sent. */
+function summarizes(turn: Turn): boolean {
+  return turn.parts.some((p) => {
+    const c = compactionOf(p);
+    return c?.method === "summary" && !c.undone;
+  });
+}
+
+/** Whether a turn leaves a Restore Checkpoint's way back open when it comes after the hidden turns: only the app's own
+ *  turn about a finished job does. The person's own message moves the chat on, and so does "Continue" under a reply cut
+ *  at its length limit, though the app writes its words: the person pressed it, and it carries on the reply the restore
+ *  left last, which the hidden turns, brought back, would come between. */
+export function leavesRestoreOpen(turn: Pick<Turn, "system" | "userText">): boolean {
+  return Boolean(turn.system) && !isContinuePrompt(turn.userText);
+}
+
+/** The turns hidden at the chat's end, from `start` up to (not including) `end`; `start` is -1 when there are none. Only
+ *  those can come back. A message the person sends after a restore moves the chat on, and what it hid is then gone for
+ *  good. The app's own turns about a finished job after them are not the person's and do not (leavesRestoreOpen): `end`
+ *  is before them, and Undo restore brings the hidden turns back before them. An app's turn holding a summary in force
+ *  ends the way back as a message does: the summary was made without the hidden turns, and the model reads only what
+ *  comes after it. */
+function hiddenEnd(turns: readonly Turn[]): { start: number; end: number } {
+  let end = turns.length;
+  while (end > 0) {
+    const t = turns[end - 1];
+    if (!leavesRestoreOpen(t) || t.undone || summarizes(t)) break;
+    end -= 1;
+  }
   let start = -1;
-  for (let k = turns.length - 1; k >= 0 && turns[k].undone; k--) start = k;
-  return start;
+  for (let k = end - 1; k >= 0 && turns[k].undone; k--) start = k;
+  return { start, end };
 }
 
 /** What "Undo restore" brings back now, or null when nothing hidden at the chat's end can come back.
@@ -86,20 +115,21 @@ function hiddenEndStart(turns: readonly Turn[]): number {
  *  edits alike) comes back. Turns hidden before that turn were hidden before it was sent, so a message has moved the
  *  chat past them: they are gone for good, and never come back in its place. Undoing it offers the restore it was made
  *  on top of (`prev`), and so on. With no such record, the first hidden turn on its own, with the timeline it ended on
- *  (or, when it never recorded an end, the one the next turn began on): an older build's composer Undo hid turns one
- *  at a time and kept no record, and its Redo brought them back the same way. A turn that never replaced the timeline
- *  brings nothing back but itself. */
+ *  (or, when it never recorded an end, the one the next hidden turn began on): an older build's composer Undo hid turns
+ *  one at a time and kept no record, and its Redo brought them back the same way. A turn that never replaced the
+ *  timeline brings nothing back but itself. The app's own turns about a finished job after the hidden ones stay where they
+ *  are, after them (see hiddenEnd). */
 export function restoreOffer(
   record: RestoreRecord | null | undefined,
   turns: readonly Turn[],
 ): RestoreRecord | null {
-  const start = hiddenEndStart(turns);
+  const { start, end } = hiddenEnd(turns);
   if (start < 0) return null;
-  if (record && turns.findIndex((t) => t.id === record.turnId) >= start) return record;
+  const at = record ? turns.findIndex((t) => t.id === record.turnId) : -1;
+  if (record && at >= start && at < end) return record;
   const first = turns[start];
-  const before = first.checkpoint
-    ? (first.timelineAfter ?? turns[start + 1]?.checkpoint ?? null)
-    : null;
+  const next = start + 1 < end ? turns[start + 1].checkpoint : null;
+  const before = first.checkpoint ? (first.timelineAfter ?? next ?? null) : null;
   return { turnId: first.id, before, hid: [first.id] };
 }
 
@@ -212,7 +242,9 @@ export function buildRequests(turns: Turn[]): TranscriptRequest[] {
  *    bytes.
  *  - A compaction in the transcript is applied here, the one place every history sent is built
  *    (agent/compaction.ts): its summary stands for the turns before it, and the reads it cleared
- *    are stubbed. A chat with no compaction is sent exactly as it always was. */
+ *    are stubbed. A chat with no compaction is sent exactly as it always was.
+ *  - A failure a tool reported, and a message the app wrote, are sent as the app tells them now
+ *    (readNow): a refusal for credits names the way out for the billing state now. */
 export function requestsForHistory(turns: Turn[]): TranscriptRequest[] {
   const view = historyView(turns);
   if (!view.lead && view.turns === turns) return historyRequests(turns);
@@ -220,6 +252,33 @@ export function requestsForHistory(turns: Turn[]): TranscriptRequest[] {
 }
 
 function historyRequests(turns: Turn[]): TranscriptRequest[] {
+  return historyRequestsAsSaved(turns).map((r, i) => readNow(r, turns[i].system === true));
+}
+
+/** A request as the agent reads it now: each failure a tool reported in it as the app tells it now (api/usage.ts
+ *  wordedNow), so a refusal for credits kept in the chat names the way out a refusal made now would, never one that no
+ *  longer holds (art-daddy/backlog#1001). Its message is read so only where the app wrote it (a finished job's note says
+ *  what failed): what the person typed goes word for word. What the chat keeps is never changed, and a request with
+ *  nothing to word is returned as it is. */
+function readNow(request: TranscriptRequest, fromApp: boolean): TranscriptRequest {
+  const text = request.message?.text;
+  const said = fromApp && text !== undefined ? wordedNow(text) : text;
+  const parts = request.response;
+  const response = parts?.map((p) => (p.kind === "tool_result" ? wordedNow(p) : p));
+  if (said === text && (response ?? []).every((p, i) => p === parts?.[i])) return request;
+  return {
+    ...request,
+    ...(said === text ? {} : { message: { ...request.message, text: said } }),
+    ...(response ? { response } : {}),
+  };
+}
+
+/** A saved request as the agent reads it now (readNow), its message read so where the chat says the app wrote it. */
+function savedReadNow(request: TranscriptRequest): TranscriptRequest {
+  return readNow(request, request.message?.from_app === true);
+}
+
+function historyRequestsAsSaved(turns: Turn[]): TranscriptRequest[] {
   return buildRequests(turns).map(
     ({ checkpoint: _checkpoint, unfinished: _unfinished, ...rest }, i) => ({
       ...rest,
@@ -268,7 +327,8 @@ export interface ChatHistoryEntry {
   n: number;
   turn_id: string;
   /** user: what the person typed. app: a message the app wrote (a finished job). reply: the agent's words. call: a
-   *  tool the agent called, with its input. result: what the tool returned, whole, as the model saw it then.
+   *  tool the agent called, with its input. result: what the tool returned, whole, as the model saw it then, but for a
+   *  failure it reported, which reads as the app tells it now (readNow), as does a message the app wrote.
    *  summary: a compaction's summary as the model read it, or what a clearing left out. */
   role: "user" | "app" | "reply" | "call" | "result" | "summary";
   text: string;
@@ -292,7 +352,8 @@ export function chatHistory(turns: Turn[]): ChatHistoryEntry[] {
     };
     const push = (e: Omit<ChatHistoryEntry, "n" | "turn_id">) =>
       out.push({ n: out.length + 1, turn_id: turn.id, ...e, ...flags });
-    if (turn.userText) push({ role: turn.system ? "app" : "user", text: turn.userText });
+    const said = turn.system ? wordedNow(turn.userText) : turn.userText;
+    if (said) push({ role: turn.system ? "app" : "user", text: said });
     for (const part of turn.parts) {
       if (part.partial) continue;
       const tool = typeof part.name === "string" ? part.name : undefined;
@@ -303,7 +364,11 @@ export function chatHistory(turns: Turn[]): ChatHistoryEntry[] {
       else if (part.kind === "tool_call")
         push({ role: "call", text: JSON.stringify(part.args ?? part.arguments ?? {}), ...ids });
       else if (part.kind === "tool_result")
-        push({ role: "result", text: JSON.stringify(part.model_result ?? part) ?? "", ...ids });
+        push({
+          role: "result",
+          text: JSON.stringify(wordedNow(part.model_result ?? part)) ?? "",
+          ...ids,
+        });
       else if (part.kind === COMPACTION_PART) {
         const c = compactionOf(part);
         if (!c || c.undone) continue;
@@ -366,13 +431,17 @@ export function unansweredCalls(turns: Turn[]): ToolResultItem[] {
  *  round; the full live history minus the current tool results on a follow-up
  *  round — so a provider without a server-side chain (Gemini) rebuilds mid-turn
  *  context without double-feeding the delta. Azure ignores it once its token is
- *  set; it only matters for the cold first round + Gemini. */
+ *  set; it only matters for the cold first round + Gemini. Either is sent as the
+ *  agent reads it now (readNow). */
 export function transcriptForRound(
   base: { requests: unknown[] },
   roundInput: RoundInput,
   turns: Turn[],
 ): { requests: unknown[] } {
-  if (roundInput.user_text != null) return base;
+  if (roundInput.user_text != null) {
+    const requests = (base.requests as TranscriptRequest[]).map(savedReadNow);
+    return requests.every((r, i) => r === base.requests[i]) ? base : { requests };
+  }
   const exclude = new Set((roundInput.tool_results ?? []).map((t) => t.call_id));
   const requests = buildRequests(turns).map((r, i) => {
     if (i < turns.length - 1) return r;
@@ -385,5 +454,22 @@ export function transcriptForRound(
     );
     return { ...r, response: parts };
   });
-  return { requests };
+  return { requests: requests.map(savedReadNow) };
+}
+
+/** A round's input as the agent reads it now (readNow): a failure each tool reports in it as the app tells it now (a
+ *  result can carry one kept from before, as a job's or a ref's), and its message too where the app wrote it. */
+export function inputReadNow(input: RoundInput, fromApp: boolean): RoundInput {
+  const told = <T>(value: T): T => (fromApp ? wordedNow(value) : value);
+  const userText = told(input.user_text);
+  const extras = input.extra_texts?.map((text) => told(text));
+  const results = wordedNow(input.tool_results);
+  const same = (extras ?? []).every((text, i) => text === input.extra_texts?.[i]);
+  if (userText === input.user_text && same && results === input.tool_results) return input;
+  return {
+    ...input,
+    ...(userText === input.user_text ? {} : { user_text: userText }),
+    ...(same ? {} : { extra_texts: extras }),
+    ...(results === input.tool_results ? {} : { tool_results: results }),
+  };
 }

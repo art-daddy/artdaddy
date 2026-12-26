@@ -8,6 +8,7 @@
 //
 // The server's system prompt names STATE_BLOCK_MARK (turn/system_prompt.py), so changing it is a contract change.
 import { agentEventContext, type ToolTrace } from "../api/agentEvents";
+import type { Work } from "../api/sessionGate";
 import type { ToolHost } from "../tools/host";
 import { runBounded } from "./toolBound";
 
@@ -189,10 +190,12 @@ export function canReadState(host: Pick<ToolHost, "has">): boolean {
   return host.has("get_project_state") && host.has("get_timeline");
 }
 
-/** Read the project through the same two tools the model would have called, silently. Null on any failure,
- *  a Stop, or a read that does not answer in time: this never holds the first message hostage. */
+/** Read the project through the same two tools the model would have called, silently, as part of the turn whose `work`
+ *  it is. Null on any failure, a Stop, or a read that does not answer in time: this never holds the first message
+ *  hostage. */
 export async function readStateBlock(
   host: Pick<ToolHost, "has" | "run">,
+  work: Work | undefined,
   signal?: AbortSignal,
 ): Promise<string | null> {
   if (signal?.aborted || !canReadState(host)) return null;
@@ -200,7 +203,7 @@ export async function readStateBlock(
     const trace = silentTrace();
     const read = await runBounded(
       async (own) => {
-        const options = { surface: "app" as const, signal: own, trace };
+        const options = { surface: "app" as const, signal: own, trace, work };
         const project = await host.run("get_project_state", {}, options);
         const timeline = await host.run("get_timeline", {}, options);
         return { project, timeline };

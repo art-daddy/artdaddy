@@ -10,7 +10,7 @@ import {
   type ReactNode,
 } from "react";
 
-import { getUsage, subscribeUsage } from "../api/usage";
+import { getUsage, subscribeUsage, wordedNow } from "../api/usage";
 import { requestBillingScreen } from "../billing/returnLink";
 import {
   FREE_AI_PAUSED,
@@ -29,6 +29,7 @@ import { joinWords } from "../timeline/wordJoin";
 import { INTERNAL_DIR, type ProjectStoreAccess } from "../tools/store";
 import { wordsForThePerson } from "./jobNoteSummary";
 import { saysNotEnoughCredits } from "./NotEnoughCreditsLink";
+import { useRefusalWording } from "./useRefusalWording";
 
 /** library/<id>.<ext> -> internals/cache/thumbnails/<id>.jpg (or null if the source
  *  isn't a library clip). Falls back to the generated poster when absent. */
@@ -74,7 +75,8 @@ export function usePlansOpen(): boolean {
 /** What a clip whose generation failed for `reason` says of a refusal for credits, where paid plans are open: the case in
  *  the words the other surfaces use (`headline`), and the whole of what the person is told (`told`). The case is the one
  *  the refusal was written for, as the job note and the tool card say it (credit limit reached, free AI paused for
- *  everyone, out of credits), never the case of the moment; or not enough credits for this request. Null for any other
+ *  everyone, out of credits), never the case of the moment; or not enough credits for this request. What the person is
+ *  told is what a refusal made now says, with the way to get more for now (art-daddy/backlog#1001). Null for any other
  *  failure, or where paid plans are closed. */
 export function creditRefusal(
   reason: string | undefined,
@@ -87,7 +89,7 @@ export function creditRefusal(
   const said = notEnough ? NOT_ENOUGH_HEADLINE : (outOfCreditsHeadline(reason) ?? OUT_OF_CREDITS);
   return {
     headline: said === FREE_AI_PAUSED ? PAUSED_HEADLINE : said,
-    told: notEnough ? words : (wordsToSay(reason) ?? said),
+    told: notEnough ? words : (wordsToSay(wordedNow(reason)) ?? said),
   };
 }
 
@@ -109,6 +111,8 @@ export function CreditRefusedClip({
   /** The controls the clip keeps, given what the refusal says (null when it says nothing) to draw over themselves. */
   children?: (said: ReactElement | null) => ReactNode;
 }) {
+  // What the person is told is worded for the billing state now, so the clip says it again as that arrives.
+  useRefusalWording();
   const refusal = creditRefusal(reason, usePlansOpen());
   if (!refusal)
     return (

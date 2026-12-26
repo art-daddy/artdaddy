@@ -1,4 +1,4 @@
-﻿import fc from "fast-check";
+import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import type { LeanOptions, LeanProbed } from "./leanOptions";
 import { typesFor } from "./effectRegistry";
@@ -264,13 +264,14 @@ describe("the builder: a picture is read once and its fitted frame is repeated",
     const probed = new Map<string, LeanProbed>(
       (asked.requests ?? []).map((r) => [
         r.key,
-        { fmt: "yuvj420p", source: [4000, 3000], scaled: [288, 384] },
+        { fmt: "yuvj420p", source: [4000, 3000], scaled: [288, 384], codec: "mjpeg", single: true },
       ]),
     );
     const plan = buildRenderCommand(t, OUT, { lean: { zoom: true, stills: true, probed } } as Any);
     expect(plan.lean).toEqual({ ran: ["zoom", "stills"], kept: ["flag_off"] });
     expect(plan.filterComplex).toContain("alphamerge");
-    expect(plan.filterComplex).not.toContain("gte(X,(W-");
+    // today's aperture geq stays only where the picture is not the size the mask was drawn for (art-daddy/backlog#965)
+    expect(plan.filterComplex).not.toMatch(/gte\(X,\(W-[^']*'(?!:enable='not\(eq\(w,)/);
     expect(plan.filterComplex).toContain("loop=loop=-1:size=1:start=0");
 
     const apng = project([zooming("cover", 2, { still_reader: "apng" })]);
@@ -317,7 +318,7 @@ describe("the builder: a picture is read once and its fitted frame is repeated",
     const probed = new Map<string, LeanProbed>(
       (asked.requests ?? []).map((r) => [
         r.key,
-        { fmt: "yuvj420p", source: [4000, 3000], scaled: [288, 384] },
+        { fmt: "yuvj420p", source: [4000, 3000], scaled: [288, 384], codec: "mjpeg", single: true },
       ]),
     );
     const inRange = buildRenderCommand(t, OUT, {

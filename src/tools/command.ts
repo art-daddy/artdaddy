@@ -156,6 +156,30 @@ export function backgroundRunner(runner: CommandRunner): CommandRunner {
   return background;
 }
 
+/** How many starts of a lighter copy's commands are under way at this moment (see {@link copyRunner}). */
+let copyStarts = 0;
+
+/** Whether the command a runner is asked to start now makes a lighter copy of a video (preview/lighterMaker.ts), the one work
+ *  that gives way to every other (workGate.ts). Asked as `startedForExport` is, before the runner's first await. */
+export function startedForCopy(): boolean {
+  return copyStarts > 0;
+}
+
+/** `runner`, with every command it is asked to start started as the making of a lighter copy: it holds nothing back, and a
+ *  run that is stopped resolves when its process is gone, which is what the work it gave way to waits for. */
+export function copyRunner(runner: CommandRunner): CommandRunner {
+  return {
+    run: (program, args, signal, cwd, onStdout) => {
+      copyStarts++;
+      try {
+        return runner.run(program, args, signal, cwd, onStdout);
+      } finally {
+        copyStarts--;
+      }
+    },
+  };
+}
+
 /** What `work` resolves to, or null as soon as `signal` aborts: a caller that must not wait past a deadline or a Cancel stops
  *  waiting even when the runner its command went through does not stop the process. What `work` gives after that is dropped. */
 export function untilAborted<T>(

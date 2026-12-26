@@ -23,6 +23,7 @@ import {
 import { useAuth } from "../store/auth";
 import { useProjectNotice } from "../store/projectNotice";
 import { isKnownUnsupported, unsupportedTypeText } from "../media/formats";
+import { appleDoubleLeftOut, isAppleDoubleName } from "../media/appleDouble";
 import { acceptDroppedFiles, acceptDroppedPaths, MEDIA_RE } from "./upload";
 
 const held = () => __heldEditorItems().map((h) => ({ project: h.projectId, ...h.item }));
@@ -124,28 +125,70 @@ describe("a drop of paths (desktop)", () => {
   });
 
   it("splits any list exactly: every path is imported or reported, none both, none lost", () => {
-    const names = fc.stringMatching(/^[a-z]{1,6}\.(mp4|mov|png|wav|srt|txt|zip|pdf|exe|MP4|JPG)$/);
+    const names = fc.stringMatching(
+      /^(\._)?[a-z]{1,6}\.(mp4|mov|png|wav|srt|txt|zip|pdf|exe|MP4|JPG)$/,
+    );
     fc.assert(
       fc.property(fc.array(names, { maxLength: 30 }), (paths) => {
         __resetEditorEvents();
         useAuth.setState({ status: "unlocked", profile: null, hasStoredSession: true });
         useProjectNotice.setState({ message: null });
         const media = acceptDroppedPaths(paths, "p1");
-        const isMedia = (p: string) => MEDIA_RE.test(p);
+        // A Mac's hidden companion file is never media, whatever its name ends in (art-daddy/backlog#746).
+        const isMedia = (p: string) => MEDIA_RE.test(p) && !isAppleDoubleName(p);
         expect(media).toEqual(paths.filter(isMedia));
         expect(held().length).toBe(paths.filter((p) => !isMedia(p)).length);
         expect(media.length + held().length).toBe(paths.length);
-        // The person hears of a drop exactly when a type ArtDaddy knows it cannot use was in it, starting with the first.
-        const known = paths.filter((p) => !isMedia(p) && isKnownUnsupported(p));
-        expect(notice() === null).toBe(known.length === 0);
+        // The person hears of a drop exactly when a type ArtDaddy knows it cannot use, or a hidden companion file named like
+        // media, was in it, and the words name the first of each. A hidden file is not called a document or a raw clip.
+        const known = paths.filter(
+          (p) => !isMedia(p) && !isAppleDoubleName(p) && isKnownUnsupported(p),
+        );
+        const hidden = paths.filter((p) => isAppleDoubleName(p) && MEDIA_RE.test(p));
+        expect(notice() === null).toBe(known.length === 0 && hidden.length === 0);
         if (known.length) expect(String(notice())).toContain(known[0]);
+        if (hidden.length) expect(String(notice())).toContain(hidden[0]);
       }),
       { numRuns: 150 },
+    );
+  });
+
+  // art-daddy/backlog#746: a card copied on a Mac holds a hidden `._` file beside every clip, named like the clip.
+  it("leaves out a Mac's hidden companion files, reports each, and tells the person once", () => {
+    const media = acceptDroppedPaths(
+      [
+        "D:\\card\\C0001.MP4",
+        "D:\\card\\._C0001.MP4",
+        "D:\\card\\._C0002.MP4",
+        "D:\\card\\C0002.MP4",
+      ],
+      "p1",
+    );
+    expect(media).toEqual(["D:\\card\\C0001.MP4", "D:\\card\\C0002.MP4"]);
+    expect(held()).toMatchObject([
+      { reason: "unsupported_type", via: "reference", project: "p1" },
+      { reason: "unsupported_type", via: "reference", project: "p1" },
+    ]);
+    expect(marker.calls).toEqual([[false, "p1", "unsupported_type", "reference"]]);
+    expect(notice()).toBe(appleDoubleLeftOut(["._C0001.MP4", "._C0002.MP4"]));
+  });
+
+  it("names a camera file it cannot use and a hidden companion file in the one notice", () => {
+    acceptDroppedPaths(["D:\\Card\\A001_C001.braw", "D:\\Card\\._A001_C001.mov"], "p1");
+    expect(notice()).toBe(
+      `Couldn't import A001_C001.braw: ${unsupportedTypeText("A001_C001.braw")} ${appleDoubleLeftOut(["._A001_C001.mov"])}`,
     );
   });
 });
 
 describe("a drop of files (the browser)", () => {
+  it("leaves out a Mac's hidden companion file the browser hands over", () => {
+    const keep = file("C0001.MP4");
+    expect(acceptDroppedFiles([file("._C0001.MP4"), keep], "p1")).toEqual([keep]);
+    expect(held()).toMatchObject([{ reason: "unsupported_type", via: "copy", project: "p1" }]);
+    expect(notice()).toBe(appleDoubleLeftOut(["._C0001.MP4"]));
+  });
+
   it("returns the media files and reports the others, as ones that would have been copied", () => {
     const keep = [file("clip.mp4"), file("song.mp3")];
     const media = acceptDroppedFiles([keep[0], file("notes.txt"), keep[1]], "p1");

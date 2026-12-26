@@ -21,6 +21,7 @@ import { useAuth } from "../store/auth";
 import { useExportJob } from "../store/exportJob";
 import { __resetJobNotes } from "../store/jobNotes";
 import { FakeJobs } from "../test/fakeJobs";
+import { withoutKeptGraph } from "../test/keptGraph";
 import { findClipById, MemFs, registerTestDocument, resetTestDocuments } from "../test/timelineKit";
 import { agentToolContext } from "../tools/agentStore";
 import type { CommandResult, CommandRunner } from "../tools/command";
@@ -797,7 +798,8 @@ describe("the export tool: the retry builds 0.27.0's command", () => {
     const tried = await t.look(t.jobs.submitted[0]);
     expect(tried.lean?.ran).toContain("zoom");
     expect(tried.graph).toContain("alphamerge");
-    expect(tried.graph).not.toContain("gte(X,(W-");
+    // today's aperture geq stays only where the picture is not the size the mask was drawn for (art-daddy/backlog#965)
+    expect(tried.graph).not.toMatch(/gte\(X,\(W-[^']*'(?!:enable='not\(eq\(w,)/);
     expect(t.probes).toHaveLength(1);
 
     expect(await t.failWith(first.job_id, GRAPH_REFUSED)).toMatchObject({
@@ -1055,7 +1057,8 @@ describe("the export tool: the retry builds 0.27.0's command", () => {
     const retried = await t.look(t.jobs.submitted[1]);
     expect(retried.lean).toEqual({ ran: [], kept: [] });
     expect(retried.graph).not.toContain("[joined]");
-    expect(retried.graph).toBe(await t.todaysGraph());
+    // `todaysGraph` builds without the sources' description, which only adds art-daddy/backlog#1100's two additions (keptGraph.ts).
+    expect(withoutKeptGraph(retried.graph)).toBe(await t.todaysGraph());
   });
 });
 

@@ -19,6 +19,8 @@ import {
   waitForOrder,
 } from "./orders";
 import { creditWall, creditWallFromBody } from "./creditWall";
+import { identityEpoch } from "./identity";
+import { owned, workNow, type Work } from "./sessionGate";
 import {
   discardUploads,
   pauseUploads,
@@ -70,6 +72,9 @@ type SentBody = Omit<AiProxyBody, "media"> & { media?: Record<string, AiMedia | 
 export interface AiCallOpts extends RetryOpts {
   /** Called once the server has taken the call as an order. From then on the server owns the wait: the answer cannot be lost. */
   onOrder?: (orderId: string) => void;
+  /** Whose call it is (./sessionGate.ts): its uploads, its tries and what it waits for go out for them or not at all. By default,
+   *  whoever is signed in when it is made. */
+  work?: Work;
 }
 
 /** Every /ai/{name} response is `{result, media?, metrics?}`. */
@@ -106,19 +111,21 @@ export async function callAiProxy<R = Record<string, unknown>>(
   signal?: AbortSignal,
   opts: AiCallOpts = {},
 ): Promise<AiProxyResult<R>> {
+  const work = opts.work ?? workNow();
+  const call = { ...opts, work };
   const clips = Object.entries(body.media ?? {}).filter((entry): entry is [string, AiClip] =>
     isClip(entry[1]),
   );
-  if (clips.length === 0) return sendAiProxy<R>(name, body as SentBody, signal, opts);
+  if (clips.length === 0) return sendAiProxy<R>(name, body as SentBody, signal, call);
   const refs = new Map<string, string>();
   try {
-    await uploadAll(clips, refs, signal);
+    await uploadAll(clips, refs, work, signal);
     // An upload the server cannot find is sent again, once, and only that one; if that fails too, or the server says it cannot look
     // in the bucket at all, every clip goes inline as it always did. Neither answer is given after any work was done, so sending
     // again is safe, and an inline call cannot be refused for either: at most three tries.
     for (let attempt = 0; ; attempt += 1) {
       try {
-        return await sendAiProxy<R>(name, withClips(body, refs), signal, opts);
+        return await sendAiProxy<R>(name, withClips(body, refs), signal, call);
       } catch (e) {
         const gone = e instanceof UploadMissingError;
         if (!(gone || e instanceof UploadsUnavailableError) || attempt >= 2) throw e;
@@ -127,10 +134,11 @@ export async function callAiProxy<R = Record<string, unknown>>(
           await uploadAll(
             clips.filter(([key]) => e.keys.includes(key)),
             refs,
+            work,
             signal,
           );
         } else {
-          void discardUploads([...refs.values()]);
+          void discardUploads([...refs.values()], work);
           refs.clear();
           if (!gone) pauseUploads();
         }
@@ -138,7 +146,7 @@ export async function callAiProxy<R = Record<string, unknown>>(
     }
   } catch (e) {
     // The call did not complete: nothing has used what was uploaded (or it ran and the server has already removed it, which is fine).
-    void discardUploads([...refs.values()]);
+    void discardUploads([...refs.values()], work);
     throw e;
   }
 }
@@ -152,15 +160,16 @@ function isClip(entry: AiMedia | AiClip): entry is AiClip {
 async function uploadAll(
   clips: [string, AiClip][],
   refs: Map<string, string>,
+  work: Work | undefined,
   signal?: AbortSignal,
 ): Promise<void> {
   const settled = await Promise.allSettled(
-    clips.map(([, entry]) => uploadClip(entry.clip, signal)),
+    clips.map(([, entry]) => uploadClip(entry.clip, signal, work)),
   );
   const arrived = settled.flatMap((s) => (s.status === "fulfilled" && s.value ? [s.value] : []));
   const ended = settled.find((s): s is PromiseRejectedResult => s.status === "rejected");
   if (ended) {
-    void discardUploads(arrived);
+    void discardUploads(arrived, work);
     throw ended.reason;
   }
   settled.forEach((s, i) => {
@@ -208,17 +217,20 @@ async function sendAiProxy<R = Record<string, unknown>>(
   signal?: AbortSignal,
   opts: AiCallOpts = {},
 ): Promise<AiProxyResult<R>> {
-  const { onOrder, ...retry } = opts;
+  const { onOrder, work, ...retry } = opts;
   const orderId = body.order_id;
+  // Who the call is made for: a refusal for credits heard after that changed is another account's (./creditWall.ts).
+  const askedUnder = identityEpoch();
   const payload = JSON.stringify({ ...body, ...correlationBody(), catalog_id: catalogIdentity() });
   const send = () =>
     authedFetch(
       `${apiBase()}/ai/${name}`,
-      {
+      owned(work, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: payload,
-      },
+        signal,
+      }),
       (u, init) => fetchWithRetry(u, init, signal, retry),
     );
   // Judged by the request actually sent (JSON of base64 is ASCII, so characters are bytes). Small calls are never held.
@@ -227,7 +239,7 @@ async function sendAiProxy<R = Record<string, unknown>>(
     res = payload.length > BIG_UPLOAD_BYTES ? await bigUploads.run(send, signal) : await send();
   } catch (e) {
     if (orderId && submitMayHaveArrived(e, signal))
-      return recoverLostSubmit<R>(orderId, e, signal, onOrder);
+      return recoverLostSubmit<R>(orderId, e, signal, onOrder, askedUnder, work);
     throw e;
   }
   if (!res.ok) {
@@ -242,7 +254,7 @@ async function sendAiProxy<R = Record<string, unknown>>(
         `${name} could not run: ${SESSION_EXPIRED_TOLD}. ` +
           `Do NOT retry this or any other paid call — say the sign-in is needed and stop.`,
       );
-    if (res.status === 402) throw creditWallFromBody(text);
+    if (res.status === 402) throw creditWallFromBody(text, askedUnder);
     // The server could not find an upload the call named: the caller sends those clips again (see callAiProxy).
     if (res.status === 400) {
       const gone = missingUploadKeys(text);
@@ -261,7 +273,7 @@ async function sendAiProxy<R = Record<string, unknown>>(
     const failure = new Error(`${res.status}: ${text || res.statusText}`);
     // A server error may have come AFTER the server made the order: ask rather than assume it did not.
     if (orderId && res.status >= 500)
-      return recoverLostSubmit<R>(orderId, failure, signal, onOrder);
+      return recoverLostSubmit<R>(orderId, failure, signal, onOrder, askedUnder, work);
     throw failure;
   }
   const answer =
@@ -272,7 +284,7 @@ async function sendAiProxy<R = Record<string, unknown>>(
   // read must not make a paid, running order look like a failed call).
   if (orderId && (res.status === 202 || isOrderAnswer(answer))) {
     await res.body?.cancel().catch(() => undefined);
-    return collectOrder<R>(orderId, signal, onOrder);
+    return collectOrder<R>(orderId, signal, onOrder, askedUnder, work);
   }
   return answer as AiProxyResult<R>;
 }
@@ -303,42 +315,46 @@ async function recoverLostSubmit<R>(
   cause: unknown,
   signal: AbortSignal | undefined,
   onOrder: ((orderId: string) => void) | undefined,
+  askedUnder: number,
+  work: Work | undefined,
 ): Promise<AiProxyResult<R>> {
-  if (!(await orderKnownToServer(orderId, signal))) throw cause;
-  return collectOrder<R>(orderId, signal, onOrder);
+  if (!(await orderKnownToServer(orderId, signal, work))) throw cause;
+  return collectOrder<R>(orderId, signal, onOrder, askedUnder, work);
 }
 
-/** The server has the order: wait for it, then fetch the finished result. */
+/** The server has the order: wait for it, then fetch the finished result. `askedUnder` is the identity it was sent for. */
 async function collectOrder<R>(
   orderId: string,
   signal: AbortSignal | undefined,
   onOrder: ((orderId: string) => void) | undefined,
+  askedUnder: number,
+  work: Work | undefined,
 ): Promise<AiProxyResult<R>> {
   markOrderAccepted(orderId);
   onOrder?.(orderId);
   let ready;
   try {
-    ready = await waitForOrder(orderId, { signal, live: true });
+    ready = await waitForOrder(orderId, { signal, live: true, work });
   } catch (e) {
     // The tools already know how to explain a rate limit and a credit wall to the model and the person.
     if (e instanceof OrderFailedError && e.code === "rate_limited")
       throw new RateLimitError(e.message);
     if (e instanceof OrderFailedError && e.code === "credit_limit_reached")
-      throw orderCreditWall(e);
+      throw orderCreditWall(e, askedUnder);
     throw e;
   }
-  return (await downloadOrderResult(ready, signal)) as AiProxyResult<R>;
+  return (await downloadOrderResult(ready, signal, work)) as AiProxyResult<R>;
 }
 
 /** The server took the order and then found the account unable to pay for it. A live call's 402 says so with the balance on it, and
  *  the balance display and the tools act on that; this says the same from the numbers the order carries. Without numbers the
  *  account is not claimed to be over (it may be one request that costs more than what is left): the real balance is asked for. */
-function orderCreditWall(e: OrderFailedError): Error {
+function orderCreditWall(e: OrderFailedError, askedUnder: number): Error {
   if (!e.detail) {
     void refreshUsage();
     return e;
   }
-  return creditWall(e.detail);
+  return creditWall(e.detail, askedUnder);
 }
 
 export function toB64(bytes: Uint8Array): string {

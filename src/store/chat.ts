@@ -33,6 +33,7 @@ import {
   type SetAside,
   type WindowReading,
 } from "../agent/compaction";
+import { CONTINUE_PROMPT, isCappedReply, shownTextOf, turnToContinue } from "../agent/cutReply";
 import { noteContextBreakdown, type BreakdownMoment } from "../agent/contextTelemetry";
 import { toolsForSurface } from "../contract";
 import { composeModelText, TIMELINE_CHANGED_NOTE } from "../agent/compose";
@@ -57,9 +58,11 @@ import type {
 import { captureError, setCorrelation } from "../observability/sentry";
 import { isExpected } from "../lib/errors";
 import { describeTurnFailure } from "../agent/failureCopy";
+import { AUTO_RETRIES, autoRetryWait, type RoundFailure } from "../agent/autoRetry";
 import { noteTurnError, requestIdOf, turnErrorCode } from "../agent/turnError";
 import { buildReportContext } from "../observability/reportContext";
 import { submitFeedback, type FeedbackKind } from "../api/feedback";
+import { onSessionConfirmed, resumedWork, workNow, type Work } from "../api/sessionGate";
 import { agentEventContext, setAgentContext, type TurnOutcome } from "../api/agentEvents";
 import { askForAttention } from "../lib/attention";
 import { TurnTelemetry } from "./turnTelemetry";
@@ -95,7 +98,9 @@ import {
   type RestoreRecord,
   mapRequests,
   buildRequests,
+  inputReadNow,
   lastKeptTimeline,
+  leavesRestoreOpen,
   requestsForHistory,
   restoreOffer,
   transcriptForRound,
@@ -142,6 +147,9 @@ export function resetHistoryModeSupport(): void {
 
 /** Shown when a chat could not be written to disk before it was replaced: the chat is left as it was. */
 const PUT_AWAY_FAILED = "This chat could not be saved, so it was left as it is.";
+/** A reply that waited for one account ended when another one signed in, and no call of it is there to say so. */
+const OTHER_ACCOUNT =
+  "Another account signed in, so this reply was ended. Nothing more was sent for it.";
 const OPEN_CHAT_FAILED = "That chat could not be opened.";
 /** Said when a compaction is asked of a server that cannot take one: an older server is sent the chat as it is. */
 export const COMPACT_UNAVAILABLE =
@@ -172,6 +180,9 @@ interface ChatState {
    *  running. Surfaced from the closure so the document's origin fence (isChatExecutionCurrent) can
    *  reject a commit from a superseded execution at the mutation gate. */
   execToken: number | null;
+  /** Whose the live turn is (src/api/sessionGate.ts): what the screen asks the server about it (what a waiting call may
+   *  cost) is asked for them. Undefined with no live turn, and where nothing is held. */
+  execWork: Work | undefined;
   turns: Turn[];
   session: SessionState | null;
   /** Provider continuity (Azure previous_response_id) the client owns + passes. */
@@ -261,12 +272,16 @@ interface ChatState {
   send: (text: string, attachments?: Attachment[], opts?: { system?: boolean }) => Promise<void>;
   /** Wake the agent for background work that finished while it was idle. */
   resumeForJobs: (jobs: SettledJob[]) => Promise<void>;
+  /** "Continue" under a reply cut at its length limit: the app asks the agent, in a message of its own, to carry on
+   *  where the reply stopped. A new round the server admits like any message; no call is sent again. Nothing happens
+   *  unless the chat's newest turn is such a reply and nothing runs. */
+  continueReply: () => Promise<void>;
   approve: (callId?: string) => Promise<void>;
   deny: (reason?: string, callId?: string) => Promise<void>;
   undo: (opts?: RewindOpts) => Promise<void>;
   redo: (opts?: RewindOpts) => Promise<void>;
   /** Resolves the prompt that was rolled back, so the composer can offer it again. Null when there was
-   *  nothing to restore, or the person has first to agree (see `rewind`). */
+   *  nothing to restore, the message was the app's own, or the person has first to agree (see `rewind`). */
   restoreTo: (turnId: string, opts?: RewindOpts) => Promise<RestoredPrompt | null>;
   /** Undo the last Restore Checkpoint: the timeline it replaced and the turns it hid come back. */
   undoRestore: (opts?: RewindOpts) => Promise<boolean>;
@@ -404,6 +419,9 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     controller: AbortController;
     readonly host: ToolHost;
     stopped: boolean;
+    /** Whose turn it is: its rounds and its tools' requests go out for that sign-in, or not at all. Taken when the turn
+     *  begins; a press later on can renew the sign-in, never change the account (takeUp). */
+    work: Work | undefined;
     /** Actions of this turn still running (the start, each approval answer, Continue). */
     inflight: number;
     /** What is reported about this turn: its start and end, where its time went, the person's answers. A
@@ -420,6 +438,8 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
   }
   let currentRunner: ClientTurnRunner | null = null;
   let currentExec: TurnExecution | null = null;
+  // Listens, for as long as the current turn lives, for another account being confirmed (newExec, supersede).
+  let stopWatchingOwner: (() => void) | null = null;
   // The calls whose entry in the waiting card's note may still be in the chat's saved file. An allowed call runs only
   // once its entry is confirmed off the disk (clearNote, awaited by approve and runTool), so a crash cannot leave a note
   // saying a call did not run when it did. Only the chat that asked fills it: a note read from disk is never saved again.
@@ -433,6 +453,18 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
   // starts only while the chat is idle (no turn running, no approval waiting) and nothing starts or resumes a turn while
   // it runs, so two compactions never write at once and no answer is left queued behind it for a Stop to miss.
   let compactOp: { controller: AbortController; done: Promise<void> } | null = null;
+  // Undo restores waiting for the project to put the timeline back. The app's own turn after the hidden ones (a finished
+  // job's) is held meanwhile: Allow, Deny, Continue and Try again are not taken, the card stays up to be answered once
+  // the turns are back, so nothing of that turn runs, or lands, while the timeline is swapped under it.
+  let undoRestoreWaits = 0;
+  // Auto's retries of a turn's failed round (art-daddy/backlog#899): the turn, how many it has sent in a row since its
+  // round last answered (a retry is counted when it goes, so one called off before it went is not), and the one waiting
+  // to go, with how to show the failure it holds back if it is called off.
+  let autoRetry: {
+    exec: TurnExecution;
+    count: number;
+    waiting: { timer: ReturnType<typeof setTimeout>; since: number; show: () => void } | null;
+  } | null = null;
   // Results a retired runner still owed the provider, held until a turn starts with them.
   // Taken BEFORE supersede() drops the runner: taking them after (as send() did) always got
   // nothing, and the chained provider refused the next request (UJ-008).
@@ -467,18 +499,28 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
 
   /** Begin a fresh execution for a NEW turn (a new user message). */
   function newExec(host: ToolHost, telemetry: TurnTelemetry): TurnExecution {
-    currentExec = {
+    const exec: TurnExecution = {
       token: ++execSeq,
       controller: new AbortController(),
       host,
       stopped: false,
+      work: workNow(),
       inflight: 0,
       telemetry,
       wake: wakeChatKey(),
       compaction: { request: null, autoOff: false },
     };
-    set({ execToken: currentExec.token }); // surface the live execution for the origin fence
-    return currentExec;
+    currentExec = exec;
+    stopWatchingOwner?.();
+    // A turn that waits for its person (a card, Continue, Try again) ends the moment someone else is the one signed in:
+    // the new account is never asked to approve, or to pay for, what the one before wanted.
+    stopWatchingOwner = onSessionConfirmed(() => {
+      const { pending, canContinue, canRetry } = get();
+      const waits = Boolean(pending?.length) || canContinue || canRetry;
+      if (exec === currentExec && waits && resumedWork(exec.work) === null) endForOtherAccount();
+    });
+    set({ execToken: exec.token, execWork: exec.work }); // surface the live execution for the origin fence
+    return exec;
   }
   /** Re-arm the CURRENT turn for a resume (approve/deny/continue, or after Stop):
    *  a fresh controller + cleared stop flag, SAME identity. Not while an action of the turn still runs (an answer to a
@@ -492,11 +534,30 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     // A turn that ended by Stop or an error was dropped by the wake for words; taken up again, it is live once more.
     wakeResumeTurn(exec.wake, exec.token);
   }
+  /** The person pressed something that takes the current turn up again (a card's answer, Continue, Try again): it goes on
+   *  for the account it was asked for, under the sign-in of now when that account has signed in again. When another one
+   *  has, the turn is not theirs to go on with: it ends here, before anything is counted, run or sent. Returns whether it
+   *  goes on. */
+  function takeUp(exec: TurnExecution): boolean {
+    const work = resumedWork(exec.work);
+    if (work === null) {
+      endForOtherAccount();
+      return false;
+    }
+    exec.work = work;
+    set({ execWork: work });
+    return true;
+  }
   /** Hard-abort + retire the current turn (project switch, or a new message sent
    *  before approving): its in-flight call + sidecar die and it can run nothing
    *  more. The retired exec stays referenced by its orphaned runner's deps, which
    *  now see `exec !== currentExec` and halt. */
   function supersede(): void {
+    // A retry waiting to go dies with its turn (a new message, another project, the window closing).
+    cancelAutoRetry();
+    autoRetry = null;
+    stopWatchingOwner?.();
+    stopWatchingOwner = null;
     if (currentExec) {
       // A turn left behind (a new message, another project, the window closing) ends here, if it has not already.
       currentExec.telemetry.end("abandoned");
@@ -514,7 +575,13 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     useLiveWait.getState().clear();
     // No live execution -> its origin is no longer current; and an attempt it was making of a round no longer keeps the
     // paid answer it was replacing out of view (a new message sent while that attempt waited for an approval).
-    set({ execToken: null, canRetry: false, compacting: null, setAside: null });
+    set({
+      execToken: null,
+      execWork: undefined,
+      canRetry: false,
+      compacting: null,
+      setAside: null,
+    });
   }
   /** Quiesce transcript producers: retire the in-flight turn (its `emit()` halts, so no more
    *  persistSessionSoon fires) AND retire any pending load (so a stale loadClientSession can't
@@ -545,9 +612,13 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     if (boundJobDir && boundJobDir !== dir) detachJobSink();
     boundJobDir = dir;
     registerJobSink(dir, {
+      // A rewind or a swap of chats under way holds a finished job's note too: it writes back the turns it read, which
+      // would drop a turn the note started meanwhile. trackOp delivers it once the last of them is done.
       isIdle: () => {
         const s = get();
-        return !s.streaming && !s.closing && !s.pending?.length && !s.switching;
+        return (
+          !s.streaming && !s.closing && !s.pending?.length && !s.switching && inflightOps === 0
+        );
       },
       deliver: (jobs) => {
         // The catalog changed under the editor (a placeholder filled in, or failed), so the
@@ -574,7 +645,10 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     try {
       return await body();
     } finally {
-      if (--inflightOps === 0) for (const resolve of opsIdleWaiters.splice(0)) resolve();
+      if (--inflightOps === 0) {
+        for (const resolve of opsIdleWaiters.splice(0)) resolve();
+        queueMicrotask(syncJobSink); // a job that finished meanwhile waited for this (isIdle)
+      }
     }
   }
   function whenOpsIdle(): Promise<void> {
@@ -664,8 +738,10 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       case "text": {
         // An answer of the round (its text, or a tool call) is the one thing that takes the place of what an earlier
         // attempt of it showed before it stopped part-way and was charged for, the text and its card: the attempt has
-        // completed, so nothing of the turn is kept out of view any more.
+        // completed, so nothing of the turn is kept out of view any more. A reply cut at its length limit is not a whole
+        // answer: it takes the place of nothing, and the turn holds both, as each was read and paid for.
         const answer = event === "text" || event === "tool_call";
+        const whole = answer && !isCappedReply({ kind: event, finish_reason: data?.finish_reason });
         // A call that starts running is asked about no more (Autopilot, switched on while its card waited, runs it): its
         // card goes, so no Allow or Deny can be given for a call that is already running.
         const started = event === "tool_call" ? String(data?.call_id ?? "") : null;
@@ -687,7 +763,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
               // (inspect_media, generate_video) otherwise renamed the part and it stopped being
               // a tool_result in the transcript.
               parts: [
-                ...t.parts.filter((p) => !p.partial && !(answer && isPaidPartial(p))),
+                ...t.parts.filter((p) => !p.partial && !(whole && isPaidPartial(p))),
                 { ...data, kind: event },
               ],
             })),
@@ -813,32 +889,42 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
             "refusal",
             typeof data?.input_tokens === "number" ? data.input_tokens : undefined,
           );
-        finishTurn(
-          (s) => ({
-            // Said once, in the turn's reply below (art-daddy/backlog#844): the strip above the message box only when no
-            // turn takes it.
-            error: tooLong || s.turns.length > 0 ? null : String(data?.error ?? "error"),
-            // An error round is worth sending again: the provider may have recovered, and a picture it
-            // refused is already marked, so the round no longer carries it.
-            canRetry: Boolean(currentRunner?.canRetry),
-            turns: withLast(s.turns, (t) => {
-              // A refusal that came after the round's model call ran (its reply cut at the reply reserve, the rest over
-              // the window) keeps what that call's stream showed: the person read it, and it was charged. The turn's
-              // end clears only what is still a preview. The card then says the answer stopped part-way.
-              const kept = tooLong ? keepStreamedText(t.parts) : null;
-              const ran = data?.ran === true || kept !== null;
-              return {
-                ...t,
-                status: "error",
-                parts: [
-                  ...(kept ?? t.parts),
-                  { kind: "error", ...data, ...(ran ? { ran: true } : {}) },
-                ],
-              };
+        const { final_text: shownText, ...error } = data ?? {};
+        // Shows the failure. `kept`: the text the round showed was already kept, by Auto, which held the failure back to
+        // try the round again and then called that off.
+        const show = (kept?: { text: boolean }): void =>
+          finishTurn(
+            (s) => ({
+              // Auto's held-back failure ends a turn no action is running any more.
+              ...(kept ? { streaming: false } : {}),
+              // Said once, in the turn's reply below (art-daddy/backlog#844): the strip above the message box only when
+              // no turn takes it.
+              error: tooLong || s.turns.length > 0 ? null : String(data?.error ?? "error"),
+              // An error round is worth sending again: the provider may have recovered, and a picture it
+              // refused is already marked, so the round no longer carries it.
+              canRetry: Boolean(currentRunner?.canRetry),
+              turns: withLast(s.turns, (t) => {
+                // A round that ended without an answer keeps the text its stream showed, whatever ended it: the person
+                // read it, and it was charged. The server's copy of it (`final_text`) is kept when longer: some of the
+                // stream never reached the app. The turn's end clears only what is still a preview. A refusal too long for
+                // the window that came after the round's model call ran (its reply cut at the reply reserve, the rest over
+                // the window) is charged: its card then says the answer stopped part-way.
+                const parts = kept ? null : keepStreamedText(t.parts, shownText);
+                const ran = data?.ran === true || (tooLong && (kept ? kept.text : parts !== null));
+                return {
+                  ...t,
+                  status: "error",
+                  parts: [
+                    ...(parts ?? t.parts),
+                    { kind: "error", ...error, ...(ran ? { ran: true } : {}) },
+                  ],
+                };
+              }),
             }),
-          }),
-          { outcome: "error", code: errorCode },
-        );
+            { outcome: "error", code: errorCode },
+          );
+        if (!retryByItself({ kind: "error_round", code: errorCode }, errorCode, shownText, show))
+          show();
         break;
       }
       default:
@@ -937,6 +1023,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     host: ToolHost | null,
     isCurrent: () => boolean,
     project: Record<string, unknown> | null,
+    work: Work | undefined,
   ): CompactorDeps {
     return {
       turns: () => get().turns,
@@ -959,9 +1046,9 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         noteBreakdown("compaction", part.after_tokens);
         return true;
       },
-      send: (body, signal) => compactConversation(body, signal),
+      send: (body, signal) => compactConversation(body, signal, work),
       stateBlock: (signal) =>
-        host && canReadState(host) ? readStateBlock(host, signal) : Promise.resolve(null),
+        host && canReadState(host) ? readStateBlock(host, work, signal) : Promise.resolve(null),
       frames: (turns) => historyAttachments(turns, host?.store() ?? null),
       calibration: () => get().contextEstimate,
       // The loop's list of paid tools; read defensively, a read never known to be free is never cleared.
@@ -1006,11 +1093,12 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
 
   /** A compaction asked for while no turn runs ("Compact now", or "Compact and retry" on the "Too long for this chat"
    *  card), on the idle chat: Stop and a project switch end it, nothing starts or resumes a turn while it runs, and it
-   *  writes into the chat only while it is still current. Its outcome, or null when it could not start or was stopped
-   *  (then nothing was written, and nothing is said). */
+   *  writes into the chat only while it is still current. `work` is whose it is: the summary is paid for. Its outcome,
+   *  or null when it could not start or was stopped (then nothing was written, and nothing is said). */
   async function compactIdle(
     trigger: "manual" | "retry",
     focus: string | undefined,
+    work: Work | undefined,
   ): Promise<CompactionOutcome | null> {
     const s = get();
     if (!s.projectId || s.closing || s.switching || s.compacting || compactOp) return null;
@@ -1039,7 +1127,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       if (host) await host.ready.catch(() => (host = null));
       const project = (clientOwned && ed.store ? await projectConfig(ed.store) : undefined) ?? null;
       if (!isCurrent()) return null;
-      const outcome = await compactOnce(compactorDeps(host, isCurrent, project), {
+      const outcome = await compactOnce(compactorDeps(host, isCurrent, project, work), {
         trigger,
         ...(focus ? { focus } : {}),
         force: true,
@@ -1137,7 +1225,10 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       return {
         history: support === true ? "client" : support === false ? "legacy" : "unknown",
         body: {
-          round_input: history ? answerableInput(roundInput, turns) : roundInput,
+          round_input: inputReadNow(
+            history ? answerableInput(roundInput, turns) : roundInput,
+            turns.at(-1)?.system === true,
+          ),
           attachments: support === true ? [] : attachments,
           model,
           effort,
@@ -1208,6 +1299,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
           },
           timing: (timing) => exec.telemetry.noteServerTiming(timing),
         },
+        exec.work,
       );
       // Learn the mode from a real answer only: an error round may come from a path that
       // never got as far as choosing one, and must not demote this model to the chain.
@@ -1217,6 +1309,11 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         historyModeSupport.set(modelKey, false);
       const ranHistory = dto.history_mode === "client";
       if (!superseded()) {
+        // The round answered: Auto's count of retries in a row starts again, and its line goes (art-daddy/backlog#899).
+        if (dto.kind !== "error" && autoRetry?.exec === exec) {
+          autoRetry = null;
+          useLiveWait.getState().retryEnded();
+        }
         set({
           providerSnapshot: ranHistory
             ? {}
@@ -1263,7 +1360,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
           const cfg = projectEd.store ? await projectConfig(projectEd.store) : undefined;
           let trigger: CompactionTrigger = "auto";
           return sendRound(
-            compactorDeps(exec.host, () => !halted(), cfg ?? null),
+            compactorDeps(exec.host, () => !halted(), cfg ?? null, exec.work),
             {
               window: () => windowNow() ?? assumedWindow(get().model),
               build: () => buildRound(roundInput, attachments, cfg ?? null),
@@ -1323,6 +1420,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
             exec.host.run(name, args, {
               surface: "app",
               signal,
+              work: exec.work,
               model: traceLabels.model,
               transcriptId: traceLabels.transcript_id,
               trace,
@@ -1399,25 +1497,32 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         noteTurnError(code, requestIdOf(e));
         const failure = describeTurnFailure(e);
         const message = failure.message;
-        finishTurn(
-          (s) => ({
-            streaming: false,
-            // Said once, in the turn's reply below with its way on (art-daddy/backlog#844): the strip above the message
-            // box only when no turn takes it. A request too long for the window, refused before the model was asked, gets
-            // its card in the turn ("Too long for this chat"): the same as the refusal that comes as a round.
-            error: code === CONTEXT_TOO_LONG || s.turns.length > 0 ? null : message,
-            canRetry: failure.retryable && Boolean(currentRunner?.canRetry),
-            turns: withLast(s.turns, (t) => ({
-              ...t,
-              status: "error",
-              parts: [
-                ...t.parts,
-                { kind: "error", error: message, ...(isExpected(e) ? { code: e.code } : {}) },
-              ],
-            })),
-          }),
-          { outcome: "error", code },
-        );
+        // Shows the failure. `kept`: the text the round showed was already kept, by Auto, which held the failure back to
+        // try the round again and then called that off.
+        const show = (kept?: { text: boolean }): void =>
+          finishTurn(
+            (s) => ({
+              streaming: false,
+              // Said once, in the turn's reply below with its way on (art-daddy/backlog#844): the strip above the
+              // message box only when no turn takes it. A request too long for the window, refused before the model was
+              // asked, gets its card in the turn ("Too long for this chat"): the same as the refusal that comes as a
+              // round.
+              error: code === CONTEXT_TOO_LONG || s.turns.length > 0 ? null : message,
+              canRetry: failure.retryable && Boolean(currentRunner?.canRetry),
+              turns: withLast(s.turns, (t) => ({
+                ...t,
+                status: "error",
+                // What the round showed before it failed stays, as when a round ends in an error (apply): with the server's
+                // copy when the failure carries one (the credit wall part-way).
+                parts: [
+                  ...((kept ? null : keepStreamedText(t.parts, shownTextOf(e))) ?? t.parts),
+                  { kind: "error", error: message, ...(isExpected(e) ? { code: e.code } : {}) },
+                ],
+              })),
+            }),
+            { outcome: "error", code },
+          );
+        if (!retryByItself({ kind: "thrown", error: e }, code, shownTextOf(e), show)) show();
       }
       return;
     } finally {
@@ -1426,8 +1531,15 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     // Only the still-current turn owns the streaming flag (a superseded one must not), and only
     // its LAST running action may clear it: each approval answer is its own action, and only the
     // last answer resumes the batch. The first to finish used to clear the flag while the resumed
-    // turn was still running, which hid Stop and let a new message or a job wake in mid-turn.
-    if (get().streaming && exec === currentExec && exec.inflight === 0) set({ streaming: false });
+    // turn was still running, which hid Stop and let a new message or a job wake in mid-turn. A turn whose round Auto is
+    // waiting to try again is still running too (art-daddy/backlog#899).
+    if (
+      get().streaming &&
+      exec === currentExec &&
+      exec.inflight === 0 &&
+      !(autoRetry?.exec === exec && autoRetry.waiting)
+    )
+      set({ streaming: false });
   }
 
   /** The open chat as its file holds it: the turns, the provider chain, the id and the running totals,
@@ -1600,10 +1712,194 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     return new Set(notRun);
   }
 
+  /** A Restore Checkpoint or an undo hides the last turn, so nothing of it may run or land again: Continue, an approval
+   *  card, Try again and a tool that ignored Stop all belong to it. Its execution is retired (a late tool commit
+   *  carrying it is refused), and a turn still live (waiting for the person's OK) ends "done" with the calls it never
+   *  ran answered as not run, so it reads true if Undo restore brings it back. Its unsent results are not carried: the
+   *  model's history starts again without the turn. Not through finishTurn: a job wake it would let in could start a
+   *  turn mid-rewind that the rewind's own write then drops. */
+  function retireForRewind(): void {
+    const last = get().turns.at(-1);
+    const live = last?.status === "streaming" || last?.status === "awaiting";
+    const started = currentRunner?.startedCalls ?? [];
+    const unrun = live ? (currentRunner?.unrunCalls ?? []) : [];
+    if (live || started.length)
+      set((s) => ({
+        turns: withLast(s.turns, (t) => closeReplaced(t, unrun, started, "rewind").turn),
+      }));
+    if (live) stampTimelineAfter();
+    set({ canContinue: false, pending: null });
+    if (currentExec || currentRunner) supersede();
+  }
+
+  /** The turn waits for its person and another account is signed in: it ends, and nothing of it runs any more. Each call
+   *  that waited for an OK is answered as not approved, with the reason, the reply's note says so, and Continue and Try
+   *  again go. What no note can say (a round with no calls) the chat says in its line for errors. */
+  function endForOtherAccount(): void {
+    const last = get().turns.at(-1);
+    const live = last?.status === "streaming" || last?.status === "awaiting";
+    const started = currentRunner?.startedCalls ?? [];
+    const unrun = live ? (currentRunner?.unrunCalls ?? []) : [];
+    let notRun: string[] = [];
+    finishTurn(
+      (s) => ({
+        streaming: false,
+        pending: null,
+        canContinue: false,
+        canRetry: false,
+        providerSnapshot: null,
+        turns:
+          live || started.length
+            ? withLast(s.turns, (t) => {
+                const out = closeReplaced(t, unrun, started, "other_account");
+                notRun = out.notRun;
+                return out.turn;
+              })
+            : s.turns,
+      }),
+      { outcome: "stopped" },
+    );
+    if (!notRun.length) set({ error: OTHER_ACCOUNT });
+    supersede();
+  }
+
+  /** Whether a failed round of the current turn may go again by itself now: Auto, and the turn the open chat is running
+   *  with nothing else to do but that round (no approval waiting, the turn not paused for one), and a round to send.
+   *  Read when a retry is held back and again when it would go (art-daddy/backlog#899). */
+  function runsByItself(): boolean {
+    const s = get();
+    return Boolean(
+      s.projectId &&
+      s.mode === "autopilot" &&
+      s.streaming &&
+      !s.closing &&
+      !s.switching &&
+      !s.pending?.length &&
+      s.turns.at(-1)?.status === "streaming" &&
+      currentRunner?.canRetry,
+    );
+  }
+
+  /** Auto tries the round that just failed again by itself (art-daddy/backlog#899) when the failure is one it tries
+   *  again and retries are left: the failure is held back (no sentence, no Try again), the turn keeps what the round
+   *  showed as the failure would and goes on running (Stop ends it), and after the wait the round goes out again as Try
+   *  again sends it. `show` shows the failure as it is shown today, on text already kept: it runs when the retry is
+   *  called off before it goes (Ask). Returns whether a retry is waiting; false leaves the failure to be shown now. */
+  function retryByItself(
+    failure: RoundFailure,
+    code: string,
+    serverText: unknown,
+    show: (kept: { text: boolean }) => void,
+  ): boolean {
+    // The newest failure takes the place of a wait still held (two rounds of a turn can be out at once).
+    cancelAutoRetry();
+    const exec = currentExec;
+    // A turn that is not running by itself (an approval still up beside a batch Auto ran, say) shows its failure now,
+    // as it always did: a retry held back there could never go, and the chat would wait for it forever.
+    if (!exec || exec.stopped || !runsByItself()) return false;
+    const count = autoRetry?.exec === exec ? autoRetry.count : 0;
+    const attempt = count + 1;
+    const wait = autoRetryWait(failure, attempt, get().mode);
+    if (wait === null) return false;
+    // The failed attempt's record ends here, as Try again's first does: the retry is a record of its own.
+    exec.telemetry.end("error", code);
+    const since = Date.now();
+    const live = useLiveWait.getState();
+    live.clear();
+    live.retrying({ attempt, of: AUTO_RETRIES, since });
+    // What the round showed before it failed stays, as the failure keeps it; only the failure's sentence is held back.
+    const kept = { text: false };
+    set((s) => ({
+      setAside: null,
+      turns: withLast(s.turns, (t) => {
+        const parts = keepStreamedText(t.parts, serverText);
+        kept.text = parts !== null;
+        return { ...t, parts: (parts ?? t.parts).filter((p) => !p.partial) };
+      }),
+    }));
+    persistCurrentSession();
+    // The wait's own timer is its name: only the wait still held when its timer fires may send.
+    const timer = setTimeout(() => fireAutoRetry(timer), wait);
+    autoRetry = { exec, count, waiting: { timer, since, show: () => show(kept) } };
+    return true;
+  }
+
+  /** Call off Auto's retry that is waiting to go, if there is one. Returns how to show the failure it held back. */
+  function cancelAutoRetry(): (() => void) | null {
+    const waiting = autoRetry?.waiting ?? null;
+    if (!waiting || !autoRetry) return null;
+    clearTimeout(waiting.timer);
+    autoRetry.waiting = null;
+    return waiting.show;
+  }
+
+  /** Auto's retry goes now, unless something called it off while it waited. The commit point: what changed during the
+   *  wait is read here, right before the round is sent again (sendPrepared's last check before the bytes leave follows),
+   *  and the cap is checked and the count raised by one in the same step as the send.
+   *  Each way out leaves the person a chat they can act on: what called the retry off ended the turn, or the failure is
+   *  shown with its Try again; a turn is never left running with nothing to come. */
+  function fireAutoRetry(timer: ReturnType<typeof setTimeout>): void {
+    const held = autoRetry;
+    // Called off (Stop, Ask, another chat or project, the app closing), and what called it off already ended the turn;
+    // or replaced by a newer failure's wait, or cleared when a round answered. Either way, nothing at all.
+    if (held?.waiting?.timer !== timer) return;
+    const { show, since } = held.waiting;
+    held.waiting = null;
+    const { exec } = held;
+    // Stopped, or put away: the turn is over, and its failure must never land on what the chat shows now.
+    if (exec !== currentExec || exec.stopped) return;
+    const { projectId } = get();
+    // Anything else that keeps the round from going by itself shows the failure as it would have shown at once.
+    if (!projectId || !runsByItself() || held.count >= AUTO_RETRIES) return show();
+    const attempt = ++held.count; // it goes: only now is it one of the turn's retries, and never a 4th
+    void sendRoundAgain(exec, projectId, () =>
+      useLiveWait.getState().retrying({ attempt, of: AUTO_RETRIES, since }),
+    ).catch((e) => captureError(e, { phase: "turn.auto_retry" }));
+  }
+
+  /** Send the round that failed again, exactly as it was, as a new attempt of its turn: Try again, and Auto's retry
+   *  (art-daddy/backlog#899). `starting` runs as the attempt starts. */
+  async function sendRoundAgain(
+    exec: TurnExecution,
+    projectId: string,
+    starting?: () => void,
+  ): Promise<void> {
+    // A second go at the same turn is its own record: the first ended in its failure.
+    const telemetry = new TurnTelemetry(exec.telemetry.turnId, turnLabels(projectId));
+    exec.telemetry = telemetry;
+    telemetry.start({
+      trigger: "retry",
+      mode: get().mode,
+      effort: get().effort,
+      attachments: 0,
+    });
+    // The failed attempt is replaced by the new one: its sentence is gone from the turn (the failure itself
+    // stays in the report context), so a success does not leave an error above it. An answer that stopped part-way and
+    // was paid for is the exception, its text and its card: they stay in the turn, and in its file, until the new
+    // attempt's answer takes their place (apply), and an attempt that ends without one leaves them where they were
+    // (finishTurn). Meanwhile they are out of view as before (setAside). The text is never part of what the model is
+    // sent (store/chatTranscript.ts).
+    set((s) => ({
+      canRetry: false,
+      setAside: s.turns.length ? { turnId: s.turns[s.turns.length - 1].id, text: false } : null,
+      turns: withLast(s.turns, (t) => ({
+        ...t,
+        status: "streaming",
+        parts: t.parts.filter((p) => p.kind !== "error" || isPaidPartial(p)),
+      })),
+    }));
+    rearm(exec);
+    await runTurn(exec, () => {
+      starting?.();
+      return currentRunner!.retry();
+    });
+  }
+
   return {
     projectId: null,
     transcriptId: null,
     execToken: null,
+    execWork: undefined,
     turns: [],
     session: null,
     providerSnapshot: null,
@@ -1646,6 +1942,9 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       set(p);
       // What the chat's server can do is known per model: a new model may answer from a server that can compact.
       if (p.model !== undefined) set({ compactBlocked: compactBlockedNow() });
+      // Ask tries nothing again by itself: a retry Auto is waiting to send is called off, and the failure it held back is
+      // shown as Ask shows it, with Try again (art-daddy/backlog#899).
+      if (p.mode !== undefined && p.mode !== "autopilot") cancelAutoRetry()?.();
     },
 
     notePrice: (callId, credits) => {
@@ -1819,7 +2118,9 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       const { turns } = get();
       const ed = useEditor.getState();
       const clientOwned = Boolean(ed.store) && ed.projectId === projectId;
-      const mentions = pendingMentions;
+      // The marks the person picked belong to the message they are writing. A message of the app's own (Continue, a
+      // finished job's wake) is not that message: it goes without them and leaves them with the draft.
+      const mentions = opts?.system ? [] : pendingMentions;
       const turn: Turn = {
         id: crypto.randomUUID(),
         userText: text,
@@ -1838,12 +2139,16 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         // The person moved on: a card that was waiting is not, and a reopened chat's note has been read.
         approvalNote: null,
         waitedNote: null,
-        pendingMentions: [],
+        ...(opts?.system ? {} : { pendingMentions: [] }),
         streaming: true,
         error: null,
         compactionNote: null,
-        // The chat moves on: what a Restore Checkpoint hid is gone for good, and so is the way back.
-        restored: null,
+        // A message the person sends moves the chat on: what a Restore Checkpoint hid is gone for good, and so is the way
+        // back. The app's own turn about a finished job does not: Undo restore still brings the hidden turns back, this
+        // turn after them (restoreOffer). "Continue" under a cut reply does, as the person's message: they pressed it
+        // (leavesRestoreOpen). A question about going back closes either way: it was asked about the timeline as it stood
+        // before this turn, which may change it.
+        restored: leavesRestoreOpen(turn) ? s.restored : null,
         rewind: null,
       }));
       // Persist BEFORE any tool can run. `checkpoint` is the timeline as it stands
@@ -1933,7 +2238,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         (timelineChanged || !turns.some((t) => !t.undone))
       ) {
         const before = docReading(projectId);
-        stateBlock = await readStateBlock(host, exec.controller.signal);
+        stateBlock = await readStateBlock(host, exec.work, exec.controller.signal);
         if (exec !== currentExec) return;
         // Said with the turn's end, so a read that quietly failed shows in the field, not only a block that was sent.
         exec.telemetry.noteStateRead(stateBlock ? stateBlockForm(stateBlock) : "failed");
@@ -2007,10 +2312,21 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       await get().send(jobWakePrompt(jobs), [], { system: true });
     },
 
+    continueReply: async () => {
+      // Not while an Undo restore puts the timeline back, as approve: the press was for the reply the restore left last,
+      // and the turns it brings back would come between that reply and the rest of it.
+      if (undoRestoreWaits) return;
+      // The same way in as a finished job's wake: a message of the app's own, so the chat shows a note, never these
+      // words as the person's. It carries what earlier turns still owe, as every message does, and runs no call again.
+      if (get().pending?.length || !turnToContinue(get().turns)) return;
+      await get().send(CONTINUE_PROMPT, [], { system: true });
+    },
+
     approve: async (callId) => {
       // An answer never waits behind a compaction: one that did could start paid work after a Stop meant to end it. None
-      // can run while an approval waits (compactNow refuses); if one did, the approval stays up to be answered after.
-      if (compactOp) return;
+      // can run while an approval waits (compactNow refuses); if one did, the approval stays up to be answered after. So
+      // too while an Undo restore puts the timeline back (undoRestoreWaits).
+      if (compactOp || undoRestoreWaits) return;
       const { projectId, pending, closing } = get();
       if (!projectId || !pending?.length || closing || !currentRunner || !currentExec) return;
       const id = callId ?? pending[0].call_id;
@@ -2018,6 +2334,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       if (!asked) return;
       const exec = currentExec;
       const runner = currentRunner;
+      if (!takeUp(exec)) return;
       const noteBefore = get().approvalNote;
       // Only THIS call leaves the bar; the rest stay up until they are answered too.
       const rest = pending.filter((p) => p.call_id !== id);
@@ -2049,12 +2366,13 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     },
 
     deny: async (reason = "user denied this tool call", callId) => {
-      if (compactOp) return; // as approve: an answer never waits behind a compaction
+      if (compactOp || undoRestoreWaits) return; // as approve: an answer never waits behind a compaction
       const { projectId, pending, closing } = get();
       if (!projectId || !pending?.length || closing || !currentRunner || !currentExec) return;
       const id = callId ?? pending[0].call_id;
       // Only a call whose card is up takes a Deny: one that is running already (its card went) cannot be refused.
       if (!pending.some((p) => p.call_id === id)) return;
+      if (!takeUp(currentExec)) return;
       const rest = pending.filter((p) => p.call_id !== id);
       currentExec.telemetry.approvalDecided(id, "declined");
       // A refused call never runs, so what the note says of it stays true: it leaves with the next write, not before.
@@ -2069,7 +2387,8 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     },
 
     undo: async (opts) => {
-      if (get().closing || get().switching) return; // admission fence: no new op once close begins
+      // admission fence: no new op once close begins, and none over a running turn (it would be hidden while it runs)
+      if (get().streaming || get().closing || get().switching) return;
       return trackOp(async () => {
         const { projectId, turns } = get();
         if (!projectId) return;
@@ -2086,7 +2405,8 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
           set({ rewind: { action: "undo" } });
           return;
         }
-        const next = turns.map((t, k) => (k === i ? { ...t, undone: true } : t));
+        retireForRewind();
+        const next = get().turns.map((t, k) => (k === i ? { ...t, undone: true } : t));
         const cp = next[i].checkpoint;
         if (cp) {
           // The agent's edits this takes back, read before the restore starts the history over.
@@ -2171,7 +2491,8 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
           set({ rewind: { action: "restore", turnId } });
           return null;
         }
-        const next = turns.map((t, k) => (k >= i ? { ...t, undone: true } : t));
+        retireForRewind();
+        const next = get().turns.map((t, k) => (k >= i ? { ...t, undone: true } : t));
         const cp = turns[i].checkpoint;
         const before = cp ? (ed.timeline ?? null) : null; // what the restore replaces
         const hid = turns.filter((t, k) => k >= i && !t.undone).map((t) => t.id);
@@ -2202,12 +2523,18 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         awareness.reset();
         const store = ed.store;
         await withProjectLock(store.projectDir, () => persistSession(store, chatSnapshot()));
+        // A message of the app's own (a finished job's wake, "Continue") is never the person's to send again: its words
+        // are the agent's, and a composer must not offer them as theirs.
+        if (turns[i].system) return null;
         return { text: turns[i].userText, attachments: turns[i].attachments };
       });
     },
 
     undoRestore: async (opts) => {
       if (get().streaming || get().closing || get().switching) return false;
+      // A call of the last turn that did not stop when asked (Stop ended the turn, the call still runs) may still change
+      // the timeline this is about to put back: the way back waits until it has ended, as "Compact now" does.
+      if (currentExec?.inflight) return false;
       return trackOp(async () => {
         const { projectId, turns, restored } = get();
         // The last restore, or the first turn an older build's Undo hid at the end (see restoreOffer).
@@ -2220,20 +2547,34 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
           return false;
         }
         const hid = new Set(offer.hid);
-        const next = turns.map((t) => (hid.has(t.id) ? { ...t, undone: false } : t));
         if (offer.before) {
-          if (!(await replaceTimeline(ed.store, offer.before))) return false; // project closed mid-restore
-          noteChatRedo(toolCallIds(turns.filter((t) => hid.has(t.id))));
-          await ed.reload();
+          undoRestoreWaits++; // the app's turn after the hidden ones is held until this is written (see approve)
+          try {
+            if (!(await replaceTimeline(ed.store, offer.before))) return false; // project closed mid-restore
+            noteChatRedo(toolCallIds(turns.filter((t) => hid.has(t.id))));
+            await ed.reload();
+          } finally {
+            undoRestoreWaits--;
+          }
         }
-        set((s) => ({
-          turns: next,
-          providerSnapshot: null,
-          // The restore this one was made on top of is the next to undo.
-          restored: offer === restored ? (offer.prev ?? null) : null,
-          rewind: null,
-          session: s.session ? { ...s.session, ...undoFlags(next) } : s.session,
-        }));
+        // Worked out from the chat as it is now, not from the copy read before the wait: only the hidden turns change,
+        // so whatever else came meanwhile (a message sent, a summary undone) stays.
+        set((s) => {
+          const next = s.turns.map((t) => (hid.has(t.id) ? { ...t, undone: false } : t));
+          return {
+            turns: next,
+            providerSnapshot: null,
+            // The restore this one was made on top of is the next to undo; a message sent meanwhile already ended it.
+            restored:
+              s.restored !== restored
+                ? s.restored
+                : offer === restored
+                  ? (offer.prev ?? null)
+                  : null,
+            rewind: null,
+            session: s.session ? { ...s.session, ...undoFlags(next) } : s.session,
+          };
+        });
         awareness.reset();
         const store = ed.store;
         await withProjectLock(store.projectDir, () => persistSession(store, chatSnapshot()));
@@ -2420,6 +2761,9 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     },
 
     stop: async () => {
+      // A retry Auto is waiting to send goes with the turn: nothing more is sent (art-daddy/backlog#899).
+      // Its count stays with the turn (only a round that answers starts it again): a Try again after Stop buys no 4th.
+      cancelAutoRetry();
       // Stop stops everything: a compaction asked for by hand, and the turn, running or waiting for an answer.
       const op = compactOp;
       op?.controller.abort();
@@ -2450,8 +2794,10 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     },
 
     continueRun: async () => {
+      if (undoRestoreWaits) return; // as approve
       const { projectId, streaming, closing, switching } = get();
       if (!projectId || streaming || closing || switching || !currentRunner || !currentExec) return;
+      if (!takeUp(currentExec)) return;
       currentExec.telemetry.resumed();
       set((s) => ({
         canContinue: false,
@@ -2462,36 +2808,13 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     },
 
     retry: async () => {
+      if (undoRestoreWaits) return; // as approve
       const { projectId, streaming, closing, switching, canRetry } = get();
       if (!projectId || streaming || closing || switching || !canRetry) return;
       if (!currentRunner || !currentExec) return;
       if (!currentRunner.canRetry) return;
-      // A second go at the same turn is its own record: the first ended in its failure.
-      const telemetry = new TurnTelemetry(currentExec.telemetry.turnId, turnLabels(projectId));
-      currentExec.telemetry = telemetry;
-      telemetry.start({
-        trigger: "retry",
-        mode: get().mode,
-        effort: get().effort,
-        attachments: 0,
-      });
-      // The failed attempt is replaced by the new one: its sentence is gone from the turn (the failure itself
-      // stays in the report context), so a success does not leave an error above it. An answer that stopped part-way and
-      // was paid for is the exception, its text and its card: they stay in the turn, and in its file, until the new
-      // attempt's answer takes their place (apply), and an attempt that ends without one leaves them where they were
-      // (finishTurn). Meanwhile they are out of view as before (setAside). The text is never part of what the model is
-      // sent (store/chatTranscript.ts).
-      set((s) => ({
-        canRetry: false,
-        setAside: s.turns.length ? { turnId: s.turns[s.turns.length - 1].id, text: false } : null,
-        turns: withLast(s.turns, (t) => ({
-          ...t,
-          status: "streaming",
-          parts: t.parts.filter((p) => p.kind !== "error" || isPaidPartial(p)),
-        })),
-      }));
-      rearm(currentExec);
-      await runTurn(currentExec, () => currentRunner!.retry());
+      if (!takeUp(currentExec)) return;
+      await sendRoundAgain(currentExec, projectId);
     },
 
     compactNow: async (focus) => {
@@ -2516,7 +2839,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         };
         return true;
       }
-      return (await compactIdle("manual", wanted))?.kind === "compacted";
+      return (await compactIdle("manual", wanted, workNow()))?.kind === "compacted";
     },
 
     undoCompaction: async () => {
@@ -2560,8 +2883,10 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       }
       // The compaction first, on the idle chat, as "Compact now" makes it (Stop ends it). The round that was refused goes
       // out again only once the chat is smaller: a compaction that was refused, found nothing or failed leaves the chat
-      // as it was, which the round's refusal stands for, so nothing is sent and the card stays, its note beside it.
-      const outcome = await compactIdle("retry", undefined);
+      // as it was, which the round's refusal stands for, so nothing is sent and the card stays, its note beside it. It is
+      // paid for too, so whose round it is comes first; `retry` asks again for whoever signed in while it was made.
+      if (!takeUp(currentExec)) return;
+      const outcome = await compactIdle("retry", undefined, currentExec.work);
       if (outcome?.kind === "compacted") {
         // A fresh go at the round, on the smaller chat: it may compact by itself again if it must.
         const exec = currentExec;
@@ -2595,16 +2920,20 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       if (!projectId) return false;
       const ed = useEditor.getState();
       const store = ed.store && ed.projectId === projectId ? ed.store : null;
+      const work = workNow();
       const bundle = await buildFeedbackBundle(store, buildRequests(turns), ed.timeline ?? null);
-      return submitFeedback({
-        kind,
-        transcript_id: transcriptId ?? undefined,
-        project_id: projectId,
-        note: opts.note,
-        request_id: opts.requestId,
-        bundle,
-        context: buildReportContext({ model: get().model }),
-      });
+      return submitFeedback(
+        {
+          kind,
+          transcript_id: transcriptId ?? undefined,
+          project_id: projectId,
+          note: opts.note,
+          request_id: opts.requestId,
+          bundle,
+          context: buildReportContext({ model: get().model }),
+        },
+        work,
+      );
     },
   };
 };
