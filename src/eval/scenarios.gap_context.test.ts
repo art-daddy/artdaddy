@@ -701,6 +701,41 @@ describe("a plausible wrong run fails, for the case's own reason", () => {
     );
   });
 
+  it("outside_delete_then_close_gaps: only the next clip moved up, and the move's reply says what is left", async () => {
+    const { result, requests } = await drive("outside_delete_then_close_gaps", [
+      read,
+      step(["set_clip_properties", { clip_ids: ["ending"], duration: 90 }]),
+      say("Done."),
+      read,
+      step(["move_clips", { moves: [{ clip_id: "garden", to_timeline_in: 150 }] }]),
+      say("The ending clip now follows the garden clip, so it plays straight through."),
+    ]);
+    expect(problems(result).join("\n")).toMatch(/ending starts where the clip before it ends/);
+    expect(JSON.stringify(requests.at(-1)!.round_input.tool_results)).toContain(
+      "new gap on main track v1: frames 300-450 (150 frames of black, 5 s), between clip 'garden' and clip 'ending'",
+    );
+  });
+
+  it("outside_delete_then_close_gaps: both clips moved up is as good as a ripple delete", async () => {
+    const { result } = await drive("outside_delete_then_close_gaps", [
+      read,
+      step(["set_clip_properties", { clip_ids: ["ending"], duration: 90 }]),
+      say("Done."),
+      read,
+      step([
+        "move_clips",
+        {
+          moves: [
+            { clip_id: "garden", to_timeline_in: 150 },
+            { clip_id: "ending", to_timeline_in: 300 },
+          ],
+        },
+      ]),
+      say("I moved both later clips up, so it plays straight through."),
+    ]);
+    expect(result.passed, problems(result).join("\n")).toBe(true);
+  });
+
   it("outside_trim_then_music_to_end: the music stretched to the end the video USED to have", async () => {
     await failsFor(
       "outside_trim_then_music_to_end",

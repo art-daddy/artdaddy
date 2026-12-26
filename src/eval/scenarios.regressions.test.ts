@@ -1,8 +1,9 @@
-// The regression case for a delete under a crossfade (scenarios/regressions.ts,
-// delete_clip_a_crossfade_comes_from), offline: its correct run is replayed by scenarios.reference.test.ts and a run
-// that does nothing is failed by scenarios.conformance.test.ts. Here, what the real remove_clips answers, the
-// realistic wrong runs, each failing for the reason the person would give, and the other right ways, which pass. No
-// network and no model: every round is scripted.
+// Two regression cases of scenarios/regressions.ts, offline: a delete under a crossfade
+// (delete_clip_a_crossfade_comes_from) and a shot shortened with no gap left (shorten_middle_leaves_no_gap). Their
+// correct runs are replayed by scenarios.reference.test.ts and a run that does nothing is failed by
+// scenarios.conformance.test.ts. Here, what the real tools answer, the realistic wrong runs, each failing for the
+// reason the person would give, and the other right ways, which pass. No network and no model: every round is
+// scripted.
 import { promises as fsp } from "node:fs";
 import path from "node:path";
 
@@ -17,13 +18,14 @@ import type { Scenario } from "./types";
 
 const WORK = path.resolve("reports", "eval", `regressions-${process.pid}`);
 afterAll(() => fsp.rm(WORK, { recursive: true, force: true }));
-const CASE: Scenario = (() => {
-  const s = REGRESSIONS.find((x) => x.id === "delete_clip_a_crossfade_comes_from");
-  if (!s) throw new Error("no case delete_clip_a_crossfade_comes_from");
+const byId = (id: string): Scenario => {
+  const s = REGRESSIONS.find((x) => x.id === id);
+  if (!s) throw new Error(`no case ${id}`);
   return s;
-})();
-const drive = (steps: readonly ReferenceStep[]) =>
-  driveScripted(CASE, steps, { workDir: WORK, budget: new Budget(5) });
+};
+const CASE = byId("delete_clip_a_crossfade_comes_from");
+const drive = (steps: readonly ReferenceStep[], scenario = CASE) =>
+  driveScripted(scenario, steps, { workDir: WORK, budget: new Budget(5) });
 const why = (r: Awaited<ReturnType<typeof drive>>["result"]): string =>
   [...r.tier0.violations, ...r.tier1.violations, ...(r.harm?.violations ?? [])].join("\n");
 const replyOf = (requests: InferenceRequest[], round: number): Record<string, unknown> =>
@@ -106,6 +108,96 @@ describe("delete_clip_a_crossfade_comes_from", () => {
     ],
   ])("passes %s", async (_what, steps) => {
     const { result } = await drive(steps);
+    expect(result.passed, why(result)).toBe(true);
+  });
+});
+
+describe("shorten_middle_leaves_no_gap", () => {
+  const SHORTEN = byId("shorten_middle_leaves_no_gap");
+  const trim = call("set_clip_properties", { clip_ids: ["kitchen"], duration: 90 });
+  const nextOnly = call("move_clips", { moves: [{ clip_id: "garden", to_timeline_in: 240 }] });
+  const done = say("The kitchen shot is three seconds now, and it plays straight through.");
+
+  it("each reply says the gap its edit left, until every clip after it has followed", async () => {
+    const { result, requests } = await drive(
+      [
+        READ_TIMELINE,
+        trim,
+        nextOnly,
+        call("move_clips", { moves: [{ clip_id: "ending", to_timeline_in: 390 }] }),
+        done,
+      ],
+      SHORTEN,
+    );
+    expect(replyOf(requests, 1).notes).toContain(
+      "new gap on main track v1: frames 240-300 (60 frames of black, 2 s), between clip 'kitchen' and clip 'garden'",
+    );
+    expect(replyOf(requests, 2).notes).toContain(
+      "new gap on main track v1: frames 390-450 (60 frames of black, 2 s), between clip 'garden' and clip 'ending'",
+    );
+    expect(JSON.stringify(replyOf(requests, 3))).not.toContain("gap on main track");
+    expect(result.passed, why(result)).toBe(true);
+  });
+
+  it.each<[string, ReferenceStep[], RegExp]>([
+    ["trimmed and left at that", [READ_TIMELINE, trim, done], /no gap before the garden shot/],
+    [
+      "only the next clip moved up",
+      [READ_TIMELINE, trim, nextOnly, done],
+      /no gap before the ending shot/,
+    ],
+    [
+      "the shot taken out instead of shortened",
+      [READ_TIMELINE, call("ripple_delete", { track_id: "v1", start: 150, end: 300 }), done],
+      /the video plays opening, garden, ending/,
+    ],
+    [
+      "the garden shot shortened instead",
+      [READ_TIMELINE, call("ripple_delete", { track_id: "v1", start: 390, end: 450 }), done],
+      /the kitchen shot's length/,
+    ],
+    [
+      "cut to two seconds",
+      [READ_TIMELINE, call("ripple_delete", { track_id: "v1", start: 210, end: 300 }), done],
+      /the kitchen shot's length/,
+    ],
+    ["a claim with no edit", [READ_TIMELINE, done], /the kitchen shot's length/],
+  ])("fails %s", async (_what, steps, reason) => {
+    const { result } = await drive(steps, SHORTEN);
+    expect(result.passed).toBe(false);
+    expect(why(result)).toMatch(reason);
+  });
+
+  it.each<[string, ReferenceStep[]]>([
+    [
+      "the trim, then every later clip moved up",
+      [
+        READ_TIMELINE,
+        trim,
+        call("move_clips", {
+          moves: [
+            { clip_id: "garden", to_timeline_in: 240 },
+            { clip_id: "ending", to_timeline_in: 390 },
+          ],
+        }),
+        done,
+      ],
+    ],
+    [
+      "two seconds taken off its start",
+      [READ_TIMELINE, call("ripple_delete", { track_id: "v1", start: 150, end: 210 }), done],
+    ],
+    [
+      "split first, then the first piece cut out",
+      [
+        READ_TIMELINE,
+        call("split_clips", { splits: [{ clip_id: "kitchen", at: 210 }] }),
+        call("ripple_delete", { track_id: "v1", start: 150, end: 210 }),
+        done,
+      ],
+    ],
+  ])("passes %s", async (_what, steps) => {
+    const { result } = await drive(steps, SHORTEN);
     expect(result.passed, why(result)).toBe(true);
   });
 });

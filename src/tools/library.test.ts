@@ -560,6 +560,9 @@ describe("delete", () => {
   });
   const DROPPED =
     "transition_in removed from clip 'c2' on track 'v' (crossfade, 15 frames): no clip comes before it on that track now";
+  // art-daddy/backlog#1109: and c2 stays where it was, so the picture is black before it now.
+  const BLACK =
+    "new gap on main track v: frames 0-30 (30 frames of black, 1 s), between the start of the timeline and clip 'c2'";
   it("a cascade that removes the clip a crossfade comes from drops the crossfade and says so (bare store)", async () => {
     const fs = new MockFs();
     seedClipFile(fs);
@@ -567,7 +570,7 @@ describe("delete", () => {
     const r = await runLib(ctxWith(fs), { action: "delete", id: "media_x" });
     expect(r.ok).toBe(true);
     expect(r.removed_clips).toBe(1);
-    expect(r.notes).toEqual([DROPPED]);
+    expect(r.notes).toEqual([DROPPED, BLACK]);
     const tl = JSON.parse(await fs.readTextFile(joinPath(DIR, "internals/timeline.json")));
     expect(tl.tracks[0].clips.map((c: Any) => c.id)).toEqual(["c2"]);
     expect(tl.tracks[0].clips[0].transition_in).toBeUndefined();
@@ -582,7 +585,7 @@ describe("delete", () => {
     await replaceTimeline(store, crossfaded());
     const del = await runLib(ctxWith(fs), { action: "delete", id: "media_x" });
     expect(del.ok).toBe(true);
-    expect(del.notes).toEqual([DROPPED]);
+    expect(del.notes).toEqual([DROPPED, BLACK]);
     const after = await loadTimeline(store);
     expect((after.tracks[0].clips ?? []).map((c) => c.id)).toEqual(["c2"]);
     expect(after.tracks[0].clips?.[0].transition_in).toBeUndefined();
