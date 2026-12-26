@@ -1296,27 +1296,30 @@ mod tests {
     assert_eq!(workspace.available_bytes(), cap);
   }
 
+  /// The export of `stage` as its running encode holds it: its output claim and its temporary space.
+  fn admitted_output(workspace: &Arc<super::super::Workspace>, stage: &Path)
+    -> Result<(String, super::super::workspace::OutputClaim, FinalOutput), String> {
+    std::fs::File::create(stage).unwrap();
+    let key = super::super::Supervisor::workspace_key(stage);
+    let polls = std::cell::Cell::new(0);
+    let claim = workspace.claim_output(&key, &|| {
+      polls.set(polls.get() + 1);
+      if polls.get() > 20 { Err("it still waits for the export before it".into()) } else { Ok(()) }
+    })?;
+    let mut admitted = spec(stage.parent().unwrap());
+    admitted.meta["_native_final_stage"] = serde_json::json!(stage.to_string_lossy());
+    let mut args = vec![stage.to_string_lossy().into_owned()];
+    let final_output = FinalOutput::open(&admitted, &mut args, workspace.clone())?.ok_or("no final output")?;
+    Ok((key, claim, final_output))
+  }
+
   // art-daddy/backlog#1120: a drive pulled while its export runs. The dead export must give back its claim and its temporary
   // space, or every later export waits for it (or gets almost no space) until the app restarts.
   #[test]
   fn an_output_whose_drive_is_gone_leaves_no_claim_or_space_behind() {
     let directory = tempfile::tempdir().unwrap();
     let workspace = super::super::Workspace::with_admission_headroom(16 * 1024 * 1024, 64 * 1024);
-    let export = |name: &str| {
-      let stage = directory.path().join(name);
-      std::fs::File::create(&stage).unwrap();
-      let key = super::super::Supervisor::workspace_key(&stage);
-      let polls = std::cell::Cell::new(0);
-      let claim = workspace.claim_output(&key, &|| {
-        polls.set(polls.get() + 1);
-        if polls.get() > 20 { Err("it still waits for the export before it".into()) } else { Ok(()) }
-      })?;
-      let mut admitted = spec(directory.path());
-      admitted.meta["_native_final_stage"] = serde_json::json!(stage.to_string_lossy());
-      let mut args = vec![stage.to_string_lossy().into_owned()];
-      let final_output = FinalOutput::open(&admitted, &mut args, workspace.clone())?.ok_or("no final output")?;
-      Ok::<_, String>((key, claim, final_output))
-    };
+    let export = |name: &str| admitted_output(&workspace, &directory.path().join(name));
     let (key, claim, mut first) = export("first.mp4").unwrap();
     let limit = first.limit;
     first.path = directory.path().join("gone-drive").join("first.mp4");
@@ -1326,6 +1329,27 @@ mod tests {
     workspace.finish_output_claim(&key);
     let (_, _claim, next) = export("next.mp4").unwrap_or_else(|error| panic!("the next export could not start: {error}"));
     assert!(next.limit >= limit, "the next export got {} of the {limit} bytes of temporary space", next.limit);
+  }
+
+  // art-daddy/backlog#1120, another way settlement ends: a stage that cannot be removed stays on disk and stays counted, and
+  // the export still gives back its claim and the rest of its space.
+  #[test]
+  fn an_output_that_cannot_be_removed_leaves_no_claim_behind() {
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = super::super::Workspace::with_admission_headroom(16 * 1024 * 1024, 64 * 1024);
+    let held = directory.path().join("held");
+    std::fs::create_dir(&held).unwrap();
+    let (_, claim, mut first) = admitted_output(&workspace, &held.join("first.mp4")).unwrap();
+    let limit = first.limit;
+    first.output_limit = None; // closes the app's writer, so the test can write the stage
+    std::fs::write(&first.path, [1u8; 1000]).unwrap();
+    let _blocker = super::super::export_delivery_tests::CleanupBlocker::open(&first.path);
+    let error = first.finish(false).unwrap_err();
+    assert!(error.contains("could not be cleaned"), "{error}");
+    drop(claim);
+    let (_, _claim, next) = admitted_output(&workspace, &directory.path().join("next.mp4"))
+      .unwrap_or_else(|error| panic!("the next export could not start: {error}"));
+    assert_eq!(next.limit, limit - 1000);
   }
 
   #[test]
