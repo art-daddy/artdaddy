@@ -7,7 +7,16 @@ import { plainText } from "../agent-and-models/fixtures/replies/plainText";
 import { expect, test, type AgentRig } from "../agent-and-models/lib/qa";
 import { callTools, type Round } from "../agent-and-models/lib/reply";
 import { TimelineRig } from "../timeline-editing/lib/timeline";
-import { FLAGS_ITEM, openExportDialog, seedBeforeStart, setCanvas } from "./lib/chipRig";
+import {
+  AMD,
+  chipMemory,
+  FLAGS_ITEM,
+  MEMORY_ITEM,
+  openExportDialog,
+  seedBeforeStart,
+  setCanvas,
+  StandInPc,
+} from "./lib/chipRig";
 import { ExportJobsStandIn } from "./lib/exportJobsStandIn";
 
 const HISTORY = "artdaddy-export-calibration-v4";
@@ -45,14 +54,17 @@ function sample(
   };
 }
 
-/** Start the app on this history with a picture of `seconds` on the timeline; the export jobs are the stand-in's. */
+/** Start the app on this history with a picture of `seconds` on the timeline; the export jobs are the stand-in's. `pc` puts
+ *  further stand-ins on the shell, on top of that one, before the app starts. */
 async function start(
   qa: AgentRig,
   history: object[],
   seconds: number,
   items: Record<string, string> = {},
+  pc: (qa: AgentRig) => void = () => {},
 ): Promise<{ jobs: ExportJobsStandIn; rig: TimelineRig }> {
   const jobs = ExportJobsStandIn.install(qa);
+  pc(qa);
   await seedBeforeStart(qa.page, { [HISTORY]: JSON.stringify(history), ...items });
   const rig = new TimelineRig(qa);
   await rig.start(["card.png"]);
@@ -122,20 +134,28 @@ test("one earlier export is not said as sure: the card and the assistant give no
   expect(listed.expected_s).toBeUndefined();
 });
 
-for (const [name, history, words] of [
+for (const [name, history, seconds, words] of [
   [
     "three earlier exports of its kind",
     [sample(1450, 900), sample(1500, 900), sample(1550, 900)],
+    900,
     /about 2[56] min \(from earlier exports on this PC\)/,
   ],
   [
     "one earlier export of its kind",
     [sample(1500, 900)],
+    900,
     /about 25 min \(a rough guess from earlier exports on this PC: too few like it to be sure\)/,
+  ],
+  [
+    "no earlier export, an hour-long timeline",
+    [],
+    3600,
+    /about .+ \(a rough guess from the size of the video: nothing like it has been exported on this PC yet\)/,
   ],
 ] as const)
   test(`long-export question: ${name}`, async ({ qa }) => {
-    const { jobs } = await start(qa, [...history], 900);
+    const { jobs } = await start(qa, [...history], seconds);
     let told: Round["toolResults"] = [];
     qa.server.script(callTools([{ name: "export", arguments: {} }]), (round: Round) => {
       told = round.toolResults;
@@ -186,6 +206,35 @@ for (const [name, history, line] of [
     await start(qa, [...history], 600, CLASSIC);
     const dialog = await openExportDialog(qa.page);
     await expect(estimate(dialog)).toHaveText(line);
+  });
+
+/** The dialog that offers the Mode row: neither the quick view nor the chip row, and a chip this PC's test passed. */
+const MODE_ROW = {
+  [FLAGS_ITEM]: JSON.stringify({ quick_route: false, quick_export: false }),
+  [MEMORY_ITEM]: chipMemory([{ adapter: AMD, sizeClass: "hd", result: "passed" }]),
+};
+const withChip = (qa: AgentRig) => {
+  new StandInPc(qa.shell).adapters = [AMD];
+};
+
+for (const [name, history, full] of [
+  ["no history", [], /^Full quality would take about 10 min \(a rough guess\)\.$/],
+  [
+    "three exports like it",
+    [sample(150), sample(160), sample(170)],
+    /^Full quality would take about 3 min\.$/,
+  ],
+] as const)
+  test(`export dialog Mode row, ${name}: only a rough guess is marked as one`, async ({ qa }) => {
+    await start(qa, [...history], 600, MODE_ROW, withChip);
+    const dialog = await openExportDialog(qa.page);
+    const mode = dialog.getByRole("radiogroup", { name: "export mode" });
+    await expect(mode.getByRole("radio", { name: "Fast" })).toBeChecked();
+    await expect(dialog.getByText(/would take/)).toHaveText(full);
+    await mode.getByRole("radio", { name: "Full quality" }).check();
+    await expect(dialog.getByText(/would take/)).toHaveText(
+      /^Fast would take .+ \(a rough guess\)\.$/,
+    );
   });
 
 test("export dialog, empty timeline: no time at all", async ({ qa }) => {
