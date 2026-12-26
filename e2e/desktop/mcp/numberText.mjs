@@ -70,8 +70,6 @@ const BASE = { width: 1080, height: 1920, fps: 30 };
 /** Found by this lane (30 Nov 2026), for the scrum master to file; the mark then names the card. */
 const BUG_ONE_SIDE =
   'A canvas size with one side written with units ("1920px") and the other as a plain number takes the current width and the given height, and says ok';
-const BUG_CREATE_FPS =
-  "manage_project create makes a project at a frame rate below 1 (it has no bounds), as a number and now as text";
 
 const report = {
   lane: "e2e/desktop/mcp/numberText.mjs",
@@ -467,36 +465,36 @@ const scenarios = [
   },
 ];
 
-/** Run after the hold (if any), last: these make projects at a frame rate the app should never have. */
+/** Run after the hold (if any), last: these ask for projects at a frame rate the app should never have. */
 const lastScenarios = [
   {
     name: "manage-project-fps-out-of-range",
-    what: 'manage_project create with fps "-24" (text) and -24 (a number): the frame rate is never below 1',
+    what: "manage_project create with a frame rate outside 1 to 120, as text and as a number: refused with what is allowed, and nothing is made",
     async run(t) {
+      const listed = async () =>
+        ((await t.call("manage_project", { action: "list" })).payload?.projects ?? []).map(
+          (p) => p.name,
+        );
       for (const [what, fps] of [
-        ["as text", "-24"],
-        ["as a number", -24],
+        ['"-24", as text', "-24"],
+        ["-24, as a number", -24],
+        ["500, as a number", 500],
       ]) {
-        const out = await t.call("manage_project", {
-          action: "create",
-          name: `sweep_qa-numtext fps minus ${what === "as text" ? "text" : "number"}`,
-          aspect: "9:16",
-          fps,
-        });
+        const name = `sweep_qa-numtext fps ${String(fps).replace("-", "minus ")} ${typeof fps}`;
+        const out = await t.call("manage_project", { action: "create", name, aspect: "9:16", fps });
         const id = out.payload?.created;
-        if (id) t.state.created.push(id);
-        if (!id || !OURS.test(id)) {
-          t.check(`fps -24 ${what}: manage_project create answered`, false, brief(out.text, 300));
-          continue;
-        }
-        const saved = await t.saved(id);
-        t.note(`fps -24 ${what}: ready ${out.payload?.ready}; saved ${canvasLine(saved)}`);
-        const fpsSaved = [canvasOf(saved)?.fps, projectCanvasOf(saved)?.fps];
-        t.knownBug(
-          BUG_CREATE_FPS,
-          `fps -24 ${what}: the project is not made at a frame rate below 1 (or the call is refused)`,
-          out.isError || fpsSaved.every((f) => typeof f === "number" && f >= 1 && f <= 120),
-          JSON.stringify(fpsSaved),
+        if (id) t.state.created.push(id); // made after all: the end of the run removes it
+        const said = String(out.payload?.error ?? out.text);
+        t.check(
+          `fps ${what}: refused, with what is allowed`,
+          out.isError && !id && said.includes("fps must be a whole number between 1 and 120"),
+          brief(said, 300),
+        );
+        const names = await listed();
+        t.check(
+          `fps ${what}: no project was made`,
+          names.length > 0 && !names.includes(name),
+          `${names.length} listed`,
         );
       }
       await t.reopenMain();

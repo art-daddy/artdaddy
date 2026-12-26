@@ -5,15 +5,7 @@
 // pass, read back through get_transcript. Ported from the server's audio.py.
 import { callAiProxy } from "../api/ai";
 import type { ClientToolContext } from "./context";
-import {
-  DEFAULT_VOICE,
-  MUSIC_IDS,
-  resolveMusicModel,
-  resolveTtsBackend,
-  TTS_IDS,
-  TTS_VOICES,
-  voiceoverScript,
-} from "./genModels";
+import { musicCall, voiceCall } from "./genCalls";
 import { submitGeneration } from "./genJobs";
 import {
   decodeMusic,
@@ -32,22 +24,11 @@ async function generateVoiceover(
   args: Record<string, unknown>,
 ): Promise<Result> {
   if (!ctx) return NOT_READY;
-  const { text, style } = voiceoverScript(args.text, args.style);
-  if (!text) return { ok: false, error: "text must be a non-empty string" };
-  const voice = String(args.voice ?? "").trim() || DEFAULT_VOICE;
-  if (!(voice in TTS_VOICES)) {
-    return {
-      ok: false,
-      error: `unknown voice '${voice}'; choose one of ${JSON.stringify(Object.keys(TTS_VOICES).sort())}`,
-    };
-  }
+  const call = voiceCall(args);
+  if ("error" in call) return { ok: false, error: call.error };
+  const { text, style, voice } = call;
+  const backend = call.model.backend_id;
   const language = String(args.language ?? "").trim();
-  const backend = resolveTtsBackend(args.model);
-  if (!backend)
-    return {
-      ok: false,
-      error: `unknown tts model '${args.model}'; options: ${TTS_IDS.join(", ")}`,
-    };
 
   const sub = await submitGeneration({
     store: ctx.store,
@@ -128,9 +109,6 @@ async function generateMusic(
   const prompt = String(args.prompt ?? "").trim();
   const mood = String(args.mood ?? "").trim();
   const genre = String(args.genre ?? "").trim();
-  let lyrics = String(args.lyrics ?? "").trim();
-  let styleInstructions = String(args.style_instructions ?? "").trim();
-  let instrumental = args.instrumental !== false;
   if (!(prompt || mood || genre))
     return { ok: false, error: "provide at least one of prompt, mood, or genre" };
   const bpmVal = args.bpm != null ? Number(args.bpm) : null;
@@ -139,17 +117,12 @@ async function generateMusic(
   if (seedVal !== null && Number.isNaN(seedVal))
     return { ok: false, error: "seed must be an integer" };
 
-  const am = resolveMusicModel(args.model);
-  if (!am)
-    return {
-      ok: false,
-      error: `unknown music model '${args.model}'; options: ${MUSIC_IDS.join(", ")}`,
-    };
+  // Lyrics or a style note for a model that takes none are refused here, before anything is spent (genCalls.ts musicCall).
+  const call = musicCall(args);
+  if ("error" in call) return { ok: false, error: call.error };
+  const { model: am, lyrics } = call;
   const backend = am.backend_id;
-
-  if (lyrics && !am.supports_lyrics) lyrics = "";
-  if (styleInstructions && !am.supports_style_instructions) styleInstructions = "";
-  if (lyrics) instrumental = false;
+  const instrumental = !lyrics && args.instrumental !== false;
 
   const composed = composeMusicPrompt(
     prompt,
@@ -157,7 +130,7 @@ async function generateMusic(
     genre,
     bpmVal,
     instrumental,
-    styleInstructions,
+    call.style,
     lyrics,
   );
   const negative = instrumental ? "vocals, singing, lyrics, spoken word" : "";
@@ -210,7 +183,7 @@ async function generateMusic(
     model: backend,
     prompt: composed,
     instrumental,
-    seed: seedVal,
+    seed: am.supports_seed ? seedVal : null,
     status: "generating",
     media_ref: sub.media_refs[0],
   };

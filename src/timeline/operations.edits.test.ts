@@ -316,14 +316,21 @@ describe("deleting", () => {
     expect(ids(t, "a2")).toEqual(["y"]);
   });
 
-  it("an id that is no longer there is skipped when others are deleted", () => {
+  it("an id that is no longer there is skipped when others are deleted, and named as gone", () => {
     const t = scene();
-    expect(removeClips(t, ["gone", "x"])).toEqual({ removed: 1 });
+    const r = removeClips(t, ["gone", "x"]);
+    expect(r.removed).toBe(1);
+    expect(r.notes).toEqual([
+      expect.stringMatching(/Clip 'gone' isn't on the current timeline.*get_timeline/),
+    ]);
     expect(ids(t, "v1")).toEqual(["v"]);
   });
 
-  it("deleting only ids that are no longer there is refused", () => {
-    expect(() => removeClips(scene(), ["gone"])).toThrow(/no matching clip/);
+  it("deleting only ids that are no longer there is refused, naming the id as gone", () => {
+    expect(() => removeClips(scene(), ["gone"])).toThrow(
+      /Clip 'gone' isn't on the current timeline.*get_timeline/,
+    );
+    expect(() => removeClips(scene(), [])).toThrow(/no matching clip ids/);
   });
 });
 
@@ -351,16 +358,30 @@ describe("linking", () => {
 
   it("unlinking one clip dissolves its whole group and leaves other groups alone", () => {
     const t = groups();
-    expect(unlinkClips(t, ["gone", "a"])).toEqual({ unlinked: 2 });
+    const r = unlinkClips(t, ["gone", "a"]);
+    expect(r.unlinked).toBe(2);
+    expect(r.notes).toEqual([
+      expect.stringMatching(/Clip 'gone' isn't on the current timeline.*get_timeline/),
+    ]);
     expect(clipOf(t, "a").link_group).toBeUndefined();
     expect(clipOf(t, "b").link_group).toBeUndefined();
     expect(clipOf(t, "c").link_group).toBe("g2");
     expect(clipOf(t, "d").link_group).toBe("g2");
   });
 
-  it("unlinking clips that are not linked is refused", () => {
+  it("unlinking clips that are not linked is refused, without calling them gone", () => {
     const t = tl(track("v1", "video", [vid("a", 0, 60)]));
-    expect(() => unlinkClips(t, ["a"])).toThrow(/no linked clips/);
+    expect(() => unlinkClips(t, ["a"])).toThrow(/^no linked clips to unlink$/);
+  });
+
+  it("unlinking ids that are no longer there says they are gone, not that they are unlinked", () => {
+    expect(() => unlinkClips(groups(), ["gone"])).toThrow(
+      /Clip 'gone' isn't on the current timeline.*get_timeline/,
+    );
+    const t = tl(track("v1", "video", [vid("a", 0, 60)]));
+    expect(() => unlinkClips(t, ["a", "gone"])).toThrow(
+      /Clip 'gone' isn't on the current timeline/,
+    );
   });
 });
 

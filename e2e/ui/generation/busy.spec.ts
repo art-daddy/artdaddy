@@ -537,7 +537,7 @@ test.describe("a generation the vendor refused as busy, and what is around it", 
     qa.server.script(askImage(), plainText("The picture is on its way."));
     const id = await qa.openProject("sweep_qa_busy_credits_after");
     await qa.send("Make an opening picture of a paper boat");
-    await expect(gen.priceLine).toHaveText("Up to 24 credits · you have 488 left", {
+    await expect(gen.priceLine).toHaveText("About 24 credits · you have 488 left", {
       timeout: 15_000,
     });
     await gen.allowButton.click();

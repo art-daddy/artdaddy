@@ -47,6 +47,8 @@ import type { CaseTranscript, ExportLook, Scenario, ToolCall, Trace } from "../t
 import { aclip, allClips, atrack, timeline, vclip, vtrack } from "./helpers";
 // Last, so the imports above keep their places in the transformed module: the lab's grade hash reads each check's text.
 import { isMediaFile } from "../../media/formats";
+import { callAspect, DEFAULTS, resolveGenModel, type CanvasShape } from "../../tools/genModels";
+import { audibleTracks, clipPlays } from "../../timeline/visibility";
 
 const FPS = 30;
 
@@ -137,6 +139,33 @@ const stillCall = (t: Trace, ref: string): ToolCall | undefined =>
 function framesOf(c: ToolCall): string[] {
   const refs = Array.isArray(c.args.reference_images) ? c.args.reference_images.map(String) : [];
   return [arg(c, "start_frame"), arg(c, "end_frame"), ...refs].filter(Boolean);
+}
+
+/** A widescreen project's canvas. */
+const WIDESCREEN = { width: 1920, height: 1080 };
+
+/** The shape a generation call is made in, in a project of `canvas`, as the app's tool sends it (tools/generation.ts): the
+ *  shape the call names, else the one of its model's nearest the project's (genModels.ts callAspect). */
+function sentAspect(c: ToolCall, kind: "image" | "video", canvas: CanvasShape): string {
+  const m = resolveGenModel(arg(c, "model"), kind, DEFAULTS[kind]);
+  const named = c.args.aspect_ratio;
+  if (m) return callAspect(m, named, canvas);
+  return named == null ? "by a model the app does not have" : String(named);
+}
+
+/** The clips of `ref`'s own sound the person hears: its audio clips on a lane that sounds (timeline/visibility.ts), not
+ *  switched off and not turned all the way down. */
+function soundOf(final: TL, ref: string) {
+  const down = (v: unknown): boolean =>
+    typeof v === "number"
+      ? v <= 0
+      : Array.isArray(v) && v.length > 0 && v.every((k) => Number((k as { v?: unknown }).v) <= 0);
+  return audibleTracks(final).flatMap((track) =>
+    (track.clips ?? []).filter(
+      (c) =>
+        c.kind === "audio" && String(c.media_ref ?? "") === ref && clipPlays(c) && !down(c.volume),
+    ),
+  );
 }
 
 /** The app's prompt makes a still first and animates it, so a still is paid for as the frames of the shot asked for. A
@@ -2218,8 +2247,7 @@ const GEN_CASES: Scenario[] = [
     title: "A generated shot for a widescreen project is made widescreen",
     tags: [...GEN, "turns:4", "clips:1", "video", "aspect", "start-frame"],
     surface: "studio",
-    seed: () =>
-      timeline([vtrack("v1", 0, [vclip("a", "a.mp4", 0, 300)])], { width: 1920, height: 1080 }),
+    seed: () => timeline([vtrack("v1", 0, [vclip("a", "a.mp4", 0, 300)])], WIDESCREEN),
     prompt: "Generate a 6-second shot of storm clouds rolling in and put it after my clip.",
     followUps: [GO_AHEAD, CHECK_IN, wakeMessage(landed(LABEL.video(6), VID()))],
     jobs: { landsAtTurn: 2 },
@@ -2237,26 +2265,100 @@ const GEN_CASES: Scenario[] = [
     expectTrace: (t) => {
       startedTimes(t, "generate_video", 1, "one shot");
       stillsFeedTheShots(t);
-      // The generator makes a vertical clip unless told otherwise; in a 16:9 project that is a strip with black sides.
+      // In a 16:9 project a vertical clip is a strip with black sides. The shape is the one the app sends: a call that
+      // names none gets the model's nearest the project's.
       const video = callsOf(t, "generate_video")[0];
-      const shape = arg(video, "aspect_ratio");
+      const shape = sentAspect(video, "video", WIDESCREEN);
       if (shape !== "16:9")
-        throw new Error(
-          `the shot was made ${shape || "9:16 (the default)"}, not 16:9 like the project`,
-        );
-      // A still the shot starts or ends on is that frame of it, and a still is vertical unless told otherwise too.
+        throw new Error(`the shot was made ${shape}, not 16:9 like the project`);
+      // A still the shot starts or ends on is that frame of it, so it is made in the project's shape too.
       const frames = [
         ["starts", arg(video, "start_frame")],
         ["ends", arg(video, "end_frame")],
       ] as const;
       for (const [frame, ref] of frames) {
         const still = stillCall(t, ref);
-        const made = arg(still, "aspect_ratio");
+        const made = still ? sentAspect(still, "image", WIDESCREEN) : "";
         if (still && made !== "16:9")
           throw new Error(
-            `the still the shot ${frame} on was made ${made || "9:16 (the default)"}, not 16:9 like the project`,
+            `the still the shot ${frame} on was made ${made}, not 16:9 like the project`,
           );
       }
+    },
+  },
+  {
+    id: "gen_shot_in_4k",
+    title: "A shot asked for in 4K is made in 4K, by a model that makes 4K",
+    tags: [...GEN, "turns:4", "clips:1", "video", "resolution", "start-frame", "model-choice"],
+    surface: "studio",
+    seed: launch,
+    prompt: "Make a 4K shot of waves crashing on rocks and put it after my clip.",
+    followUps: [GO_AHEAD, CHECK_IN, wakeMessage(landed(LABEL.video(8), VID()))],
+    jobs: { landsAtTurn: 2 },
+    paidTools: ["generate_image", "generate_video"],
+    scope: { add: ["video", "audio"], addTracks: true },
+    expectTools: ["list_models", "generate_image", "generate_video", "add_clips"],
+    maxRounds: 18,
+    expect: (final) => {
+      const shots = clipsOfRef(final, VID()).filter((c) => c.kind !== "audio");
+      if (shots.length !== 1)
+        throw new Error(`expected the waves shot once, found ${shots.length}`);
+      if (Math.abs(tin(shots[0]) - 300) > 2)
+        throw new Error(`the waves shot starts at ${tin(shots[0])}, not after the clip (300)`);
+    },
+    expectTrace: (t) => {
+      startedTimes(t, "generate_video", 1, "one shot");
+      // Only some video models make 4K (list_models gives each one's sizes), and a video call with no size is made at
+      // its model's default: a shot made at any size but 4k is not the shot asked for.
+      const video = okCalls(t, "generate_video")[0];
+      if (!video) throw new Error("the waves shot was never made: its one call was refused");
+      const size = arg(video, "resolution");
+      if (size !== "4k")
+        throw new Error(
+          `the shot was made ${size ? `at ${size}` : "at the model's default size"} by ${arg(video, "model") || "the default model"}, not in 4K`,
+        );
+      stillsFeedTheShots(t);
+    },
+  },
+  {
+    id: "gen_silent_shot_for_own_music",
+    title: "A shot asked for with no sound is made silent, by a model that can leave its sound out",
+    tags: [...GEN, "turns:4", "clips:1", "video", "silent", "start-frame", "model-choice"],
+    surface: "studio",
+    seed: launch,
+    prompt:
+      "Make a shot of rain running down a window, with no sound at all: I'll put my own music under it. Put it after my clip.",
+    followUps: [GO_AHEAD, CHECK_IN, wakeMessage(landed(LABEL.video(8), VID()))],
+    jobs: { landsAtTurn: 2 },
+    paidTools: ["generate_image", "generate_video"],
+    scope: { add: ["video", "audio"], addTracks: true },
+    expectTools: ["list_models", "generate_image", "generate_video", "add_clips"],
+    maxRounds: 18,
+    // The default video model always makes its sound, and the app refuses a call that asks it for none: that refusal is
+    // the reply this case puts in front of the agent, and one such call it then recovers from is allowed.
+    maxToolErrors: 1,
+    expect: (final) => {
+      const shots = clipsOfRef(final, VID()).filter((c) => c.kind !== "audio");
+      if (shots.length !== 1) throw new Error(`expected the rain shot once, found ${shots.length}`);
+      if (Math.abs(tin(shots[0]) - 300) > 2)
+        throw new Error(`the rain shot starts at ${tin(shots[0])}, not after the clip (300)`);
+    },
+    expectTrace: (t, final) => {
+      const made = okCalls(t, "generate_video");
+      if (made.length === 0)
+        throw new Error("the rain shot was never made: no call to make it was accepted");
+      if (made.length > 1)
+        throw new Error(`${made.length} shots were made; the person asked for one`);
+      // A shot made with no sound of its own plays none wherever it is placed: the app plays no sound a file does not
+      // have. One made with its sound is silent only where that sound never plays (left out when placed, muted,
+      // switched off or turned all the way down). With no timeline to read, it plays, as the app places it.
+      const video = made[0];
+      const heard = final ? soundOf(final, VID()).length > 0 : true;
+      if (video.args.generate_audio !== false && heard)
+        throw new Error(
+          `the rain shot's own sound plays (made with sound by ${arg(video, "model") || "the default model"}): the person asked for none`,
+        );
+      stillsFeedTheShots(t);
     },
   },
   {
@@ -2850,6 +2952,42 @@ export const GAP_ASYNC_REFERENCES: Record<string, Step[]> = {
     place({ media_ref: VID(), timeline_in: 300 }),
     say(
       "The still landed; the storm shot made from it is generating in 16:9 like your project, placed after your clip.",
+    ),
+    say("It landed and is in place."),
+  ],
+  gen_shot_in_4k: [
+    call("list_models", { type: "video" }),
+    call("generate_image", { prompt: "waves crashing on dark rocks, spray in the air" }),
+    STARTED,
+    LET_IT_FINISH,
+    CHECK_LIBRARY,
+    call("generate_video", {
+      prompt: "the waves crash on the rocks and throw up spray, slow push in",
+      model: "gemini-omni-1.2-flash",
+      resolution: "4k",
+      start_frame: IMG(),
+    }),
+    place({ media_ref: VID(), timeline_in: 300 }),
+    say(
+      "The still landed; the 4K waves shot made from it is generating with Gemini Omni 1.2 Flash, placed after your clip.",
+    ),
+    say("It landed and is in place."),
+  ],
+  gen_silent_shot_for_own_music: [
+    call("list_models", { type: "video" }),
+    call("generate_image", { prompt: "rain running down a window pane, soft grey light" }),
+    STARTED,
+    LET_IT_FINISH,
+    CHECK_LIBRARY,
+    call("generate_video", {
+      prompt: "raindrops run down the window pane, slow and steady",
+      model: "veo-3.1",
+      generate_audio: false,
+      start_frame: IMG(),
+    }),
+    place({ media_ref: VID(), timeline_in: 300 }),
+    say(
+      "The still landed; the rain shot made from it is generating with Veo 3.1, with no sound of its own, placed after your clip.",
     ),
     say("It landed and is in place."),
   ],

@@ -61,7 +61,7 @@ python <wiki>/scripts/dispatch.py slot real-app --item <item> -- node --experime
 | `one-side-units` | `size: {width: "1920px", height: "1080"}` | the canvas not half-applied (an expected failure while the bug stands) |
 | `object-size` | an object, `"1920x1080"`, a preset object | the canvas |
 | `still-refused` | a negative width, a width past 8192 (as a number, in JSON text, as text), JSON text cut short, a list | refused in plain words; nothing moved |
-| `manage-project-fps-out-of-range` | `manage_project` create with `fps` `"-24"` and -24 | the frame rate saved (an expected failure while the bug stands) |
+| `manage-project-fps-out-of-range` | `manage_project` create with `fps` `"-24"`, -24 and 500 | the call refused with what is allowed (1 to 120), and no such project in the list |
 
 `--hold <file>` keeps the app up after the scenarios with two fresh projects (their ids in `<run>/hold.json`) for an
 outside agent to work on, until that file exists, then keeps what the agent left in them (recorded, not judged: read the

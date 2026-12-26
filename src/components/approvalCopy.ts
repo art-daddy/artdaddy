@@ -5,6 +5,7 @@
 // argument is shown too.
 import { EXTERNAL_FETCH_TOOLS, PAID_TOOLS, isDestructive } from "../agent/loop";
 import { formatCredits, formatCreditsLeft, type UsageState } from "../api/usage";
+import { AUDIO_BY_ID, IMAGE_MODELS, leaveOutLine, VIDEO_MODELS } from "../tools/genModels";
 
 export type ApprovalReason = "paid" | "external" | "destructive";
 
@@ -81,14 +82,52 @@ export function creditsText(credits: number): string {
   return `${price} credit${price === "1" ? "" : "s"}`;
 }
 
-/** "Up to 96 credits · you have 120 left": what a generation may spend, and what the person has to spend it from. The
- *  balance already leaves out credits held for work in progress. It is left out for an account with no limit. */
+/** "Up to 96 credits · you have 120 left": what a generation may spend, and what the person has to spend it from. "About" for one
+ *  charged by what it really used, which can come to more (tools/holdInputs.ts priceIsCeiling). The balance already leaves out
+ *  credits held for work in progress. It is left out for an account with no limit. */
 export function priceLine(
   credits: number,
   usage: Pick<UsageState, "metered" | "limit" | "remaining">,
+  estimate: boolean,
 ): string {
-  const upTo = `Up to ${creditsText(credits)}`;
+  const price = `${estimate ? "About" : "Up to"} ${creditsText(credits)}`;
   return usage.metered && usage.limit > 0
-    ? `${upTo} · you have ${formatCreditsLeft(Math.max(0, usage.remaining))} left`
-    : upTo;
+    ? `${price} · you have ${formatCreditsLeft(Math.max(0, usage.remaining))} left`
+    : price;
+}
+
+/** What an Allow makes, e.g. "GPT Image 2 · 9:16 · 1K · high · 2 pictures", and what it is told to leave out. `settled` is the
+ *  call that runs (tools/genCalls.ts settledCall); nothing for a call without one. */
+export function settingsLines(tool: string, settled?: Record<string, unknown>): string[] {
+  if (!settled) return [];
+  const parts = settingsOf(tool, settled).filter(Boolean);
+  return [parts.join(" · "), leaveOutLine(settled.negative_prompt)].filter(Boolean);
+}
+
+function settingsOf(tool: string, s: Record<string, unknown>): unknown[] {
+  if (tool === "generate_image") {
+    const model = IMAGE_MODELS.find((m) => m.id === s.model);
+    const referenced = Array.isArray(s.reference_images) && s.reference_images.length > 0;
+    if (model?.references_own_size && referenced)
+      return [model.label, "1 picture, its own shape and size"];
+    return [
+      model?.label,
+      s.aspect_ratio,
+      s.resolution ?? model?.fixed_resolution,
+      s.quality,
+      s.count === 1 ? "1 picture" : `${s.count} pictures`,
+    ];
+  }
+  if (tool === "generate_video") {
+    const model = VIDEO_MODELS.find((m) => m.id === s.model);
+    return [
+      model?.label,
+      s.aspect_ratio,
+      s.resolution ?? model?.resolutions?.[0],
+      `${s.duration} s`,
+      s.generate_audio ? "with sound" : "no sound",
+    ];
+  }
+  const label = AUDIO_BY_ID[String(s.model)]?.label;
+  return tool === "generate_voiceover" ? [label, `voice ${s.voice}`] : [label];
 }

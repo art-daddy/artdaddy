@@ -1391,34 +1391,8 @@
       ]
     },
     {
-      "name": "duplicate_project",
-      "description": "Save a copy of a project (timeline, library and chat history) as a brand-new project, e.g. a backup before a risky change. Nothing switches: you keep editing the current project and the user's screen stays on it; the copy waits in the user's project list. Name the copy for what it keeps (e.g. 'before the selects'). Defaults to copying the CURRENT project when `project` is omitted. Returns {id, name}.",
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "name": {
-            "type": "string",
-            "description": "Optional. Name for the copy (default '<source> copy')."
-          },
-          "project": {
-            "type": "string",
-            "description": "Optional. Project id or path to copy; defaults to the current project."
-          }
-        },
-        "required": [],
-        "additionalProperties": false
-      },
-      "expensive": false,
-      "effect": "app-operation",
-      "status": "active",
-      "surfaces": [
-        "app",
-        "mcp"
-      ]
-    },
-    {
       "name": "export",
-      "description": "Render the finished timeline to an mp4, or deliver SEPARATE files into a folder (library media as it is, or timeline clips one per file: see SEPARATE FILES).\n\nReturns once the export is admitted, with {ok, status:'exporting'|'queued', job_id, saved_to, queue_position}; the file does NOT exist yet. Whatever can REFUSE the export happens before it returns, so `ok` means the export was admitted: status 'exporting' is rendering now, 'queued' is waiting its turn (it has not started). Exports run one at a time (`queue_position` > 0: yours is waiting). The destination is written only when the render SUCCEEDS.\n\nASKED FIRST: before some exports ArtDaddy asks the user a question in its own window (not enough free memory or disk space, or a heads-up that it will take a while), and nothing is rendered until they answer it there. The reply can come back before they answer: `ok` with status 'awaiting_confirmation', the `job_id`, the `question` and a `note`. Then tell them to answer the question in ArtDaddy's window, do not call export again, and follow it with manage_exports under that `job_id`. If they choose Cancel, nothing is exported and the export ends 'declined' (a reply that waited for their answer says `ok: false` with `declined: true`); do not export again unless they ask.\n\nTo learn how it FINISHED, call manage_exports action='list' ('done'/'failed' per export, and `media_ref` for the delivered file: inspect_media it to see what shipped). Do not re-export to check your work: inspect_timeline BEFORE exporting.\n\nONE export per request and ONE at a time: NEVER start a second while one is queued or running (wait with manage_exports `wait_seconds`, or ask). Export again only if the user asks, or to replace one still QUEUED with the wrong settings (cancel that one first). The default destination never overwrites (\"name 2.mp4\"), so every extra call leaves another file. If the finished file has a problem, say so and let the user decide.\n\nDEFAULTS: for a plain request ('export it', 'for YouTube', 'quick', 'draft') pass NO `resolution`, `quality` or `fps` (null): the project's own size and frame rate and the standard quality are right. Set one ONLY when the user names its value ('720p', '4K', '60 fps', 'highest quality') or a goal only it can meet ('a small file to email'), and just that one. Never set one to speed an export up or because the project is big.\n\nTIME: never guess how long an export takes and say nothing about duration when you start one; quote only a time the app gives you (manage_exports `time_left_s`, seconds, rounded: 30 = under a minute), when the user asks. A slow export is not a failed one: do NOT cancel it or lower its settings because it is slow or looks stuck (when one makes no progress, the app asks the user in its window whether to keep waiting or stop; it does not stop it by itself).\n\nFAILURES: say in plain words what happened (the row's `failure`, with its `failure_code`) and offer to try again as it was. Do not start again, or change a setting, without the user's yes; the app already restarted it once where that could help (`restarted`).\n\nSEPARATE FILES: pass `media_refs` and/or `clip_ids` instead of exporting the\nwhole timeline. Each becomes its own file and its own job in the export queue:\n  - `media_refs`: library assets, copied byte for byte (no re-encode, no\n                    watermark). Generated media or any other library file.\n  - `clip_ids`: clips on the timeline. Each file is what the preview shows over\n    that clip's span (every track there, captions, transitions, sound), with the\n    ArtDaddy watermark and no end card.\nTwo or more files are numbered in the order given ('01 <name>', '02 <name>').\nThe reply is {ok, status, exports:[{job_id, saved_to, media_ref|clip_id,\nduration_s?, queue_position}], folder, note}; manage_exports reports each job.\nWhen the user wants clips or files \"in a folder\", deliver them this way: never\noffer a zip of the project or tell them to copy files themselves.\n\nOMIT `output_path` and `output_dir` unless the user named a destination — the default drops the file(s) in their Downloads folder, and that is what the in-app Export dialog does when they do not pick one. `output_dir` takes a folder NAME (made inside Downloads) or an absolute path; `output_path` names ONE file.\n\nNLE interchange (FCPXML/XMEML for Premiere and Resolve, Final Cut, Premiere .jsx, a self-contained project bundle) and H.265/ProRes codecs are deferred — see ideas.md. Do not offer them.",
+      "description": "Render the finished timeline to an mp4, or deliver SEPARATE files into a folder (library media as it is, or timeline clips one per file: see SEPARATE FILES).\n\nReturns once the export is admitted, with {ok, status:'exporting'|'queued', job_id, saved_to, queue_position}; the file does NOT exist yet. Whatever can REFUSE the export happens before it returns, so `ok` means the export was admitted: status 'exporting' is rendering now, 'queued' is waiting its turn (it has not started). Exports run one at a time (`queue_position` > 0: yours is waiting). The destination is written only when the render SUCCEEDS.\n\nASKED FIRST: before some exports ArtDaddy asks the user a question in its own window (not enough free memory or disk space, or a heads-up that it will take a while), and nothing is rendered until they answer it there. The reply can come back before they answer: `ok` with status 'awaiting_confirmation', the `job_id`, the `question` and a `note`. Then tell them to answer the question in ArtDaddy's window, do not call export again, and follow it with manage_exports under that `job_id`. If they choose Cancel, nothing is exported and the export ends 'declined' (a reply that waited for their answer says `ok: false` with `declined: true`); do not export again unless they ask.\n\nTo learn how it FINISHED, call manage_exports action='list' ('done'/'failed' per export, and `media_ref` for the delivered file: inspect_media it to see what shipped). Do not re-export to check your work: inspect_timeline BEFORE exporting.\n\nONE export per request and ONE at a time: NEVER start a second while one is queued or running (wait with manage_exports `wait_seconds`, or ask). Export again only if the user asks, or to replace one still QUEUED with the wrong settings (cancel that one first). The default destination never overwrites (\"name 2.mp4\"), so every extra call leaves another file. If the finished file has a problem, say so and let the user decide.\n\nDEFAULTS: for a plain request ('export it', 'for YouTube', 'quick', 'draft') pass NO `resolution`, `quality` or `fps` (null): the project's own size and frame rate and the standard quality are right. Set one ONLY when the user names its value ('720p', '4K', '60 fps', 'highest quality') or a goal only it can meet ('a small file to email'), and just that one. Never set one to speed an export up or because the project is big.\n\nTIME: never guess how long an export takes and say nothing about duration when you start one; quote only a time the app gives you (manage_exports `time_left_s`, seconds, rounded: 30 = under a minute), when the user asks. A slow export is not a failed one: do NOT cancel it or lower its settings because it is slow or looks stuck (when one makes no progress, the app asks the user in its window whether to keep waiting or stop; it does not stop it by itself).\n\nFAILURES: say in plain words what happened (the row's `failure`, with its `failure_code`) and offer to try again as it was. Do not offer that when its `failure` says trying again will not help: pass on what it says to do instead. Do not start again, or change a setting, without the user's yes; the app already restarted it once where that could help (`restarted`).\n\nSEPARATE FILES: pass `media_refs` and/or `clip_ids` instead of exporting the\nwhole timeline. Each becomes its own file and its own job in the export queue:\n  - `media_refs`: library assets, copied byte for byte (no re-encode, no\n                    watermark). Generated media or any other library file.\n  - `clip_ids`: clips on the timeline. Each file is what the preview shows over\n    that clip's span (every track there, captions, transitions, sound), with the\n    ArtDaddy watermark and no end card.\nTwo or more files are numbered in the order given ('01 <name>', '02 <name>').\nThe reply is {ok, status, exports:[{job_id, saved_to, media_ref|clip_id,\nduration_s?, queue_position}], folder, note}; manage_exports reports each job.\nWhen the user wants clips or files \"in a folder\", deliver them this way: never\noffer a zip of the project or tell them to copy files themselves.\n\nOMIT `output_path` and `output_dir` unless the user named a destination — the default drops the file(s) in their Downloads folder, and that is what the in-app Export dialog does when they do not pick one. `output_dir` takes a folder NAME (made inside Downloads) or an absolute path; `output_path` names ONE file.\n\nNLE interchange (FCPXML/XMEML for Premiere and Resolve, Final Cut, Premiere .jsx, a self-contained project bundle) and H.265/ProRes codecs are deferred — see ideas.md. Do not offer them.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -1555,7 +1529,7 @@
     },
     {
       "name": "generate_image",
-      "description": "Generate one or more AI images from a text prompt — optionally guided by reference images (image editing / character & style consistency). Results are saved to the project asset library; YOU place them with add_clips (a full-frame still, an overlay, a title card, or a `start_frame` for generate_video).\n\nFor on-screen TEXT or strong layout control prefer 'nano-banana-pro' or a 'gpt-image' model. Pass `reference_images` (library asset ids) to edit an existing image or hold a look across generations.\n\n`model` (default 'nano-banana-pro'): nano-banana | nano-banana-pro | nano-banana-2 | gpt-image-1.5 | gpt-image-2 | mai-image-2.7 | mai-image-2.7-flash — see list_models. `aspect_ratio` default '9:16' (vertical). `count` 1-4.\n\nReturns IMMEDIATELY with {ok, model, count, status:'generating', assets:[{media_ref, kind:'image'}]} — the picture does NOT exist yet. Each `media_ref` is a real library handle you can pass straight to add_clips (a still takes 5 s unless you give a length); the clip shows a placeholder until the image lands and then fills in by itself. To use one as a `reference_images` entry here, or as a generate_video `start_frame`/`end_frame`, wait until it has landed.\n\nAn export refuses while any generated media is still pending. Costs real money.",
+      "description": "Call list_models first: it lists the picture models, what each can do and which is the default. Leave `model` out to get the default.\n\nMakes AI pictures from a prompt, optionally from reference pictures. The shape follows the open project unless the person asked for another. Returns at once with {ok, model, count, status:'generating', assets:[{media_ref, kind:'image'}]}; the pictures do not exist yet. Pass a media_ref straight to add_clips (a still lasts 5 s unless you give a length): it fills in when it lands. Use it as a reference or a video frame only after it lands. An export is refused while any is pending. Costs money.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -1565,50 +1539,40 @@
           },
           "model": {
             "type": "string",
-            "enum": [
-              "nano-banana",
-              "nano-banana-pro",
-              "nano-banana-2",
-              "nano-banana-2-lite",
-              "gpt-image-1.5",
-              "gpt-image-2",
-              "mai-image-2.7",
-              "mai-image-2.7-flash"
-            ],
-            "description": "Optional. Image model id (default nano-banana-pro); see list_models."
+            "description": "Optional. A picture model id from list_models. Leave it out to get the default. If the person named a model that is not in list_models, say so and offer the nearest one from the list; never swap it silently."
           },
           "aspect_ratio": {
             "type": "string",
-            "description": "Optional. Aspect ratio for models that list 'aspect_ratios' (e.g. '9:16' | '16:9' | '1:1'); default '9:16' (vertical). See list_models."
+            "description": "Optional. One of the model's aspect_ratios in list_models. Leave it out to follow the open project (the model's default_aspect_ratio)."
           },
           "count": {
             "type": "integer",
             "minimum": 1,
             "maximum": 4,
-            "description": "Optional. How many images (default 1; max is per-model 'max_images')."
+            "description": "Optional. How many pictures (default 1, at most the model's max_images)."
           },
           "resolution": {
             "type": "string",
-            "description": "Optional. Output resolution '1K' | '2K' | '4K' for models that list 'resolutions' (nano-banana-pro / nano-banana-2 / gpt-image-2 / mai-image-2.7 / mai-image-2.7-flash — gpt-image-2 reaches true 4K; the MAI 2.7 models take '1K' | '2K' only); omit for the model default. Ignored by other models (they size from aspect_ratio)."
+            "description": "Optional. One of the model's resolutions in list_models; leave it out for its default_resolution. If the model lacks the size the person asked for, offer one that has it: never change the size or the model without saying so."
           },
           "reference_images": {
             "type": "array",
             "items": {
               "type": "string"
             },
-            "description": "Optional. Library asset ids — edit an existing image, or hold subject(s) on-model (one per distinct character/prop in this image; build a reference still per recurring subject first). None by default."
+            "description": "Optional. Finished library pictures (media_refs): edit one, or keep a person, character or prop the same, one picture per subject, at most the model's max_reference_images."
           },
           "quality": {
             "type": "string",
-            "description": "Optional. Render quality (e.g. 'low' | 'medium' | 'high') for models that list 'qualities' (gpt-image) — see list_models. Model default if omitted."
+            "description": "Optional. One of the model's qualities in list_models; leave it out for its default_quality."
           },
           "negative_prompt": {
             "type": "string",
-            "description": "Optional. What to avoid."
+            "description": "Optional. What to leave out, in plain words, for example \"text, watermark\"."
           },
           "seed": {
             "type": "integer",
-            "description": "Optional. Seed for repeatable output (random if omitted)."
+            "description": "Optional. Seed for repeatable output (random if omitted). Works only on a model whose supports_seed is true in list_models."
           },
           "name": {
             "type": "string",
@@ -1635,7 +1599,7 @@
     },
     {
       "name": "generate_music",
-      "description": "Generate a short music clip from a description — an instrumental bed, or (on models that support lyrics, e.g. lyria-3-pro) a full song with sung vocals. Returns a ready-to-use audio file; YOU decide where it goes on the timeline and how to fit it.\n\nWhen to use: a music bed under narration / a-roll, an intro sting, an outro. Describe the music with any of: 'mood' (uplifting | tense | dreamy | epic | chill …), 'genre' (lofi hip hop | cinematic orchestral | synthwave | ambient | corporate …), 'bpm' (tempo), and/or a free-text 'prompt' for extra detail (instruments, references). Give at least one of prompt / mood / genre. 'instrumental' defaults true (no vocals) — best under a voiceover; set false to allow singing. For sung vocals, pass 'lyrics' (optionally with [Verse]/[Chorus] tags) and/or 'style_instructions' (a delivery note) — these apply ONLY to models whose list_models shows supports_lyrics / supports_style_instructions and are ignored by instrumental-only models.\n\nReturns IMMEDIATELY with {ok, media_ref, instrumental, status:'generating'} — the music does NOT exist yet (~30-60s). The `media_ref` is a real library handle you can pass straight to add_clips; the clip shows a placeholder until the audio lands. An export refuses while any generated media is still pending.\n\nThe exact LENGTH is not known until it lands, and `loop`, `stretch` and `source_span` need it: wait until the music has landed, then inspect_media it for its length. To place it sooner, give add_clips a `timeline_out` and leave loop/stretch/source_span out — that length is kept as given and the music is not refitted when it lands.\n\nHow to use the result: once it has landed, add_clips {media_ref, timeline_in, timeline_out} wherever you want it. To cover a scene LONGER than the clip, add loop:true (repeats to fill) or stretch:true; for a SHORTER span just give a shorter timeline_out. Keep it low under a voice (set_clip_properties volume ~0.12) and duck it with duck:{against:'<voice track id>'} so it sits beneath the narration. Identical inputs are cached, so re-calling is free.",
+      "description": "Call list_models first: it lists the music models, which take lyrics or a style note, and the default. Leave `model` out to get the default.\n\nMakes a short music clip: a bed under narration, an intro sting or an outro, or a song with sung lyrics. Lyrics and a style note need a model that takes them: any other refuses the call. Give at least one of prompt, mood or genre (bpm optional). `instrumental` is on by default, best under a voice.\n\nReturns at once with {ok, media_ref, instrumental, status:'generating'} (about 30-60 s). Its length is known only once it lands: then inspect_media it and add_clips {media_ref, timeline_in, timeline_out}; loop:true or stretch:true fills a longer scene. To place it sooner, give a timeline_out and no loop, stretch or source_span: that length is kept. Under a voice keep it low (volume about 0.12) and duck it with duck:{against:'<voice track id>'} (set_clip_properties). Asking again makes and pays for a new one; to use the same one again, place its media_ref again. An export is refused while any is pending. Costs money.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -1661,24 +1625,19 @@
           },
           "lyrics": {
             "type": "string",
-            "description": "Optional. Sung lyrics, optionally with [Verse]/[Chorus] section tags. Honoured ONLY by models whose list_models shows supports_lyrics (ignored otherwise); implies vocals, so it overrides instrumental."
+            "description": "Optional. Sung lyrics, optionally with [Verse]/[Chorus] section tags. Only on a model whose supports_lyrics is true in list_models; any other refuses them. They imply vocals, so they override instrumental."
           },
           "style_instructions": {
             "type": "string",
-            "description": "Optional. Free-text delivery/style note (e.g. 'female vocal, warm and slow'). Honoured ONLY by models whose list_models shows supports_style_instructions; ignored otherwise."
+            "description": "Optional. Free-text delivery/style note (e.g. 'female vocal, warm and slow'). Only on a model whose supports_style_instructions is true in list_models; any other refuses it (put the style in the prompt there)."
           },
           "seed": {
             "type": "integer",
-            "description": "Optional. Seed for repeatable output."
+            "description": "Optional. Seed for repeatable output. Works only on a model whose supports_seed is true in list_models."
           },
           "model": {
             "type": "string",
-            "enum": [
-              "lyria",
-              "lyria-3-clip",
-              "lyria-3-pro"
-            ],
-            "description": "Optional. Music model id (see list_models type='audio'); omit for the default."
+            "description": "Optional. A music model id from list_models (type 'audio'). Leave it out to get the default. If the person named a model that is not in list_models, say so and offer the nearest one from the list; never swap it silently."
           }
         },
         "required": [],
@@ -1695,7 +1654,7 @@
     },
     {
       "name": "generate_video",
-      "description": "Generate a short AI video clip from a text prompt — optionally animating a still you supply as the first frame (image-to-video), interpolating from a `start_frame` to an `end_frame` (first → last keyframe), or guiding the shot with `reference_images` of a subject to keep consistent. The result is saved to the project asset library (with audio when the model produces it); YOU place it with add_clips, which auto-splits its audio onto an audio track.\n\nBest practice: generate the look first with generate_image, then pass that as `start_frame` (add an `end_frame` to control the landing frame — the clip interpolates start → end).\n\n`model` (default 'veo-3.1-fast'): veo-3.1 | veo-3.1-fast (fast = cheaper / quicker) — see list_models. `aspect_ratio` '9:16' (default) or '16:9'. `duration` 4 | 6 | 8 seconds (default 8).\n\nReturns IMMEDIATELY with {ok, model, media_ref, kind:'video', status:'generating'} — the clip does NOT exist yet and takes ~1-15 min. The `media_ref` is a real library handle you can pass straight to add_clips (it is placed at the `duration` you asked for); the clip shows a placeholder until the video lands and then fills in by itself.\n\nAn export refuses while any generated media is still pending. Costs real money.",
+      "description": "Call list_models first: it lists the video models, what each can do and which is the default. Leave `model` out to get the default.\n\nMakes a short AI video from a prompt, optionally animating a start_frame (to an end_frame) or guided by reference pictures. The shape follows the open project unless the person asked for another. Returns at once with {ok, model, media_ref, kind:'video', status:'generating'}; it takes about 1-15 min. Pass the media_ref to add_clips (placed at its length, its sound split onto an audio track): it fills in when it lands. An export is refused while any is pending. Costs money.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -1705,16 +1664,11 @@
           },
           "model": {
             "type": "string",
-            "enum": [
-              "veo-3.1",
-              "veo-3.1-fast",
-              "veo-3.1-lite"
-            ],
-            "description": "Optional. Video model id (default veo-3.1-fast); see list_models."
+            "description": "Optional. A video model id from list_models. Leave it out to get the default. If the person named a model that is not in list_models, say so and offer the nearest one from the list; never swap it silently."
           },
           "aspect_ratio": {
             "type": "string",
-            "description": "Optional. Aspect ratio for models that list 'aspect_ratios' (e.g. '9:16' | '16:9'); default '9:16' (vertical). See list_models."
+            "description": "Optional. One of the model's aspect_ratios in list_models. Leave it out to follow the open project (the model's default_aspect_ratio)."
           },
           "duration": {
             "type": "integer",
@@ -1723,38 +1677,38 @@
               6,
               8
             ],
-            "description": "Optional. Clip length in seconds — 4 | 6 | 8 (default 8)."
+            "description": "Optional. Seconds, one of the model's durations in list_models (default 8)."
           },
           "resolution": {
             "type": "string",
-            "description": "Optional. Output resolution (see list_models 'resolutions', e.g. '720p' | '1080p'); omit for the model default."
+            "description": "Optional. One of the model's resolutions in list_models; leave it out for its default_resolution."
           },
           "start_frame": {
             "type": "string",
-            "description": "Optional. Library asset id of a still to animate (image-to-video). It must be a finished image: one still being generated cannot be used until it lands."
+            "description": "Optional. A finished library picture (media_ref) to animate as the first frame; use one to set the opening look."
           },
           "end_frame": {
             "type": "string",
-            "description": "Optional. Library asset id of the final frame (a finished image); the clip interpolates from start_frame to this frame. Requires start_frame."
+            "description": "Optional. A finished library picture for the last frame: the clip moves from start_frame to it. Needs start_frame."
           },
           "reference_images": {
             "type": "array",
             "items": {
               "type": "string"
             },
-            "description": "Optional. Up to 5 library asset ids — one per DISTINCT subject in this shot (e.g. the hero AND the rival character), each kept on-model. Build a reference still per recurring subject first and pass only the ones that actually feature here; anchoring a shot to the WRONG subject's reference makes it render as that subject. A separate mode — don't combine with start_frame/end_frame; always renders at 8s."
+            "description": "Optional. Finished library pictures that guide the look, as many and of what the model's list_models entry allows (max_reference_images, reference_images_of). Not with start_frame or end_frame; the clip is then reference_seconds long, so leave duration out."
           },
           "negative_prompt": {
             "type": "string",
-            "description": "Optional. What to avoid."
+            "description": "Optional. What to leave out, in plain words, for example \"text, watermark\"."
           },
           "generate_audio": {
             "type": "boolean",
-            "description": "Optional. Generate native audio (default true)."
+            "description": "Optional. Sound (default on). Turn it off only on a model whose can_be_silent is true in list_models."
           },
           "seed": {
             "type": "integer",
-            "description": "Optional. Seed for repeatable output (random if omitted)."
+            "description": "Optional. Seed for repeatable output (random if omitted). Works only on a model whose supports_seed is true in list_models."
           },
           "name": {
             "type": "string",
@@ -1781,7 +1735,7 @@
     },
     {
       "name": "generate_voiceover",
-      "description": "Generate a spoken voiceover (text-to-speech) from a line of text.\n\nWhen to use: to narrate a video that has NO talking-head a-roll (explainer / faceless), or to add a spoken layer (an intro hook, a callout). For a talking-head video the a-roll already carries the voice — don't double it.\n\nVoice: 30 prebuilt voices (default Charon) — pick by vibe from list_models (e.g. Kore firm, Puck upbeat, Sulafat warm, Sadaltager documentary). 'style' is a plain delivery note (\"calm and reassuring\", \"fast and energetic\"); you can also drop inline audio tags like [whispers] or [laughs] into the text. 'language' is optional — omit to auto-detect, or set a code (e.g. 'es', 'hi') for non-English scripts (it also tightens caption word-alignment).\n\nReturns IMMEDIATELY with {ok, media_ref, voice, status:'generating'} — the audio does NOT exist yet (~5-20s). The `media_ref` is a real library handle you can pass straight to add_clips; the clip shows a placeholder until the voice lands. An export refuses while any generated media is still pending.\n\nThe exact LENGTH is not known until it lands, because a voice lasts as long as the speech does: wait until it has landed and place it with no length, so the clip is exactly as long as the speech. Placing it sooner means guessing a `timeline_out`, which is kept as given and can cut the speech short or leave a gap.\n\nHow to use the result: once it has landed, add_clips {media_ref, timeline_in}; it is mixed with the rest of the audio (set volume/fade/duck afterwards with set_clip_properties). For captions that sync to the voice, place the clip and then call get_transcript on it — every audio asset is transcribed automatically once it lands, and get_transcript reports word timings in PROJECT FRAMES already mapped through the clip's position, so a text clip with animation.timing:'transcript' can use them with no arithmetic. Identical text+voice+style is cached, so re-calling is free.",
+      "description": "Call list_models first: it lists the voice models, every voice with its vibe, the languages and the defaults. Leave `model` and `voice` out to get the defaults.\n\nTurns a script into a spoken voice-over: to narrate a video with no talking head, or for a spoken hook or callout (a talking-head video already has its voice). `style` is a plain delivery note; inline tags like [whispers] or [laughs] work in the text.\n\nReturns at once with {ok, media_ref, voice, status:'generating'} (about 5-20 s). Its length is known only once it lands: then add_clips {media_ref, timeline_in} with no length, so the clip is as long as the speech (a guessed timeline_out is kept as given and can cut it short). For captions in sync, place it and call get_transcript: word times come in project frames, ready for a text clip with animation.timing:'transcript'. Asking again makes and pays for a new one; to use the same one again, place its media_ref again. An export is refused while any is pending. Costs money.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -1791,7 +1745,7 @@
           },
           "voice": {
             "type": "string",
-            "description": "TTS only. Voice preset name. list_models shows voicesSample (first 3) + voiceCount; any voice supported by the model is accepted. Defaults to the model's defaultVoice. Ignored by music models."
+            "description": "Optional. A voice from the model's voices in list_models, each listed with its vibe: pick by the vibe the video needs. Leave it out for the model's default_voice."
           },
           "style": {
             "type": "string",
@@ -1803,11 +1757,7 @@
           },
           "model": {
             "type": "string",
-            "enum": [
-              "gemini-3.8-flash-tts",
-              "gemini-3.8-flash-lite-tts"
-            ],
-            "description": "Optional. TTS model id (default gemini-3.8-flash-tts); see list_models type='audio'."
+            "description": "Optional. A voice model id from list_models (type 'audio'). Leave it out to get the default. If the person named a model that is not in list_models, say so and offer the nearest one from the list; never swap it silently."
           }
         },
         "required": [
@@ -2422,7 +2372,7 @@
     },
     {
       "name": "list_models",
-      "description": "List the AI generation models available to generate_image / generate_video / generate_voiceover / generate_music, with their capabilities, so you can pick one. Optionally filter by `type` ('image' | 'video' | 'audio'). Returns {ok, models:[{id, kind, label, aspect_ratios, durations?, resolutions?, qualities?, max_images?, supports_start_frame?, supports_end_frame?, supports_reference_images?, max_reference_images?, category?, voices?}], defaults}. Call this when unsure which model / aspect_ratio / resolution / quality to use; otherwise the defaults (image: nano-banana-pro, video: veo-3.1-fast) are sensible.",
+      "description": "Lists the AI models behind generate_image, generate_video, generate_voiceover and generate_music: what each can do, its limits (sizes, lengths, references, sound, voices) and the default of each kind (default:true). Call it before generating. Optional `type`: 'image' | 'video' | 'audio'.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -2446,24 +2396,7 @@
         "app",
         "mcp"
       ],
-      "note": "client-side catalog (image/video/audio models + voices); no external call. Kept in sync with the server spec-only schema enums."
-    },
-    {
-      "name": "list_projects",
-      "description": "List the user's known projects, most-recently-opened first (id, name, lastOpenedAt), plus `active_project_id`, the project open in the app. A project is the persistent unit of work — its own timeline, asset library, and chat history. Use it to find one by name.",
-      "parameters": {
-        "type": "object",
-        "properties": {},
-        "required": [],
-        "additionalProperties": false
-      },
-      "expensive": false,
-      "effect": "app-operation",
-      "status": "active",
-      "surfaces": [
-        "app",
-        "mcp"
-      ]
+      "note": "client-side catalog (image/video/audio models + voices); no external call."
     },
     {
       "name": "manage_exports",
@@ -2493,6 +2426,72 @@
       },
       "expensive": false,
       "effect": "read",
+      "status": "active",
+      "surfaces": [
+        "app",
+        "mcp"
+      ]
+    },
+    {
+      "name": "manage_project",
+      "description": "Projects: list them, see which is open, open, create, rename or duplicate one. A project has its own timeline, library and chat. Name one by the project_id from action 'list', never a folder path.\n- list: each project's id and name, and which is open.\n- current: the open project, or none.\n- open: over MCP it switches to the project. In the app it does not: tell the person to open it from their project list.\n- create: a new, empty project `name`, with optional aspect, quality and fps. Over MCP it opens; in the app your tools stay on the open project.\n- rename: renames project_id, or the open project.\n- duplicate: copies project_id or the open project (timeline, library, chat) as a new one, e.g. a backup before a risky change; nothing switches.\nOver MCP a session can start with no project open: call 'list', then 'open'.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "list",
+              "current",
+              "open",
+              "create",
+              "rename",
+              "duplicate"
+            ],
+            "description": "What to do (see the tool's text)."
+          },
+          "project_id": {
+            "type": "string",
+            "description": "Optional. The project's id from action 'list'. open needs it; rename and duplicate default to the open project."
+          },
+          "name": {
+            "type": "string",
+            "description": "Optional. create and rename: the name (needed). duplicate: the copy's name (default '<source> copy')."
+          },
+          "aspect": {
+            "type": "string",
+            "enum": [
+              "16:9",
+              "9:16",
+              "1:1",
+              "4:3",
+              "2.4:1",
+              "9:14"
+            ],
+            "description": "Optional. create: the canvas shape (default 9:16)."
+          },
+          "quality": {
+            "type": "string",
+            "enum": [
+              "720p",
+              "1080p",
+              "2K",
+              "4K"
+            ],
+            "description": "Optional. create: the canvas size; scales the short edge to 720/1080/1440/2160 px."
+          },
+          "fps": {
+            "type": "integer",
+            "description": "Optional. create: frames per second, 1-120 (default 30)."
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "additionalProperties": false
+      },
+      "expensive": false,
+      "effect": "app-operation",
       "status": "active",
       "surfaces": [
         "app",
@@ -2539,80 +2538,6 @@
       },
       "expensive": false,
       "effect": "project-mutation",
-      "status": "active",
-      "surfaces": [
-        "app",
-        "mcp"
-      ]
-    },
-    {
-      "name": "new_project",
-      "description": "Create a new, empty project for a SIDE IDEA. A project owns its own timeline, asset library, and chat history. Returns {id, name, canvas}.\n\nIt does NOT switch you or the user's screen: your next tool calls still act on the project you already have open, and the new project's library is empty (media imported elsewhere is not in it). Tell the user it is in their project list. Over MCP, manage_project {action:'open', id} switches.",
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "name": {
-            "type": "string",
-            "description": "Human-facing project name."
-          },
-          "aspect_ratio": {
-            "type": "string",
-            "enum": [
-              "16:9",
-              "9:16",
-              "1:1",
-              "4:3",
-              "2.4:1",
-              "9:14"
-            ],
-            "description": "Optional. Canvas aspect-ratio preset (default 9:16 vertical; combine with `quality` to pick the size)."
-          },
-          "quality": {
-            "type": "string",
-            "enum": [
-              "720p",
-              "1080p",
-              "2K",
-              "4K"
-            ],
-            "description": "Optional. Resolution preset — scales the short edge to 720/1080/1440/2160 px, preserving the aspect ratio."
-          },
-          "fps": {
-            "type": "integer",
-            "description": "Optional. Frames per second (default 30)."
-          }
-        },
-        "required": [
-          "name"
-        ],
-        "additionalProperties": false
-      },
-      "expensive": false,
-      "effect": "app-operation",
-      "status": "active",
-      "surfaces": [
-        "app",
-        "mcp"
-      ]
-    },
-    {
-      "name": "open_project",
-      "description": "Point the user to an existing project, by its `id` (from list_projects) or a directory path: confirms it exists and that this app can open it. It does NOT switch you or the user's screen: your tools keep acting on the current project. Tell the user to open it from their project list (File > Open Project). Over MCP, manage_project {action:'open', id} switches. Returns {id, name}.",
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "project": {
-            "type": "string",
-            "description": "Project id (from list_projects) or a project directory path."
-          }
-        },
-        "required": [
-          "project"
-        ],
-        "additionalProperties": false
-      },
-      "expensive": false,
-      "effect": "app-operation",
       "status": "active",
       "surfaces": [
         "app",
@@ -2774,34 +2699,6 @@
       },
       "expensive": false,
       "effect": "project-mutation",
-      "status": "active",
-      "surfaces": [
-        "app",
-        "mcp"
-      ]
-    },
-    {
-      "name": "rename_project",
-      "description": "Rename a project. Defaults to the CURRENT project when `project` is omitted; otherwise pass a project id (from list_projects) or a directory path. The project's id and folder are unchanged. Returns {id, name, path}.",
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "name": {
-            "type": "string",
-            "description": "New human-facing project name."
-          },
-          "project": {
-            "type": "string",
-            "description": "Optional. Project id or path; defaults to the current project."
-          }
-        },
-        "required": [
-          "name"
-        ],
-        "additionalProperties": false
-      },
-      "expensive": false,
-      "effect": "app-operation",
       "status": "active",
       "surfaces": [
         "app",
@@ -4216,46 +4113,45 @@
         "app",
         "mcp"
       ]
-    },
-    {
-      "name": "manage_project",
-      "description": "List, open, or create ArtDaddy projects. An MCP session may begin with NO project open, and every other tool acts on the open one — so call this with action='list' and then action='open' before reading or editing a timeline. action='current' reports what is open.",
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "action": {
-            "type": "string"
-          },
-          "id": {
-            "type": "string"
-          },
-          "name": {
-            "type": "string"
-          },
-          "aspect": {
-            "type": "string"
-          },
-          "fps": {
-            "type": "number"
-          }
-        },
-        "required": [
-          "action"
-        ]
-      },
-      "expensive": false,
-      "effect": "app-operation",
-      "status": "active",
-      "surfaces": [
-        "mcp"
-      ]
     }
   ],
   "removed_tools": [
+    "duplicate_project",
+    "list_projects",
+    "new_project",
+    "open_project",
     "read_timeline_schema",
+    "rename_project",
     "video_describe",
     "video_get_storyboard"
   ],
+  "replaced_tools": {
+    "list_projects": {
+      "tool": "manage_project",
+      "action": "list",
+      "reply": "list_projects was replaced: call manage_project with action 'list'. Nothing was done."
+    },
+    "new_project": {
+      "tool": "manage_project",
+      "action": "create",
+      "reply": "new_project was replaced: call manage_project with action 'create'. Its shape is now `aspect`. Nothing was done."
+    },
+    "open_project": {
+      "tool": "manage_project",
+      "action": "open",
+      "reply": "open_project was replaced: call manage_project with action 'open'. Name the project by its project_id from action 'list'. Nothing was done."
+    },
+    "rename_project": {
+      "tool": "manage_project",
+      "action": "rename",
+      "reply": "rename_project was replaced: call manage_project with action 'rename'. Nothing was done."
+    },
+    "duplicate_project": {
+      "tool": "manage_project",
+      "action": "duplicate",
+      "reply": "duplicate_project was replaced: call manage_project with action 'duplicate'. Nothing was done."
+    }
+  },
   "effects": [
     {
       "id": "blur",

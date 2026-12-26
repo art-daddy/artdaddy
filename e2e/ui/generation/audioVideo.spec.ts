@@ -36,13 +36,13 @@ test.describe("generating video and audio", () => {
     const id = await qa.openProject("sweep_qa_gen_video");
     await qa.send("Make a four second establishing shot of a lighthouse");
     await expect(qa.pane.getByText("Generate a video")).toBeVisible({ timeout: 15_000 });
-    await expect(gen.priceLine).toHaveText("Up to 60 credits · you have 488 left", {
+    await expect(gen.priceLine).toHaveText("About 60 credits · you have 488 left", {
       timeout: 10_000,
     });
     // Priced as sent: the default model, four seconds, sound on (the default), and no resolution
     // (none was asked for, so none is sent and the server prices the model's first).
     expect(gen.desk.quotes.map((q) => q.args)).toEqual([
-      { backend_id: "veo-3.1-fast-generate-001", duration: 4, generate_audio: true },
+      { backend_id: "gemini-omni-1.2-flash", duration: 4, generate_audio: true },
     ]);
     await gen.allowButton.click();
     await expect(qa.reply("The clip is being made.")).toBeVisible({ timeout: 20_000 });
@@ -53,7 +53,7 @@ test.describe("generating video and audio", () => {
       duration: 4,
       aspect_ratio: "16:9",
       generate_audio: true,
-      backend_id: "veo-3.1-fast-generate-001",
+      backend_id: "gemini-omni-1.2-flash",
     });
     const pending = await gen.placeholder(id);
     expect(pending).toMatchObject({ kind: "video", status: "generating", duration_s: 4 });
@@ -84,7 +84,7 @@ test.describe("generating video and audio", () => {
     const id = await qa.openProject("sweep_qa_gen_voice");
     await qa.send("Record a short welcome narration");
     await expect(qa.pane.getByText("Generate a voiceover")).toBeVisible({ timeout: 15_000 });
-    await expect(gen.priceLine).toHaveText("Up to 3 credits · you have 488 left", {
+    await expect(gen.priceLine).toHaveText("About 3 credits · you have 488 left", {
       timeout: 10_000,
     });
     // The price depends on the script's length only, so only a stand-in of that length is sent:

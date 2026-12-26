@@ -7,14 +7,10 @@ import { reportProjectOpened, startHeartbeat } from "../api/appEvents";
 import { setAgentContext } from "../api/agentEvents";
 import { projectsRoot, registryPath } from "../tools/dataRoot";
 import { ProjectRegistry } from "../tools/project";
+import { resolveCanvas } from "../timeline/canvas";
+import { DEFAULT_CANVAS } from "../timeline/model";
 import { AUTO_ASPECT } from "./aspect";
 import { useEditor } from "./editor";
-
-const ASPECT: Record<string, [number, number]> = {
-  "9:16": [1080, 1920],
-  "16:9": [1920, 1080],
-  "1:1": [1080, 1080],
-};
 
 /** A ProjectRegistry over the co-located app-data root, using the Tauri fs.
  *  Lazy-imports TauriFs so the browser bundle / tests never load Tauri plugins. */
@@ -46,7 +42,13 @@ interface ProjectsState {
   loading: boolean;
   error: string | null;
   refresh: () => Promise<void>;
-  create: (name: string, aspect?: string, fps?: number, at?: string) => Promise<ProjectSummary>;
+  create: (
+    name: string,
+    aspect?: string,
+    fps?: number,
+    at?: string,
+    quality?: string,
+  ) => Promise<ProjectSummary>;
   open: (id: string) => Promise<ProjectSummary>;
   rename: (id: string, name: string) => Promise<void>;
   duplicate: (id: string, name?: string) => Promise<ProjectSummary>;
@@ -92,12 +94,24 @@ export const useProjects = create<ProjectsState>((set, get) => ({
     }
   },
 
-  create: async (name, aspect = AUTO_ASPECT, fps = 30, at) => {
+  create: async (name, aspect = AUTO_ASPECT, fps = 30, at, quality) => {
     const reg = await localRegistry();
     // "Auto": the default canvas until the first video clip says otherwise (timeline/canvasAuto.ts).
     const auto = aspect === AUTO_ASPECT;
-    const [w, h] = ASPECT[auto ? "9:16" : aspect] ?? ASPECT["9:16"];
-    const { id, dir } = await reg.createProject(name, { width: w, height: h, fps }, "", at, auto);
+    // Every shape, size and rate is the one canvas resolver's (timeline/canvas.ts), which the agent's manage_project offers
+    // too: a shape it does not know is refused, never made as 9:16 (MCP's create did that to 4:3 until it was).
+    const canvas = resolveCanvas(
+      { aspect_ratio: auto ? "9:16" : aspect, quality, fps },
+      DEFAULT_CANVAS,
+    );
+    if ("error" in canvas) throw new Error(canvas.error);
+    const { id, dir } = await reg.createProject(
+      name,
+      { width: canvas.width, height: canvas.height, fps: canvas.fps },
+      "",
+      at,
+      auto,
+    );
     await reg.register({ id, name, path: dir, lastOpenedAt: new Date().toISOString() }, true);
     const summary = await summaryOf(reg, id);
     await get().refresh();

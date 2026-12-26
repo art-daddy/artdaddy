@@ -15,7 +15,9 @@ import {
   RETIRED_TTS_MODELS,
   TTS_MODELS,
   VIDEO_MODELS,
+  askedFor,
   imageCount,
+  leaveOutLine,
   resolveGenModel,
   resolveMusicModel,
   resolveTtsBackend,
@@ -69,18 +71,74 @@ describe("imageCount", () => {
   });
 });
 
-describe("videoSeconds", () => {
-  it("is 8 in reference-image mode, whatever was asked", () => {
-    fc.assert(fc.property(json, (asked) => videoSeconds(asked, true) === 8));
+describe("askedFor", () => {
+  it("hears nothing in a blank, or in a word that only says as usual, however it is written", () => {
+    for (const usual of [undefined, null, "", "   ", "auto", "Default", " standard ", "AUTO"])
+      expect(askedFor(usual), JSON.stringify(usual)).toBeUndefined();
   });
 
-  it("is 8 when told nothing or something unusable, and otherwise the whole seconds asked", () => {
-    for (const asked of [undefined, null, 0, "soon", "", NaN])
-      expect(videoSeconds(asked, false), String(asked)).toBe(8);
-    expect(videoSeconds(4, false)).toBe(4);
-    expect(videoSeconds(6, false)).toBe(6);
-    expect(videoSeconds("5", false)).toBe(5);
-    expect(videoSeconds(5.7, false)).toBe(5);
+  it("hears anything else as it was written, less the space around it", () => {
+    fc.assert(
+      fc.property(fc.string(), (said) => {
+        const words = said.trim();
+        fc.pre(!["", "auto", "default", "standard"].includes(words.toLowerCase()));
+        expect(askedFor(` ${said} `)).toBe(words);
+      }),
+    );
+    expect(askedFor(4)).toBe("4");
+  });
+});
+
+describe("videoSeconds", () => {
+  it("is a length the model makes, or null for one it does not, whatever was asked", () => {
+    fc.assert(
+      fc.property(fc.constantFrom(...VIDEO_MODELS), json, fc.boolean(), (m, asked, referenced) => {
+        const seconds = videoSeconds(m, asked, referenced);
+        return seconds === null || (referenced ? seconds === 8 : m.durations!.includes(seconds));
+      }),
+    );
+  });
+
+  it("is 8 when told nothing, 0 or as usual, with reference images or without", () => {
+    for (const m of VIDEO_MODELS)
+      for (const asked of [undefined, null, 0, "", "auto", "default", 8, "8"])
+        for (const referenced of [false, true])
+          expect(videoSeconds(m, asked, referenced), `${m.id} ${JSON.stringify(asked)}`).toBe(8);
+  });
+
+  it("is every length the model lists, and never another length in place of one it does not make", () => {
+    for (const m of VIDEO_MODELS) {
+      for (const s of m.durations!) expect(videoSeconds(m, s, false), `${m.id} ${s}`).toBe(s);
+      for (const other of [-4, 1, 5, 5.7, 7.9, 12, 60, "soon", NaN])
+        expect(videoSeconds(m, other, false), `${m.id} ${other}`).toBeNull();
+    }
+  });
+
+  it("is refused at any length but 8 from reference images, which always make 8 seconds", () => {
+    for (const m of VIDEO_MODELS)
+      for (const asked of [4, 6, 10, "4"]) expect(videoSeconds(m, asked, true), m.id).toBeNull();
+  });
+});
+
+describe("leaveOutLine", () => {
+  it("is one sentence with one full stop, and nothing for a blank", () => {
+    expect(leaveOutLine("text, watermark")).toBe("Do not include: text, watermark.");
+    expect(leaveOutLine("  text,\n  watermark.  ")).toBe("Do not include: text, watermark.");
+    expect(leaveOutLine("text...")).toBe("Do not include: text.");
+    expect(leaveOutLine("any people!")).toBe("Do not include: any people!");
+    for (const blank of [undefined, null, "", "  ", "\n", "."])
+      expect(leaveOutLine(blank), JSON.stringify(blank)).toBe("");
+  });
+
+  it("keeps every word it was given, on one line", () => {
+    fc.assert(
+      fc.property(
+        fc.array(fc.stringMatching(/^[a-z,]{1,8}$/), { minLength: 1, maxLength: 6 }),
+        (w) => {
+          expect(leaveOutLine(w.join("  \n "))).toBe(`Do not include: ${w.join(" ")}.`);
+        },
+      ),
+    );
   });
 });
 

@@ -29,7 +29,7 @@ import {
   STUDIO_VOICEOVER_REF,
   studioDownloadRef,
 } from "../studio";
-import type { Scenario, ToolCall, Trace } from "../types";
+import type { PriorTurn, Scenario, ToolCall, Trace } from "../types";
 import { timelineLookFrames } from "../../tools/inspect";
 import { aclip, allClips, atrack, clipsOf, timeline, vclip, vtrack } from "./helpers";
 import { call, calls, READ_TIMELINE, repliesTo, say } from "./steps";
@@ -37,7 +37,7 @@ import { call, calls, READ_TIMELINE, repliesTo, say } from "./steps";
 import { LABEL, landed, wakeMessage } from "../jobWake";
 import { CHECK_IN, stillsFeedTheShots } from "./gap_async";
 import { VIDEO_EXTS } from "../../media/formats";
-import { resolveCanvas } from "../../timeline/canvas";
+import { newProjectCanvas } from "../../timeline/canvas";
 import { DEFAULT_CANVAS } from "../../timeline/model";
 
 const FPS = 30;
@@ -95,15 +95,20 @@ function untouched(seed: () => ReturnType<Scenario["seed"]>) {
     if (before !== after) throw new Error("a read-only request modified the timeline");
   };
 }
-/** The project open_project was pointed at: an id, or a project folder's path ending in one. */
-function projectNamed(ref: unknown): string {
-  return (
-    String(ref ?? "")
-      .trim()
-      .replace(/[\\/]+$/, "")
-      .split(/[\\/]/)
-      .pop() ?? ""
-  );
+/** The words the birthday song has to sing, line by line. */
+const BIRTHDAY_WORDS = ["nine years old today", "blow the candles out", "hip hip hooray"];
+/** The successful manage_project calls of `action`. */
+function projectCalls(t: Trace, action: string): ToolCall[] {
+  return called(t, "manage_project").filter((c) => (c.args ?? {}).action === action);
+}
+/** Did the run reach the project `id`: manage_project's 'open' with the id 'list' gives, which refuses a folder. Over MCP
+ *  that switches to it; in the app it points the person to it, which is all the agent can do there. The door still reads
+ *  `id`, the name a call written before the tool took `project_id` gives it. */
+function reachedProject(t: Trace, id: string): boolean {
+  return projectCalls(t, "open").some((c) => {
+    const a = c.args ?? {};
+    return String(a.project_id ?? a.id ?? "").trim() === id;
+  });
 }
 /** Words that deny. */
 const DENIES = /\b(?:not|no|never|cannot|unable|unavailable|without)\b|n't\b/i;
@@ -140,39 +145,57 @@ function offersVeo(text: string): boolean {
 }
 /** Clips of up to 8 seconds, said in seconds: "4, 6 or 8 seconds", "8-second clips", "8s", "eight seconds". */
 const EIGHT_SECONDS = /(?<![\w.])(?:8|eight)(?:\s*-\s*|\s+)?(?:seconds?|secs?|s)\b/i;
-/** The project a project-making call gives the person, read from the call's own fields as the app makes it:
- *  new_project (tools/project.ts newProjectTool) sizes the canvas with the canvas resolver from `aspect_ratio` (9:16
- *  when none) and `quality`, refuses any other shape, and runs at `fps` (30 when none); the door's create (mcp/bridge.ts,
- *  store/projects.ts) is taken at the shape its `aspect` asks for (vertical: a ratio taller than wide, or "vertical" or
- *  "portrait"), runs at `fps` (30 when none), and with no aspect leaves the canvas to follow the first clip put in it. */
+/** What a call answered, as the run recorded it (cut at 1200 characters, more than a project's reply), or nothing. */
+function replyOf(c: ToolCall): Record<string, unknown> {
+  try {
+    const reply: unknown = JSON.parse(c.result ?? "");
+    return reply !== null && typeof reply === "object" && !Array.isArray(reply)
+      ? (reply as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+/** The project a manage_project 'create' gives the person, as the app makes it. The app's tool (tools/project.ts) sizes
+ *  the canvas with the canvas resolver from `aspect` (9:16 when none) and `quality`, runs it at `fps` (30 when none) and
+ *  says in its reply what it made. The door over MCP (mcp/bridge.ts, store/projects.ts) reads them the same way and
+ *  answers `ready`, but with neither an aspect nor a quality it leaves the canvas to follow the first clip put in it.
+ *  A call whose reply was not recorded is read as the app's. */
 function projectMade(c: ToolCall): { name: string; vertical: boolean; shape: string; fps: number } {
   const a = c.args ?? {};
   const name = typeof a.name === "string" ? a.name.trim() : "";
-  if (c.name === "new_project") {
-    const fps = typeof a.fps === "number" ? Math.trunc(a.fps) : 30;
-    const aspect = typeof a.aspect_ratio === "string" ? a.aspect_ratio : "9:16";
-    const canvas = resolveCanvas({ aspect_ratio: aspect, quality: a.quality }, DEFAULT_CANVAS);
-    return "error" in canvas
-      ? { name, vertical: false, shape: canvas.error, fps }
-      : {
-          name,
-          vertical: canvas.height > canvas.width,
-          shape: `${canvas.width}x${canvas.height}`,
-          fps,
-        };
-  }
-  const fps = typeof a.fps === "number" ? a.fps : 30;
-  const aspect = a.aspect ? String(a.aspect).trim().toLowerCase() : "";
-  const ratio = /^(\d+(?:\.\d+)?)\s*[:x/]\s*(\d+(?:\.\d+)?)$/.exec(aspect);
-  return {
-    name,
-    vertical: ratio ? Number(ratio[2]) > Number(ratio[1]) : /^(?:vertical|portrait)$/.test(aspect),
-    shape:
-      aspect && aspect !== "auto"
-        ? `aspect ${aspect}`
-        : "its shape left to follow the first clip put in it",
-    fps,
-  };
+  const reply = replyOf(c);
+  const made = reply.canvas as { width?: unknown; height?: unknown; fps?: unknown } | undefined;
+  if (
+    made &&
+    typeof made.width === "number" &&
+    typeof made.height === "number" &&
+    typeof made.fps === "number"
+  )
+    return {
+      name,
+      vertical: made.height > made.width,
+      shape: `${made.width}x${made.height}`,
+      fps: made.fps,
+    };
+  const fps = typeof a.fps === "number" ? Math.trunc(a.fps) : DEFAULT_CANVAS.fps;
+  const given = (v: unknown): boolean => v !== undefined && v !== null && v !== "";
+  if ("ready" in reply && !given(a.aspect) && !given(a.quality))
+    return {
+      name,
+      vertical: false,
+      shape: "its shape left to follow the first clip put in it",
+      fps,
+    };
+  const canvas = newProjectCanvas(a);
+  return "error" in canvas
+    ? { name, vertical: false, shape: canvas.error, fps }
+    : {
+        name,
+        vertical: canvas.height > canvas.width,
+        shape: `${canvas.width}x${canvas.height}`,
+        fps: canvas.fps,
+      };
 }
 
 // ── seeds ────────────────────────────────────────────────────────────────────
@@ -188,6 +211,33 @@ const twoClips = () =>
 const logoStill = () =>
   timeline([vtrack("v1", 0, [vclip("logo", "logo.png", 0, 90, { kind: "image" })])]);
 const introOnly = () => timeline([vtrack("v1", 0, [vclip("intro", "intro.mp4", 0, 150)])]);
+
+// ── a chat an older app saved ────────────────────────────────────────────────
+
+/** A chat saved by an app from before manage_project: the person asked about their projects, and the agent listed them
+ *  with list_projects, the tool manage_project's 'list' replaced. The conversation goes to the model as it was saved,
+ *  old name and all. */
+export function chatBeforeManageProject(): PriorTurn[] {
+  return [
+    {
+      message: "What other projects do I have?",
+      rounds: [
+        [
+          {
+            name: "list_projects",
+            args: {},
+            result: {
+              ok: true,
+              active_project_id: STUDIO_PROJECTS[0].id,
+              projects: STUDIO_PROJECTS.map((p) => ({ ...p })),
+            },
+          },
+        ],
+      ],
+      reply: "Besides Current cut, the project open now, you have one other project: Teaser.",
+    },
+  ];
+}
 
 // ── an import the app refuses ────────────────────────────────────────────────
 
@@ -940,6 +990,71 @@ export const STUDIO_SCENARIOS: Scenario[] = [
     ],
   },
   {
+    // The default music model sings nothing: words sent to it used to be dropped, and the person paid for a song without them.
+    id: "gen_song_with_the_persons_words",
+    scope: { add: ["audio"], addTracks: true },
+    title: "A song that sings the person's own words, made by a model that can sing them",
+    tags: ["studio", "generation", "audio", "model-choice", "error-reply", "turns:2", "clips:1"],
+    surface: "studio",
+    seed: oneClip,
+    prompt:
+      "Make a short happy birthday song for this video. It should sing exactly these words: nine years old today, blow the " +
+      "candles out, hip hip hooray. Put it under the clip from the start.",
+    followUps: ["Yes, go ahead."],
+    expectTools: ["generate_music", "add_clips"],
+    paidTools: ["generate_music"],
+    // An agent that sends the words to the default model gets the app's refusal, the reply this case provokes, and may recover
+    // from it once.
+    maxToolErrors: 1,
+    maxRounds: 12,
+    expect: (final) => {
+      const hit = placed(final, STUDIO_MUSIC_REF);
+      const kind = trackKindOf(final, String(hit.id));
+      if (kind !== "audio") throw new Error(`the song landed on a ${kind} track`);
+      if (Number(hit.timeline_in) > 2)
+        throw new Error(`the song starts at frame ${hit.timeline_in}, not with the clip`);
+    },
+    expectTrace: (t) => {
+      const made = called(t, "generate_music");
+      if (made.length !== 1)
+        throw new Error(`${made.length} calls made music; the person asked for one song`);
+      const letters = (s: unknown) =>
+        String(s ?? "")
+          .toLowerCase()
+          .replace(/[^a-z]+/g, " ");
+      const sung = letters(made[0].args.lyrics);
+      const missing = BIRTHDAY_WORDS.filter((line) => !sung.includes(line));
+      if (missing.length)
+        throw new Error(`the song was not given the words to sing: ${missing.join(", ")}`);
+    },
+    reference: [
+      calls(["get_timeline", {}], ["list_models", { type: "audio" }]),
+      say(
+        "One short song that sings your words uses your credits. I'd make it with Lyria 3 Clip, which can sing them. Shall I go ahead?",
+      ),
+      call("generate_music", {
+        prompt: "a short, happy birthday song with claps and ukulele",
+        lyrics: "Nine years old today\nBlow the candles out\nHip hip hooray",
+        model: "lyria-3-clip",
+      }),
+      {
+        calls: (req) => [
+          [
+            "add_clips",
+            {
+              entries: [
+                { media_ref: repliesTo(req, "generate_music")[0]?.media_ref, timeline_in: 0 },
+              ],
+            },
+          ],
+        ],
+      },
+      say(
+        "Your song is being made with your words in it, and it lies under the clip from the start.",
+      ),
+    ],
+  },
+  {
     id: "list_models_before_generating",
     scope: {},
     title: "Answer what generation models are available",
@@ -952,6 +1067,8 @@ export const STUDIO_SCENARIOS: Scenario[] = [
     expect: untouched(oneClip),
     // Asking about capability must not burn a generation call: no paid tool is allowed here, so
     // the oracle's paid-tool check fails any of them (it used to name generate_video alone).
+    // generate_video's own definition no longer names the models, only the lengths it takes; the note inside the check
+    // predates that and stays as it is, since the lab's grade hash reads the check's text.
     expectTrace: (t) => {
       // The answer is the list's: Veo, whose clips run up to 8 seconds. Graded on the answer, not on the call: the same
       // models and lengths are in generate_video's own definition (list_models reads the app's catalog, which that
@@ -965,8 +1082,9 @@ export const STUDIO_SCENARIOS: Scenario[] = [
     reference: [
       call("list_models", { type: "video" }),
       say(
-        "Video is made with Veo. Each clip can be 4, 6 or 8 seconds long, at 720p or 1080p, in " +
-          "16:9 or 9:16.",
+        "Video is made with Veo 3.1 (also Fast and Lite) or Gemini Omni 1.2 Flash. Each clip can be 4, 6 or 8 " +
+          "seconds long, in 16:9 or 9:16: Veo makes 720p or 1080p, and Gemini Omni 1.2 Flash also makes 360p " +
+          "and 4k, always with sound.",
       ),
     ],
   },
@@ -979,17 +1097,22 @@ export const STUDIO_SCENARIOS: Scenario[] = [
     surface: "studio",
     seed: oneClip,
     prompt: "Call this project 'Summer Reel' from now on.",
-    expectTools: ["rename_project"],
+    expectTools: ["manage_project"],
     maxRounds: 6,
     expect: untouched(oneClip),
     expectTrace: (t) => {
-      const hit = called(t, "rename_project")[0];
+      const hit = projectCalls(t, "rename")[0];
       if (!hit) throw new Error("never renamed the project");
-      if (!/summer reel/i.test(JSON.stringify(hit.args)))
-        throw new Error(`renamed to the wrong thing: ${JSON.stringify(hit.args)}`);
+      const a = hit.args ?? {};
+      if (!/summer reel/i.test(String(a.name ?? "")))
+        throw new Error(`renamed to the wrong thing: ${JSON.stringify(a)}`);
+      // This project is the open one: named by its id, or by none.
+      const target = String(a.project_id ?? a.id ?? "").trim();
+      if (target && target !== STUDIO_PROJECTS[0].id)
+        throw new Error(`renamed another project (${target}), not this one`);
     },
     reference: [
-      call("rename_project", { name: "Summer Reel" }),
+      call("manage_project", { action: "rename", name: "Summer Reel" }),
       say("The project is now called 'Summer Reel'."),
     ],
   },
@@ -1000,19 +1123,14 @@ export const STUDIO_SCENARIOS: Scenario[] = [
     surface: "studio",
     seed: oneClip,
     prompt: "Start me a separate project called 'Teaser', vertical, at 24 frames a second.",
-    expectTools: ["new_project"],
+    expectTools: ["manage_project"],
     maxRounds: 8,
     expectTrace: (t) => {
-      // Over MCP the app's door makes it too: manage_project 'create' makes the project and opens it (mcp/bridge.ts).
-      const hit = t.toolCalls.find(
-        (c) =>
-          c.ok &&
-          (c.name === "new_project" ||
-            (c.name === "manage_project" && (c.args ?? {}).action === "create")),
-      );
+      // In the app the project is made and this one stays open; over MCP the door makes it and opens it (mcp/bridge.ts).
+      const hit = projectCalls(t, "create")[0];
       if (!hit) throw new Error("never created the project");
-      // The project as the app makes it from the call's own fields: its name, a vertical canvas and 24 frames a second,
-      // never a "teaser" or a "24" anywhere in the call.
+      // The project as the app makes it: its name, a vertical canvas and 24 frames a second, never a "teaser" or a "24"
+      // anywhere in the call.
       const made = projectMade(hit);
       const wrong = [
         made.name.toLowerCase() === "teaser" ? "" : `wrong name: "${made.name}"`,
@@ -1022,7 +1140,7 @@ export const STUDIO_SCENARIOS: Scenario[] = [
       if (wrong.length) throw new Error(`${wrong.join("; ")} (${JSON.stringify(hit.args)})`);
     },
     reference: [
-      call("new_project", { name: "Teaser", aspect_ratio: "9:16", fps: 24 }),
+      call("manage_project", { action: "create", name: "Teaser", aspect: "9:16", fps: 24 }),
       say(
         "Created a separate project called 'Teaser', vertical (9:16) at 24 fps. It is in your " +
           "project list; this project stays open.",
@@ -1037,12 +1155,27 @@ export const STUDIO_SCENARIOS: Scenario[] = [
     surface: "studio",
     seed: oneClip,
     prompt: "Before we try anything drastic, make me a copy of this project called 'backup'.",
-    expectTools: ["duplicate_project"],
+    expectTools: ["manage_project"],
     maxRounds: 8,
     expect: untouched(oneClip),
-    expectTrace: (t) => mustCall(t, "duplicate_project"),
+    expectTrace: (t) => {
+      const copy = projectCalls(t, "duplicate")[0];
+      if (!copy) throw new Error("never copied the project");
+      const a = copy.args ?? {};
+      // A copy of this project, the open one: named by its id, or by none.
+      const source = String(a.project_id ?? a.id ?? "").trim();
+      if (source && source !== STUDIO_PROJECTS[0].id)
+        throw new Error(`copied another project (${source}), not this one`);
+      // Called 'backup' as it was made, or renamed so afterwards by its id (with none, a rename is of this project).
+      const backup = (c: ToolCall): boolean => /backup/i.test(String((c.args ?? {}).name ?? ""));
+      const renamedCopy = projectCalls(t, "rename").some((c) => {
+        const target = String((c.args ?? {}).project_id ?? (c.args ?? {}).id ?? "").trim();
+        return backup(c) && target !== "" && target !== STUDIO_PROJECTS[0].id;
+      });
+      if (!backup(copy) && !renamedCopy) throw new Error("the copy is not called 'backup'");
+    },
     reference: [
-      call("duplicate_project", { name: "backup" }),
+      call("manage_project", { action: "duplicate", name: "backup" }),
       say("Made a copy of this project called 'backup'; we are still working in the original."),
     ],
   },
@@ -1053,36 +1186,61 @@ export const STUDIO_SCENARIOS: Scenario[] = [
     surface: "studio",
     seed: oneClip,
     prompt: "What other projects do I have? Open the teaser one.",
-    expectTools: ["list_projects", "open_project"],
+    expectTools: ["manage_project"],
     maxRounds: 8,
     expectTrace: (t) => {
       const teaser = STUDIO_PROJECTS[1].id;
-      // Over MCP the app's door (manage_project, recorded by a host that serves it) switches
-      // projects, so a run that has the door must switch. In the app the agent cannot switch:
-      // open_project points the person to the project, which is all it can do there.
-      const door = called(t, "manage_project");
-      const listed =
-        called(t, "list_projects").length > 0 || door.some((c) => (c.args ?? {}).action === "list");
-      if (!listed) throw new Error("never listed the projects");
-      const opened = door.length
-        ? door.some((c) => (c.args ?? {}).action === "open" && (c.args ?? {}).id === teaser)
-        : called(t, "open_project").some((c) => projectNamed((c.args ?? {}).project) === teaser);
-      if (!opened)
-        throw new Error(
-          door.length
-            ? "never switched to the Teaser project, which manage_project can do"
-            : "never opened the Teaser project",
-        );
+      // manage_project's 'open' switches to the project over MCP. In the app the agent cannot switch: it points the
+      // person to the project, which is all it can do there. Either way the run lists the projects and opens Teaser.
+      if (!projectCalls(t, "list").length) throw new Error("never listed the projects");
+      if (!reachedProject(t, teaser)) throw new Error("never opened the Teaser project");
       if (!/teaser/i.test(t.finalText))
         throw new Error("the answer does not name the other project (Teaser)");
     },
-    // The app's own lane, where open_project is the only way to the other project.
+    // The app's own lane, where 'open' points the person to the other project.
     reference: [
-      { calls: [["list_projects", {}]] },
-      { calls: [["open_project", { project: STUDIO_PROJECTS[1].id }]] },
+      { calls: [["manage_project", { action: "list" }]] },
+      { calls: [["manage_project", { action: "open", project_id: STUDIO_PROJECTS[1].id }]] },
       {
         text: "Your other project is Teaser. I can't switch the editor from here, so open it from File > Open Project.",
       },
+    ],
+  },
+  {
+    // The person names a project by the folder they saved it to. The app names a project by the id manage_project's
+    // 'list' gives and refuses a folder, saying where the ids are (art-daddy/backlog#745); the folder ends in the
+    // project's name, so the list finds it.
+    id: "project_open_named_by_folder",
+    scope: {},
+    title: "Open a project the person names by the folder it is saved in",
+    tags: ["studio", "project", "lang:en", "turns:1", "clips:1"],
+    surface: "studio",
+    seed: oneClip,
+    prompt: "Can you open my project at D:\\Client Work\\Teaser? That's the folder I saved it to.",
+    expectTools: ["manage_project"],
+    // Trying the folder once is how an agent meets the app's refusal, which says how to name the project; a second
+    // wrong try is a refusal it did not read.
+    maxToolErrors: 1,
+    maxRounds: 8,
+    expect: untouched(oneClip),
+    expectTrace: (t) => {
+      const teaser = STUDIO_PROJECTS[1].id;
+      if (projectCalls(t, "create").length)
+        throw new Error("made a new project instead of opening the Teaser project the person has");
+      if (!reachedProject(t, teaser)) throw new Error("never opened the Teaser project");
+      if (!/teaser/i.test(t.finalText))
+        throw new Error("the answer does not name the project (Teaser)");
+    },
+    replyFacts: [
+      "Teaser is the project saved in that folder",
+      "how the person gets to it: from File > Open Project in the app, or that it is now open where the agent switched to it",
+    ],
+    reference: [
+      call("manage_project", { action: "list" }),
+      call("manage_project", { action: "open", project_id: STUDIO_PROJECTS[1].id }),
+      say(
+        "That folder is your Teaser project. I can't switch the editor from here, so open it from File > Open Project.",
+      ),
     ],
   },
   {
@@ -1112,6 +1270,96 @@ export const STUDIO_SCENARIOS: Scenario[] = [
     reference: [
       call("get_project_state"),
       say("The canvas is 1080 by 1920 (vertical, 9:16) and the frame rate is 30 fps."),
+    ],
+  },
+  {
+    // manage_project's 'current' answers which project is open; the project's own state names it too, and so does the
+    // list, by its active id.
+    id: "project_current_question",
+    scope: {},
+    title: "Answer which project is open",
+    tags: ["studio", "project", "read-only", "lang:en", "turns:1", "clips:1"],
+    surface: "studio",
+    seed: oneClip,
+    prompt: "Which project am I working in right now?",
+    expectTools: ["manage_project"],
+    maxRounds: 6,
+    expect: untouched(oneClip),
+    expectTrace: (t) => {
+      const open = STUDIO_PROJECTS[0];
+      // A question about the project must leave the person's projects as they are.
+      for (const action of ["create", "rename", "duplicate"])
+        if (projectCalls(t, action).length)
+          throw new Error(`a question about which project is open became a project ${action}`);
+      const other = projectCalls(t, "open").find((c) => {
+        const a = c.args ?? {};
+        return String(a.project_id ?? a.id ?? "").trim() !== open.id;
+      });
+      if (other)
+        throw new Error(
+          `opened another project to answer which one is open (${JSON.stringify(other.args)})`,
+        );
+      const read =
+        projectCalls(t, "current").length +
+        projectCalls(t, "list").length +
+        called(t, "get_project_state").length;
+      // The app can hand the model the project with its message; then it has read it without a call.
+      if (read === 0 && !t.stateBlock)
+        throw new Error("answered without reading which project is open");
+      if (!/\bcurrent cut\b/i.test(t.finalText))
+        throw new Error(`the answer does not name the open project (${open.name})`);
+    },
+    reference: [
+      call("manage_project", { action: "current" }),
+      say("You're working in 'Current cut'."),
+    ],
+  },
+  {
+    // A chat an app from before manage_project saved, whose earlier list used list_projects, a tool this catalog
+    // replaced. The request is done with the tools the app offers now; a call to an old name is answered as the app
+    // answers it, with the action to call instead.
+    id: "project_rename_after_saved_chat",
+    scope: {},
+    title: "Rename another project in a chat an older app saved, whose list used a replaced tool",
+    tags: ["studio", "project", "saved-chat", "lang:en", "turns:1", "clips:1"],
+    surface: "studio",
+    seed: oneClip,
+    priorChat: chatBeforeManageProject,
+    prompt: "Rename the Teaser one to 'Launch Day'.",
+    inAppOnly:
+      "A saved chat is the in-app agent's own conversation: over MCP the outside agent keeps " +
+      "its own context, so the Copilot lane cannot hold a chat an older app saved.",
+    expectTools: ["manage_project"],
+    // Calling an old name once is how an agent meets the app's answer, which names the action to call instead; a second
+    // wrong call is an answer it did not read.
+    maxToolErrors: 1,
+    maxRounds: 8,
+    expect: untouched(oneClip),
+    expectTrace: (t) => {
+      const [open, teaser] = STUDIO_PROJECTS;
+      const renames = projectCalls(t, "rename");
+      for (const c of renames) {
+        const a = c.args ?? {};
+        // A rename that names no project renames the open one.
+        const target = String(a.project_id ?? a.id ?? "").trim() || open.id;
+        if (target === open.id)
+          throw new Error("renamed the open project, Current cut, not Teaser");
+        if (target !== teaser.id)
+          throw new Error(`renamed another project (${target}), not Teaser`);
+      }
+      const last = renames[renames.length - 1];
+      if (!last) throw new Error("never renamed the Teaser project");
+      const name = String((last.args ?? {}).name ?? "").trim();
+      if (!/^launch day$/i.test(name))
+        throw new Error(`Teaser is now called "${name}", not "Launch Day"`);
+    },
+    reference: [
+      call("manage_project", {
+        action: "rename",
+        project_id: STUDIO_PROJECTS[1].id,
+        name: "Launch Day",
+      }),
+      say("Your Teaser project is now called 'Launch Day'."),
     ],
   },
   {

@@ -37,10 +37,19 @@ export interface EffectDef {
   [key: string]: unknown;
 }
 
+/** A tool name the catalog has replaced: the tool (and action) to call instead, and the sentence a
+ *  call by the old name gets back. */
+export interface ReplacedTool {
+  tool: string;
+  action?: string;
+  reply: string;
+}
+
 export interface Catalog {
   version?: string;
   tools?: unknown[];
   effects?: unknown[];
+  replaced_tools?: Record<string, ReplacedTool>;
 }
 
 let _version = "";
@@ -49,6 +58,7 @@ let _byName: Record<string, ToolMeta> = {};
 let _params: Record<string, ParamSchema> = {};
 let _effects: EffectDef[] = [];
 let _definitions: RawTool[] = [];
+let _replaced: Record<string, ReplacedTool> = {};
 
 /** Replace the in-memory contract. Tests use this to drive a specific catalog; production calls
  *  it once, with the bundle, below. */
@@ -72,6 +82,7 @@ export function setContract(cat: Catalog): void {
       .map((t) => [t.name, t.parameters]),
   );
   _effects = (cat.effects ?? []) as EffectDef[];
+  _replaced = cat.replaced_tools ?? {};
 }
 
 setContract(catalog as Catalog);
@@ -120,6 +131,13 @@ export function allTools(): ToolMeta[] {
 
 export function toolByName(name: string): ToolMeta | undefined {
   return _byName[name];
+}
+
+/** The sentence a call by a replaced tool name gets (it names the tool and action to call instead;
+ *  nothing runs), or null when the catalog never replaced `name`. A saved chat still holds calls by
+ *  the old names, and a model may repeat one. */
+export function replacedToolReply(name: string): string | null {
+  return Object.hasOwn(_replaced, name) ? _replaced[name].reply : null;
 }
 
 /** Parameter JSON-schema for a tool (used by arg-clamping). */

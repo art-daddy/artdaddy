@@ -44,7 +44,7 @@ import { capToolResult } from "../agent/truncate";
 import type { TranscriptPart, TranscriptRequest } from "../api/types";
 import { authedFetch } from "../api/auth";
 import { attachmentsFromUploads } from "../components/chatMedia";
-import { catalogIdentity } from "../contract";
+import { catalogIdentity, replacedToolReply } from "../contract";
 import { DEFAULT_EFFORT } from "../store/chatControls";
 import { requestsForHistory, buildRequests, type Turn } from "../store/chatTranscript";
 import { persistSession } from "../store/transcriptFile";
@@ -972,7 +972,10 @@ export async function driveScenario(
       runTool: async (name, args, trace) => {
         const a = (args ?? {}) as Record<string, unknown>;
         const startMs = now();
-        if (!recovery && !registry.has(name)) {
+        // A name the catalog replaced gets the app's own answer (tools/host.ts, store/chat.ts): the sentence naming
+        // the tool and action to call instead. That is a real tool error, not a gap in this harness.
+        const replaced = !recovery && !registry.has(name) ? replacedToolReply(name) : null;
+        if (!recovery && !replaced && !registry.has(name)) {
           toolCalls.push({
             round: rounds,
             turn,
@@ -987,9 +990,11 @@ export async function driveScenario(
         }
         if (prior && name === "read_file") await writeChatFile();
         const r = (
-          recovery
-            ? await recovery.execute(name, a, rounds)
-            : await registry.run(name, a, trace.context, trace)
+          replaced
+            ? { ok: false, error: replaced }
+            : recovery
+              ? await recovery.execute(name, a, rounds)
+              : await registry.run(name, a, trace.context, trace)
         ) as {
           ok?: boolean;
           error?: string;

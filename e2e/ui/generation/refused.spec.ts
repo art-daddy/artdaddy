@@ -30,7 +30,7 @@ test.describe("a paid generation that is refused", () => {
       qa.page.getByRole("button", { name: "0 cr — Join our Discord to get more" }),
     ).toBeVisible();
     await qa.send("Make an opening picture of a paper boat");
-    await expect(gen.priceLine).toHaveText("Up to 24 credits · you have 0 left", {
+    await expect(gen.priceLine).toHaveText("About 24 credits · you have 0 left", {
       timeout: 15_000,
     });
     await gen.allowButton.click();
@@ -69,7 +69,7 @@ test.describe("a paid generation that is refused", () => {
     );
     const id = await qa.openProject("sweep_qa_gen_wall");
     await qa.send("Make an opening picture of a paper boat");
-    await expect(gen.priceLine).toHaveText("Up to 24 credits · you have 488 left", {
+    await expect(gen.priceLine).toHaveText("About 24 credits · you have 488 left", {
       timeout: 15_000,
     });
     // The server's balance now says what its refusal says.
@@ -118,7 +118,7 @@ test.describe("a paid generation that is refused", () => {
     const id = await qa.openProject("sweep_qa_gen_toobig");
     await expect(qa.page.getByText("5 cr left")).toBeVisible();
     await qa.send("Make an opening picture of a paper boat");
-    await expect(gen.priceLine).toHaveText("Up to 24 credits · you have 5 left", {
+    await expect(gen.priceLine).toHaveText("About 24 credits · you have 5 left", {
       timeout: 15_000,
     });
     await gen.allowButton.click();

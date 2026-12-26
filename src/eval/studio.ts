@@ -22,6 +22,7 @@
 //   3. Its facts are FIXED and exported, so a grader asserts the model carried
 //      THIS bbox / THIS moment through, not merely that it called something.
 import type { ClientToolRegistry, ToolHandler } from "../tools/registry";
+import { missingClipMessage } from "../contract/params";
 import {
   mediaLookTimes,
   planTimelineLook,
@@ -29,24 +30,19 @@ import {
   visibleClips,
 } from "../tools/inspect";
 import { GRID_NOTE } from "../tools/inspectOverlay";
+import { isSafeProjectId } from "../tools/dataRoot";
+import { projectNotFound, projectRefProblem, refuseProjectRef } from "../tools/projectRef";
 import { slimMetadata } from "../tools/net";
 import { resolveRenderPlan } from "../timeline/renderPlan";
+import { newProjectCanvas } from "../timeline/canvas";
 import type { Timeline } from "../timeline/model";
 import { kindOf } from "../media/formats";
 import { isWebUrl } from "../../scripts/webUrl.mjs";
 import { registerJourneyStubs, type JourneyState } from "./journey";
 import { clipKind } from "../timeline/helpers";
-import {
-  audioModelsInfo,
-  callResolution,
-  DEFAULTS,
-  IMAGE_IDS,
-  IMAGE_MODELS,
-  imageCount,
-  modelInfo,
-  resolveGenModel,
-  VIDEO_MODELS,
-} from "../tools/genModels";
+import { imageCall, LINE_NOTE, musicCall, videoCall } from "../tools/genCalls";
+import { callPrompt, type CanvasShape, listModelsReply } from "../tools/genModels";
+import { unknownParamsRefusal } from "../tools/registry";
 
 /** What the studio stubs recorded, for a scenario's `expectTrace` grader. */
 export interface StudioState extends JourneyState {
@@ -340,18 +336,57 @@ function activeProject(state: StudioState): StudioProject {
   return all.find((p) => p.id === id) ?? all[0];
 }
 
-/** manage_project, the tool the app answers itself over MCP (mcp/bridge.ts), over the stand-ins'
- *  projects, in the app's reply shapes. A runner that serves the studio cases over MCP answers
- *  `list`, `current`, `open` and `create` with this, so the door, list_projects and open_project tell one
- *  story: the host knew only the open project, and refused to open the Teaser that list_projects
- *  had just listed. Null for an action it does not have. A successful open switches the project `current` reports,
- *  and is recorded in `opened`; `create` makes a new project under an id of its own and opens it, as the app's does
- *  (the host used to refuse it: art-daddy/backlog#406). */
+/** The project a stand-in was given, named as the real tools take one (tools/projectRef.ts): by an id the list
+ *  holds, never a folder or a name, each other way refused in the real tool's words. */
+function studioProjectNamed(
+  state: StudioState,
+  tool: string,
+  ref: string,
+): StudioProject | { ok: false; error: string } {
+  const problem = projectRefProblem(ref, isSafeProjectId);
+  if (problem) return refuseProjectRef(tool, problem);
+  const project = projectsNow(state).find((p) => p.id === ref);
+  return project ?? refuseProjectRef(tool, projectNotFound(ref));
+}
+
+/** rename's and duplicate's project: the one named, or the open one when none is. */
+function studioProjectOrOpen(
+  state: StudioState,
+  tool: string,
+  project: unknown,
+): StudioProject | { ok: false; error: string } {
+  if (project === undefined || project === null || project === "") return activeProject(state);
+  return studioProjectNamed(state, tool, String(project).trim());
+}
+
+/** An id of its own for a project the stand-ins make, as the store gives each new project one. */
+function newStudioProjectId(state: StudioState, name: string): string {
+  const taken = new Set(projectsNow(state).map((p) => p.id));
+  const base = `proj_${name.replace(/[^a-z0-9]+/gi, "_").toLowerCase()}`;
+  let id = base;
+  for (let n = 2; taken.has(id); n++) id = `${base}_${n}`;
+  return id;
+}
+
+/** manage_project as the app's MCP door answers it (mcp/bridge.ts manageProject), over the stand-ins' projects, in
+ *  the door's reply shapes and words. A runner that serves the studio cases over MCP answers the tool with this, so the
+ *  door and the stand-ins tell one story: the host once knew only the open project, and refused to open the Teaser the
+ *  list had just shown. As over MCP, `open` and `create` switch the project `current` reports (recorded in `opened`;
+ *  `create` used to be refused here: art-daddy/backlog#406), and `rename` and `duplicate` never switch. A project is
+ *  named by `project_id`, or by `id`, the name the door still takes from sessions written before; one named with nothing
+ *  in it is refused, and any other argument the tool does not have is refused before anything happens. Null for an
+ *  action the door does not have. */
 export function studioManageProject(
   state: StudioState,
   args: Record<string, unknown>,
 ): { ok: boolean; reply: Record<string, unknown> | string } | null {
+  const refusal = unknownParamsRefusal("manage_project", args, ["id"]);
+  if (refusal) return { ok: false, reply: refusal };
   const action = String(args.action ?? "");
+  const named = [args.project_id, args.id].find((v) => v !== undefined && v !== null);
+  const ref = named === undefined ? undefined : String(named).trim();
+  const projectNamedOrOpen = () =>
+    ref === undefined ? activeProject(state) : studioProjectNamed(state, "manage_project", ref);
   if (action === "list") {
     const all = projectsNow(state);
     const projects = all.map((p) => ({ id: p.id, name: p.name }));
@@ -364,21 +399,43 @@ export function studioManageProject(
   if (action === "create") {
     const name = String(args.name ?? "").trim();
     if (!name) return { ok: false, reply: "create requires 'name'" };
-    const taken = new Set(projectsNow(state).map((p) => p.id));
-    const base = `proj_${name.replace(/[^a-z0-9]+/gi, "_").toLowerCase()}`;
-    let id = base;
-    for (let n = 2; taken.has(id); n++) id = `${base}_${n}`;
+    const canvas = newProjectCanvas(args);
+    if ("error" in canvas) return { ok: false, reply: canvas.error };
+    const id = newStudioProjectId(state, name);
     state.projects.push({ id, name });
     state.opened.push(id);
     return { ok: true, reply: { created: id, name, ready: true } };
   }
+  if (action === "rename") {
+    const name = String(args.name ?? "").trim();
+    if (!name) return { ok: false, reply: "rename requires 'name'" };
+    const project = projectNamedOrOpen();
+    if ("error" in project) return { ok: false, reply: project.error };
+    state.projects.push({ id: project.id, name });
+    return { ok: true, reply: { renamed: project.id, name } };
+  }
+  if (action === "duplicate") {
+    const source = projectNamedOrOpen();
+    if ("error" in source) return { ok: false, reply: source.error };
+    const name = String(args.name ?? "").trim() || `${source.name} copy`;
+    const id = newStudioProjectId(state, name);
+    state.projects.push({ id, name });
+    return {
+      ok: true,
+      reply: {
+        created: id,
+        name,
+        copied_from: source.id,
+        note: `Saved a copy of "${source.name}" as "${name}", a separate project in the project list. Nothing switched: the open project is still "${activeProject(state).name}".`,
+      },
+    };
+  }
   if (action !== "open") return null;
-  const id = String(args.id ?? "");
-  if (!id) return { ok: false, reply: "open requires 'id' (from action='list')" };
-  if (!projectsNow(state).some((p) => p.id === id))
-    return { ok: false, reply: { opened: id, ready: false, reason: "no such project" } };
-  state.opened.push(id);
-  return { ok: true, reply: { opened: id, ready: true } };
+  if (!ref) return { ok: false, reply: "open requires 'project_id' (from action='list')" };
+  const project = studioProjectNamed(state, "manage_project", ref);
+  if ("error" in project) return { ok: false, reply: project.error };
+  state.opened.push(ref);
+  return { ok: true, reply: { opened: ref, ready: true } };
 }
 
 /** The one URL the research stubs know about, and what they say about it. */
@@ -576,65 +633,38 @@ async function looksAtFootage(
 // up a model or asks for a size or a list of references the app refuses is told what the app would tell it
 // (studio.generation.test.ts holds both to the app's tool).
 
-/** list_models as the app answers it (tools/generation.ts listModels). */
-export function studioListModels(args: Record<string, unknown>): Record<string, unknown> {
-  const kind = String(args.type ?? "")
-    .trim()
-    .toLowerCase();
-  const models: Record<string, unknown>[] = [];
-  if (kind === "" || kind === "image") models.push(...IMAGE_MODELS.map(modelInfo));
-  if (kind === "" || kind === "video") models.push(...VIDEO_MODELS.map(modelInfo));
-  if (kind === "" || kind === "audio") models.push(...audioModelsInfo());
-  return {
-    ok: true,
-    models,
-    defaults: {
-      image: DEFAULTS.image,
-      video: DEFAULTS.video,
-      tts: DEFAULTS.tts,
-      music: DEFAULTS.music,
-    },
-  };
+/** list_models as the app answers it (genModels.ts listModelsReply), for the case's project shape. */
+export function studioListModels(
+  args: Record<string, unknown>,
+  canvas: CanvasShape | null = null,
+): Record<string, unknown> {
+  return listModelsReply(args, canvas);
 }
 
-/** What the app's generate_image makes of a call before it spends anything (tools/generation.ts generateImage, in its
- *  order and words): the model that makes the pictures (a retired model's name runs as its replacement) and how many,
- *  or the refusal. Whether each reference is in the library is not checked here: the stand-ins keep no catalog. */
+/** What the app's generate_image makes of a call before it spends anything (tools/genCalls.ts, the app's own): the model that
+ *  makes the pictures (a retired model's name runs as its replacement), how many, and what the reply says besides, or the
+ *  refusal. Whether each reference is in the library is not checked here: the stand-ins keep no catalog. */
 export function studioImageCall(
   args: Record<string, unknown>,
-): { ok: true; model: string; count: number } | { ok: false; error: string } {
-  if (!String(args.prompt ?? "").trim()) return { ok: false, error: "prompt is required" };
-  const m = resolveGenModel(String(args.model ?? ""), "image", DEFAULTS.image);
-  if (!m)
-    return {
-      ok: false,
-      error: `unknown image model ${JSON.stringify(args.model)}; call list_models (options: ${IMAGE_IDS.join(", ")})`,
-    };
-  const refs = args.reference_images ?? [];
-  if (!Array.isArray(refs) || refs.some((ref) => typeof ref !== "string" || !ref.trim()))
-    return { ok: false, error: "reference_images must be an array of non-empty media_ref strings" };
-  if (refs.length && !m.supports_reference_images)
-    return { ok: false, error: `${m.id} does not support reference images` };
-  if (refs.length > (m.max_reference_images ?? 0))
-    return {
-      ok: false,
-      error: `${m.id} supports at most ${m.max_reference_images ?? 0} reference image(s) per ArtDaddy request; got ${refs.length}. Choose another model from list_models or use fewer reference_images.`,
-    };
-  const quality = args.quality != null ? String(args.quality) : undefined;
-  if (quality && m.qualities?.length && !m.qualities.includes(quality))
-    return { ok: false, error: `${m.id} quality must be one of ${JSON.stringify(m.qualities)}` };
-  if (callResolution(m, args.resolution, true) === null)
-    return {
-      ok: false,
-      error: `${m.id} resolution must be one of ${JSON.stringify(m.resolutions)}`,
-    };
-  const aspect = String(args.aspect_ratio ?? "9:16");
-  if (aspect && !m.aspect_ratios.includes(aspect))
-    return {
-      ok: false,
-      error: `${m.id} aspect_ratio must be one of ${JSON.stringify(m.aspect_ratios)}`,
-    };
-  return { ok: true, model: m.id, count: imageCount(m, args.count) };
+): { ok: true; model: string; count: number; note?: string } | { ok: false; error: string } {
+  if (!callPrompt(args.prompt)) return { ok: false, error: "prompt is required" };
+  const call = imageCall(args, null);
+  if ("error" in call) return { ok: false, error: call.error };
+  const { model, count, words } = call;
+  return { ok: true, model: model.id, count, ...(words.line ? { note: LINE_NOTE } : {}) };
+}
+
+/** What the app's generate_video makes of a call before it spends anything (tools/genCalls.ts, the app's own): the model that
+ *  makes the clip, its seconds, and what the reply says besides, or the refusal. Whether each frame is in the library is not
+ *  checked here: the stand-ins keep no catalog. */
+export function studioVideoCall(
+  args: Record<string, unknown>,
+): { ok: true; model: string; seconds: number; note?: string } | { ok: false; error: string } {
+  if (!callPrompt(args.prompt)) return { ok: false, error: "prompt is required" };
+  const call = videoCall(args, null);
+  if ("error" in call) return { ok: false, error: call.error };
+  const { model, seconds, words } = call;
+  return { ok: true, model: model.id, seconds, ...(words.line ? { note: LINE_NOTE } : {}) };
 }
 
 /** Register the deterministic stand-ins for everything outside the timeline.
@@ -1101,7 +1131,6 @@ export function registerStudioStubs(
   registry.register("inspect_color", async (args) => {
     const a = (args ?? {}) as Record<string, unknown>;
     const subject = str(a.clip_id ?? a.media_ref, "?");
-    state.inspections.push({ tool: "inspect_color", subject });
     // The levels never change, so a look after a grade must not read as the grade doing nothing.
     const clip =
       isClipSubject(a) && timeline
@@ -1109,6 +1138,10 @@ export function registerStudioStubs(
             .flatMap((t) => t.clips ?? [])
             .find((c) => c.id === a.clip_id)
         : undefined;
+    // A clip id that is not on the timeline is refused, in the app's words (tools/inspect.ts), and is no look.
+    if (isClipSubject(a) && timeline && !clip)
+      return { ok: false, error: missingClipMessage("inspect_color", String(a.clip_id)) };
+    state.inspections.push({ tool: "inspect_color", subject });
     const graded = !!clip?.color && Object.keys(clip.color).length > 0;
     // A deliberately COLD, FLAT subject: a scenario can then ask the model to warm
     // it up and be graded on whether the grade it authored moves the right way.
@@ -1135,7 +1168,9 @@ export function registerStudioStubs(
   });
 
   // ── generation ────────────────────────────────────────────────────────────
-  registry.register("list_models", async (args) => studioListModels(args ?? {}));
+  registry.register("list_models", async (args) =>
+    studioListModels(args ?? {}, timeline ? (await timeline()).canvas : null),
+  );
 
   // What the studio's own generations made, as the app catalogs it from the moment a generation starts
   // (tools/import.ts registerPendingClip): the library below finds it by id and lists it, and it is in the run's
@@ -1162,20 +1197,24 @@ export function registerStudioStubs(
       state.generated.push({ media_ref: asset.media_ref, kind: "image", prompt });
       generated(asset.media_ref, "image", asset.path.slice("library/".length));
     }
-    return { ok: true, model: made.model, status: "generating", count, assets };
+    const note = made.note ? { note: made.note } : {};
+    return { ok: true, model: made.model, status: "generating", count, assets, ...note };
   });
 
   registry.register("generate_video", async (args) => {
     const a = (args ?? {}) as Record<string, unknown>;
+    const made = studioVideoCall(a);
+    if (!made.ok) return made;
     const prompt = str(a.prompt, "a video");
     state.generated.push({ media_ref: STUDIO_VIDEO_REF, kind: "video", prompt });
     generated(STUDIO_VIDEO_REF, "video", `${STUDIO_VIDEO_REF}.mp4`);
     return {
       ok: true,
-      model: str(a.model, "veo-video"),
+      model: made.model,
       kind: "video",
       status: "generating",
       media_ref: STUDIO_VIDEO_REF,
+      ...(made.note ? { note: made.note } : {}),
     };
   });
 
@@ -1197,14 +1236,17 @@ export function registerStudioStubs(
 
   registry.register("generate_music", async (args) => {
     const a = (args ?? {}) as Record<string, unknown>;
+    // Lyrics or a style note for a model that takes none are refused as the app refuses them (tools/genCalls.ts).
+    const made = musicCall(a);
+    if ("error" in made) return { ok: false, error: made.error };
     const prompt = str(a.prompt, "a music bed");
     state.generated.push({ media_ref: STUDIO_MUSIC_REF, kind: "audio", prompt });
     generated(STUDIO_MUSIC_REF, "audio", `${STUDIO_MUSIC_REF}.mp3`);
     return {
       ok: true,
-      model: str(a.model, "music-1"),
+      model: made.model.id,
       prompt,
-      instrumental: a.instrumental !== false,
+      instrumental: !made.lyrics && a.instrumental !== false,
       seed: null,
       status: "generating",
       media_ref: STUDIO_MUSIC_REF,
@@ -1234,61 +1276,83 @@ export function registerStudioStubs(
   });
 
   // ── project lifecycle ─────────────────────────────────────────────────────
-  registry.register("list_projects", async () => ({
-    ok: true,
-    active_project_id: activeProject(state).id,
-    projects: projectsNow(state),
-  }));
-
-  registry.register("new_project", async (args) => {
-    const a = (args ?? {}) as Record<string, unknown>;
-    const name = str(a.name, "Untitled");
-    const id = `proj_${name.replace(/[^a-z0-9]+/gi, "_").toLowerCase()}`;
-    state.projects.push({ id, name });
-    return {
+  // manage_project as the app answers it (tools/project.ts manageProjectTool): a chat runs inside its project, and no
+  // action switches it. Over MCP the door answers the tool itself, which is studioManageProject above.
+  const projectActions: Readonly<
+    Record<string, (a: Record<string, unknown>) => Record<string, unknown>>
+  > = {
+    list: () => ({
       ok: true,
-      id,
-      name,
-      canvas: { width: num(a.width, 1080), height: num(a.height, 1920), fps: num(a.fps, 30) },
-      note: `Created "${name}". This does NOT switch you or the user's screen: your tools keep acting on "${activeProject(state).name}". Tell the user the new project is in their project list. (Over MCP, manage_project {action:'open', id} switches.)`,
-    };
-  });
-
-  // As the real tool: a project by its id (or a folder path ending in it), and only one the list
-  // holds. It used to answer for any id, naming an unknown one "Current cut".
-  registry.register("open_project", async (args) => {
+      active_project_id: activeProject(state).id,
+      projects: projectsNow(state),
+    }),
+    current: () => {
+      const active = activeProject(state);
+      return { ok: true, project_id: active.id, name: active.name };
+    },
+    // As the real tool: a project by the id 'list' gives, never a folder, and only one the list holds, each refusal
+    // in the real tool's words. It used to answer for any id, naming an unknown one "Current cut", and later took a
+    // folder path ending in an id, which the real tool refuses.
+    open: (a) => {
+      const project = studioProjectNamed(state, "manage_project", str(a.project_id).trim());
+      if ("error" in project) return project;
+      return {
+        ok: true,
+        id: project.id,
+        name: project.name,
+        note: `"${project.name}" is in the user's project list (File > Open Project). This does NOT switch you or the user's screen: your tools keep acting on "${activeProject(state).name}". Tell the user to open it from their project list.`,
+      };
+    },
+    // The real tool's canvas (timeline/canvas.ts newProjectCanvas): the shape asked for, 9:16 when none is, and a
+    // shape it does not know refused. It used to make 1080x1920 whatever was asked.
+    create: (a) => {
+      const name = str(a.name).trim();
+      if (!name) return { ok: false, error: "name is required" };
+      const canvas = newProjectCanvas(a);
+      if ("error" in canvas) return { ok: false, error: canvas.error };
+      const id = newStudioProjectId(state, name);
+      state.projects.push({ id, name });
+      return {
+        ok: true,
+        id,
+        name,
+        canvas: { width: canvas.width, height: canvas.height, fps: canvas.fps },
+        note: `Created "${name}". This does NOT switch you or the user's screen: your tools keep acting on "${activeProject(state).name}". Tell the user the new project is in their project list.`,
+      };
+    },
+    rename: (a) => {
+      const name = str(a.name).trim();
+      if (!name) return { ok: false, error: "name is required" };
+      const project = studioProjectOrOpen(state, "manage_project", a.project_id);
+      if ("error" in project) return project;
+      state.projects.push({ id: project.id, name });
+      return { ok: true, id: project.id, name };
+    },
+    duplicate: (a) => {
+      const source = studioProjectOrOpen(state, "manage_project", a.project_id);
+      if ("error" in source) return source;
+      const name = str(a.name).trim() || `${source.name} copy`;
+      const id = newStudioProjectId(state, name);
+      const current = activeProject(state).name;
+      state.projects.push({ id, name });
+      // The real tool's reply: no path, which no tool takes for a project.
+      return {
+        ok: true,
+        id,
+        name,
+        note: `Saved a copy of "${source.name}" as "${name}". You are still editing "${current}": your tools keep acting on it and the user's screen stays on it. The copy is a separate project in the user's project list.`,
+      };
+    },
+  };
+  registry.register("manage_project", async (args) => {
     const a = (args ?? {}) as Record<string, unknown>;
-    const ref = str(a.project).trim();
-    if (!ref) return { ok: false, error: "project id or path is required" };
-    const id =
-      ref
-        .replace(/[\\/]+$/, "")
-        .split(/[\\/]/)
-        .pop() ?? ref;
-    const project = projectsNow(state).find((p) => p.id === id);
-    if (!project) return { ok: false, error: `project not found: ${ref}` };
-    return {
-      ok: true,
-      id: project.id,
-      name: project.name,
-      note: `"${project.name}" is in the user's project list (File > Open Project). This does NOT switch you or the user's screen: your tools keep acting on "${activeProject(state).name}". (Over MCP, manage_project {action:'open', id} switches.)`,
-    };
-  });
-
-  registry.register("rename_project", async (args) => {
-    const a = (args ?? {}) as Record<string, unknown>;
-    const name = str(a.name, "Renamed");
-    const id = activeProject(state).id;
-    state.projects.push({ id, name });
-    return { ok: true, id, name };
-  });
-
-  registry.register("duplicate_project", async (args) => {
-    const a = (args ?? {}) as Record<string, unknown>;
-    const name = str(a.name, "Current cut copy");
-    const id = `proj_${name.replace(/[^a-z0-9]+/gi, "_").toLowerCase()}`;
-    state.projects.push({ id, name });
-    return { ok: true, id, name, path: `projects/${id}` };
+    const action = str(a.action);
+    if (!Object.hasOwn(projectActions, action))
+      return {
+        ok: false,
+        error: `unknown action '${action}': use one of ${Object.keys(projectActions).join(", ")}. Nothing was done.`,
+      };
+    return projectActions[action](a);
   });
 
   // One library for the whole run, as the app keeps one catalog: a write changes what a later read

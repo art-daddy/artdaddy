@@ -62,8 +62,8 @@ describe("mcp tool list", () => {
     expect(t?.inputSchema.properties).toEqual({});
   });
 
-  it("offers the canonical MCP-only project definition", () => {
-    // The one tool that exists only for MCP: an external session has no window to click in.
+  it("offers the canonical project definition", () => {
+    // An external session has no window to click in: manage_project is how it lists, opens and makes projects.
     expect(mcpTools().map((t) => t.name)).toContain("manage_project");
     expect(MANAGE_PROJECT.inputSchema.required).toContain("action");
   });

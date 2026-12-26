@@ -66,7 +66,7 @@ export interface FsLike {
   /** Move a file/dir to the OS Recycle Bin / Trash (recoverable). Optional: only the
    *  production (Tauri) fs implements it; delete falls back to the app `.trash/` without it. */
   trash?(path: string): Promise<void>;
-  /** Copy a single file. Optional (duplicate_project, via a recursive walk). */
+  /** Copy a single file. Optional (manage_project's duplicate, via a recursive walk). */
   copyFile?(src: string, dst: string): Promise<void>;
   /** Rename/move a file (used for atomic temp -> final writes). Optional. */
   rename?(from: string, to: string): Promise<void>;

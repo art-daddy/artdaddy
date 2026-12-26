@@ -35,7 +35,7 @@ import {
 } from "../agent/compaction";
 import { CONTINUE_PROMPT, isCappedReply, shownTextOf, turnToContinue } from "../agent/cutReply";
 import { noteContextBreakdown, type BreakdownMoment } from "../agent/contextTelemetry";
-import { toolsForSurface } from "../contract";
+import { replacedToolReply, toolsForSurface } from "../contract";
 import { composeModelText, TIMELINE_CHANGED_NOTE } from "../agent/compose";
 import { scrubAbsolutePaths } from "../agent/scrubPaths";
 import { importNote, notArrivedNote } from "../agent/importNote";
@@ -91,6 +91,8 @@ import {
   type ClientSession,
 } from "./transcriptFile";
 import { buildFeedbackBundle } from "./feedbackBundle";
+import { GENERATION_TOOLS, settledCall } from "../tools/genCalls";
+import { projectCanvas } from "../tools/generation";
 import { openToolHost, type ToolHost } from "../tools/host";
 import type { MutationOrigin } from "../project/MutationGate";
 import {
@@ -206,7 +208,7 @@ interface ChatState {
    *  own committed close sealed it, and no other open copy of the project is known). Never saved. */
   waitedNote: ApprovalNote | null;
   /** The card showed a price for one of its calls: the note keeps it. */
-  notePrice: (callId: string, credits: number) => void;
+  notePrice: (callId: string, credits: number, estimate?: boolean) => void;
   /** Whether another open copy of this project (another window or computer) holds it as this chat is reopened. */
   noteHolders: (heldElsewhere: boolean) => void;
   /** Save the chat for its project's close; true once it is on disk (saveProjectSessionNow). */
@@ -1432,7 +1434,8 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
               error: "not run — the chat could not be saved before this tool call",
             };
         }
-        if (!exec.host.has(name)) return { ok: false, error: `unknown tool: ${name}` };
+        if (!exec.host.has(name))
+          return { ok: false, error: replacedToolReply(name) ?? `unknown tool: ${name}` };
         // A whole-timeline read shows the model every outside edit made before it began.
         const wholeRead =
           name === "get_timeline" && args.start_frame == null && args.end_frame == null
@@ -1464,6 +1467,13 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         if (wholeRead && !superseded() && (out as { ok?: unknown } | null)?.ok !== false)
           awareness.sawWholeTimeline(wholeRead);
         return out;
+      },
+      // The settings of a paid generation are worked out from the project as it is when the person is asked, by the code its
+      // tool uses, and the call that runs is that one, even if the project's shape is another by the time they say yes.
+      settle: async (name, args) => {
+        if (!GENERATION_TOOLS.has(name)) return null;
+        const store = exec.host.store();
+        return settledCall(name, args, await projectCanvas(store ? { store } : null));
       },
       noteForRound: () =>
         !superseded() && awareness.atToolRound(docReading(exec.host.projectId))
@@ -1974,10 +1984,10 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       if (p.mode !== undefined && p.mode !== "autopilot") cancelAutoRetry()?.();
     },
 
-    notePrice: (callId, credits) => {
+    notePrice: (callId, credits, estimate) => {
       const { approvalNote: note, pending, closing } = get();
       if (!note || closing || !pending?.some((p) => p.call_id === callId)) return;
-      const next = withPrice(note, callId, credits);
+      const next = withPrice(note, callId, credits, estimate);
       if (next === note) return;
       set({ approvalNote: next });
       persistCurrentSession();

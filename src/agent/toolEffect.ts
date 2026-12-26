@@ -20,7 +20,6 @@ const READS = new Set<string>([
   "get_timeline",
   "inspect_timeline",
   "get_transcript",
-  "list_projects",
   "list_models",
   // Media inspection — spawns ffmpeg and may write scratch frames under internals/cache,
   // which are per-call temp artifacts, not project state.
@@ -84,11 +83,9 @@ const WRITES = new Set<string>([
   "generate_music",
   "generate_voiceover",
   "extract_style",
-  // Project lifecycle + output
-  "new_project",
-  "open_project",
-  "duplicate_project",
-  "rename_project",
+  // Project lifecycle + output. manage_project's list and current only look, but its create, rename and duplicate
+  // write a project, and a tool has one class.
+  "manage_project",
   "pack_project",
   "set_project_settings",
   "export",

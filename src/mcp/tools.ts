@@ -3,8 +3,8 @@
 // Every entry is DERIVED from the live contract (`src/contract`) — the same catalog the in-app
 // agent uses. Hand-writing MCP schemas here would make this a third definition of the tool
 // surface, alongside the server's definitions.py and the bundled snapshot, and the three would
-// drift. The only thing added is `manage_project`, which exists because an MCP session can start
-// with nothing open and has no window to click in.
+// drift. `manage_project` is offered on both surfaces; over MCP the bridge answers it itself
+// (mcp/bridge.ts), because a session can start with nothing open and has no window to click in.
 import { toolDefinition, toolsForSurface, type ParamSchema } from "../contract";
 
 export interface McpTool {
@@ -24,7 +24,7 @@ export const MANAGE_PROJECT: McpTool = {
   inputSchema: toObjectSchema(manage.parameters),
 };
 
-/** The MCP tool list: every contract tool plus project navigation. Empty until the contract
+/** The MCP tool list: every contract tool offered over MCP, project navigation included. Empty until the contract
  *  loads — callers should announce the list only once it is non-empty. */
 export function mcpTools(): McpTool[] {
   return toolsForSurface("mcp").map((t) => ({

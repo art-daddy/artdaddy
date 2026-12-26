@@ -44,9 +44,9 @@ export class GenRig {
     return this.qa.page.getByText(/wants to:/).locator("xpath=../..");
   }
 
-  /** The bar's price line ("Up to N credits · you have M left"). */
+  /** The bar's price line ("About N credits · you have M left"; "Up to" where the charge can never be more). */
   get priceLine(): Locator {
-    return this.qa.pane.getByText(/^Up to [\d.]+ credits?/);
+    return this.qa.pane.getByText(/^(About|Up to) [\d.]+ credits?/);
   }
 
   /** The library row of `ref`, as saved (`internals/library.json`), or undefined. */

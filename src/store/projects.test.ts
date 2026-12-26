@@ -143,6 +143,47 @@ describe("useProjects", () => {
     expect(reg.createProject.mock.calls[0][4]).toBe(false);
   });
 
+  // manage_project offers every shape and size of the canvas resolver. The store knew three shapes and made any other
+  // one 9:16, so an agent that asked for 4:3 was told it had a project and got a vertical one.
+  it.each([
+    ["4:3", undefined, { width: 1440, height: 1080 }],
+    ["2.4:1", undefined, { width: 2560, height: 1080 }],
+    ["9:14", undefined, { width: 1080, height: 1680 }],
+    ["16:9", "4K", { width: 3840, height: 2160 }],
+    ["9:16", "720p", { width: 720, height: 1280 }],
+  ])("create with %s at %s makes that canvas", async (aspect, quality, size) => {
+    reg.createProject.mockResolvedValue({ id: "p6", dir: "/root/projects/p6" });
+    reg.readProject.mockResolvedValue({ name: "F", settings: {} });
+    await useProjects.getState().create("F", aspect, 24, undefined, quality);
+    expect(reg.createProject.mock.calls[0][1]).toEqual({ ...size, fps: 24 });
+    expect(reg.createProject.mock.calls[0][4]).toBe(false);
+  });
+
+  it.each([
+    ["5:4", undefined],
+    ["16:9", "8K"],
+  ])(
+    "create with a shape %s or size %s it does not know makes nothing",
+    async (aspect, quality) => {
+      await expect(
+        useProjects.getState().create("G", aspect, 30, undefined, quality),
+      ).rejects.toThrow(/unknown (aspect_ratio|quality)/);
+      expect(reg.createProject).not.toHaveBeenCalled();
+      expect(reg.register).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([0, -24, 500])(
+    "create at %d frames a second makes nothing and says which rates there are",
+    async (fps) => {
+      await expect(useProjects.getState().create("H", "16:9", fps)).rejects.toThrow(
+        `fps must be between 1 and 120 (got ${fps})`,
+      );
+      expect(reg.createProject).not.toHaveBeenCalled();
+      expect(reg.register).not.toHaveBeenCalled();
+    },
+  );
+
   it("open sets the active project", async () => {
     reg.readProject.mockResolvedValue({ name: "A", settings: {} });
     await useProjects.getState().open("p1");

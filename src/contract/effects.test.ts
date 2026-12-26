@@ -32,7 +32,22 @@ describe("tool effect classification (Step 4 single source of truth)", () => {
   const expected = [...new Set([...contract, ...WITHDRAWN_TOOLS])].sort();
 
   it("preserves the complete pre-migration routing corpus", () => {
-    const pairs = Object.entries(TOOL_EFFECTS).sort(([left], [right]) => left.localeCompare(right));
+    // manage_project replaced the app's five project tools, all app-operation as it is. Undo exactly that and the
+    // corpus must be the one pinned before, so no other tool's class moved with it.
+    const before: Record<string, ToolEffect> = { ...TOOL_EFFECTS };
+    expect(before.manage_project).toBe("app-operation");
+    delete before.manage_project;
+    for (const old of [
+      "duplicate_project",
+      "list_projects",
+      "new_project",
+      "open_project",
+      "rename_project",
+    ]) {
+      expect(before[old], old).toBeUndefined();
+      before[old] = "app-operation";
+    }
+    const pairs = Object.entries(before).sort(([left], [right]) => left.localeCompare(right));
     expect(createHash("sha256").update(JSON.stringify(pairs)).digest("hex")).toBe(
       "a5e75fc90f9ea7f984831d8bbd60a2147856a4b52aa6912e75baccdc73e0a982",
     );
@@ -64,7 +79,8 @@ describe("tool effect classification (Step 4 single source of truth)", () => {
     expect(toolEffect("download_video")).toBe("project-job");
     expect(toolEffect("generate_image")).toBe("project-job");
     expect(toolEffect("get_transcript")).toBe("derived-job");
-    expect(toolEffect("new_project")).toBe("app-operation");
+    expect(toolEffect("manage_project")).toBe("app-operation");
+    expect(toolEffect("new_project")).toBeUndefined(); // replaced by manage_project
     expect(toolEffect("export")).toBe("deliverable");
     expect(toolEffect("pack_project")).toBe("deliverable");
   });

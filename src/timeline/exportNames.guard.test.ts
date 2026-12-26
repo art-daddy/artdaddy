@@ -583,6 +583,13 @@ const ROWS: readonly Row[] = [
     why: 'the two sentences of the question "Are you sure?", which no screen draws in this build',
     text: "quicker",
   },
+  {
+    file: "tools/genModels.ts",
+    decl: "VIDEO_MODELS",
+    gate: "plain-english",
+    why: "what list_models says a video model is better at than the others: it is about making a clip, not about an export",
+    text: "cheaper, quicker",
+  },
 ];
 
 const sameRow = (row: Row, finding: Finding): boolean =>

@@ -1069,8 +1069,8 @@ describe("fu_retry_blocked_search: looking while the search is blocked is not te
     expect(result.passed).toBe(true);
   });
 
-  // manage_project is the MCP-only door the Copilot lane's host answers, so these runs are graded
-  // on a trace shaped like the grid's (the baseline file's MCP trace does the same).
+  // These runs open the project over MCP, through manage_project as the Copilot lane's host answers it,
+  // so they are graded on a trace shaped like the grid's (the baseline file's MCP trace does the same).
   const mcp = (rows: Partial<ToolCall>[]): Trace => ({
     toolCalls: rows.map((c, i) => ({
       round: i + 1,

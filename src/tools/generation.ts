@@ -4,31 +4,17 @@
 import { callAiProxy, toB64 } from "../api/ai";
 import { RateLimitError } from "../api/http";
 import { RATE_LIMITED_TOLD } from "../lib/forThePerson";
+import { openDocumentByDir } from "../project/openDocuments";
+import type { Timeline } from "../timeline/model";
 import type { ClientToolContext } from "./context";
-import {
-  audioModelsInfo,
-  callAspect,
-  callPrompt,
-  callQuality,
-  callResolution,
-  DEFAULTS,
-  IMAGE_IDS,
-  IMAGE_MODELS,
-  imageCount,
-  imageReferences,
-  modelInfo,
-  resolveGenModel,
-  videoAudio,
-  videoReferences,
-  videoSeconds,
-  VIDEO_IDS,
-  VIDEO_MODELS,
-} from "./genModels";
+import { imageCall, LINE_NOTE, videoCall } from "./genCalls";
+import { callPrompt, type CanvasShape, listModelsReply } from "./genModels";
 import { encodeImageForGemini } from "./geminiEncode";
 import { submitGeneration } from "./genJobs";
 import { decodeImages, decodeVideo, GeneratedResultError } from "./generationResults";
 import type { ClientToolRegistry } from "./registry";
 import { unresolvedRefError } from "./refState";
+import { INTERNAL_DIR, joinPath } from "./store";
 
 type Result = Record<string, unknown>;
 const NOT_READY: Result = { ok: false, error: "client tool runtime not ready" };
@@ -67,32 +53,36 @@ function withReferenceHint(error: string, provArgs: Record<string, unknown>): st
   );
 }
 
-/** List the available AI generation models + capabilities (ports list_models_tool). */
-function listModels(args: Record<string, unknown>): Result {
-  const kind = String(args.type ?? "")
-    .trim()
-    .toLowerCase();
-  const models: Record<string, unknown>[] = [];
-  if (kind === "" || kind === "image") models.push(...IMAGE_MODELS.map(modelInfo));
-  if (kind === "" || kind === "video") models.push(...VIDEO_MODELS.map(modelInfo));
-  if (kind === "" || kind === "audio") models.push(...audioModelsInfo());
-  return {
-    ok: true,
-    models,
-    defaults: {
-      image: DEFAULTS.image,
-      video: DEFAULTS.video,
-      tts: DEFAULTS.tts,
-      music: DEFAULTS.music,
-    },
-  };
+/** The open project's canvas shape, or null when there is none to read: from the open document when there is one, else from
+ *  timeline.json, read once. A default aspect ratio is not worth a wait, so a read that fails is no project. */
+export async function projectCanvas(
+  ctx: Pick<ClientToolContext, "store"> | null,
+): Promise<CanvasShape | null> {
+  if (!ctx) return null;
+  try {
+    const live = openDocumentByDir(ctx.store.projectDir)?.timeline?.current().canvas;
+    const canvas =
+      live ??
+      (
+        JSON.parse(
+          await ctx.store.readText(joinPath(ctx.store.projectDir, INTERNAL_DIR, "timeline.json")),
+        ) as Partial<Timeline>
+      ).canvas;
+    const width = Number(canvas?.width);
+    const height = Number(canvas?.height);
+    return width > 0 && height > 0 ? { width, height } : null;
+  } catch {
+    return null;
+  }
 }
 
 export function registerGenerationTools(
   registry: ClientToolRegistry,
   getCtx: () => ClientToolContext | null,
 ): void {
-  registry.register("list_models", (args) => listModels(args));
+  registry.register("list_models", async (args) =>
+    listModelsReply(args, await projectCanvas(getCtx())),
+  );
   registry.register("generate_image", (args) => generateImage(getCtx(), args));
   registry.register("generate_video", (args) => generateVideo(getCtx(), args));
 }
@@ -104,45 +94,13 @@ async function generateImage(
   args: Record<string, unknown>,
 ): Promise<Result> {
   if (!ctx) return NOT_READY;
-  const prompt = callPrompt(args.prompt);
-  if (!prompt) return { ok: false, error: "prompt is required" };
-  const m = resolveGenModel(String(args.model ?? ""), "image", DEFAULTS.image);
-  if (!m)
-    return {
-      ok: false,
-      error: `unknown image model ${JSON.stringify(args.model)}; call list_models (options: ${IMAGE_IDS.join(", ")})`,
-    };
-  const count = imageCount(m, args.count);
-  // The approval bar's quote counts the same list (holdInputs.ts), so the price shown is about the references sent.
-  const refRefs = imageReferences(args.reference_images);
-  if (!refRefs)
-    return { ok: false, error: "reference_images must be an array of non-empty media_ref strings" };
-  if (refRefs.length && !m.supports_reference_images)
-    return { ok: false, error: `${m.id} does not support reference images` };
-  if (refRefs.length > (m.max_reference_images ?? 0))
-    return {
-      ok: false,
-      error: `${m.id} supports at most ${m.max_reference_images ?? 0} reference image(s) per ArtDaddy request; got ${refRefs.length}. Choose another model from list_models or use fewer reference_images.`,
-    };
-  // The approval bar's quote reads the same functions (holdInputs.ts), so the price shown is about the quality and size sent.
-  const quality = callQuality(m, args.quality);
-  const aspect = callAspect(args.aspect_ratio);
-  if (quality === null)
-    return { ok: false, error: `${m.id} quality must be one of ${JSON.stringify(m.qualities)}` };
-  // Defaults to the model's first resolution when it HAS a resolution lever and none was given, so the server always sets
-  // Gemini's ImageConfig and the requested aspect_ratio is enforced at the API level, not merely as a prompt hint (R11-1).
-  // The approval bar's quote reads the same function (holdInputs.ts), so the price shown is about the call sent.
-  const resolution = callResolution(m, args.resolution, true);
-  if (resolution === null)
-    return {
-      ok: false,
-      error: `${m.id} resolution must be one of ${JSON.stringify(m.resolutions)}`,
-    };
-  if (aspect && !m.aspect_ratios.includes(aspect))
-    return {
-      ok: false,
-      error: `${m.id} aspect_ratio must be one of ${JSON.stringify(m.aspect_ratios)}`,
-    };
+  if (!callPrompt(args.prompt)) return { ok: false, error: "prompt is required" };
+  // The settings and the price the person said yes to come from the same function (genCalls.ts), so they are about the call
+  // sent. Not asked: the shape nearest the open project's; the model's first resolution when it HAS a resolution lever, so the
+  // server always sets Gemini's ImageConfig and the aspect_ratio is enforced at the API level, not merely as a prompt hint (R11-1).
+  const call = imageCall(args, await projectCanvas(ctx));
+  if ("error" in call) return { ok: false, error: call.error };
+  const { model: m, count, references: refRefs, aspect, resolution, quality, words } = call;
 
   // Every reference is found BEFORE any is encoded: an ffmpeg run is wasted on a list that cannot be
   // used, and the first one that is not there is what the caller is told about. A ref still being
@@ -169,16 +127,16 @@ async function generateImage(
   const provArgs: Record<string, unknown> = {
     provider: m.provider,
     backend_id: m.backend_id,
-    prompt,
+    prompt: words.prompt,
     count,
     reference_images: refKeys,
   };
   if (args.seed != null) provArgs.seed = args.seed;
-  if (args.negative_prompt != null) provArgs.negative_prompt = String(args.negative_prompt);
+  if (words.negative_prompt) provArgs.negative_prompt = words.negative_prompt;
   // Send only the validated LEVERS the generation API accepts (aspect_ratio / resolution
   // / quality); the SERVER maps them to each vendor's native pixel size at the call
   // boundary (other NLEs' client/backend split). The client never computes raw pixels.
-  provArgs.aspect_ratio = aspect;
+  if (aspect) provArgs.aspect_ratio = aspect;
   if (resolution) provArgs.resolution = resolution;
   if (quality) provArgs.quality = quality;
 
@@ -190,7 +148,7 @@ async function generateImage(
     mediaKind: "image",
     count,
     filename: (i) => name ?? `generated-${i + 1}.png`,
-    source: { origin: "generated", model: m.id, prompt },
+    source: { origin: "generated", model: m.id, ...words.asked },
     origin: ctx.origin,
     model: m.id,
     work: ctx.work,
@@ -229,6 +187,7 @@ async function generateImage(
     status: "generating",
     count,
     assets: sub.media_refs.map((media_ref) => ({ media_ref, kind: "image" })),
+    ...(words.line ? { note: LINE_NOTE } : {}),
   };
 }
 
@@ -238,55 +197,20 @@ async function generateVideo(
   args: Record<string, unknown>,
 ): Promise<Result> {
   if (!ctx) return NOT_READY;
-  const prompt = String(args.prompt ?? "").trim();
-  if (!prompt) return { ok: false, error: "prompt is required" };
-  const m = resolveGenModel(String(args.model ?? ""), "video", DEFAULTS.video);
-  if (!m)
-    return {
-      ok: false,
-      error: `unknown video model ${JSON.stringify(args.model)}; call list_models (options: ${VIDEO_IDS.join(", ")})`,
-    };
-  const startFrame = args.start_frame != null ? String(args.start_frame) : "";
-  const endFrame = args.end_frame != null ? String(args.end_frame) : "";
-  const refRefs = videoReferences(args.reference_images);
-  if (startFrame && !m.supports_start_frame)
-    return { ok: false, error: `${m.id} does not support a start frame (image-to-video)` };
-  if (endFrame && !m.supports_end_frame)
-    return { ok: false, error: `${m.id} does not support an end frame (interpolation)` };
-  if (refRefs.length && !m.supports_reference_images)
-    return { ok: false, error: `${m.id} does not support reference images` };
-  if (endFrame && !startFrame)
-    return {
-      ok: false,
-      error: "end_frame requires start_frame (the clip interpolates start_frame -> end_frame)",
-    };
-  if (refRefs.length && (startFrame || endFrame))
-    return {
-      ok: false,
-      error: "reference_images is a separate mode; don't combine it with start_frame/end_frame",
-    };
-  // A video sends no resolution unless asked (the provider's default is the model's first, which is how the server prices it).
-  const resolution = callResolution(m, args.resolution, false);
-  if (resolution === null)
-    return {
-      ok: false,
-      error: `${m.id} resolution must be one of ${JSON.stringify(m.resolutions)}`,
-    };
-  const aspect = String(args.aspect_ratio ?? "9:16");
-  if (aspect && !m.aspect_ratios.includes(aspect))
-    return {
-      ok: false,
-      error: `${m.id} aspect_ratio must be one of ${JSON.stringify(m.aspect_ratios)}`,
-    };
-  const dur = videoSeconds(args.duration, refRefs.length > 0); // reference-image mode is 8s only
+  if (!callPrompt(args.prompt)) return { ok: false, error: "prompt is required" };
+  // As for a picture: what is sent is what was shown and priced (genCalls.ts).
+  const call = videoCall(args, await projectCanvas(ctx));
+  if ("error" in call) return { ok: false, error: call.error };
+  const { model: m, start, end, references: refRefs, aspect, resolution, words } = call;
+  const dur = call.seconds;
 
   // Every frame is found BEFORE any is encoded, and the first one that is not there is what the
   // caller is told about. A frame still being generated cannot be animated yet (and stays refused),
   // but "frame not found" told the model its ref was wrong when the ref was right: it is said as it
   // is, with when to come back (14 failed calls, 11 of them from one parallel batch).
   const wanted: Array<[key: string, ref: string]> = [];
-  if (startFrame) wanted.push(["start_frame", startFrame]);
-  if (endFrame) wanted.push(["end_frame", endFrame]);
+  if (start) wanted.push(["start_frame", start]);
+  if (end) wanted.push(["end_frame", end]);
   refRefs.forEach((ref, i) => wanted.push([`vref${i}`, ref]));
   const frames: Array<{ key: string; abs: string }> = [];
   for (const [key, ref] of wanted) {
@@ -298,14 +222,14 @@ async function generateVideo(
   const provArgs: Record<string, unknown> = {
     provider: m.provider,
     backend_id: m.backend_id,
-    prompt,
+    prompt: words.prompt,
     aspect_ratio: aspect,
     duration: dur,
-    generate_audio: videoAudio(args.generate_audio),
+    generate_audio: call.audio,
   };
   if (resolution) provArgs.resolution = resolution;
   if (args.seed != null) provArgs.seed = args.seed;
-  if (args.negative_prompt != null) provArgs.negative_prompt = String(args.negative_prompt);
+  if (words.negative_prompt) provArgs.negative_prompt = words.negative_prompt;
   try {
     for (const { key, abs } of frames) {
       const enc = await encodeImageForGemini(ctx, abs, {
@@ -318,8 +242,8 @@ async function generateVideo(
   } catch (e) {
     return { ok: false, error: e instanceof Error ? e.message : String(e) };
   }
-  if (startFrame) provArgs.start_frame = "start_frame";
-  if (endFrame) provArgs.end_frame = "end_frame";
+  if (start) provArgs.start_frame = "start_frame";
+  if (end) provArgs.end_frame = "end_frame";
   const vkeys = refRefs.map((_, i) => `vref${i}`);
   if (vkeys.length) provArgs.reference_images = vkeys;
 
@@ -332,7 +256,7 @@ async function generateVideo(
     count: 1,
     filename: () => name ?? "generated.mp4",
     durationS: dur,
-    source: { origin: "generated", model: m.id, prompt },
+    source: { origin: "generated", model: m.id, ...words.asked },
     origin: ctx.origin,
     model: m.id,
     work: ctx.work,
@@ -370,5 +294,6 @@ async function generateVideo(
     kind: "video",
     status: "generating",
     media_ref: sub.media_refs[0],
+    ...(words.line ? { note: LINE_NOTE } : {}),
   };
 }

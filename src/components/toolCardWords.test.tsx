@@ -58,6 +58,11 @@ const TO_THE_MODEL: ReadonlyArray<readonly [string, RegExp]> = [
   // An order ends there ("..., and stop." or "and stop asking."); "Quit and stop it?" asks the person.
   ["an order to stop", /\band stop(?: [a-z]+ing)?(?:[.!]|$)/i],
   ["a tool to call", /\bcall(?:ing)? [a-z]+(?:_[a-z0-9]+)+/i],
+  // A setting's own name, as a generation tool's refusal writes it ("leave quality out", "use fewer reference_images").
+  [
+    "a setting or a model to change",
+    /\bleave \w+ (?:out|on)|\buse fewer [a-z]+_[a-z]+|\buse a model that\b/i,
+  ],
 ];
 const spokenToTheModel = (text: string): string[] =>
   TO_THE_MODEL.filter(([, said]) => said.test(text)).map(([what]) => what);
@@ -249,6 +254,7 @@ describe("a failed tool's card", () => {
       "the session has expired and the user has been asked to sign in again",
       "Captions were NOT added",
       "Nothing was exported. Don't retry that folder",
+      "has no choice of quality",
     ])
       expect(
         [...replies.keys()].some((text) => text.includes(known)),

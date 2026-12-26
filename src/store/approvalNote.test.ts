@@ -9,6 +9,7 @@ import {
   readApprovalNote,
   sealedNote,
   shownNote,
+  waitedLine,
   withCallBack,
   withoutCalls,
   withPrice,
@@ -22,6 +23,7 @@ const keptCall = fc.record(
     id: fc.oneof(fc.string({ minLength: 1 }), fc.anything()),
     label: fc.oneof(label, fc.anything()),
     credits: fc.oneof(fc.nat(), fc.double(), fc.anything()),
+    estimate: fc.oneof(fc.boolean(), fc.anything()),
     name: fc.string(),
     arguments: fc.object(),
     call_id: fc.string(),
@@ -62,9 +64,14 @@ describe("what is kept of a waiting card", () => {
         }
         expect(note.calls.length).toBeGreaterThan(0);
         for (const c of note.calls) {
-          expect(Object.keys(c).every((k) => ["id", "label", "credits"].includes(k))).toBe(true);
+          expect(
+            Object.keys(c).every((k) => ["id", "label", "credits", "estimate"].includes(k)),
+          ).toBe(true);
           expect(c.label.trim()).not.toBe("");
           if (c.credits !== undefined) expect(c.credits).toBeGreaterThanOrEqual(0);
+          // Whether a price is an estimate is said of a price only.
+          if (c.estimate !== undefined)
+            expect([c.estimate, typeof c.credits]).toEqual([true, "number"]);
         }
       }),
     );
@@ -79,6 +86,7 @@ describe("what is kept of a waiting card", () => {
             id: fc.string({ minLength: 1 }),
             name: fc.constantFrom("generate_image", "video_ask", "download_video", "get_timeline"),
             credits: fc.option(fc.nat()),
+            estimate: fc.boolean(),
           }),
           { minLength: 1, maxLength: 4, selector: (c) => c.id },
         ),
@@ -88,7 +96,8 @@ describe("what is kept of a waiting card", () => {
             turn,
             calls.map((c) => ({ call_id: c.id, name: c.name, arguments: {} }) as PendingApproval),
           );
-          for (const c of calls) if (c.credits !== null) note = withPrice(note, c.id, c.credits);
+          for (const c of calls)
+            if (c.credits !== null) note = withPrice(note, c.id, c.credits, c.estimate);
           if (sealedIn !== null) note = sealedNote(note, sealedIn);
           expect(readApprovalNote(JSON.parse(JSON.stringify(note)))).toEqual(note);
         },
@@ -110,6 +119,27 @@ const aNote = fc
     ),
   })
   .map((n): ApprovalNote => ({ v: 1, ...n }));
+
+describe("the price a waiting call is said to have", () => {
+  const asked = approvalNote("t1", [
+    { call_id: "c1", name: "generate_video", arguments: {} } as PendingApproval,
+  ]);
+
+  it("is 'up to' one it cannot pass and 'about' one it can, as the card said it", () => {
+    expect(waitedLine(withPrice(asked, "c1", 200))).toContain(
+      "Generate a video (up to 200 credits)",
+    );
+    expect(waitedLine(withPrice(asked, "c1", 200, true))).toContain(
+      "Generate a video (about 200 credits)",
+    );
+  });
+
+  it("follows the last price the card showed, the word with it", () => {
+    const estimate = withPrice(asked, "c1", 200, true);
+    expect(withPrice(estimate, "c1", 200, true)).toBe(estimate);
+    expect(waitedLine(withPrice(estimate, "c1", 200))).toContain("(up to 200 credits)");
+  });
+});
 
 describe("a card's note as its calls are answered", () => {
   it("leaves out exactly the answered calls, in the card's order, and is gone with the last", () => {

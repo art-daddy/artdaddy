@@ -140,14 +140,15 @@ try {
   const made = await step("manage_project", { action: "create", name: NAME });
   const projectId = made?.created;
   const projectDir = path.join(PROJECTS, projectId);
-  await step("list_projects", {});
+  await step("manage_project", { action: "current" });
   await step("get_project_state", {});
   await step("set_project_settings", { fps: 30 });
-  await step("rename_project", { name: `${NAME}-renamed` });
-  await step("new_project", { name: `${NAME}-second` });
-  await step("open_project", { project: projectId });
-  await step("duplicate_project", {});
-  await step("open_project", { project: projectId });
+  await step("manage_project", { action: "rename", name: `${NAME}-renamed` });
+  // Over MCP create opens the new project, so the sweep opens its own again before it edits.
+  await step("manage_project", { action: "create", name: `${NAME}-second`, aspect: "16:9" });
+  await step("manage_project", { action: "open", project_id: projectId });
+  await step("manage_project", { action: "duplicate" });
+  await step("manage_project", { action: "open", project_id: projectId });
 
   // ---- media ----
   const vid = await step("import_media", { source: { path: VIDEO } });

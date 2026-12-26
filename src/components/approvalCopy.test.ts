@@ -4,7 +4,9 @@
 import { describe, expect, it } from "vitest";
 
 import { EXTERNAL_FETCH_TOOLS, PAID_TOOLS, needsApproval } from "../agent/loop";
-import { approvalReason, describeApproval, priceLine } from "./approvalCopy";
+import { settledCall } from "../tools/genCalls";
+import { IMAGE_MODELS, VIDEO_MODELS } from "../tools/genModels";
+import { approvalReason, describeApproval, priceLine, settingsLines } from "./approvalCopy";
 
 describe("every gated tool has copy a non-engineer can read", () => {
   for (const name of [...PAID_TOOLS, ...EXTERNAL_FETCH_TOOLS]) {
@@ -64,39 +66,104 @@ describe("the price line", () => {
   const account = { metered: true, used: 30, limit: 150, remaining: 120, over: false };
 
   it("says up to how many credits the call may spend and how many the person has left", () => {
-    expect(priceLine(96, account)).toBe("Up to 96 credits · you have 120 left");
+    expect(priceLine(96, account, false)).toBe("Up to 96 credits · you have 120 left");
+  });
+
+  it("says about, never up to, for a call that can cost more than its price", () => {
+    expect(priceLine(96, account, true)).toBe("About 96 credits · you have 120 left");
+    expect(priceLine(96, { ...account, limit: 0 }, true)).toBe("About 96 credits");
   });
 
   it("says credit in the singular for exactly one", () => {
-    expect(priceLine(1, account)).toBe("Up to 1 credit · you have 120 left");
-    expect(priceLine(1.5, account)).toBe("Up to 1.5 credits · you have 120 left");
+    expect(priceLine(1, account, false)).toBe("Up to 1 credit · you have 120 left");
+    expect(priceLine(1.5, account, false)).toBe("Up to 1.5 credits · you have 120 left");
   });
 
   it("leaves out what is left for an account with no limit, and for one that is not metered", () => {
-    expect(priceLine(96, { ...account, limit: 0, remaining: 0 })).toBe("Up to 96 credits");
-    expect(priceLine(96, { ...account, metered: false })).toBe("Up to 96 credits");
+    expect(priceLine(96, { ...account, limit: 0, remaining: 0 }, false)).toBe("Up to 96 credits");
+    expect(priceLine(96, { ...account, metered: false }, false)).toBe("Up to 96 credits");
   });
 
   it("never shows a negative balance", () => {
-    expect(priceLine(96, { ...account, remaining: -5 })).toBe("Up to 96 credits · you have 0 left");
+    expect(priceLine(96, { ...account, remaining: -5 }, false)).toBe(
+      "Up to 96 credits · you have 0 left",
+    );
   });
 
   it("formats credits like the rest of the readout", () => {
-    expect(priceLine(0.1 + 0.2, { ...account, remaining: 0.1 + 0.2 })).toBe(
+    expect(priceLine(0.1 + 0.2, { ...account, remaining: 0.1 + 0.2 }, false)).toBe(
       "Up to 0.3 credits · you have 0.3 left",
     );
   });
 
   it("states a price that does not fit the balance too: the server refuses it in its own words", () => {
-    expect(priceLine(96, { ...account, remaining: 30 })).toBe(
+    expect(priceLine(96, { ...account, remaining: 30 }, false)).toBe(
       "Up to 96 credits · you have 30 left",
     );
   });
 
   // art-daddy/backlog#799, review-225: the person approves against what is left, so it is never shown as more than it is.
   it("never shows more left than there is", () => {
-    expect(priceLine(96, { ...account, limit: 2000, remaining: 1234.567 })).toBe(
+    expect(priceLine(96, { ...account, limit: 2000, remaining: 1234.567 }, false)).toBe(
       "Up to 96 credits · you have 1234.56 left",
     );
+  });
+});
+
+describe("the settings line", () => {
+  const CANVAS = { width: 1080, height: 1920 };
+  const lines = (tool: string, args: Record<string, unknown>) =>
+    settingsLines(tool, settledCall(tool, args, CANVAS) ?? undefined);
+
+  it("says what will be made, with the settings the call left open filled in", () => {
+    expect(
+      lines("generate_image", { prompt: "a car", model: "gpt-image-2.5-sunburst", count: 2 }),
+    ).toEqual(["GPT Image 2.5 Sunburst · 9:16 · 1K · high · 2 pictures"]);
+    // GPT Image 2 picks its own quality when none is asked for, so none is promised.
+    expect(lines("generate_image", { prompt: "a car", model: "gpt-image-2" })).toEqual([
+      "GPT Image 2 · 9:16 · 1K · 1 picture",
+    ]);
+    expect(
+      lines("generate_image", { prompt: "a car", model: "gpt-image-2", quality: "low" }),
+    ).toEqual(["GPT Image 2 · 9:16 · 1K · low · 1 picture"]);
+    expect(lines("generate_video", { prompt: "a car", model: "veo-3.1", duration: 4 })).toEqual([
+      "Veo 3.1 · 9:16 · 720p · 4 s · with sound",
+    ]);
+    expect(
+      lines("generate_video", { prompt: "a car", model: "veo-3.1", generate_audio: false }),
+    ).toEqual(["Veo 3.1 · 9:16 · 720p · 8 s · no sound"]);
+    expect(lines("generate_voiceover", { text: "hi", model: "gemini-3.8-flash-tts" })).toEqual([
+      "Gemini 3.8 Flash TTS · voice Charon",
+    ]);
+    expect(lines("generate_music", { prompt: "calm", model: "lyria" })).toEqual(["Lyria"]);
+  });
+
+  it("says the picture's shape and size are the model's own where the call cannot choose them", () => {
+    for (const m of IMAGE_MODELS.filter((x) => x.references_own_size))
+      expect(
+        lines("generate_image", { prompt: "a car", model: m.id, reference_images: ["a.png"] }),
+      ).toEqual([`${m.label} · 1 picture, its own shape and size`]);
+  });
+
+  it("names every model by its label, a shape and a size, and what is left out in a line of its own", () => {
+    for (const m of [...IMAGE_MODELS, ...VIDEO_MODELS]) {
+      const tool = m.kind === "image" ? "generate_image" : "generate_video";
+      const [made, without, ...more] = lines(tool, {
+        prompt: "a car",
+        model: m.id,
+        negative_prompt: " text, watermark. ",
+      });
+      expect(made, m.id).toMatch(
+        new RegExp(`^${m.label.replace(/\./g, "\\.")} · \\d+:\\d+ · \\w+ · `),
+      );
+      expect(made, m.id).not.toMatch(/undefined|null|NaN/);
+      expect(without, m.id).toBe("Do not include: text, watermark.");
+      expect(more, m.id).toEqual([]);
+    }
+  });
+
+  it("says nothing for a call without settings of its own", () => {
+    expect(settingsLines("video_ask", undefined)).toEqual([]);
+    expect(lines("generate_image", { prompt: "a car", model: "no-such-model" })).toEqual([]);
   });
 });

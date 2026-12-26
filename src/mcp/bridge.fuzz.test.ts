@@ -412,10 +412,11 @@ describe("a malformed or unknown request is refused cleanly and runs nothing", (
     );
   });
 
-  it("refuses every call while no project is open, except manage_project", async () => {
+  it("refuses every call while no project is open, except the two that need none: manage_project and list_models", async () => {
     h.activeId = null;
+    const needsNone = ["manage_project", "list_models"];
     const { mcpTools } = await import("./tools");
-    for (const tool of mcpTools().filter((t) => t.name !== "manage_project")) {
+    for (const tool of mcpTools().filter((t) => !needsNone.includes(t.name))) {
       h.calls.length = 0;
       const reply = await call(tool.name, {});
       expectRefused(reply, tool.name);
@@ -423,6 +424,13 @@ describe("a malformed or unknown request is refused cleanly and runs nothing", (
     }
     const list = await call("manage_project", { action: "list" });
     expect(list.isError).toBe(false);
+    // art-daddy/backlog#369: an agent may read the models before it has opened a project.
+    h.calls.length = 0;
+    const models = await call("list_models", { type: "video" });
+    expect(models.isError).toBe(false);
+    expect(h.calls.map(({ name, args }) => ({ name, args }))).toEqual([
+      { name: "list_models", args: { type: "video" } },
+    ]);
   });
 
   it("answers a deeply nested argument without running out of stack or running the tool", async () => {
