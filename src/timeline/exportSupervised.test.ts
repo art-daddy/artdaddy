@@ -297,22 +297,6 @@ describe("in the app, an export runs as a job of the app process", () => {
     expect(t.ran).not.toContain("ffmpeg");
   });
 
-  it("delivers an export that waited for its drive once the app takes it back", async () => {
-    const t = await setup();
-    const submitted = await t.exportNow();
-    await flush();
-    pageCrashes(t.jobs);
-    // At the new page's start the drive is missing, so the app lists no job for the export.
-    const list = vi.spyOn(t.jobs, "list").mockResolvedValue([]);
-    expect(await adoptExports({ contextFor: t.nextPage })).toBe(0);
-    list.mockRestore();
-    t.jobs.exit(submitted.job_id, 0);
-    t.jobs.resumed();
-    await vi.waitFor(async () => expect(await ledgerStatus(t.fs, submitted.job_id)).toBe("done"));
-    await whenExportsSettle();
-    expect(await t.fs.readTextFile(DEST)).toBe("a whole video");
-  });
-
   it("switches later exports back without changing an already admitted engine", async () => {
     const t = await setup();
     t.jobs.onStart = (spec) =>

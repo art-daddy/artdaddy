@@ -248,8 +248,6 @@ const inflight = new Map<string, { task: Promise<unknown>; retry?: () => Promise
  *  the turn's own abort — so the queue owns that now. */
 const controllers = new Map<string, AbortController>();
 const deliveryPorts = new Map<string, ExportDeliveryPort>();
-/** The supervisors this page already takes resumed exports from ({@link adoptExports}). */
-let followingResumed = new WeakSet<JobSupervisor>();
 
 /** The signal of an automatic restart's gap, by the export's public id: a Cancel that reaches the gap fires it, so every
  *  await of the restart's start stops (the retry closure is handed this signal). */
@@ -1826,7 +1824,6 @@ export function __resetExportQueue(): void {
   beacons.clear();
   controllers.clear();
   deliveryPorts.clear();
-  followingResumed = new WeakSet();
   restartGaps.clear();
   heldFailures.clear();
   cancelAsked.clear();
@@ -3559,17 +3556,10 @@ export async function adoptExports(
   if (!sup) return 0;
   const port = sup.delivery;
   if (!port) throw new Error("page adoption requires verified native delivery state");
-  const contextFor = opts.contextFor ?? (await import("../tools/tauri")).makeTauriContext;
-  // An export waiting for a missing drive is taken back once the drive is there: look again then.
-  if (sup.onResumed && !followingResumed.has(sup)) {
-    followingResumed.add(sup);
-    sup.onResumed(() => void adoptExports({ contextFor }).catch(() => undefined));
-  }
-  // The jobs first: an export taken back has its intent before its job.
-  const views = await sup.list();
   const intents = await port.list();
+  const contextFor = opts.contextFor ?? (await import("../tools/tauri")).makeTauriContext;
   let adopted = 0;
-  for (const v of views) {
+  for (const v of await sup.list()) {
     const m = exportMeta(v);
     if (!m) continue;
     if (opts.projectId && projectKeyOfDir(m.projectDir) !== opts.projectId) continue;
