@@ -11,7 +11,7 @@ import {
   REASONS_WITHOUT_TEXT,
 } from "../test/failureTexts";
 import { CHIP_MAKERS } from "./exportEncoder";
-import { totalExpectation, type Expectation } from "./exportOptions";
+import { totalExpectation, type Expectation, type TimeBasis } from "./exportOptions";
 import type { BusyPart } from "./exportActivity";
 import { NO_TIME_LEFT, type TimeLeft } from "./exportTimeLeft";
 import { STALL_LOG_SECONDS } from "./exportTrace";
@@ -570,6 +570,38 @@ describe("what the Export dialog says about the mode, in words", () => {
     expect(describeModeLines(row({ showRow: true, faster: true }), null).faster).toBeNull();
   });
 
+  // Round 3 of the review of art-daddy/artdaddy#303: a time the Mode row says that is a rough guess (exportChoice.ts `fullGuessed`, `fastGuessed`)
+  // says so where it is said, as the dialog's own line does; a sure one, and one with no mark, says nothing more.
+  it("says a rough guess where the row says a time that is one, and nothing more for a sure one", () => {
+    const long = {
+      defaultMode: "fast" as const,
+      reason: "over_minute" as const,
+      fullSeconds: 720,
+      fastSeconds: 240,
+    };
+    const rough = describeModeLines(row({ ...long, fullGuessed: true, fastGuessed: true }), null);
+    expect(rough.note).toBe(
+      "Fast is selected because this export would take over a minute on this PC (about 12 min, a rough guess). The file will be larger. Choose Full quality for the smallest file.",
+    );
+    expect(rough.alternative).toBe("Full quality would take about 12 min (a rough guess).");
+    expect(
+      describeModeLines(row({ ...long, fullGuessed: true, fastGuessed: true }), "quality")
+        .alternative,
+    ).toBe("Fast would take about 4 min (a rough guess).");
+    const sure = describeModeLines(row({ ...long, fullGuessed: false, fastGuessed: false }), null);
+    expect(sure.note).toBe(
+      "Fast is selected because this export would take over a minute on this PC (about 12 min). The file will be larger. Choose Full quality for the smallest file.",
+    );
+    expect(sure.alternative).toBe("Full quality would take about 12 min.");
+    // Each time carries its own mark: a rough Fast does not make a sure Full rough, nor the other way round.
+    expect(describeModeLines(row({ ...long, fastGuessed: true }), null).alternative).toBe(
+      "Full quality would take about 12 min.",
+    );
+    expect(describeModeLines(row({ ...long, fullGuessed: true }), "quality").alternative).toBe(
+      "Fast would take about 4 min.",
+    );
+  });
+
   it("selects Fast only where the row is shown, and never says half of a sentence", () => {
     const seconds = fc.option(fc.double({ min: -5, max: 100_000, noNaN: false }), { nil: null });
     fc.assert(
@@ -581,14 +613,41 @@ describe("what the Export dialog says about the mode, in words", () => {
         seconds,
         seconds,
         fc.option(fc.constantFrom<"quality" | "fast">("quality", "fast"), { nil: null }),
-        (showRow, defaultMode, reason, faster, fullSeconds, fastSeconds, picked) => {
+        fc.option(fc.boolean(), { nil: undefined }),
+        fc.option(fc.boolean(), { nil: undefined }),
+        (
+          showRow,
+          defaultMode,
+          reason,
+          faster,
+          fullSeconds,
+          fastSeconds,
+          picked,
+          fullGuessed,
+          fastGuessed,
+        ) => {
           const lines = describeModeLines(
-            { showRow, defaultMode, reason, faster, fullSeconds, fastSeconds },
+            {
+              showRow,
+              defaultMode,
+              reason,
+              faster,
+              fullSeconds,
+              fastSeconds,
+              ...(fullGuessed === undefined ? {} : { fullGuessed }),
+              ...(fastGuessed === undefined ? {} : { fastGuessed }),
+            },
             picked,
           );
           if (lines.selected === "fast") expect(showRow).toBe(true);
           for (const line of [lines.hint, lines.note, lines.alternative, lines.faster])
             if (line !== null) expect(line).not.toMatch(/NaN|undefined|Infinity|null|\(\)/);
+          // A time is called a rough guess where, and only where, the time said is marked as one.
+          if (lines.alternative?.startsWith("Full quality"))
+            expect(lines.alternative.includes("rough guess")).toBe(fullGuessed === true);
+          if (lines.alternative?.startsWith("Fast would"))
+            expect(lines.alternative.includes("rough guess")).toBe(fastGuessed === true);
+          if (lines.note?.includes("rough guess")) expect(fullGuessed).toBe(true);
           // Nothing about Fast is said where the row is not shown.
           if (!showRow) {
             expect(lines.hint).toBeNull();
@@ -881,6 +940,39 @@ describe("what an export is expected to take, in words", () => {
     expect(describeExpected({ ...known, seconds: 360, guessed: true }, "all")).toBe(
       "Expected: about 6 min in all. A rough guess: nothing like this has been exported on this PC yet.",
     );
+  });
+
+  // Round 3 of the review of art-daddy/artdaddy#303: a time is sure only from three of this PC's exports of exactly its kind (exportOptions.ts
+  // FEW_EXPORTS); any other is a rough guess and says what it was made from, so a PC that has exported one like it is never told that nothing
+  // like it has been exported, and one or two exports never read as "from earlier exports".
+  it("says what a rough guess was made from, and says 'from earlier exports' only of a time from enough exports of its kind", () => {
+    const said = (basis: TimeBasis | undefined, guessed: boolean, scope?: "all") =>
+      describeExpected({ ...known, guessed, ...(basis ? { basis } : {}) }, scope);
+    expect(said("same-kind", false)).toBe(
+      "Expected: about 4 min, a file of about 120 MB, from earlier exports on this PC.",
+    );
+    expect(said("few-of-kind", true)).toBe(
+      "Expected: about 4 min. A rough guess: only one or two exports like this have run on this PC.",
+    );
+    expect(said("pc-scaled", true)).toBe(
+      "Expected: about 4 min. A rough guess from this PC's other exports.",
+    );
+    expect(said("guess", true)).toBe(
+      "Expected: about 4 min. A rough guess: nothing like this has been exported on this PC yet.",
+    );
+    expect(said("few-of-kind", true, "all")).toBe(
+      "Expected: about 4 min in all. A rough guess: only one or two exports like this have run on this PC.",
+    );
+    // What an export's record expected carries no basis: a rough one is said as the guess without history was.
+    expect(said(undefined, true)).toBe(
+      "Expected: about 4 min. A rough guess: nothing like this has been exported on this PC yet.",
+    );
+    for (const basis of ["few-of-kind", "pc-scaled", "guess"] as const) {
+      expect(said(basis, true), basis).not.toMatch(/from earlier exports|a file of/);
+      expect(describeExpectedForAssistant({ ...known, guessed: true, basis }), basis).toBe("");
+    }
+    expect(said("few-of-kind", true)).not.toMatch(/nothing like this/);
+    expect(said("pc-scaled", true)).not.toMatch(/nothing like this/);
   });
 
   it("says nothing when there is no time to say", () => {

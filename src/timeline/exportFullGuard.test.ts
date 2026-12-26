@@ -68,15 +68,32 @@
 // submitted commands of such exports move (sections A and C), and nothing else: until this PC has measured four threads for an export, its run of
 // the same export at the old count speaks for their time and sizes (four threads were never slower), so no answer of the encoder choice (B, D)
 // moves, nor an export call that runs no such x264. `exportFullGuard.threads.sha256.json` was printed from the tree after that change, derived from
-// the largepass fixture (THREADS_COMBINED), also kept untouched. Last (23 Dec 2026, art-daddy/backlog#965, art-daddy/artdaddy#250), a zooming clip's
+// the largepass fixture (THREADS_COMBINED), also kept untouched. Then (23 Dec 2026, art-daddy/backlog#965, art-daddy/artdaddy#250), a zooming clip's
 // lean mask is fitted to the picture before it is merged: the picture also goes through a `split` to a `trim` of its first frame, which a `scale`
 // reads to bring the mask to the picture's size; the merge takes the mask only while the picture has the size the mask was drawn for, and the
 // aperture `geq`, off at that size, cuts the picture at any other. A recording that changes its frame size mid-stream, trimmed past the change, then
 // exports where `alphamerge` failed the whole export on two sizes. Only the plans of section A whose zooming clip takes the mask move (the Ken Burns
 // photos built with the answers about their picture), and with the mask merged as before each is the threads fixture's, byte for byte.
-// `exportFullGuard.maskfit.sha256.json` was printed from the tree after that change, derived from the threads fixture: it is the one the four
-// sections below compare with.
-// Fourteen describes after the guard read the files from disk and check that what differs between neighbours is what that change can reach and
+// `exportFullGuard.maskfit.sha256.json` was printed from the tree after that change, derived from the threads fixture (MASKFIT_COMBINED), also kept
+// untouched. Last (24 Dec 2026, art-daddy/backlog#366 and #521), the time a person reads of an export (the Export dialog's, the card's, the
+// assistant's, and the one an export's record and its report carry) is read from this PC's own exports, where it was read from the one
+// export most like it: the upper middle of what its finished exports say (each one's time times how many times its work the export's is). It is
+// sure from three exports of exactly its kind (FEW_EXPORTS); with fewer it is a rough guess and says so, read from its one or two exports of the
+// same kind, else from this PC's pace on its exports of the same encoder family and engine shape, else on all of them, and kept within three
+// times the guess from the export's size alone, either way; a PC with none gets that guess, as before. And the Export dialog reads the picture the
+// render delivers (and an export records): the even size it composites an odd canvas at and the whole rate it draws a canvas at, where it read
+// the authored ones (no canvas of this guard has a rate that is not whole, so the rate moves none of its keys). What the app does by itself (the
+// encoder, its setting, the questions before a start, the queue's admission and its restarts) reads the time before, unchanged. No plan (A)
+// moves: the command builder reads no estimate. The answers of the encoder choice (B, D) and the export calls (C) of a PC with exports of its own
+// move by the times they carry, and nothing else: no encoder, reason, setting or submitted command moves (an admitted call's reply no longer tells
+// the assistant a time its one export of that kind measured: that time is now a rough guess, which the assistant is never told); some
+// answers of the encoder choice on an odd canvas move too, because this guard's measurements name the authored picture. The switch
+// `PC_CORRECTED_ESTIMATE` (estimateRule.ts) keeps the time before for one release: with it off, every key is the mask-fit fixture's but those
+// answers on an odd canvas, and the describes that build the answers and the export calls of the largepass and threads fixtures again do so with
+// it off (`underRuleBefore`) until the switch is removed.
+// `exportFullGuard.pace.sha256.json` was printed from the tree after those two changes, on top of the mask fit, derived from the mask-fit fixture: it
+// is the one the four sections below compare with.
+// Fifteen describes after the guard read the files from disk and check that what differs between neighbours is what that change can reach and
 // nothing else.
 //
 // THE FRUGAL FIXTURES. `exportFullGuard.frugal.sha256.json` holds every plan of section A built frugal (render.ts `rebuildFrugal`, ExportOptions
@@ -119,7 +136,7 @@
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   __resetExportFlags,
@@ -191,7 +208,8 @@ import {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
 
-const FIXTURE = "src/timeline/__fixtures__/exportFullGuard.maskfit.sha256.json";
+const FIXTURE = "src/timeline/__fixtures__/exportFullGuard.pace.sha256.json";
+const MASKFIT_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.maskfit.sha256.json";
 const THREADS_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.threads.sha256.json";
 const LARGEPASS_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.largepass.sha256.json";
 const LARGE_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.large.sha256.json";
@@ -209,9 +227,13 @@ const ALWAYS_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.always.sha256.
 const OLD_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.sha256.json";
 const PRINT_TO = process.env.EXPORT_GUARD_PRINT;
 const NOTES_TO = process.env.EXPORT_GUARD_NOTES;
+/** The combined hash of the fixture printed after the time a person reads of an export began to be read from this PC's own exports and the
+ *  Export dialog began to read the picture the render composites (art-daddy/backlog#366 and #521; set once, when the fixture was printed on top
+ *  of the mask-fit fixture; see the header). */
+const PINNED_COMBINED = "69202c0903309bef202301ad8ad83ae7d9e3ca114cf1f668571e74c722844cf5";
 /** The combined hash of the fixture printed after a zooming clip's lean mask began to be fitted to the picture's size and merged only at the size it
- *  was drawn for (art-daddy/backlog#965; set once, when the fixture was printed on top of the threads fixture; see the header). */
-const PINNED_COMBINED = "21f43fc27585edc9c7d56c30d842ae187ccd3ff63b7905e90166fb80cc5d5531";
+ *  was drawn for (art-daddy/backlog#965), before the time from this PC's own exports (kept as the record; see the header). */
+const MASKFIT_COMBINED = "21f43fc27585edc9c7d56c30d842ae187ccd3ff63b7905e90166fb80cc5d5531";
 /** The combined hash of the fixture printed after the streamed engine's final x264 began to run four threads up to DCI 4K (art-daddy/backlog#596),
  *  before the mask was fitted to the picture (kept as the record; see the header). */
 const THREADS_COMBINED = "aa13577fa0a8ed7c9753ad5d748a6e30d3833463d275726c4afa45110020aa41";
@@ -300,6 +322,22 @@ vi.mock("../api/exportEvents", async (importOriginal) => ({
 }));
 // No branding asset is fetched: the exports here are the unbranded ones an app without its bundle makes.
 vi.mock("./brandRecovery", () => ({ recoverBrandAsset: async () => null }));
+// The time a person reads of an export is read from this PC's own exports (art-daddy/backlog#366; estimateRule.ts, on in this build as it
+// ships). The fixtures before the pace fixture were printed under the rule before it: a describe that builds their exports again turns it off
+// (`underRuleBefore`).
+const estimateRule = vi.hoisted(() => ({ PC_CORRECTED_ESTIMATE: true }));
+vi.mock("./estimateRule", () => estimateRule);
+
+/** Called in a describe of a change made before art-daddy/backlog#366: its tests build their exports again under the rule for an export's time
+ *  that change's fixtures were printed under (estimateRule.ts off), and the rule this build ships is put back after them. */
+function underRuleBefore(): void {
+  beforeAll(() => {
+    estimateRule.PC_CORRECTED_ESTIMATE = false;
+  });
+  afterAll(() => {
+    estimateRule.PC_CORRECTED_ESTIMATE = true;
+  });
+}
 
 beforeEach(() => {
   __resetExportFlags();
@@ -518,6 +556,9 @@ const CANVASES: readonly Canvas[] = [
   { w: 7680, h: 4320, fps: 30 },
 ];
 const canvasId = (c: Canvas): string => `${c.w}x${c.h}@${c.fps}`;
+/** A canvas whose width or height is odd: the render composites it at the next even size (exportOptions.ts `compositeSize`), the picture the
+ *  Export dialog reads since art-daddy/backlog#521. */
+const oddCanvas = (c: Canvas): boolean => c.w % 2 === 1 || c.h % 2 === 1;
 const canvasOf = (c: Canvas) => ({ width: c.w, height: c.h, fps: c.fps });
 const [HD30, VERTICAL30, UHD30, UHD60] = CANVASES;
 
@@ -2152,9 +2193,9 @@ describe("the full-quality guard", () => {
     expect(fixture.combined, "the fixture is not the one pinned in this file").toBe(
       PINNED_COMBINED,
     );
-    expect(fixture.derivedFrom, "the fixture is made from the threads fixture").toEqual({
-      file: "exportFullGuard.threads.sha256.json",
-      combined: THREADS_COMBINED,
+    expect(fixture.derivedFrom, "the fixture is made from the mask-fit fixture").toEqual({
+      file: "exportFullGuard.maskfit.sha256.json",
+      combined: MASKFIT_COMBINED,
     });
     // The base fixture is the tree with the two changes made side by side from the slices fixture, printed: the two fixtures' hashes, as
     // `currentFixture` puts them together, key for key.
@@ -3330,6 +3371,7 @@ describe("what the bound on large pictures moved: the mark fixture against the o
 const MOVED_BY_THE_LARGE_PASS: Record<SectionName, number> = { A: 0, B: 0, C: 80, D: 0 };
 
 describe("what drawing a large x264 picture in one command moved: the large fixture against the one printed after it", () => {
+  underRuleBefore();
   const both = (): { before: Fixture; now: Fixture; moved: string[] } => {
     const before = readFixture(LARGE_FIXTURE);
     const now = readFixture(LARGEPASS_FIXTURE);
@@ -3445,6 +3487,7 @@ function alsoUnderThreads4(samples: ExportCalibration[]): ExportCalibration[] {
 }
 
 describe("what the final x264's threads moved: the largepass fixture against the one printed after it", () => {
+  underRuleBefore();
   const both = (): { before: Fixture; now: Fixture; moved: string[] } => {
     const before = readFixture(LARGEPASS_FIXTURE);
     const now = readFixture(THREADS_FIXTURE);
@@ -3548,11 +3591,15 @@ describe("what the final x264's threads moved: the largepass fixture against the
     const { before, moved } = both();
     expect([...movedIn(moved, "B"), ...movedIn(moved, "D")], "the answers that moved").toEqual([]);
     for (const name of ["B", "D"] as const)
-      for (const row of bRows(name))
+      for (const row of bRows(name)) {
+        // An odd canvas's dialog reads the even picture the render composites since art-daddy/backlog#521, which moved some of its answers: the
+        // describe of the time from this PC's own exports reads those.
+        if (oddCanvas(row.opt.canvas)) continue;
         expect(
           (await runB(row, alsoUnderThreads4)).hash,
           `${row.key}: with the old counts' runs under the new id as well`,
         ).toBe(before.hashes[row.key]);
+      }
   }, 1_500_000);
 
   it("moved every export call of section C that streams a picture of at most DCI 4K the processor encodes at its normal setting, and no other: a call whose choice carries a Full quality time this PC measured for that picture at the old count only is the largepass fixture's, with the old count's runs recorded under the new id as well and without", async () => {
@@ -3629,7 +3676,7 @@ const MOVED_BY_THE_FIT: Record<SectionName, number> = { A: 11, B: 0, C: 0, D: 0 
 describe("what fitting the lean mask to the picture moved: the threads fixture against the one printed after it", () => {
   const both = (): { before: Fixture; now: Fixture; moved: string[] } => {
     const before = readFixture(THREADS_FIXTURE);
-    const now = readFixture(FIXTURE);
+    const now = readFixture(MASKFIT_FIXTURE);
     const moved = Object.keys(now.hashes)
       .filter((key) => now.hashes[key] !== before.hashes[key])
       .sort();
@@ -3706,6 +3753,173 @@ describe("what fitting the lean mask to the picture moved: the threads fixture a
     }
     expect(reach.length).toBe(MOVED_BY_THE_FIT.A);
     expect(movedIn(moved, "A")).toEqual(reach.sort());
+  }, 1_500_000);
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// What the time from this PC's own exports moved (art-daddy/backlog#366 and #521, 24 Dec 2026): the mask-fit fixture against the one printed after
+// it (both read from disk), and every answer that moved built again with that time switched off
+// ---------------------------------------------------------------------------------------------------------------------
+
+/** How many keys of each section differ between the two fixtures. No plan (A) moves: the command builder reads no estimate. The answers of the
+ *  encoder choice (B, D) and the export calls (C) of a PC with exports of its own move by the times they carry, the ones a person reads (a call
+ *  of section C whose PC has a measurement and that is admitted: its record and its choice carry the time, and its reply no longer tells the
+ *  assistant the time of its one export of that kind, now a rough guess; a refused one asks with the decision estimate's time, as before); and
+ *  some answers of the encoder choice on an odd canvas, whose dialog reads the even picture the render composites (art-daddy/backlog#521), of a
+ *  PC with exports or without. Printed again for round 3 of the review of art-daddy/artdaddy#303 (a time is sure only from FEW_EXPORTS exports of
+ *  exactly its kind, and a rough one is kept within FEW_EXPORTS_REACH times the guess without history). A later change of the rule shows up as
+ *  a change of these numbers. */
+const MOVED_BY_THE_PACE: Record<SectionName, number> = { A: 0, B: 2998, C: 1050, D: 956 };
+
+/** Of those, the keys that move with the time from this PC's own exports switched off (estimateRule.ts): answers of the encoder choice on an odd
+ *  canvas only. The dialog reads the even picture the render composites there, where it read the authored one: an export records the picture it
+ *  delivered (render.ts, its plan's output, which is the composited one) and this guard's measurements name the authored picture (`sampleOf`), so
+ *  those answers stop reading them; and the guess of a PC with none is made for the even picture. */
+const MOVED_BY_THE_PICTURE: Record<SectionName, number> = { A: 0, B: 188, C: 0, D: 30 };
+
+/** What a key's tags say of its encoder (which one, why, and the processor's faster setting), and everything they say besides. */
+function settingOf(tags: string[]): { setting: string; besides: string[] } {
+  const ofSetting = (tag: string) =>
+    tag.startsWith("encoder:") || tag.startsWith("reason:") || tag === "faster";
+  return {
+    setting: tags.filter(ofSetting).sort().join(" "),
+    besides: tags.filter((tag) => !ofSetting(tag)),
+  };
+}
+
+/** A value without the times it carries (`fullSeconds`, `fastSeconds`): what an answer whose time alone moved keeps. */
+function besidesTheTime(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map((item) => besidesTheTime(item));
+  if (value !== null && typeof value === "object")
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>)
+        .filter(([key]) => key !== "fullSeconds" && key !== "fastSeconds")
+        .map(([key, item]) => [key, besidesTheTime(item)]),
+    );
+  return value;
+}
+
+/** `work` with the time from this PC's own exports switched off (estimateRule.ts), the rule this build ships put back after it. */
+async function withTheTimeOff<T>(work: () => Promise<T>): Promise<T> {
+  estimateRule.PC_CORRECTED_ESTIMATE = false;
+  try {
+    return await work();
+  } finally {
+    estimateRule.PC_CORRECTED_ESTIMATE = true;
+  }
+}
+
+describe("what the time from this PC's own exports moved: the mask-fit fixture against the one printed after it", () => {
+  const both = (): { before: Fixture; now: Fixture; moved: string[] } => {
+    const before = readFixture(MASKFIT_FIXTURE);
+    const now = readFixture(FIXTURE);
+    const moved = Object.keys(now.hashes)
+      .filter((key) => now.hashes[key] !== before.hashes[key])
+      .sort();
+    return { before, now, moved };
+  };
+
+  it("keeps the mask-fit fixture as the record, and the new one names it as its origin", () => {
+    const { before, now } = both();
+    expect(combinedOf(before.hashes), "the mask-fit fixture's own lines").toBe(MASKFIT_COMBINED);
+    expect(before.combined).toBe(MASKFIT_COMBINED);
+    expect(before.derivedFrom?.file).toBe("exportFullGuard.threads.sha256.json");
+    expect(now.derivedFrom).toEqual({
+      file: "exportFullGuard.maskfit.sha256.json",
+      combined: MASKFIT_COMBINED,
+    });
+    expect(now.about, "the new fixture says why it exists").toMatch(/from this PC's own exports/);
+  });
+
+  it("has the same keys in both, each moved key listed in the new fixture, and moved nothing of a PC with no exports but on an odd canvas", () => {
+    const { before, now, moved } = both();
+    expect(Object.keys(now.hashes).sort()).toEqual(Object.keys(before.hashes).sort());
+    expect(Object.fromEntries(SECTIONS.map((name) => [name, movedIn(moved, name).length]))).toEqual(
+      MOVED_BY_THE_PACE,
+    );
+    expect(moved).toEqual([...(now.reachedKeys ?? [])].sort());
+    expect(new Set(now.reachedKeys).size, "a key is listed once").toBe(now.reachedKeys!.length);
+    // Only an export call whose PC has a measurement moved: its record and its choice carry the time a person reads. One of those that did not
+    // move is a refused call, whose question says the decision estimate's time as before (the test of the export calls runs each of them).
+    for (const key of movedIn(moved, "C"))
+      expect(field(key, "hist"), `${key}: a PC with no exports of its own`).toBe("slow");
+    // A PC with no exports of its own gets the guess as before: only the even picture of an odd canvas moved its answers.
+    const canvases = new Map(CANVASES.map((canvas) => [canvasId(canvas), canvas]));
+    for (const key of moved.filter((one) => field(one, "hist") === "none"))
+      expect(
+        /^[BD]\|/.test(key) && oddCanvas(canvases.get(key.split("|")[1])!),
+        `${key}: a PC with no exports of its own`,
+      ).toBe(true);
+  });
+
+  it("with the time from this PC's own exports switched off, every answer of the encoder choice (B, D) is the mask-fit fixture's, byte for byte, but some on an odd canvas, whose dialog reads the even picture the render composites", async () => {
+    const { before, now } = both();
+    const byThePicture: Record<SectionName, string[]> = { A: [], B: [], C: [], D: [] };
+    await withTheTimeOff(async () => {
+      for (const name of ["B", "D"] as const)
+        for (const row of bRows(name)) {
+          if ((await runB(row)).hash === before.hashes[row.key]) continue;
+          expect(oddCanvas(row.opt.canvas), `${row.key}: moved with the time off`).toBe(true);
+          byThePicture[name].push(row.key);
+        }
+    });
+    expect(Object.fromEntries(SECTIONS.map((name) => [name, byThePicture[name].length]))).toEqual(
+      MOVED_BY_THE_PICTURE,
+    );
+    const reached = new Set(now.reachedKeys);
+    for (const key of [...byThePicture.B, ...byThePicture.D])
+      expect(reached.has(key), `${key}: listed in the new fixture`).toBe(true);
+  }, 1_500_000);
+
+  it("moved the export calls (C) by the times they carry and nothing else: no encoder, reason, setting, chip lookup or submitted command; with the time switched off, every call that moved is the mask-fit fixture's, byte for byte; and a call of a PC with a measurement that did not move is refused", async () => {
+    const { before, now, moved } = both();
+    const rows = new Map(cRows().map((row) => [row.key, row]));
+    // The calls of a PC with a measurement that kept their hash: each is refused (its question reads the decision estimate, the rule before),
+    // so no admitted call of such a PC records the time before by mistake.
+    const kept = Object.keys(now.hashes).filter(
+      (key) =>
+        key.startsWith("C|") &&
+        field(key, "hist") === "slow" &&
+        now.hashes[key] === before.hashes[key],
+    );
+    for (const key of kept) {
+      const on = await runC(rows.get(key)!);
+      expect(on.hash, `${key}: today`).toBe(now.hashes[key]);
+      expect(on.tags, `${key}: kept its hash, so it is refused`).toContain("refused");
+    }
+    for (const key of movedIn(moved, "C")) {
+      const off = await withTheTimeOff(() => runC(rows.get(key)!));
+      const on = await runC(rows.get(key)!);
+      expect(off.hash, `${key}: with the time off`).toBe(before.hashes[key]);
+      expect(on.hash, `${key}: today`).toBe(now.hashes[key]);
+      // The encoder, its reason and the processor's setting, and everything else its tags say (refused, submitted, the backend).
+      expect(settingOf(on.tags), `${key}: what its tags say`).toEqual(settingOf(off.tags));
+      const [then, today] = [JSON.parse(off.text), JSON.parse(on.text)] as Any[];
+      expect(today.lookups, `${key}: the chip lookups`).toEqual(then.lookups);
+      // The command the call submits, but for its record of the choice, and that record but for the times it carries.
+      const command = (record: Any) => ({ ...record.submitted, telemetry: undefined });
+      expect(command(today), `${key}: the submitted command`).toEqual(command(then));
+      expect(
+        besidesTheTime(today.submitted?.telemetry),
+        `${key}: the record of the choice besides the times`,
+      ).toEqual(besidesTheTime(then.submitted?.telemetry));
+    }
+  }, 1_500_000);
+
+  it("moved the answers of the encoder choice (B, D) by the times they carry and nothing else: no encoder, reason, setting or chip lookup", async () => {
+    const { now, moved } = both();
+    const rows = new Map([...bRows("B"), ...bRows("D")].map((row) => [row.key, row]));
+    for (const name of ["B", "D"] as const)
+      for (const key of movedIn(moved, name)) {
+        const off = await withTheTimeOff(() => runB(rows.get(key)!));
+        const on = await runB(rows.get(key)!);
+        expect(on.hash, `${key}: today`).toBe(now.hashes[key]);
+        expect(settingOf(on.tags), `${key}: what its tags say`).toEqual(settingOf(off.tags));
+        // The answer and the chip lookups made for it, but for the times.
+        expect(besidesTheTime(JSON.parse(on.text)), `${key}: besides the time`).toEqual(
+          besidesTheTime(JSON.parse(off.text)),
+        );
+      }
   }, 1_500_000);
 });
 
@@ -3892,9 +4106,9 @@ describe("what fitting the lean mask to the picture moved in a frugal build: the
   it("moved only the frugal builds of the plans the fit moved in section A, each fitting the mask to the picture and taking it only at the size the probe read, the aperture geq cutting every other size; with the mask merged as before every frugal build is the bound's frugal fixture's, byte for byte", () => {
     const { before, moved } = both();
     const threads = readFixture(THREADS_FIXTURE);
-    const main = readFixture(FIXTURE);
-    const movedInA = Object.keys(main.hashes)
-      .filter((key) => key.startsWith("A|") && main.hashes[key] !== threads.hashes[key])
+    const fit = readFixture(MASKFIT_FIXTURE);
+    const movedInA = Object.keys(fit.hashes)
+      .filter((key) => key.startsWith("A|") && fit.hashes[key] !== threads.hashes[key])
       .map((key) => `F|${key.slice("A|".length)}`)
       .sort();
     const reach: string[] = [];

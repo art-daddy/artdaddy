@@ -45,6 +45,7 @@ import { canvasFps, isNum, toSecondsView } from "./frames";
 import {
   EXPORT_SPEED_REVISION,
   LARGE_PICTURE_PIXELS,
+  compositeSize,
   crfFor,
   decoderThreads,
   encoderPeaks,
@@ -55,6 +56,7 @@ import {
   finalEncoderPolicy,
   outputFps,
   outputSize,
+  renderedFps,
   runsExtraThreads,
   STREAMED_PART_SECONDS,
   STREAMED_SOURCE_INPUTS,
@@ -293,12 +295,14 @@ function timingOfStill(clip: Clip): StillTiming | null {
   return t && typeof t === "object" && Array.isArray(t.pts) && t.pts.length > 1 ? t : null;
 }
 
-/** The canvas the render composites at, in pixels: the authored size made even. */
+/** The canvas the render composites at, in pixels: the authored size made even (exportOptions.ts `compositeSize`, which the Export dialog
+ *  reads too). */
 export function canvasPx(timeline: Timeline): { w: number; h: number } {
-  return {
-    w: evenPx(Math.trunc(Number(timeline.canvas.width))),
-    h: evenPx(Math.trunc(Number(timeline.canvas.height))),
-  };
+  const { width, height } = compositeSize({
+    width: Number(timeline.canvas.width),
+    height: Number(timeline.canvas.height),
+  });
+  return { w: width, h: height };
 }
 
 /** An ffmpeg `enable` window that is open on frames `first` through `end - 1`. UJ-026: a bound
@@ -1659,7 +1663,7 @@ function streamedWindow(
   timeline: Timeline,
   options: Pick<ExportOptions, "range" | "maxDurationSec">,
 ): { fps: number; from: number; frames: number } {
-  const fps = Math.trunc(canvasFps(timeline));
+  const fps = renderedFps(canvasFps(timeline));
   const from = options.range ? Math.max(0, Math.trunc(options.range.from)) : 0;
   const available = options.range
     ? Math.trunc(options.range.to) - from
@@ -2123,7 +2127,7 @@ function buildSingleRenderCommandOnce(
   const composite = window?.composite ? smallerComposite(window.composite, canvasSize) : null;
   const { w: cw, h: ch } = composite ?? canvasSize;
   const pxScale = composite ? composite.w / canvasSize.w : 1;
-  const fps = Math.trunc(canvasFps(timeline));
+  const fps = renderedFps(canvasFps(timeline));
   const duration = composed?.duration ?? canvasDuration(timeline);
   const win = window
     ? {
@@ -4332,7 +4336,7 @@ function buildJoinCommand(
   composed: { duration: number; sound: boolean },
 ): CompiledRenderPlan {
   const { w: cw, h: ch } = canvasPx(timeline);
-  const fps = Math.trunc(canvasFps(timeline));
+  const fps = renderedFps(canvasFps(timeline));
   const outFps = outputFps(fps, options.fps);
   const size = outputSize(cw, ch, options.resolution);
   const output = { width: size ? size.w : cw, height: size ? size.h : ch, fps: outFps };

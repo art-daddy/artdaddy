@@ -2406,7 +2406,11 @@ describe("buildRenderCommand", () => {
         memoryBytes: null,
         temporaryBytes: null,
       });
-      const history = [sample("file-sequence-v1", 111), sample("partition-pipes-v1", 222)];
+      // Three of each, so the time a person reads is what they say too (FEW_EXPORTS, art-daddy/backlog#366).
+      const history = [111, 111, 111].flatMap((one) => [
+        sample("file-sequence-v1", one),
+        sample("partition-pipes-v1", one * 2),
+      ]);
       const said = plan.selection!.backend === "partition-pipes-v1" ? 222 : 111;
       const dialog = estimateForDialog(
         workload,
@@ -2733,10 +2737,14 @@ describe("buildRenderCommand", () => {
               memoryBytes: null,
               temporaryBytes: null,
             });
+            // Three of each, so the time a person reads is what they say too (FEW_EXPORTS, art-daddy/backlog#366).
             const shown = estimateForDialog(
               plan.workload,
               { resolution, quality: "medium", fps: null, mode },
-              [sample("file-sequence-v1", 111), sample("partition-pipes-v1", 222)],
+              [111, 111, 111].flatMap((one) => [
+                sample("file-sequence-v1", one),
+                sample("partition-pipes-v1", one * 2),
+              ]),
               chip ? { chip } : {},
             );
             expect(shown.seconds, what).toBe(engine === "partition-pipes-v1" ? 222 : 111);

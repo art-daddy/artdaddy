@@ -81,6 +81,9 @@ export interface PreflightPicture {
   readonly movable: boolean;
   readonly seconds: number | null;
   readonly secondsGuessed: boolean;
+  /** `seconds` comes from enough of this PC's exports of exactly its kind to be said without "a rough guess" (exportOptions.ts
+   *  `sureOfKind`). Absent: not sure. Read only where `secondsGuessed` is false. */
+  readonly secondsSure?: boolean;
   readonly executionLimitSeconds: number | null;
 }
 
@@ -254,7 +257,9 @@ function noticeQuestion(p: PreflightPicture, shown: readonly NoticeReason[]): Ex
             label: "Estimated time",
             value: p.secondsGuessed
               ? `${time} (a rough guess from the size of the video: nothing like it has been exported on this PC yet)`
-              : `${time} (from earlier exports on this PC)`,
+              : p.secondsSure === true
+                ? `${time} (from earlier exports on this PC)`
+                : `${time} (a rough guess from earlier exports on this PC: too few like it to be sure)`,
           },
         ]
       : [],

@@ -2,10 +2,16 @@
 // workloads, earlier exports, routes, sizes and qualities, captured ONCE from the untouched functions (tag v0.27.0, commit 30c35253; see the header
 // of the data file) and read from disk here. If it fails, do NOT regenerate the data: find out which input moved which number. The file's hash is
 // pinned below for the same reason `render.corpus.test.ts` pins its snapshot: a regenerated file cannot slip through as a green test.
+// Since art-daddy/backlog#366 the time a person reads is corrected by the PC's own exports; the rule before it stays for one release behind
+// estimateRule.ts. This file runs with that switch off, so it is also the proof that switching it off brings back every number the rule before
+// gave. Its last part reads a second copy of the module with the switch on: what the app decides with by itself (the decision estimate) still
+// gives every number in it (review of art-daddy/artdaddy#303, F1 and F2).
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+
+vi.mock("./estimateRule", () => ({ PC_CORRECTED_ESTIMATE: false }));
 
 import type { ExportEncoder } from "./exportEncoder";
 import { estimate, type EstimateRequest } from "./estimator";
@@ -420,5 +426,57 @@ describe("estimate() with estimate_v2 off says exactly what the golden says", ()
     const on = estimate(requestFor(entry, { flags: { estimate_v2: true, pc_check: true } }))!;
     expect(on.seconds).not.toBe(off.seconds);
     expect(on.high).toBeGreaterThan(on.low);
+  });
+});
+
+describe("the decision estimate with the correction switched on (review of art-daddy/artdaddy#303, F1 and F2)", () => {
+  it("still gives every number in the golden, the dialog's included, while the time a person reads moves", async () => {
+    vi.resetModules();
+    vi.doMock("./estimateRule", () => ({ PC_CORRECTED_ESTIMATE: true }));
+    try {
+      const on = await import("./exportOptions");
+      const moved: string[] = [];
+      let shownMoved = 0;
+      for (const entry of golden.cases) {
+        const workload = golden.workloads[entry.workload];
+        const history = historyOf(entry);
+        const result = on.estimateExport(
+          workload,
+          outputOf(entry),
+          entry.settings.quality,
+          entry.engine,
+          history,
+          entry.encoder,
+        );
+        const now = {
+          seconds: result.seconds,
+          guessed: result.secondsGuessed === true,
+          finalBytes: result.finalBytes,
+          memoryBytes: result.memoryBytes,
+          temporaryBytes: result.temporaryBytes,
+        };
+        if (JSON.stringify(now) !== JSON.stringify(entry.expected)) moved.push(entry.id);
+        if (entry.call === "dialog") {
+          const wanted = wantedOf(entry);
+          const settings = { ...entry.settings, mode: entry.route.mode };
+          const route = { chip: entry.route.chip, faster: entry.route.faster };
+          const decision = on.decisionForDialog(workload, settings, history, route);
+          if (
+            decision.seconds !== wanted.seconds ||
+            decision.guessed !== wanted.guessed ||
+            decision.finalBytes !== wanted.finalBytes
+          )
+            moved.push(`${entry.id} (dialog)`);
+          if (on.estimateForDialog(workload, settings, history, route).seconds !== wanted.seconds)
+            shownMoved++;
+        }
+      }
+      expect(moved).toEqual([]);
+      // The copy read is the switched-on one: the time a person reads is corrected in some of the cases.
+      expect(shownMoved).toBeGreaterThan(0);
+    } finally {
+      vi.doMock("./estimateRule", () => ({ PC_CORRECTED_ESTIMATE: false }));
+      vi.resetModules();
+    }
   });
 });
