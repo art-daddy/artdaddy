@@ -10,7 +10,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { CDP_PORT } from "../app.mjs";
-import { cardState, DIALOG, lockFile, nativeDialog, openExportDialog, startExport, waitForEnd } from "../journey.mjs";
+import { cardState, DIALOG, dialogState, lockFile, nativeDialog, openExportDialog, startExport, waitForEnd } from "../journey.mjs";
 import { decodesCleanly, ffmpeg, partialsIn, probe, sha256 } from "../media.mjs";
 import { mcpClient } from "../mcp.mjs";
 import { outDir, projectWith } from "./01-dialog.mjs";
@@ -861,6 +861,40 @@ export const scenarios = [
     } finally {
       spawnSync("subst.exe", [`${drive}:`, "/D"], { windowsHide: true });
     }
+  }),
+
+  scenario("finished-kept-name", async (t) => {
+    await projectWith(t, "keptname", [{ file: t.fixtures.busy(6), at: 0 }]);
+    const out = outDir(t);
+    const client = await door(t);
+    let lock = null;
+    let a;
+    try {
+      // Another program holds the film when it is checked (as a virus scanner might): it is kept.
+      a = await failAtCheck(t, client, { output_dir: out }, out, async (partial) => (lock = await lockFile(partial)));
+    } finally {
+      lock?.release();
+    }
+    t.check("a film another program held at its check is kept, and says so", a.row?.state === "failed" && flat(a.card).includes(KEPT_FILM), `${a.row?.state} ${a.row?.error}; ${a.card}`);
+    const name = a.job.name;
+    const again = async (what, args) => {
+      const r = await client.call("export", args);
+      t.note(`${what}: ${JSON.stringify(r).slice(0, 600)}`);
+      const ids = r?.ok === false || r?.error ? [] : (r.exports ?? [r]).map((e) => e.job_id);
+      const done = ids.length ? await ended(t, client, ids, 600_000) : [];
+      t.check(`${what}: exports, not refused as queued or running`, ids.length > 0 && done.every((x) => x?.state === "done"), r?.error ?? done.map((x) => `${x?.state} ${x?.filename}`).join("; "));
+    };
+    await again("another export into the same folder while the film is kept", { output_dir: out });
+    await t.d.clickText(`dismiss ${name}`, { sel: '[aria-label="exports"] button', ms: 8000 });
+    await t.sleep(1000);
+    const dialogFile = path.join(out, name);
+    await openExportDialog(t.d);
+    await startExport(t.d, t.pid, dialogFile);
+    const s = await waitForEnd(t.d, { ms: 240_000 }).catch(() => dialogState(t.d));
+    await shot(t, "dialog-kept-name");
+    t.note(`Save As the kept film's name (card dismissed): ${JSON.stringify(s).slice(0, 700)}`);
+    t.check("after the card is closed, Save As that name does not say an export is queued or running", !/queued or running/.test(JSON.stringify(s)), `${s.status}: ${flat(s.error)}`);
+    await t.d.key("Escape");
   }),
 
   scenario("finished-never-replaces", async (t) => {
