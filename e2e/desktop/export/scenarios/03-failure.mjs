@@ -18,12 +18,11 @@ import {
 import { decodesCleanly, endCardSeconds, partialsIn, probe, sha256 } from "../media.mjs";
 import { near, outDir, projectWith } from "./01-dialog.mjs";
 
-/** The sentences the app says for a failure (src/timeline/exportWords.ts, PLAIN), as a person reads them. */
+/** The sentences the app says for a failure (src/timeline/exportWords.ts, PLAIN and KEPT_FILM_LINE), as a person reads them. */
 const SAYS = {
-  storage:
-    "ArtDaddy couldn't save to that folder. It may be read-only, the file may be open in another program, or the drive may be disconnected.",
   source:
     "Some clips couldn't be read. They may have been moved or renamed, or are on a drive that is disconnected.",
+  kept: "The video is made and kept, but couldn't be checked and saved yet. If another program has the file open, close it. If a drive was disconnected, connect it. Then try again: the video is not made again.",
 };
 /** What the face of a failure must never show: an encoder's log, an OS error, a path, an error code. */
 const isRaw = (text) =>
@@ -78,8 +77,8 @@ export const scenarios = [
         end.all,
       );
       t.check(
-        "the reason is the plain sentence about the folder (the file may be open in another program)",
-        end.error === SAYS.storage,
+        "the reason is the kept sentence: the video is made, and the file may be open in another program",
+        end.error === SAYS.kept,
         end.error ?? "",
       );
       t.check("its face shows no raw error text", !isRaw(end.error ?? ""), end.error ?? "");
@@ -90,7 +89,7 @@ export const scenarios = [
       );
       t.check(
         "the queue row says the same sentence",
-        end.queue.some((r) => r.name === name && r.text.includes(SAYS.storage)),
+        end.queue.some((r) => r.name === name && r.text.includes(SAYS.kept)),
         JSON.stringify(end.queue.filter((r) => r.name === name)),
       );
       await t.sleep(1500);
@@ -106,7 +105,7 @@ export const scenarios = [
       const card = await cardState(t.d);
       t.check(
         "the card above the chat says the same sentence",
-        !!card?.text.includes(SAYS.storage),
+        !!card?.text.includes(SAYS.kept),
         card?.text ?? "no card",
       );
       t.check(
@@ -115,23 +114,25 @@ export const scenarios = [
         card?.text ?? "no card",
       );
       t.check(
-        "and, since the folder is the problem, Save somewhere else",
+        "and, since the file may be open in another program, Save somewhere else",
         !!card?.elsewhere.includes(`save ${name} somewhere else`),
         card?.text ?? "no card",
       );
       if (!card?.tryAgain.includes(`try again ${name}`)) return;
+      // The kept video is saved as it is, beside the old file, which is never replaced.
+      const beside = path.join(out, "in use 2.mp4");
       const r0 = performance.now();
       await t.d.click(`button[aria-label="try again ${name}"]`);
-      const after = await cardSaysEnded(t.d, name);
+      const after = await cardSaysEnded(t.d, "in use 2.mp4");
       t.time("export.try-again.to-done", performance.now() - r0, { timelineSeconds: seconds });
       t.check("Try again delivers the file", after.state === "done", after.text);
-      const info = probe(file);
+      const info = existsSync(beside) ? probe(beside) : null;
       t.check(
-        "the file is the new video (12 s plus the end card)",
-        near(info.duration, seconds + endCardSeconds(1920, 1080), 0.2),
-        `${info.duration} s`,
+        "beside the old one, the new video (12 s plus the end card)",
+        !!info && near(info.duration, seconds + endCardSeconds(1920, 1080), 0.2),
+        info ? `${info.duration} s` : readdirSync(out).join(", "),
       );
-      t.check("it replaced the old one", (await sha256(file)) !== oldHash);
+      t.check("the old file is still untouched", (await sha256(file)) === oldHash);
       t.check(
         "no partial is left beside it",
         partialsIn(out).length === 0,

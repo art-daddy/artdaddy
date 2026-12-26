@@ -114,6 +114,7 @@ export function causeOf(text: string): string {
  *  no answer. Neither is a file that was not saved, and neither is one that was. */
 export const FAILED_STEPS: Readonly<Record<string, ExportReasonCode>> = {
   "the folder for the finished file could not be used": "storage_unavailable",
+  "the destination file could not be opened": "storage_unavailable",
   "the finished file could not be saved": "storage_unavailable",
   "the finished file is not at its destination": "not_at_destination",
   "the destination could not be read": "destination_unread",

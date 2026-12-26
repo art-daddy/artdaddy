@@ -109,7 +109,7 @@ export default function ExportCard({
   // still waiting, in any project, that has not been cancelled.
   const line = rows.filter((r) => r.state === "queued" && !r.cancelling);
   const failed = mine
-    .filter((r) => r.state === "failed")
+    .filter((r) => r.state === "failed" && !r.replacedBy)
     .slice(-3)
     .reverse();
   const goodNews = [...mine]
@@ -303,7 +303,7 @@ export default function ExportCard({
           elapsedMs: (r.endedAt ?? now) - (r.ranAt ?? r.startedAt),
           error: r.error,
         });
-        // A film that was made and is kept: nothing is to be made again, lighter or elsewhere.
+        // A film that was made and is kept: Try again makes nothing anew; only Save somewhere else does.
         const kept = r.state === "failed" && r.kept === true;
         // A restart the app made that failed the same way says so in the reason's own words.
         const failedAgain =
@@ -338,7 +338,8 @@ export default function ExportCard({
             : r.state === "failed" && r.chipFailed
               ? describeChipFailure("again")
               : "";
-        const elsewhere = !kept && retriable && canSaveElsewhere(failureOf(r.error).code);
+        const elsewhere =
+          retriable && canSaveElsewhere(failureOf(r.error).code) && (!kept || r.canRemake === true);
         // What to lower, after the plain sentence and Try again's line, where there is something true to say.
         const lower =
           !kept && r.state === "failed"

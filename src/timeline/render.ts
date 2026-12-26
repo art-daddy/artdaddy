@@ -6871,7 +6871,10 @@ export function retryOf(
       },
       folder ? { dir: folder } : undefined,
     );
-    if (result.ok !== false) return { ok: true };
+    if (result.ok !== false) {
+      const id = (result as { job_id?: unknown }).job_id;
+      return { ok: true, ...(typeof id === "string" ? { job_id: id } : {}) };
+    }
     const facts = (result as { export_refusal?: ExportRefusalFacts }).export_refusal;
     // A refusal is reported as any other is, so a Try again that came to nothing is not invisible. One the app started
     // by itself is not: nobody asked for it, and it would count as an export blocked at the door.

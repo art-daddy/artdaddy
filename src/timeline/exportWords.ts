@@ -657,13 +657,18 @@ export function canSaveElsewhere(reason: ExportReasonCode): boolean {
 export const SAVE_ELSEWHERE_LINE =
   "Or save it somewhere else: choose a folder and the export starts again there.";
 
-/** What the card says of a film that was made and is kept, but could not be checked or saved (exportQueue.ts `kept`). */
+/** What the card says of a film that was made and is kept, but could not be checked or saved (exportQueue.ts `kept`): said on
+ *  its card, on its row of the queue and in the Export dialog, whatever stopped the check or the save. */
 export const KEPT_FILM_LINE =
-  "The video is made and kept, but couldn't be checked and saved yet. If a drive was disconnected, connect it, then try again: it is not made again.";
+  "The video is made and kept, but couldn't be checked and saved yet. If another program has the file open, close it. If a drive was disconnected, connect it. Then try again: the video is not made again.";
 
 /** The same of a kept copy of a library file. */
 export const KEPT_COPY_LINE =
-  "The file is copied and kept, but couldn't be checked and saved yet. If a drive was disconnected, connect it, then try again: it is not copied again.";
+  "The file is copied and kept, but couldn't be checked and saved yet. If another program has the file open, close it. If a drive was disconnected, connect it. Then try again: the file is not copied again.";
+
+/** What a Try again or Save somewhere else says when the folder it was to save in does not take the export's file either. */
+export const FOLDER_REFUSED_AGAIN_LINE =
+  "Couldn't start again: that folder doesn't accept new files. Choose another one.";
 
 const PLAIN: Record<ExportReasonCode, string> = {
   none: "The export finished.",

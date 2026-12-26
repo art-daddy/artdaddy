@@ -570,7 +570,7 @@ impl ExportInfrastructure {
 
   fn authorize_path(&self, path: &Path, operation: PathLeaseOperation<'_>) -> Result<PathBuf, String> {
     match operation {
-      PathLeaseOperation::Mutation => self.public_path(path),
+      PathLeaseOperation::Mutation | PathLeaseOperation::ExportAdmission => self.public_path(path),
       PathLeaseOperation::ExportDestination(owner) => {
         self.validate_delivery(owner)?;
         let canonical = self.public_path(path)?;
@@ -823,6 +823,8 @@ enum InitialEntryKind {
 #[derive(Clone, Copy)]
 enum PathLeaseOperation<'a> {
   Mutation,
+  /// The destination of an export being admitted: checked as a mutation, and told with the export's step when it cannot be opened.
+  ExportAdmission,
   ExportDestination(&'a ExportDelivery),
   RenderScratch(&'a ExportDelivery),
 }
@@ -1073,6 +1075,8 @@ const SOURCE_UNREADABLE: &str = "a source file could not be read";
 const STAGED_UNREADABLE: &str = "the finished file could not be checked";
 const OWN_FILES_UNWRITTEN: &str = "the export's own files could not be written";
 const DESTINATION_UNREAD: &str = "the destination could not be read";
+/// A file at the destination cannot even be opened, as one another program holds with no sharing: nothing of the export is replaced.
+const DESTINATION_UNOPENED: &str = "the destination file could not be opened";
 /// The partial is gone and the checked film is not at its destination either.
 const NOT_AT_DESTINATION: &str = "the finished file is not at its destination";
 /// Publishing refused for the export's state: these looked at no film, so they say nothing of the last check.
@@ -2534,7 +2538,8 @@ impl Supervisor {
       command_sha256: None, worker_identity: None, producer_complete: false, execution_queued_at_ms, execution_queued_ms: 0,
       render_scratch: None, copy_scratch: None, stage_ownership: Some(InitialEntryOwnership::Planned),
       admitted_launch: Some(self.launch_id.to_string()), replace, decoded: None };
-    self.require_unleased_path(Path::new(&delivery.dest_path), deliveries.values().chain(std::iter::once(&delivery)), PathLeaseOperation::Mutation)?;
+    self.require_unleased_path(Path::new(&delivery.dest_path), deliveries.values().chain(std::iter::once(&delivery)),
+      PathLeaseOperation::ExportAdmission)?;
     let delivery = self.create_initial_entry(&mut deliveries, delivery, InitialEntryKind::Stage)?;
     let queued = if matches!(delivery.source, DeliverySource::Copy { .. }) { Some(self.retain_copy_job(&delivery, JobState::Queued)?) } else { None };
     drop(deliveries);
@@ -2846,7 +2851,7 @@ impl Supervisor {
     let canonical = self.infrastructure.authorize_path(path, operation)?;
     let target = key(&canonical);
     let destination_owner = match operation {
-      PathLeaseOperation::Mutation | PathLeaseOperation::RenderScratch(_) => None,
+      PathLeaseOperation::Mutation | PathLeaseOperation::ExportAdmission | PathLeaseOperation::RenderScratch(_) => None,
       PathLeaseOperation::ExportDestination(owner) => {
         if key(&dependency_path(Path::new(&owner.dest_path))?) != target {
           return Err("export destination operation does not match its admitted owner".into());
@@ -2856,7 +2861,10 @@ impl Supervisor {
     };
     let prefix = format!("{}/", target.trim_end_matches('/'));
     let target_file = if canonical.is_file() {
-      Some(same_file::Handle::from_path(&canonical).map_err(|error| error.to_string())?)
+      Some(same_file::Handle::from_path(&canonical).map_err(|error| match operation {
+        PathLeaseOperation::ExportAdmission | PathLeaseOperation::ExportDestination(_) => step_failed(DESTINATION_UNOPENED, &error),
+        _ => error.to_string(),
+      })?)
     } else { None };
     let state = self.lock();
     for delivery in deliveries {
@@ -2881,6 +2889,8 @@ impl Supervisor {
             Ok(source_file) if *target_file == source_file => return Err("file is leased by an active export through another path".into()),
             Ok(_) => continue,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            // Another program holds it with no sharing (32), so it is not the target, which is open here: compare the names.
+            Err(error) if cfg!(windows) && error.raw_os_error() == Some(32) => {}
             Err(error) => return Err(error.to_string()),
           }
         }
@@ -8774,6 +8784,41 @@ mod export_delivery_tests {
     assert_eq!(std::fs::read(&delivery.dest_path).unwrap(), b"the old film");
     jobs.publish_delivery_replacing(&delivery.id, true).unwrap();
     assert_eq!(std::fs::read(&delivery.dest_path).unwrap(), b"the new film");
+  }
+
+  // art-daddy/artdaddy#312: a film held with no sharing cannot even be opened, before its render or at its save.
+  #[cfg(windows)]
+  #[test]
+  fn a_held_destination_is_named_as_the_step_that_failed_and_blocks_no_other_export() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let jobs = owner(&dir.path().join("journal"));
+    let hold = |path: &Path| std::fs::OpenOptions::new().read(true).share_mode(0).open(path).unwrap();
+    let prepare = |id: &str| jobs.prepare_delivery_replacing(id.into(), "original-project".into(),
+      dir.path().join(format!("{id}.partial")).to_string_lossy().into(), dir.path().join(format!("{id}.mp4")).to_string_lossy().into(),
+      DeliverySource::Render { paths: Vec::new() }, true);
+    let unopened = |refused: String| assert!(refused.starts_with(&format!("{DESTINATION_UNOPENED} [windows 32]: ")), "{refused}");
+
+    let old = dir.path().join("before.mp4");
+    std::fs::write(&old, b"the old film").unwrap();
+    let player = hold(&old);
+    unopened(prepare("before").unwrap_err());
+    drop(player);
+
+    let delivery = prepare("during").unwrap();
+    render_bytes(&jobs, &delivery, b"the new film");
+    jobs.verify_delivery(&delivery.id).unwrap();
+    std::fs::write(&delivery.dest_path, b"the old film").unwrap();
+    let player = hold(Path::new(&delivery.dest_path));
+    unopened(jobs.publish_delivery_replacing(&delivery.id, true).unwrap_err());
+    assert!(!jobs.fail_delivery(&delivery.id).unwrap(), "a film that could not be saved is kept");
+    // The held file is another export's: it says nothing about a film saved over another file.
+    std::fs::write(dir.path().join("other.mp4"), b"another old film").unwrap();
+    prepare("other").unwrap();
+    drop(player);
+    let saved = jobs.publish_delivery_replacing(&delivery.id, true).unwrap();
+    assert_eq!(std::fs::read(&saved.dest_path).unwrap(), b"the new film");
+    assert_eq!(std::fs::read(&delivery.dest_path).unwrap(), b"the old film");
   }
 
   #[test]

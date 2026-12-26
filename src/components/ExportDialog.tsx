@@ -30,6 +30,8 @@ import {
   describeFailureHere,
   describeModeLines,
   failureOf,
+  KEPT_COPY_LINE,
+  KEPT_FILM_LINE,
   nextWordsChangeAt,
   STATUS_REFRESH_MS,
   type ModeView,
@@ -583,8 +585,10 @@ function Progress({
     phase === "failed" && jobId
       ? rows.find((row) => row.job_id === attempts.current(jobId))
       : undefined;
+  // A film that was made and is kept says that, whatever stopped its check, and nothing is to be lowered: it is not made again.
+  const keptLine = failedRow?.kept ? (failedRow.copy ? KEPT_COPY_LINE : KEPT_FILM_LINE) : null;
   const lower =
-    phase === "failed" && error
+    phase === "failed" && error && !keptLine
       ? lowerAdvice3c(failureOf(error).code, failedRow?.chipFailed === true)
       : "";
   return (
@@ -635,7 +639,7 @@ function Progress({
           {/* The card's sentence for why it stopped. The failure's own text (the encoder's log, the app's diagnostics) is not for the face of
               the dialog: it is one click away, for a report. */}
           <p data-testid="export-error" className="for-person mt-2 border-l-2 border-red-400 pl-2">
-            {describeFailureHere(error, failedRow?.chipFailed === true)}
+            {keptLine ?? describeFailureHere(error, failedRow?.chipFailed === true)}
           </p>
           <details data-testid="export-error-details" className="mt-1">
             <summary className="cursor-pointer text-[11px] text-neutral-500 hover:text-neutral-300">

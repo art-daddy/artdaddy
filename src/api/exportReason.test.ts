@@ -253,6 +253,7 @@ const refused = (words: string, system = "windows"): string =>
   `[${system} ${/os error (\d+)/.exec(words)![1]}] ${words}`;
 const WRITING = "native output write failed";
 const SAVING = "the finished file could not be saved";
+const OPENING = "the destination file could not be opened";
 const FOLDER = "the folder for the finished file could not be used";
 const SOURCE = "a source file could not be read";
 const CHECKING = "the finished file could not be checked";
@@ -268,6 +269,11 @@ describe("a finished file that could not be put in its place", () => {
       "storage_unavailable",
     ],
     ["the same, on a German PC", refusedAt(SAVING, WINDOWS.heldDe), "storage_unavailable"],
+    [
+      "another program holds the old one with no sharing, so it cannot even be opened",
+      refusedAt(OPENING, WINDOWS.heldEn),
+      "storage_unavailable",
+    ],
     ["the folder refuses it", refusedAt(SAVING, WINDOWS.refusedDe), "storage_unavailable"],
     ["the folder is gone", refusedAt(SAVING, WINDOWS.folderGoneDe), "storage_unavailable"],
     ["the drive is full", refusedAt(SAVING, WINDOWS.fullDe), "storage_full"],
@@ -437,7 +443,7 @@ describe("the step that failed, and the system's own number for it", () => {
         /\b(?:step_failed\(|(?:identity_during|finished_identity)\(Some\()([A-Z_]+)\b/g,
       ),
     ].map(([, name]) => words.get(name));
-    expect(new Set(named).size).toBe(6);
+    expect(new Set(named).size).toBe(7);
     for (const step of named) expect(Object.keys(FAILED_STEPS)).toContain(step);
     // The way it puts them together, which `refusedAt` above writes too; its own test reads the finished words.
     expect(jobs).toContain('format!("{step} [{} {number}]: {error}", std::env::consts::OS)');

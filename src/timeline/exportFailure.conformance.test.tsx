@@ -151,6 +151,7 @@ const MEANS: Readonly<Partial<Record<ExportReasonCode, readonly string[]>>> = {
     "native output write failed",
     "path is leased by an active export",
     "scratch is leased by an active export",
+    "the destination file could not be opened",
     "the finished file could not be saved",
     "the folder for the finished file could not be used",
   ],

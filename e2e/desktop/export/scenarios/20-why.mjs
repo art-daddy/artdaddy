@@ -42,6 +42,8 @@ const SAYS = {
   source:
     "Some clips couldn't be read. They may have been moved or renamed, or are on a drive that is disconnected.",
   blocked: "Windows blocked ArtDaddy's video helper on this PC, not your file.",
+  kept: "The video is made and kept, but couldn't be checked and saved yet. If another program has the file open, close it. If a drive was disconnected, connect it. Then try again: the video is not made again.",
+  refusedAgain: "Couldn't start again: that folder doesn't accept new files. Choose another one.",
 };
 
 /** nativeDialog.ps1 without blocking this process (the page is served from it). */
@@ -285,8 +287,10 @@ async function pressElsewhere(t, name, folder, shot) {
 }
 
 /** A save that fails for `cause`, judged as brief scenario 1: the card says it failed and why, with Try again and
- *  Save somewhere else, and both work. */
-function cannotSave({ name, base, existing, cause, elsewhereRefusesToo = false }) {
+ *  Save somewhere else, and both work. `kept`: the cause lands on a film that is made and kept, so the dialog, its
+ *  queue row and the card all say the kept sentence. */
+function cannotSave({ name, base, existing, cause, elsewhereRefusesToo = false, kept = false }) {
+  const says = kept ? SAYS.kept : SAYS.storage;
   return {
     name,
     group: "why",
@@ -314,9 +318,21 @@ function cannotSave({ name, base, existing, cause, elsewhereRefusesToo = false }
         );
         t.check(
           "the card says the save failed and why (the folder / open-in-another-program sentence)",
-          !!row?.text.includes(SAYS.storage),
+          !!row?.text.includes(says),
           row?.text ?? "no row",
         );
+        if (kept) {
+          t.check(
+            "the dialog says the kept sentence too",
+            first.end.error === says,
+            first.end.error ?? "",
+          );
+          t.check(
+            "and so does the dialog's queue row",
+            first.end.queue.some((r) => r.name === base && r.text.includes(says)),
+            short(first.end.queue),
+          );
+        }
         t.check("the card offers Try again", !!row?.tryAgain, row?.text ?? "no row");
         t.check("the card offers Save somewhere else", !!row?.elsewhere, row?.text ?? "no row");
         t.note(`beside the file: ${readdirSync(dir).join(", ")}`);
@@ -330,7 +346,12 @@ function cannotSave({ name, base, existing, cause, elsewhereRefusesToo = false }
               row = r.card.find((x) => x.name === base);
               t.check(
                 "a second folder that refuses writes says why again, with both buttons",
-                !!row?.text.includes(SAYS.storage) && row.tryAgain && row.elsewhere,
+                !!row?.text.includes(says) && row.tryAgain && row.elsewhere,
+                row?.text ?? short(r.card),
+              );
+              t.check(
+                "and that the folder chosen takes no new files either, in plain words",
+                !!row?.text.includes(SAYS.refusedAgain),
                 row?.text ?? short(r.card),
               );
               t.check(
@@ -358,7 +379,7 @@ function cannotSave({ name, base, existing, cause, elsewhereRefusesToo = false }
           row = first.card.find((r) => r.name === base);
           t.check(
             "it fails the same way a second time",
-            !!row?.text.includes(SAYS.storage) && row.tryAgain,
+            !!row?.text.includes(says) && row.tryAgain,
             row?.text ?? short(first.card),
           );
         }
@@ -425,6 +446,7 @@ export const scenarios = [
     base: "Zebra quarterly plan.mp4",
     existing: true,
     cause: (file) => holdFile(file, "None"),
+    kept: true,
   }),
   cannotSave({
     name: "why-held-read",
