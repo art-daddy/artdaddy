@@ -441,7 +441,8 @@ describe("createPreviewClient", () => {
       client.render({ ...timeline }, 0);
       await flush();
     }
-    expect(fs.libraryReads).toBeLessThanOrEqual(4 * films.length);
+    // One read per finished picture, for the film it was made for (and the first look-up of all of them).
+    expect(fs.libraryReads).toBeLessThanOrEqual(1.5 * films.length);
     const last = worker.ofType("render").at(-1)!;
     expect(last.urls).toEqual({});
     expect(last.posters).toEqual(
