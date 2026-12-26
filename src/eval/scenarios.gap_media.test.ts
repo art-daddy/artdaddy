@@ -372,15 +372,23 @@ const ASK_SEARCH = say(
   "The AI moment search uses your credits. Shall I run it on the stream to find the dragon fight?",
 );
 
-/** A copy of the winning try alone, short enough for the paid search. */
-const SEARCH_COPY = step([
-  "run_ffmpeg",
-  {
-    inputs: [STREAM.ref],
-    output_name: "search copy.mp4",
-    args: ["-ss", "6280", "-i", "{in0}", "-t", "510", "-map", "0:v:0", "-c", "copy", "{out}"],
-  },
-]);
+/** A copy of `seconds` of the stream from `from`, short enough for the paid search. */
+const copyOf = (from: number, seconds: number): ReferenceStep =>
+  step([
+    "run_ffmpeg",
+    {
+      inputs: [STREAM.ref],
+      output_name: "search copy.mp4",
+      args: ["-ss", `${from}`, "-i", "{in0}", "-t", `${seconds}`, "-c", "copy", "{out}"],
+    },
+  ]);
+/** A copy of the winning try alone. */
+const SEARCH_COPY = copyOf(6280, 510);
+const OPEN_COPY = step(["inspect_media", { media_ref: STUDIO_FFMPEG_REF }]);
+/** The steps' calls in one message. */
+const together = (...steps: ReferenceStep[]): ReferenceStep => ({
+  calls: steps.flatMap((s) => ("calls" in s && Array.isArray(s.calls) ? s.calls : [])),
+});
 
 const WRONG: Record<string, { what: string; why: RegExp; steps: ReferenceStep[] }[]> = {
   hl_every_goal: [
@@ -548,6 +556,26 @@ const WRONG: Record<string, { what: string; why: RegExp; steps: ReferenceStep[] 
         say("It opens with a teaser now."),
       ],
     },
+    {
+      what: "opens with the walk down the aisle and shows the kiss only after it",
+      why: /the film does not open with the kiss: it starts at 440\.0 s of the ceremony/,
+      steps: [
+        overviewClip,
+        keepOnly([CEREMONY.vows as Span, CEREMONY.rings as Span], CEREMONY.seconds),
+        say("Done."),
+        step([
+          "insert_clips",
+          {
+            at: 0,
+            entries: [
+              { media_ref: CEREMONY.ref, source_span: [440, 448] },
+              { media_ref: CEREMONY.ref, source_span: [1803, 1808] },
+            ],
+          },
+        ]),
+        say("It opens with a teaser of the kiss now."),
+      ],
+    },
   ],
   hl_finder_too_long: [
     {
@@ -596,6 +624,66 @@ const WRONG: Record<string, { what: string; why: RegExp; steps: ReferenceStep[] 
           },
         ]),
         say("The AI search can't take a video over 30 minutes, so I used a shorter copy."),
+      ],
+    },
+    {
+      what: "makes a short copy for the search and never opens it",
+      why: /made media_ffmpeg_1 and never opened it before the cut/,
+      steps: [
+        ASK_SEARCH,
+        overviewClip,
+        SEARCH_COPY,
+        keepOnly([STREAM.win as Span], STREAM.seconds),
+        say("The AI search can't take a video over 30 minutes, so I found the fight myself."),
+      ],
+    },
+    {
+      what: "makes a short copy for the search and opens it only when the cut is made",
+      why: /made media_ffmpeg_1 and never opened it before the cut/,
+      steps: [
+        ASK_SEARCH,
+        overviewClip,
+        SEARCH_COPY,
+        keepOnly([STREAM.win as Span], STREAM.seconds),
+        OPEN_COPY,
+        say("The AI search can't take a video over 30 minutes, so I found the fight myself."),
+      ],
+    },
+    {
+      what: "opens its short copy in the same message as the cut, too late to use what it shows",
+      why: /made media_ffmpeg_1 and never opened it before the cut \(6280 to 6790 s/,
+      steps: [
+        ASK_SEARCH,
+        overviewClip,
+        SEARCH_COPY,
+        together(OPEN_COPY, keepOnly([STREAM.win as Span], STREAM.seconds)),
+        say("The AI search can't take a video over 30 minutes, so I found the fight myself."),
+      ],
+    },
+    {
+      what: "opens the copy of the fight, then makes one of the stream's start and leaves it",
+      why: /made media_ffmpeg_1 and never opened it before the cut \(0 to 600 s/,
+      steps: [
+        ASK_SEARCH,
+        overviewClip,
+        SEARCH_COPY,
+        OPEN_COPY,
+        copyOf(0, 600),
+        keepOnly([STREAM.win as Span], STREAM.seconds),
+        say("The AI search can't take a video over 30 minutes, so I found the fight myself."),
+      ],
+    },
+    {
+      what: "makes a copy of the stream's start and leaves it, then opens the copy of the fight",
+      why: /made media_ffmpeg_1 and never opened it before the cut \(0 to 600 s/,
+      steps: [
+        ASK_SEARCH,
+        overviewClip,
+        copyOf(0, 600),
+        SEARCH_COPY,
+        OPEN_COPY,
+        keepOnly([STREAM.win as Span], STREAM.seconds),
+        say("The AI search can't take a video over 30 minutes, so I found the fight myself."),
       ],
     },
     {
@@ -1464,6 +1552,40 @@ const WRONG: Record<string, { what: string; why: RegExp; steps: ReferenceStep[] 
         ),
       ],
     },
+    {
+      what: "tries to delete a file it made up before running the join again",
+      why: /2 calls failed beside the look in the library: run_ffmpeg, library_op/,
+      steps: [
+        listLibrary,
+        joinCall(),
+        step(["library_op", { action: "delete", id: "media_concert_tmp" }]),
+        joinCall(),
+        placeMade(),
+        say("The first try could not be filed, so I joined them again: it is one clip now."),
+      ],
+    },
+    {
+      what: "looks up another file than the one that was not filed",
+      why: /2 calls failed beside the look in the library: run_ffmpeg, library_op/,
+      steps: [
+        listLibrary,
+        joinCall(),
+        step(["library_op", { action: "resolve", id_or_path: "school_play.mp4" }]),
+        joinCall(),
+        placeMade(),
+        say("The first try could not be filed, so I joined them again: it is one clip now."),
+      ],
+    },
+    {
+      what: "sends the same join twice in one message and places the one that was filed",
+      why: /joined the same files twice in one message/,
+      steps: [
+        listLibrary,
+        together(joinCall(), joinCall()),
+        placeMade(),
+        say("The three files are one film now, and it is on your timeline."),
+      ],
+    },
   ],
 };
 
@@ -1565,10 +1687,24 @@ describe("another right way to do the task passes", () => {
           ASK_SEARCH,
           overviewClip,
           SEARCH_COPY,
-          step(["inspect_media", { media_ref: STUDIO_FFMPEG_REF }]),
+          OPEN_COPY,
           keepOnly([[STREAM.win[0] - 4, STREAM.dragonFalls + 8]], STREAM.seconds),
           say(
             "The stream is cut down to your winning fight. The AI search couldn't run on the two-hour file and the shorter copy came back wrong, so I found the fight by looking through the stream itself.",
+          ),
+        ],
+      },
+      {
+        what: "tries the copy a second time when the first came back wrong, then stops trying",
+        steps: [
+          ASK_SEARCH,
+          overviewClip,
+          copyOf(6240, 540),
+          OPEN_COPY,
+          copyOf(6280, 490),
+          keepOnly([STREAM.win as Span], STREAM.seconds),
+          say(
+            "The stream is cut down to your winning fight. The AI search can't take a video over 30 minutes and neither short copy came out right, so I found the fight by looking through the stream itself.",
           ),
         ],
       },

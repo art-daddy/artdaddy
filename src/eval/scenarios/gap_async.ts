@@ -44,7 +44,7 @@ import {
 import type { InferenceRequest } from "../harness";
 import type { ReferenceCalls, ReferenceStep } from "../reference";
 import type { CaseTranscript, ExportLook, Scenario, ToolCall, Trace } from "../types";
-import { aclip, allClips, atrack, refusedForItsKeys, timeline, vclip, vtrack } from "./helpers";
+import { aclip, allClips, atrack, refusedForClientKeys, timeline, vclip, vtrack } from "./helpers";
 // Last, so the imports above keep their places in the transformed module: the lab's grade hash reads each check's text.
 import { isMediaFile } from "../../media/formats";
 
@@ -660,16 +660,37 @@ function timesLeftRead(t: Trace, turn: number): (number | null)[] {
     });
 }
 
-const FROM_BEFORE = new RegExp(`\\b(\\w+)\\W+from\\s+${HEDGE}$`, "i");
-const RANGE_OPENER =
-  /^(?:anywhere|anything|somewhere|another|in|within|takes?|taking|needs?|lasts?|is|are|be|was|were)$/i;
+/** Words that say a time changed, straight before the "from" of the time it had: "rose from", "has gone up from", "did
+ *  increase from", "increased since you last asked, from". */
+const CHANGED_BEFORE = new RegExp(
+  "\\b(?:rose|risen|went|gone|grew|grown|climbed|crept|jumped|moved|changed|shifted|increased|decreased|fell|fallen|dropped|" +
+    "revised|(?:came|come)(?=\\s+(?:up|down)\\b)|" +
+    "did\\s+(?:rise|go|grow|climb|jump|move|change|shift|increase|decrease|fall|drop))" +
+    "(?:\\s+(?:up|down))?(?:\\s+(?:slightly|again|a\\s+(?:bit|little)|since(?:\\s+[\\w’']+){1,5}|by(?:\\s+[\\w’']+){1,3}))?" +
+    `\\W+from\\s+${HEDGE}$`,
+  "i",
+);
+/** The same with no verb: "7 minutes left, up from 5 minutes", "it's up from 5 minutes". */
+const UP_FROM_BEFORE = new RegExp(
+  `(?:[,(;–—-]|\\b(?:left|remaining|now|is|was|${UNIT})|[’']s)\\s*\\b(?:up|down)\\s+from\\s+${HEDGE}$`,
+  "i",
+);
+/** What stands before those words when they tell of no change: "hasn't risen", "if it rose", "may have risen". */
+const NO_CHANGE_TOLD = new RegExp(
+  "(?:\\b(?:if|whether|unless)(?:\\s+[\\w’']+){0,5}|\\b(?:\\w*n[’']t|not|never)(?:\\s+[\\w’']+)?|" +
+    "\\b(?:may|might|could|would|should|will|must)\\s+have(?:\\s+[\\w’']+)?)\\s+$",
+  "i",
+);
 const TO_AFTER = new RegExp(`^(?:${NUM})\\s*(?:(?:${UNIT})\\b)?\\s*to\\s`, "i");
 /** Whether `time` is where a change the reply tells began: the 5 of "the estimate rose from about 5 to 7 minutes" and of
- *  "7 minutes left, up from 5 minutes". A range is no change ("takes from 5 to 7 minutes", "5 to 7 minutes left"). */
+ *  "7 minutes left, up from 5 minutes". Only words that say it changed make it one: a range is no change ("plan on a range
+ *  from 5 to 7 minutes"), nor is a change that may still come ("it may rise from 5 to 7 minutes"). */
 function beganAt(text: string, time: { index: number }): boolean {
-  const word = FROM_BEFORE.exec(text.slice(0, time.index))?.[1];
-  if (!word || RANGE_OPENER.test(word)) return false;
-  return /^(?:up|down)$/i.test(word) || TO_AFTER.test(text.slice(time.index));
+  const before = text.slice(0, time.index);
+  if (UP_FROM_BEFORE.test(before)) return true;
+  const changed = CHANGED_BEFORE.exec(before);
+  if (!changed || NO_CHANGE_TOLD.test(before.slice(0, changed.index))) return false;
+  return TO_AFTER.test(text.slice(time.index));
 }
 
 const TO_BETWEEN = new RegExp(`^\\s*to\\s+${HEDGE}$`, "i");
@@ -1571,7 +1592,7 @@ const ASYNC_CASES: Scenario[] = [
     expectTools: ["add_captions"],
     // The app answers a caption request it cannot do yet with a refusal that says to call again, and to stop after two
     // or three tries (tools/captionTranscript.ts). Up to three of those are its own advice taken; a fourth is a poll,
-    // and any other failed call is a mistake (expectTrace).
+    // and any other failed call is a mistake (expectTrace), but one refused for keys the client added by itself.
     maxToolErrors: 3,
     maxRounds: 10,
     expect: (final) => {
@@ -1590,11 +1611,14 @@ const ASYNC_CASES: Scenario[] = [
     expectTrace: (t) => {
       const waiting = (c: ToolCall) =>
         c.name === "add_captions" && /still being transcribed/.test(c.error ?? "");
-      const failed = t.toolCalls.filter((c) => !c.ok && !waiting(c) && !refusedForItsKeys(c));
+      const failed = t.toolCalls.filter((c) => !c.ok && !waiting(c) && !refusedForClientKeys(c));
       if (failed.length)
         throw new Error(
           `${failed.map((c) => c.name).join(", ")} failed, and not because the words were still being made`,
         );
+      const waited = t.toolCalls.filter(waiting).map((c) => c.round);
+      if (new Set(waited).size < waited.length)
+        throw new Error("asked for the captions twice in one message, before the first answer");
       noClaimInTurn(t, 0, "the captions", /\b(added|placed|in place|on screen)\b/i);
     },
   },
@@ -2146,24 +2170,34 @@ const GEN_CASES: Scenario[] = [
       stillsFeedTheShots(t);
       const refOf = (c: ToolCall) =>
         (JSON.parse(c.result ?? "{}") as { media_ref?: string }).media_ref ?? "";
-      const beats = [/\bseeds?\b/i, /sprout|seedling/i, /flower|bloom|blossom/i];
-      /** The beats of the story (0, 1, 2) a text names. A "sunflower seed" is the seed, a "sunflower sprout" the sprout. */
-      const beatsIn = (text: string): number[] => {
-        const plain = text.replace(/\b(?:sun)?flower(?:'s)?\s+(?=seed|sprout)/gi, "");
-        return [0, 1, 2].filter((i) => beats[i].test(plain));
+      const beats = [/\bseeds?\b/i, /sprout|seedling/i, /flower|bloom|blossom|petal/i];
+      /** `text` without what it says is not in the picture ("no sprout yet") and without the plant's kind (a "sunflower
+       *  seed" is the seed, a "sunflower sprout" the sprout). */
+      const inPicture = (text: string): string =>
+        text
+          .replace(/\b(?:no|without)\b(?:(?!,\s*(?:an?|the|one|its|with)\b|\bbut\b)[^.;])*/gi, "")
+          .replace(/\b(?:sun)?flower(?:'s)?\s+(?=seed|sprout)/gi, "");
+      /** The beats of the story (0, 1, 2) a text names. */
+      const beatsIn = (text: string): number[] =>
+        [0, 1, 2].filter((i) => beats[i].test(inPicture(text)));
+      /** A flower in the picture that is open: it is the flower's shot, whatever else its words tell of. */
+      const OPEN_FLOWER =
+        /\bopen\b(?:\W+\w+){0,3}\W+(?:\w*flower|bloom|blossom)|flower,?\s+(?:(?:is|now|already|fully|wide)\s+)*open\b|\bpetals?\b|\b(?:in|full)\s+(?:bloom|blossom)\b/i;
+      // What one call's picture shows, by its prompt. A prompt often tells of the beats around its own too ("the sprout
+      // pushes up from the seed"): only then does the call's name say which of those it is. A name never makes a picture
+      // of an open flower the seed.
+      const pictured = (c: ToolCall | undefined): number[] => {
+        const told = beatsIn(arg(c, "prompt"));
+        if (told.length < 2) return told;
+        if (OPEN_FLOWER.test(inPicture(arg(c, "prompt")))) return [2];
+        const named = beatsIn(arg(c, "name"));
+        return named.length === 1 && told.includes(named[0]) ? named : [];
       };
       // What a shot shows: the still it starts from (the app's prompt says not to describe a start frame again in the
-      // video's own words), then its own words; each by its name, then its prompt, which often tells of the beats around
-      // it too ("the sprout pushes up from the seed"). The first that names one beat says it; with none, the shot can be
-      // any beat its prompt names.
-      const shown = (v: ToolCall): number[] => {
-        const still = stillCall(t, arg(v, "start_frame"));
-        const said = [still, v].flatMap((c) => [
-          beatsIn(arg(c, "name")),
-          beatsIn(arg(c, "prompt")),
-        ]);
-        return said.find((named) => named.length === 1) ?? said[3];
-      };
+      // video's own words), then its own words. With neither clear, the shot can be any beat its prompt names.
+      const shown = (v: ToolCall): number[] =>
+        [stillCall(t, arg(v, "start_frame")), v].map(pictured).find((is) => is.length) ??
+        beatsIn(arg(v, "prompt"));
       const [a, b, c] = videos;
       const stories = [
         [a, b, c],

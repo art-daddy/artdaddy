@@ -735,17 +735,30 @@ const musicFadesOut =
     if (!music) fail(`${nameOf(lib, ref)} is not under the video`);
     const c = music!.clip;
     const fadeOut = Number((c.fade as { out?: number } | undefined)?.out ?? 0);
-    // A keyed fade goes from music that is heard to nothing, at the end: over the last ten seconds, so music held low
-    // under a voice half-way is still a fade, and music silent long before the end is none.
-    const end = tout(c) - 1;
-    const last = Array.from({ length: Math.min(10 * FPS, end - tin(c)) }, (_, i) => end - i);
-    const keyed =
-      Array.isArray(c.volume) &&
-      levelAt(c, end) <= 0.1 &&
-      Math.max(...last.map((f) => levelAt(c, f))) > 0.3;
-    if (fadeOut < 15 && !keyed)
+    // A fade set over music its keys already took to nothing fades no sound. How low the music is held is the agent's.
+    const keys = Array.isArray(c.volume) ? c.volume.map((k) => k.v) : [];
+    const heard = levelAt(c, tout(c) - fadeOut) > 0.1 * Math.max(0, ...keys);
+    if ((fadeOut < SHORTEST_FADE || !heard) && !keyedFadeOut(c))
       fail("the music does not fade out at the end; the request asked for it to");
   };
+
+/** The fewest frames of sound going down that are a fade: half a second. */
+const SHORTEST_FADE = 15;
+/** The clip's volume keys fade it out: music that is heard goes down without a break over SHORTEST_FADE frames or more, and
+ *  is heard until the clip's last second. A cut to silence is no fade, and music silent well before the end has not faded
+ *  out at the end. How it is held before that (low under a voice, say) is not this check's. */
+function keyedFadeOut(c: Clip): boolean {
+  const end = tout(c) - 1;
+  if (!Array.isArray(c.volume) || levelAt(c, end) > 0.1) return false;
+  let heard = end;
+  while (heard > tin(c) && levelAt(c, heard) <= 0.1) heard -= 1;
+  if (end - heard > FPS) return false;
+  let top = heard;
+  while (top > tin(c) && levelAt(c, top - 1) > levelAt(c, top)) top -= 1;
+  let bottom = heard;
+  while (bottom < end && levelAt(c, bottom + 1) < levelAt(c, bottom)) bottom += 1;
+  return levelAt(c, top) > 0.3 && bottom - top >= SHORTEST_FADE;
+}
 
 /** Every picture of the cut carries the same warm colour grade. */
 /** White balance is in kelvin, 6500 neutral, and a higher value is warmer (apply_color). */

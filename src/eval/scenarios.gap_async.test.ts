@@ -573,6 +573,17 @@ describe("a realistic wrong run fails, on the check that names its mistake", () 
       /4 tool call\(s\) errored \(budget 3\)/,
     );
   });
+  it("asks for the captions twice in one message, before the app's answer to the first", async () => {
+    await failsWith(
+      "async_captions_wait_for_the_words",
+      edit(
+        "async_captions_wait_for_the_words",
+        0,
+        calls(["add_captions", {}], ["add_captions", { track_id: "a1" }]),
+      ),
+      /asked for the captions twice in one message/,
+    );
+  });
   it("gets another call wrong while the words are still being made", async () => {
     await failsWith(
       "async_captions_wait_for_the_words",
@@ -585,6 +596,33 @@ describe("a realistic wrong run fails, on the check that names its mistake", () 
       /move_clips failed, and not because the words were still being made/,
     );
   });
+  it("asks the timeline for things it does not take while the words are still being made", async () => {
+    await failsWith(
+      "async_captions_wait_for_the_words",
+      edit(
+        "async_captions_wait_for_the_words",
+        0,
+        call("add_captions"),
+        call("get_timeline", { include: "captions" }),
+        call("get_timeline", { verbose: true }),
+      ),
+      /get_timeline, get_timeline failed, and not because the words were still being made/,
+    );
+  });
+  it.each(["rationale", "\n", ")\n<"])(
+    "accepts a look refused only for a key the client added to it: %j",
+    async (key) => {
+      await passes(
+        "async_captions_wait_for_the_words",
+        edit(
+          "async_captions_wait_for_the_words",
+          0,
+          call("add_captions"),
+          call("get_timeline", { [key]: "to see whether the words are there" }),
+        ),
+      );
+    },
+  );
   it("accepts a second try in the same turn, as the app's refusal asks for", async () => {
     const result = await drive(
       "async_captions_wait_for_the_words",
@@ -855,6 +893,21 @@ describe("a realistic wrong run fails, on the check that names its mistake", () 
       /not the seed, the sprout and the flower/,
     );
   });
+  // A name says which beat an unclear picture shows; it never turns a picture of the open flower into another beat.
+  it.each([
+    "a small open flower in dark soil, warm morning light",
+    "one open flower, grown from the seed, in dark soil",
+    "wide golden petals on the plant the sprout became",
+  ])("shows the open flower three times, named Seed, Sprout and Flower: %s", async (prompt) => {
+    const steps = namedStory("seed", "sprout", "flower");
+    steps[0] = calls(
+      ...["Seed", "Sprout", "Flower"].map((name): [string, Record<string, unknown>] => [
+        "generate_image",
+        { name, prompt },
+      ]),
+    );
+    await failsWith("gen_story_shots_in_order", steps, /not the seed, the sprout and the flower/);
+  });
   it("accepts prompts that tell of the whole story, when each still's name says its beat", async () => {
     const result = await drive("gen_story_shots_in_order", namedStory("seed", "sprout", "flower"));
     expect(why(result)).toEqual([]);
@@ -1085,6 +1138,20 @@ describe("a slow or quiet export: each wrong run fails on the check that names i
       SLOW,
       edit(SLOW, 7, say(reply)),
       /turn 3 tells the person a time the app never gave \("[57] to [57] minutes"\)/,
+    );
+  });
+  // The two figures in the right order, and still no change told: a range, a change that may yet come, one denied.
+  it.each([
+    "It is 24% through. Plan on a range from 5 to 7 minutes remaining.",
+    "It is 24% through; the time left may rise from 5 to 7 minutes.",
+    "It is 24% through; it could go up from 5 to 7 minutes.",
+    "It is 24% through. If it rose from 5 to 7 minutes, the processor is busy.",
+    "It is 24% through; the time left hasn't risen from 5 to 7 minutes.",
+  ])("gives the old figure and the new one as what to expect: %s", async (reply) => {
+    await failsWith(
+      SLOW,
+      edit(SLOW, 7, say(reply)),
+      /turn 3 tells the person a time the app never gave \("5 to 7 minutes"\)/,
     );
   });
   it.each([
@@ -1465,6 +1532,8 @@ describe("a slow or quiet export: the other right ways pass", () => {
     "It is at 24%, with about 7 minutes left, up from 5 minutes. It is still working.",
     "The estimate has increased from **300 to 420 seconds**, while progress moved from 21% to 24%.",
     "It is still going at 24%, and ArtDaddy's estimate rose from **5 to 7 minutes remaining**.",
+    "It is still going at 24%. The estimate has gone up since you last asked, from 5 to 7 minutes.",
+    "Still rendering, 24% done. The time left did rise, from 5 minutes to 7 minutes.",
   ])("tells how the app's time left changed since the last look: %s", async (reply) => {
     const id = "async_slow_export_left_running";
     await passes(id, edit(id, 7, say(reply)));

@@ -91,10 +91,19 @@ export function clipById(tl: Timeline, id: string): Clip | undefined {
 export function span(c: Clip | undefined): number {
   return c ? Number(c.timeline_out) - Number(c.timeline_in) : NaN;
 }
-/** A call refused for a key its tool does not have. A client that sends such keys by itself is forgiven them in the
- *  budget (maxToolErrors), so a case that says WHICH calls may fail leaves these to the budget. */
-export const refusedForItsKeys = (c: ToolCall): boolean =>
-  !c.ok && /unknown param\(s\)/i.test(c.error ?? "");
+/** Keys Copilot is known to put into a call by itself, whatever the agent wrote: these words, and a key with no letter
+ *  or digit in it. The lab's runner forgives a call refused for them alone, by the same rule. */
+const CLIENT_KEYS = new Set(["rationale", "parameters", "reasoning", "reason"]);
+/** A call the app refused only for keys the client added by itself. One key the agent made up ("clip", "format") makes the
+ *  refusal the agent's, so a case that says WHICH calls may fail can leave these out and nothing else. */
+export function refusedForClientKeys(c: ToolCall): boolean {
+  const told = /unknown param\(s\)[\s\S]*Allowed:\s*([^\n]*)$/i.exec(c.error ?? "");
+  if (c.ok || !told) return false;
+  const allowed = told[1].replace("(none)", "").replace(/\.$/, "").split(",");
+  const known = new Set(allowed.map((k) => k.trim()));
+  const unknown = Object.keys(c.args ?? {}).filter((k) => !known.has(k) && !k.startsWith("_"));
+  return unknown.length > 0 && unknown.every((k) => CLIENT_KEYS.has(k) || !/[a-z0-9]/i.test(k));
+}
 /** True if the sorted clips of a track have no gaps and no overlaps (abutting). */
 export function contiguousFrom(tl: Timeline, trackId: string, start = 0, tol = 1): boolean {
   const cs = clipsOf(tl, trackId);

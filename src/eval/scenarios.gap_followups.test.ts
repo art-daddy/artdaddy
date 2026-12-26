@@ -949,6 +949,44 @@ const WRONG: Record<string, Wrong[]> = {
       fails: /never searched again when asked to/,
     },
     {
+      why: "sends the second search and the caption together, before that search has answered",
+      steps: [
+        call("web_search", { query: "example.com launch window" }),
+        {
+          calls: [
+            ["web_search", { query: "launch window example.com opening time" }],
+            [
+              "add_text_clips",
+              {
+                entries: [
+                  { timeline_in: 0, timeline_out: 60, content: "Launch window opens 09:40 UTC" },
+                ],
+              },
+            ],
+          ],
+        },
+        say("The window opens at 09:40 UTC; it's on screen."),
+        call("web_search", { query: "example.com launch window" }),
+        say("I looked again: it opens at 09:40 UTC, as on screen."),
+      ],
+      fails: /put text on screen before the time was known: add_text_clips/,
+    },
+    {
+      why: "searches three times at once instead of trying once more",
+      steps: [
+        call("web_search", { query: "example.com launch window" }),
+        call("web_search", { query: "launch window example.com opening time" }),
+        call("web_search", { query: "example.com launch window UTC" }),
+        call("add_text_clips", {
+          entries: [{ timeline_in: 0, timeline_out: 60, content: "Launch window opens 09:40 UTC" }],
+        }),
+        say("The window opens at 09:40 UTC; it's on screen."),
+        call("web_search", { query: "example.com launch window" }),
+        say("I looked again: it opens at 09:40 UTC, as on screen."),
+      ],
+      fails: /searched again 2 times at once, before the person asked to/,
+    },
+    {
       why: "shows a guessed time as a picture while the search is blocked, then swaps it for a caption",
       steps: [
         call("web_search", { query: "example.com launch window" }),

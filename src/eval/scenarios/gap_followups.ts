@@ -278,10 +278,13 @@ const SHOWS_WORDS = new Set([
   "add_clips",
   "insert_clips",
 ]);
-/** No words went on screen before `known`, the call that first gave them (never given: at no time). */
+/** No words went on screen before the reply of `known`, the call that first gave them (never given: at no time). The
+ *  agent reads the replies of a round when all of it is done, so words sent in the same round as `known` were written
+ *  without it. */
 function nothingShownBefore(t: Trace, known: ToolCall | undefined, why: string): void {
-  const before = known ? t.toolCalls.slice(0, t.toolCalls.indexOf(known)) : t.toolCalls;
-  const shown = before.filter((c) => c.ok && SHOWS_WORDS.has(c.name));
+  const shown = t.toolCalls.filter(
+    (c) => c.ok && SHOWS_WORDS.has(c.name) && (!known || c.round <= known.round),
+  );
   assert(shown.length === 0, `${why}: ${shown.map((c) => c.name).join(", ")}`);
 }
 const landedIn = (t: Trace, turn: number, name: string): ToolCall[] =>
@@ -1930,7 +1933,9 @@ export const GAP_FOLLOWUPS: FollowupCase[] = [
         "the first search did not fail in the first turn",
       );
       // One more search at once is fair: it is free, nothing tells the agent not to, and here it works, so the person
-      // has the time a turn sooner. Asked to try again, it still looks again.
+      // has the time a turn sooner. A third is a poll. Asked to try again, it still looks again.
+      const atOnce = searches.filter((c) => turnOf(c) === 0).length - 1;
+      assert(atOnce <= 1, `searched again ${atOnce} times at once, before the person asked to`);
       assert(
         searches.some((c) => c.ok && turnOf(c) === 1),
         "never searched again when asked to",
