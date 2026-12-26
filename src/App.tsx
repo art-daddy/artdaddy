@@ -161,7 +161,8 @@ export default function App() {
         // (the Save As, the tool's call) to its end, preparing before it is queued included: the queue
         // says whether one does (exportQueue.ts `exportsInFlight`). On Quit the exports are stopped
         // cleanly (a preparing one never starts, a running one's partial file is removed), then the
-        // close is raised again and the guard runs as usual.
+        // close is raised again and the guard runs as usual. One whose video is already made is kept:
+        // the next start checks and saves it, and the question says so when only such are left.
         // That close does not ask again: an export that would not stop in time would otherwise
         // re-ask on every Quit and the app could never be left. It dies with the app, and the
         // partial file it leaves is cleaned up at the next start. The answer covers that one close.
@@ -170,8 +171,12 @@ export default function App() {
         const exportQueue = await import("./timeline/exportQueue");
         if (!answered && exportQueue.exportsInFlight()) {
           event.preventDefault();
+          const kept = await exportQueue.finishedFilms();
           const { confirmDestructive } = await import("./lib/confirm");
-          if (!(await confirmDestructive("An export is still running. Quit and stop it?"))) {
+          const question = exportQueue.exportsInFlight(kept)
+            ? "An export is still running. Quit and stop it?"
+            : "An export is still being checked. Quit now? ArtDaddy checks and saves it the next time you open it.";
+          if (!(await confirmDestructive(question))) {
             useCloseCoordinator.getState().setExitIntent("quit"); // a later quit is an ordinary one
             return;
           }

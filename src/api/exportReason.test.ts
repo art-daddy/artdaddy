@@ -100,6 +100,20 @@ describe("reasonOfError", () => {
       expect(reasonOfError(text)).not.toBe("memory_limit");
   });
 
+  // The app process refuses a finished file that disagrees with its own list (art-daddy/backlog#545); what it says must stay
+  // a check that failed, never a missing source or a full disk.
+  it("files the refusal of a damaged finished file under the check, with the app process's own words", () => {
+    const rust = readFileSync("src-tauri/src/jobs/finished.rs", "utf8");
+    const opening = /const DAMAGED: &str = "([^"]+)"/.exec(rust)?.[1] ?? "";
+    const details = [...rust.matchAll(/damaged\((?:format_args!\()?"([^"]+)"/g)].map(
+      (said) => said[1],
+    );
+    expect(opening).not.toBe("");
+    expect(details.length).toBeGreaterThan(10);
+    for (const detail of details)
+      expect(reasonOfError(`${opening} (${detail})`), detail).toBe("verification_failed");
+  });
+
   // The owner, 16 Dec 2026: "keep the message when export fails on memory". The app stops no export for memory any more; what ends one
   // for memory is the system, and the app process says how a worker ended (src-tauri/src/jobs/stream.rs, `worker exited with ...`).
   // Windows ends a process it could not give memory with STATUS_NO_MEMORY (0xC0000017); Linux's out-of-memory killer and macOS's
@@ -410,13 +424,6 @@ describe("the step that failed, and the system's own number for it", () => {
     );
   });
 
-  /** What the app process will say of a finished file it does not find at the destination (art-daddy/backlog#545): the page knows the
-   *  words first. */
-  const STILL_TO_COME = [
-    "the finished file is not at its destination",
-    "the destination could not be read",
-  ];
-
   it("knows every step the app process names, as it names it, and has none that nobody says", () => {
     const jobs = production(path.join(SHELL, "jobs.rs")).join("\n");
     const words = new Map(
@@ -425,10 +432,12 @@ describe("the step that failed, and the system's own number for it", () => {
         said,
       ]),
     );
-    const named = [...jobs.matchAll(/\b(?:step_failed\(|identity_during\(Some\()([A-Z_]+)\b/g)].map(
-      ([, name]) => words.get(name),
-    );
-    expect(new Set(named).size).toBe(5);
+    const named = [
+      ...jobs.matchAll(
+        /\b(?:step_failed\(|(?:identity_during|finished_identity)\(Some\()([A-Z_]+)\b/g,
+      ),
+    ].map(([, name]) => words.get(name));
+    expect(new Set(named).size).toBe(6);
     for (const step of named) expect(Object.keys(FAILED_STEPS)).toContain(step);
     // The way it puts them together, which `refusedAt` above writes too; its own test reads the finished words.
     expect(jobs).toContain('format!("{step} [{} {number}]: {error}", std::env::consts::OS)');
@@ -438,7 +447,7 @@ describe("the step that failed, and the system's own number for it", () => {
       readFileSync(path.join(__dirname, "..", "timeline", "exportQueue.ts"), "utf8"),
     ].join("\n");
     const unsaid = Object.keys(FAILED_STEPS).filter((step) => !said.includes(`"${step}`));
-    expect(unsaid.filter((step) => !STILL_TO_COME.includes(step))).toEqual([]);
+    expect(unsaid).toEqual([]);
   });
 });
 

@@ -48,7 +48,7 @@ interface Script {
 const KEYS = (duration: number): number[] =>
   sampleSpots(duration, FPS).starts.map((start) => Math.floor(start / 240) * 8);
 
-async function check(duration: number, script: Script) {
+async function check(duration: number, script: Script, fs = new MemFs()) {
   const calls: string[][] = [];
   const runner: CommandRunner = {
     run: async (program, args): Promise<CommandResult> => {
@@ -106,13 +106,12 @@ async function check(duration: number, script: Script) {
       return stream({ duration: String(duration) });
     },
   };
-  const fs = new MemFs();
   await fs.writeTextFile(STAGE, "rendered bytes");
   const result = (await finishRenderJob(
     { store: new ProjectStoreAccess("C:/proj", fs), runner },
     { plan: plan(duration), stagePath: STAGE },
     { code: 0, stdout: "", stderr: "" },
-  )) as { ok: boolean; error?: string; checkFailed?: boolean };
+  )) as { ok: boolean; error?: string; checkFailed?: boolean; checkNotMade?: boolean };
   const decodes = calls.filter((args) => args.includes("-count_frames"));
   return {
     result,
@@ -290,6 +289,8 @@ describe("the finished-file check (render.ts validateRendered)", () => {
   // run the system refused to start (the desktop runner answers it with an exit of -1 and nothing printed, tauri.ts `sidecar_run`), one
   // that crashed or ended in an error, and one that printed nothing that reads as its list of the file's streams, refuse the file all
   // the same and say nothing of its picture. Walked over each of the check's runs: the count, the opening's decode and the windows'.
+  // Such a check was not made (`checkNotMade`, which keeps the film for another try), unless ffprobe read the bytes and could make
+  // nothing of them.
   it("says it saw the picture wrong only when ffprobe read it and found it wrong; a check that could not be made refuses the file and says nothing of the picture", async () => {
     const unmade = {
       "the system refused to start it": {
@@ -299,43 +300,91 @@ describe("the finished-file check (render.ts validateRendered)", () => {
           "spawn failed: Not enough quota is available to process this command. (os error 1816)",
       },
       "it crashed printing nothing": { code: -1073741502, stdout: "", stderr: "" },
+      "another program holds the file": {
+        code: 1,
+        stdout: "",
+        stderr: `${STAGE}: Permission denied`,
+      },
       "it ended in an error": { code: 1, stdout: "", stderr: "moov atom not found" },
       "it printed nothing": { code: 0, stdout: "", stderr: "" },
       "it printed what is not JSON": { code: 0, stdout: "{not json", stderr: "" },
       "it printed no list of streams": { code: 0, stdout: "{}", stderr: "" },
     };
-    const cases: Array<[string, Script, boolean]> = [["a good file", good, false]];
-    for (const [how, run] of Object.entries(unmade))
+    // [name, script, saw the picture wrong, was not made]
+    const cases: Array<[string, Script, boolean, boolean]> = [["a good file", good, false, false]];
+    for (const [how, run] of Object.entries(unmade)) {
+      const notMade = how !== "it ended in an error";
       cases.push(
-        [`the count: ${how}`, { ...good, count: run }, false],
-        [`the opening's decode: ${how}`, { ...good, opening: run }, false],
-        [`the windows' decode: ${how}`, { ...good, seeked: run }, false],
+        [`the count: ${how}`, { ...good, count: run }, false, notMade],
+        [`the opening's decode: ${how}`, { ...good, opening: run }, false, notMade],
+        [`the windows' decode: ${how}`, { ...good, seeked: run }, false, notMade],
       );
+    }
     cases.push(
-      ["a count a frame short", { ...good, frames: LONG * FPS - 1 }, true],
+      ["a count a frame short", { ...good, frames: LONG * FPS - 1 }, true, false],
       [
         "a count with no picture in it",
         { ...good, count: { code: 0, stdout: '{"streams":[]}', stderr: "" } },
         true,
+        false,
       ],
-      ["an opening a picture short", { ...good, opening: { pictures: 79, packets: 80 } }, true],
+      [
+        "an opening a picture short",
+        { ...good, opening: { pictures: 79, packets: 80 } },
+        true,
+        false,
+      ],
       [
         "an opening with no picture made",
         { ...good, opening: { pictures: null, packets: 80 } },
         true,
+        false,
       ],
-      ["windows a picture short", { ...good, seeked: { pictures: 759, packets: 760 } }, true],
-      ["windows not read whole", { ...good, seeked: { pictures: 10, packets: 10 } }, true],
+      [
+        "windows a picture short",
+        { ...good, seeked: { pictures: 759, packets: 760 } },
+        true,
+        false,
+      ],
+      ["windows not read whole", { ...good, seeked: { pictures: 10, packets: 10 } }, true, false],
     );
-    const answers: Record<string, { ok: boolean; sawThePicture: boolean }> = {};
+    const answers: Record<string, { ok: boolean; sawThePicture: boolean; notMade: boolean }> = {};
     for (const [name, script] of cases) {
       const { result } = await check(LONG, script);
-      answers[name] = { ok: result.ok, sawThePicture: result.checkFailed === true };
+      answers[name] = {
+        ok: result.ok,
+        sawThePicture: result.checkFailed === true,
+        notMade: result.checkNotMade === true,
+      };
     }
     expect(answers).toEqual(
       Object.fromEntries(
-        cases.map(([name, , saw]) => [name, { ok: name === "a good file", sawThePicture: saw }]),
+        cases.map(([name, , saw, notMade]) => [
+          name,
+          { ok: name === "a good file", sawThePicture: saw, notMade },
+        ]),
       ),
     );
+  });
+
+  it("checks a film the filesystem cannot answer about, and does not call it missing", async () => {
+    // Another program holds it for a moment: `exists` says no, `existsSure` refuses.
+    const fs = new MemFs();
+    Object.assign(fs, {
+      exists: async () => false,
+      existsSure: async () => {
+        throw new Error("could not tell whether it is there");
+      },
+    });
+    const { result, decodes } = await check(
+      8,
+      {
+        frames: 8 * FPS,
+        opening: { pictures: 8 * FPS, packets: 8 * FPS },
+      },
+      fs,
+    );
+    expect(result).toMatchObject({ ok: true });
+    expect(decodes).toHaveLength(1);
   });
 });

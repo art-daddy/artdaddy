@@ -365,11 +365,17 @@ export function longRunNoteForAssistant(): string {
   return `Waiting for your answer: ${describeLongRunQuestion().toLowerCase()}. ArtDaddy is asking on the export card, in its window, whether to keep going or stop; the export keeps running meanwhile, and the app does not stop it by itself. Pass this on to the person, and do not cancel the export unless their latest message asks you to stop it.`;
 }
 
-/** What the card, the assistant and the library are told when an export finished after the app was started again (a crash
- *  or a quit interrupted it) found a file at its destination. A recovery replaces nothing, whatever the file is: it is left
- *  as it was, and the export is saved beside it under the next free name, as a default destination is numbered. */
+/** What the card, the assistant and the library are told when the app process saved a film beside a file it found at its
+ *  destination, which it was not to replace: that file is left as it was, and the export is saved under the next free name,
+ *  as a default destination is numbered. */
 export function savedBesideNote(asked: string, savedAs: string): string {
-  return `A file was already at “${asked}” when ArtDaddy reopened, so this export was saved beside it as “${savedAs}”. That file was not touched.`;
+  return `A file was already at “${asked}”, so this export was saved beside it as “${savedAs}”. That file was not touched.`;
+}
+
+/** What the card says when a start again (Try again, or the app's own restart of one) finds a file at its destination: it replaces
+ *  nothing, and goes beside it. */
+export function besideRetryNote(asked: string, savedAs: string): string {
+  return `A file was already at “${asked}”, so this export goes beside it, as “${savedAs}”. That file stays as it is.`;
 }
 
 /** What an export is expected to take: one sentence for the Export dialog before the click and for the chat card while it runs (the card leaves a guess out).
@@ -650,6 +656,14 @@ export function canSaveElsewhere(reason: ExportReasonCode): boolean {
 /** What the card says about Save somewhere else, beside Try again. */
 export const SAVE_ELSEWHERE_LINE =
   "Or save it somewhere else: choose a folder and the export starts again there.";
+
+/** What the card says of a film that was made and is kept, but could not be checked or saved (exportQueue.ts `kept`). */
+export const KEPT_FILM_LINE =
+  "The video is made and kept, but couldn't be checked and saved yet. If a drive was disconnected, connect it, then try again: it is not made again.";
+
+/** The same of a kept copy of a library file. */
+export const KEPT_COPY_LINE =
+  "The file is copied and kept, but couldn't be checked and saved yet. If a drive was disconnected, connect it, then try again: it is not copied again.";
 
 const PLAIN: Record<ExportReasonCode, string> = {
   none: "The export finished.",
