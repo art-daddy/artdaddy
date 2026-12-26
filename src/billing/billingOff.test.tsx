@@ -785,8 +785,11 @@ describe("billing off is the app as it was", () => {
       expect(text, key).not.toMatch(/\/billing\/|x-artdaddy-device|device_hash|open_billing_link/i);
       expect(text, key).not.toMatch(namesTheScreen());
       expect(text, key).not.toMatch(/Get more credits|Choose a plan/);
-      for (const mark of Object.values(seen.marks))
-        expect(Object.keys(mark.storage).join(" "), key).not.toMatch(/billing|device/i);
+      for (const mark of Object.values(seen.marks)) {
+        // A key may end with the server it is kept for, and this file's own servers are named for billing.
+        const names = Object.keys(mark.storage).map((name) => name.replace(/:https?:\/\/.*$/, ""));
+        expect(names.join(" "), key).not.toMatch(/billing|device/i);
+      }
     }
   });
 });

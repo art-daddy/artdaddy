@@ -75,7 +75,7 @@ describe("the route the person chose in the Export dialog reaches the export too
       await host.run(
         "export",
         {},
-        { surface: "app", signal: new AbortController().signal, exportRoute },
+        { surface: "app", signal: new AbortController().signal, exportRoute, work: undefined },
       );
       expect(toolCtx.exportRoute).toEqual(exportRoute);
       expect(toolCtx.detach().exportRoute).toEqual(exportRoute);
@@ -92,12 +92,16 @@ describe("the route the person chose in the Export dialog reaches the export too
     const fast = host.run(
       "export",
       {},
-      { surface: "app", signal: new AbortController().signal, exportRoute: FAST },
+      { surface: "app", signal: new AbortController().signal, exportRoute: FAST, work: undefined },
     );
     await vi.waitFor(() => expect(toolCtx).not.toBeNull());
     const fastContext = toolCtx;
     toolCtx = null;
-    const plain = host.run("export", {}, { surface: "mcp", signal: new AbortController().signal });
+    const plain = host.run(
+      "export",
+      {},
+      { surface: "mcp", signal: new AbortController().signal, work: undefined },
+    );
     await vi.waitFor(() => expect(toolCtx).not.toBeNull());
     const plainContext = toolCtx;
     release({ ok: true });
@@ -118,14 +122,14 @@ describe("the route the person chose in the Export dialog reaches the export too
     const pending = host.run(
       "export",
       {},
-      { surface: "app", signal: new AbortController().signal, exportRoute: FAST },
+      { surface: "app", signal: new AbortController().signal, exportRoute: FAST, work: undefined },
     );
     await vi.waitFor(() => expect(toolCtx?.exportRoute).toEqual(FAST));
     fail(new Error("controlled export failure"));
     await expect(pending).resolves.toMatchObject({ ok: false });
     expect(base).not.toHaveProperty("exportRoute");
     toolGate = Promise.resolve({ ok: true });
-    await host.run("export", {}, { surface: "mcp" });
+    await host.run("export", {}, { surface: "mcp", work: undefined });
     expect(toolCtx.exportRoute).toBeUndefined();
   });
 });

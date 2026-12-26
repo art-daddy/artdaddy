@@ -462,7 +462,8 @@ describe("what the card says about what the export was expected to take", () => 
   });
 
   it("keeps what this PC measured of its own earlier exports, at the start and all through the run", async () => {
-    const { lines, record } = await linesAcrossARun([MEASURED]);
+    // Three of them: enough of its kind for a sure time (exportOptions.ts `FEW_EXPORTS`); one alone is a rough guess, which the card leaves out.
+    const { lines, record } = await linesAcrossARun([MEASURED, MEASURED, MEASURED]);
     expect(record.expected).toMatchObject({ guessed: false });
     expect(lines).toEqual([HISTORY, HISTORY, HISTORY, HISTORY]);
   });

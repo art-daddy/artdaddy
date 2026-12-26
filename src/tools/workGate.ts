@@ -7,8 +7,14 @@
 // while a look's whisper runs or waits, or while a person or the agent waits for words (from the
 // moment they ask, not only once their engine runs: WordsWait). A job already running
 // is never stopped for one: the next simply does not start.
+//
+// A lighter copy of a video (store/lighterLane.ts) is the least of them, and the one job that IS stopped. It runs alone:
+// none starts beside any other work of this PC, and the one being made ends as soon as such work comes (an export, a
+// look, words somebody waits for, a transcription, a loudness measurement, or any other process of the app:
+// {@link holdCopiesBack}). That work starts when the copy's process is gone, not when it was told to go
+// ({@link copiesStopped}).
 
-export type BackgroundKind = "whisper" | "loudness";
+export type BackgroundKind = "whisper" | "loudness" | "lighter";
 
 let exportsBusy = false;
 /** Looks whose whisper is running or waiting for the one before it. */
@@ -17,7 +23,19 @@ let looks = 0;
 let wanting = 0;
 let lookTail: Promise<unknown> = Promise.resolve();
 /** Background jobs of each kind holding a turn (more than one only after {@link adoptTurn}). */
-const running: Record<BackgroundKind, number> = { whisper: 0, loudness: 0 };
+const running: Record<BackgroundKind, number> = { whisper: 0, loudness: 0, lighter: 0 };
+/** Transcriptions and loudness measurements that wait for their turn. */
+let asking = 0;
+/** Work that takes this PC, running or about to start ({@link holdCopiesBack}). */
+let holds = 0;
+/** What ends the lighter copy being made ({@link onCopiesGiveWay}). */
+const copyStoppers = new Set<() => void>();
+/** How long work waits for the process of a copy that was told to end. A kill takes well under a second; a process that
+ *  Windows cannot end (it hangs on a drive that does not answer) must not take somebody's export with it. */
+const COPY_END_MS = 5000;
+let copyEnd: ReturnType<typeof setTimeout> | null = null;
+/** The copy told to end has not in that time: nobody waits for it any more. */
+let copyStuck = false;
 let waiters: Array<() => void> = [];
 /** Bumped by the tests' reset: a turn or look taken before it gives nothing back after it. */
 let generation = 0;
@@ -25,7 +43,9 @@ const watchers = new Set<() => void>();
 
 /** Whether a look's whisper runs or waits, a request waits for words, or a background job holds a turn: the one read-only view of this heavy local work, for the PC check, which never runs beside it. */
 export function backgroundWorkActive(): boolean {
-  return looks > 0 || wanting > 0 || running.whisper > 0 || running.loudness > 0;
+  return (
+    looks > 0 || wanting > 0 || running.whisper > 0 || running.loudness > 0 || running.lighter > 0
+  );
 }
 
 /** Hears every change of {@link backgroundWorkActive}'s inputs. Returns the unsubscribe. A listener that throws is not heard of again by the gate and stops nothing. */
@@ -56,7 +76,8 @@ const busyListeners = new Set<(busy: boolean) => void>();
 export function setExportsBusy(busy: boolean): void {
   if (exportsBusy === busy) return;
   exportsBusy = busy;
-  if (!busy) wake();
+  if (busy) giveWay();
+  else wake();
   for (const listener of [...busyListeners]) {
     try {
       listener(busy);
@@ -90,6 +111,7 @@ export async function lookWhisper<T>(
 ): Promise<T | null> {
   looks++;
   stirred();
+  giveWay();
   const gen = generation;
   const before = lookTail;
   let done!: () => void;
@@ -124,24 +146,112 @@ export async function backgroundTurn(
   kind: BackgroundKind,
   signal?: AbortSignal,
 ): Promise<(() => void) | null> {
-  for (;;) {
-    if (signal?.aborted) return null;
-    if (!exportsBusy && looks === 0 && wanting === 0 && running[kind] === 0) return hold(kind);
-    await new Promise<void>((resolve) => {
-      const onAbort = (): void => resolve();
-      signal?.addEventListener("abort", onAbort, { once: true });
-      waiters.push(() => {
-        signal?.removeEventListener("abort", onAbort);
-        resolve();
-      });
-    });
+  const gen = generation;
+  const asks = kind !== "lighter";
+  let given = false;
+  if (asks) asking++;
+  try {
+    for (;;) {
+      if (signal?.aborted) return null;
+      if (mayStart(kind)) {
+        given = true;
+        return hold(kind);
+      }
+      const change = nextChange(signal);
+      if (asks) giveWay();
+      await change;
+    }
+  } finally {
+    if (asks && gen === generation) {
+      asking--;
+      if (!given) wake(); // a copy may have waited for this one
+    }
   }
+}
+
+/** Resolves at the next change of what runs or waits, or when `signal` aborts. */
+function nextChange(signal?: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve) => {
+    const onAbort = (): void => resolve();
+    signal?.addEventListener("abort", onAbort, { once: true });
+    waiters.push(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    });
+  });
+}
+
+/** May a job of `kind` start now: one of each kind at a time, none beside what somebody waits for, a lighter copy beside
+ *  nothing at all, and nothing beside a lighter copy. */
+function mayStart(kind: BackgroundKind): boolean {
+  if (running[kind] > 0) return false;
+  if (kind === "lighter") return !copyMustWait();
+  return !exportsBusy && looks === 0 && wanting === 0 && !copyInTheWay();
 }
 
 /** Take a turn now, whatever holds one: for a job already running that this page did not start
  *  (adopted after a crash of the page). The next job of its kind waits for it like any other. */
 export function adoptTurn(kind: BackgroundKind): () => void {
+  giveWay();
   return hold(kind);
+}
+
+/** Whether work of this PC runs or waits that a lighter copy may not run beside. Asked once more by whoever makes one,
+ *  right before it starts: such work can come between the turn and the start, when there is nothing to stop yet. */
+export function copyMustWait(): boolean {
+  return (
+    exportsBusy ||
+    looks > 0 ||
+    wanting > 0 ||
+    holds > 0 ||
+    asking > 0 ||
+    running.whisper > 0 ||
+    running.loudness > 0
+  );
+}
+
+/** Hears that the lighter copy being made has to end now. Returns the unsubscribe. */
+export function onCopiesGiveWay(stop: () => void): () => void {
+  copyStoppers.add(stop);
+  return () => void copyStoppers.delete(stop);
+}
+
+/** Work that takes this PC begins (every process the app starts but a copy's own and a probe's: tauri.ts,
+ *  jobSupervisor.ts; and a look from its first frame to its last: lookPool.ts). The copy being made ends and none starts
+ *  until the returned release is called, which counts once. */
+export function holdCopiesBack(): () => void {
+  holds++;
+  giveWay();
+  const gen = generation;
+  let released = false;
+  return () => {
+    if (released || gen !== generation) return;
+    released = true;
+    holds--;
+    if (holds === 0) wake();
+  };
+}
+
+/** Whether the process of a lighter copy may still run: what comes waits for its end ({@link copiesStopped}). */
+export function copyInTheWay(): boolean {
+  return running.lighter > 0 && !copyStuck;
+}
+
+/** Resolves once no lighter copy is in the way, or when `signal` aborts. */
+export async function copiesStopped(signal?: AbortSignal): Promise<void> {
+  while (copyInTheWay() && !signal?.aborted) await nextChange(signal);
+}
+
+/** The lighter copy being made, if there is one, ends. */
+function giveWay(): void {
+  if (!copyInTheWay()) return;
+  copyEnd ??= setTimeout(() => {
+    copyEnd = null;
+    copyStuck = true;
+    console.warn("[workGate] a lighter copy did not end when it was told to: nothing waits for it");
+    wake();
+  }, COPY_END_MS);
+  for (const stop of [...copyStoppers]) stop();
 }
 
 function hold(kind: BackgroundKind): () => void {
@@ -153,15 +263,22 @@ function hold(kind: BackgroundKind): () => void {
     if (released || gen !== generation) return;
     released = true;
     running[kind]--;
+    if (running.lighter === 0) copyGone();
     stirred();
     wake();
   };
 }
 
+function copyGone(): void {
+  if (copyEnd) clearTimeout(copyEnd);
+  copyEnd = null;
+  copyStuck = false;
+}
+
 /** A request waiting for words (captions, get_transcript, a look's transcript) from the moment it asks until it has them,
  *  fails or is stopped: while it holds its place no background job STARTS, as while a look's whisper runs, and one
- *  already running is never stopped. Through the work before its engine (the file found, its audio cut, the model
- *  checked) too: a turn the indexer took then ran beside the request's engine (backlog#760).
+ *  already running is never stopped (a lighter copy is). Through the work before its engine (the file found, its audio
+ *  cut, the model checked) too: a turn the indexer took then ran beside the request's engine (backlog#760).
  *
  *  It gives its place back while it rides a run somebody else started ({@link drop}: that run is the engine it waits
  *  for), and takes it again when that run ends ({@link take}), in case it must now run its own. `call` is the call it
@@ -225,6 +342,7 @@ export class WordsWait {
 function wantWords(): () => void {
   wanting++;
   stirred();
+  giveWay();
   const gen = generation;
   let released = false;
   return () => {
@@ -245,6 +363,11 @@ export function __resetWorkGate(): void {
   lookTail = Promise.resolve();
   running.whisper = 0;
   running.loudness = 0;
+  running.lighter = 0;
+  asking = 0;
+  holds = 0;
+  copyGone();
+  copyStoppers.clear();
   busyListeners.clear();
   stirred();
   wake();

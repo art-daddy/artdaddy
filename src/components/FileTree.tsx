@@ -21,6 +21,7 @@ import { useChat } from "../store/chat";
 import { useEditor } from "../store/editor";
 import { jobFor, percentWords, useProxyJobs } from "../store/proxyJobs";
 import { buildMediaMention } from "../timeline/mentions";
+import { displayFolder } from "../timeline/exportQuestions";
 import type { Clip } from "../timeline/model";
 import type { ProjectStoreAccess } from "../tools/store";
 import { ClipThumbnail } from "./ClipThumbnail";
@@ -596,7 +597,7 @@ function Node({
         media && "cursor-pointer hover:text-neutral-200",
         media && selected === node.path && "bg-accent/20 text-neutral-100",
       )}
-      title={node.note ? `${node.path}\n${node.note}` : node.path}
+      title={node.note ? `${displayFolder(node.path)}\n${node.note}` : displayFolder(node.path)}
     >
       <span className="w-3" />
       <span>{fileIcon(node.name)}</span>

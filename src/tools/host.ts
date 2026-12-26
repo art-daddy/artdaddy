@@ -22,6 +22,7 @@ import {
   type ToolTrace,
 } from "../api/agentEvents";
 import { useLiveWait } from "../store/liveWait";
+import type { Work } from "../api/sessionGate";
 
 export interface ToolRunOptions {
   surface: "app" | "mcp";
@@ -35,6 +36,10 @@ export interface ToolRunOptions {
   /** Where an outside agent's call says how far it is (mcp/bridge.ts): it has no row in the chat, but the
    *  bridge keeps the agent's wait alive while the call moves. An in-app call's progress goes to its row. */
   progress?: ClientToolContext["progress"];
+  /** Whose call it is (tools/context.ts): who was signed in when the door it came through took it (the chat's turn, the
+   *  MCP bridge, the Export dialog). Always given, undefined where nothing is held: a call waits here for its project,
+   *  and another account can sign in while it does. */
+  work: Work | undefined;
 }
 
 /** A tool runtime bound to ONE project. The agent runner captures the host for
@@ -91,6 +96,7 @@ class ProjectToolHost implements ToolHost {
   private currentExportMode: ClientToolContext["exportMode"];
   private currentExportRoute: ClientToolContext["exportRoute"];
   private currentSurface: ToolRunOptions["surface"] | undefined;
+  private currentWork: Work | undefined;
   // Where the running tool's look reports go: tied to this call and to who made it (tools/lookReport.ts).
   private currentLook: ClientToolContext["look"];
   // Where the running tool says how far it is: the row of this call in the chat (store/liveWait.ts).
@@ -113,6 +119,7 @@ class ProjectToolHost implements ToolHost {
         exportMode: this.currentExportMode,
         exportRoute: this.currentExportRoute,
         surface: this.currentSurface,
+        work: this.currentWork,
         look: this.currentLook,
         progress: this.currentProgress,
       },
@@ -132,6 +139,7 @@ class ProjectToolHost implements ToolHost {
     const submitted = agentEventContext();
     const labels: AgentEventContext = {
       ...submitted,
+      work: options.work,
       surface: options.surface,
       project_id: this.projectId,
       model: options.surface === "mcp" ? "" : (options.model ?? submitted.model),
@@ -157,7 +165,7 @@ class ProjectToolHost implements ToolHost {
     options: ToolRunOptions,
     trace: ToolTrace,
   ): Promise<unknown> {
-    const { signal, origin, exportMode, exportRoute, surface, progress } = options;
+    const { signal, origin, exportMode, exportRoute, surface, progress, work } = options;
     await this.ready;
     if (!this.has(name)) return { ok: false, error: `unknown agent tool: ${name}` };
     this.currentOrigin = origin;
@@ -181,6 +189,7 @@ class ProjectToolHost implements ToolHost {
             surface,
             exportRoute,
             progress,
+            work,
           ),
         );
       }
@@ -193,6 +202,7 @@ class ProjectToolHost implements ToolHost {
         surface,
         exportRoute,
         progress,
+        work,
       );
     } catch (e) {
       // The job scope refused admission because the project began closing — report a clean tool
@@ -215,11 +225,13 @@ class ProjectToolHost implements ToolHost {
     surface?: ToolRunOptions["surface"],
     exportRoute?: ClientToolContext["exportRoute"],
     progress?: ToolRunOptions["progress"],
+    work?: Work,
   ): Promise<unknown> {
     this.currentSignal = signal;
     this.currentExportMode = exportMode;
     this.currentExportRoute = exportRoute;
     this.currentSurface = surface;
+    this.currentWork = work;
     this.currentLook = (report) => recordLook(report, trace.callId ?? "", trace.context);
     // Only the in-app chat shows a call's row; an outside agent's call has none to update, and its progress
     // goes only where the bridge asked (the wait for its answer, mcp/bridge.ts).
@@ -238,6 +250,7 @@ class ProjectToolHost implements ToolHost {
       this.currentExportMode = undefined;
       this.currentExportRoute = undefined;
       this.currentSurface = undefined;
+      this.currentWork = undefined;
       this.currentLook = undefined;
       this.currentProgress = undefined;
       this.currentCall = undefined;

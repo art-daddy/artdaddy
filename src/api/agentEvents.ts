@@ -13,8 +13,10 @@
 // Carries NO identity: the server takes that from the authenticated request.
 import { apiBase } from "./config";
 import { reportExport } from "./exportEvents";
+import { exportOwnerOf } from "./exportOwner";
 import type { ExportLimit, ExportStarter, TraceEvent } from "./exportVocabulary";
 import { authedFetch, hasSession } from "./auth";
+import { accountFetch, isSomeoneElses, owned, workNow, type Work } from "./sessionGate";
 import type { TurnSummary } from "../agent/turnTiming";
 import {
   LOOK_METHODS,
@@ -296,9 +298,11 @@ export interface AgentEventContext {
   mcp_client_name?: string;
   mcp_client_version?: string;
   readonly generation: number;
+  /** Who was signed in when it was recorded; it is sent for them only. */
+  readonly work?: Work;
 }
 
-let context: Omit<AgentEventContext, "generation"> = {
+let context: Omit<AgentEventContext, "generation" | "work"> = {
   surface: "app",
   model: "",
   project_id: "",
@@ -339,7 +343,7 @@ function watchSession(): void {
 
 export function agentEventContext(): AgentEventContext {
   watchSession();
-  return { ...context, generation };
+  return { ...context, generation, work: workNow() };
 }
 
 export function setAgentContext(next: Partial<typeof context>): void {
@@ -359,12 +363,20 @@ export interface ExportRefusalFacts {
 }
 
 /** What an export that was refused before it began is reported as: the same whether a tool call or the chat
- *  card's Try again asked for it, so the two can never describe a refusal differently. */
+ *  card's Try again asked for it, so the two can never describe a refusal differently. `work` is the call that
+ *  asked: the refusal is its account's, also when another has signed in by the time it is refused. */
 export function refusalReport(
   facts: ExportRefusalFacts | undefined,
-  base: { elapsed_ms: number; operation: "render" | "copy" | "unknown"; error: string },
+  base: {
+    elapsed_ms: number;
+    operation: "render" | "copy" | "unknown";
+    error: string;
+    work: Work | undefined;
+  },
 ): Parameters<typeof reportExport>[0] {
+  const owner = exportOwnerOf(base.work);
   return {
+    ...(owner ? { owner } : {}),
     status: facts?.status ?? "blocked",
     elapsed_ms: base.elapsed_ms,
     operation: base.operation,
@@ -442,6 +454,7 @@ export function createToolTrace(
               elapsed_ms: Date.now() - started,
               operation: operations[index],
               error: String(object?.error ?? ""),
+              work: captured.work,
             }),
           ).catch(() => undefined);
         } catch {}
@@ -898,10 +911,11 @@ async function deliverAgentEvents(
     // unauthenticated flush is a guaranteed 401 carrying data we could not file anyway.
     if (!(await hasSession()) || controller.signal.aborted) return;
     const { os, arch } = hostInfo();
-    for (const group of groups)
+    for (const group of groups) {
+      if (isSomeoneElses(group.context.work)) continue;
       await authedFetch(
         `${apiBase()}/telemetry/agent`,
-        {
+        owned(group.context.work, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -922,18 +936,19 @@ async function deliverAgentEvents(
             app_version: __ARTDADDY_RELEASE__,
           }),
           signal: controller.signal,
-        },
+        }),
         (url, init) => {
           if (controller.signal.aborted || group.context.generation !== generation) {
             throw new Error("trace session ended before delivery");
           }
           const body = JSON.parse(init.body as string) as Record<string, unknown>;
-          return fetch(url, {
+          return accountFetch(url, {
             ...init,
             body: JSON.stringify({ ...body, sent_at: Date.now() / 1000 }),
           });
         },
       );
+    }
   } catch {
     // Offline, signed out, server down. A trace is never worth a visible failure, and
     // retrying would grow unboundedly in exactly the conditions that caused the failure.

@@ -234,6 +234,7 @@ describe("Credits used by this chat", () => {
 
     const { media_refs } = await submitGeneration({
       store,
+      work: undefined,
       tool: "generate_image",
       label: "an image",
       mediaKind: "image",

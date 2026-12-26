@@ -12,7 +12,9 @@
 //                  waits for first, then the open timeline's files and the shorter files
 //                  sooner, and no file is passed for ever;
 //   • loudness   — each audio/video asset measured whole (owner decision 2026-10-04), so a look
-//                  at a long file finds its loudness kept, plus the long spans looks ask for.
+//                  at a long file finds its loudness kept, plus the long spans looks ask for;
+//   • lighter    — with its switch on (preview/lighterSwitch.ts), a lighter copy of each large video
+//                  on the timeline, made when nothing above needs the PC (lighterLane.ts).
 // Each pass drains INDEPENDENTLY, so a poster the user is waiting on never queues behind a
 // multi-minute transcription. The transcription and loudness passes also take turns app-wide
 // (workGate.ts): one of each at a time across every project, none starting while an export is
@@ -72,6 +74,8 @@ import { kindOf } from "../media/formats";
 import { isAppleDoubleName } from "../media/appleDouble";
 import { isMarkedUnusable, isPermanentMediaFailure, markUnusable } from "../tools/unusableMedia";
 import { reportAppError } from "../api/appEvents";
+import { lookedLike } from "../preview/lighterCopy";
+import type { LighterResult } from "../preview/lighterMaker";
 import { useSpeechJobs } from "./speechJobs";
 import {
   ENGINE_FAILURE_ID,
@@ -82,6 +86,7 @@ import {
 import { exportFlag, refreshExportFlags } from "../api/exportFlags";
 import { useProxyJobs } from "./proxyJobs";
 import { focusRef, frameAt } from "./proxyOrder";
+import { LighterLane } from "./lighterLane";
 import { orderTranscripts } from "./transcriptOrder";
 
 /** Names the entries this indexer shows the chip while an export holds its turn back. */
@@ -324,6 +329,15 @@ export class IndexCoordinator {
   // transcription and loudness passes run without it: the job in progress finishes into the app
   // cache, and nothing after it starts.
   private readonly ac = new AbortController();
+  /** The lighter copies of the timeline's large videos, once nothing the preview cannot do without waits. */
+  private readonly lighter = new LighterLane({
+    needed: () => this.proxyRunning || this.proxyQ.length > 0,
+    make: (source, signal) => this.makeLighter(source, signal),
+    look: async (source) => {
+      const abs = await this.store.resolveRef(source);
+      return abs ? lookedLike(this.store, abs) : null;
+    },
+  });
   private readonly unregister: () => void;
   private readonly unregisterRetry: () => void;
   /** This indexer, as the status bar's list of failures names it. */
@@ -403,6 +417,7 @@ export class IndexCoordinator {
     if (!unread) this.onTimeline = this.timelineFiles(timeline, byId);
     // What waited for its file to come back is tried again, as the default work just queued is.
     this.unpark();
+    const videos = new Set<string>();
     for (const tr of unread ? [] : (timeline?.tracks ?? [])) {
       for (const c of tr.clips ?? []) {
         if (c.kind === "text") continue;
@@ -413,6 +428,7 @@ export class IndexCoordinator {
         const p = byId.get(ref) || ref;
         if (pending.has(p)) continue;
         if (c.kind !== "audio" && needsProxy(p)) this.enqueue("proxy", p);
+        if (c.kind !== "audio" && kindOf(p) === "video") videos.add(p);
         if (isIndexable(p)) {
           this.enqueue("transcript", p);
           this.enqueue("loudness", p);
@@ -438,6 +454,18 @@ export class IndexCoordinator {
     }
     this.focus(timeline, playheadSeconds);
     this.relabelWaiting();
+    if (!unread) this.lighter.feed(this.watchedFirst(videos, timeline, playheadSeconds));
+  }
+
+  /** `videos`, the one the person is looking at (under the playhead, else the first on the timeline) at the front. */
+  private watchedFirst(
+    videos: ReadonlySet<string>,
+    timeline: Timeline | null,
+    playheadSeconds: number,
+  ): string[] {
+    const ref = timeline ? focusRef(timeline, frameAt(timeline, playheadSeconds)) : null;
+    const watched = ref ? this.pathById.get(ref) || ref : "";
+    return [...new Set(videos.has(watched) ? [watched, ...videos] : videos)];
   }
 
   /** The files `timeline`'s clips use, by {@link absKey}: a clip names its media by the library id `byId` maps to
@@ -537,6 +565,7 @@ export class IndexCoordinator {
     this.droppedByEngine.length = 0;
     useSpeechFailures.getState().clearOwner(this.owner);
     this.ac.abort();
+    this.lighter.dispose();
     // A closing project leaves no "preparing" row behind on the next project's screen.
     for (const s of this.rows) useProxyJobs.getState().finish(s);
     this.rows.clear();
@@ -907,6 +936,7 @@ export class IndexCoordinator {
     // poster-only video, one the preview plays as it is, and a still's quick stand-in (which only raises the overlay flag) never show a "preparing" line.
     const begin = (): void => {
       if (this.disposed || this.rows.has(source)) return;
+      this.lighter.stop(); // somebody waits for this copy, and nobody for that one
       this.rows.add(source);
       const refs = [...this.pathById].filter(([, p]) => p === source).map(([id]) => id);
       const name = this.nameByPath.get(source) || source.split(/[\\/]/).pop() || source;
@@ -980,7 +1010,17 @@ export class IndexCoordinator {
     }
     // Work enqueued between the last queue read and `proxyRunning = false` saw a busy drain and
     // started none of its own, so it would sit until some later enqueue happened along.
-    if (!this.disposed && this.proxyQ.length > 0) void this.drainProxies();
+    if (this.disposed) return;
+    if (this.proxyQ.length > 0) void this.drainProxies();
+    else this.lighter.stir();
+  }
+
+  /** One video's lighter copy. The code that makes it is loaded with the first one. */
+  private async makeLighter(source: string, signal: AbortSignal): Promise<LighterResult> {
+    const ready = await this.ready();
+    if (!ready) return { outcome: "later", bytes: 0 };
+    const { makeLighterCopy } = await import("../preview/lighterMaker");
+    return makeLighterCopy(this.store, ready.runner, source, { signal, known: this.rowOf(source) });
   }
 
   /** ONE run of the engine at a time, and on its OWN drain rather than sharing the proxy pool.

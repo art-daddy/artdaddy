@@ -53,6 +53,7 @@ async function visionDescribe(
         media: { img0: { b64: toB64(bytes), ext: ".jpg" } },
       },
       ctx.signal,
+      { work: ctx.work },
     );
     const r = dto.result ?? {};
     if (r.ok === false) return { ok: false, error: String(r.error ?? "vision call failed") };
@@ -130,6 +131,7 @@ async function imageAsk(
         media,
       },
       ctx.signal,
+      { work: ctx.work },
     );
     const r = dto.result ?? {};
     if (r.ok === false) return { ok: false, error: String(r.error ?? "vision model failed") };
@@ -395,6 +397,7 @@ async function findContent(
         media,
       },
       ctx.signal,
+      { work: ctx.work },
     );
     const r = dto.result ?? {};
     if (r.ok === false)

@@ -16,6 +16,7 @@ import { frameAtSeconds } from "../timeline/frames";
 import { totalFrames } from "../timeline/geometry";
 import type { Timeline as SceneTimeline } from "../timeline/model";
 import { AudioMeter } from "./AudioMeter";
+import { useSignInCovers } from "./KeptUnderSignIn";
 import PreparingPill from "./PreparingPill";
 import PreviewCanvas from "./PreviewCanvas";
 import PreviewTabs from "./PreviewTabs";
@@ -97,6 +98,12 @@ export default function StagePanel({ projectId }: { projectId: string }) {
   useEffect(() => {
     if (onSource) setPlaying(false);
   }, [onSource]);
+  // So does the sign-in screen taking the editor's place: it keeps the editor underneath, where nothing should go on
+  // playing (KeptUnderSignIn).
+  const signInCovers = useSignInCovers();
+  useEffect(() => {
+    if (signInCovers) setPlaying(false);
+  }, [signInCovers]);
   // Space bar (from the timeline keyboard handler) toggles play/pause.
   useEffect(() => {
     if (onSource) return; // a source tab has its own transport

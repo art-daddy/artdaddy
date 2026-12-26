@@ -32,7 +32,7 @@ function pending(name: string, args: Record<string, unknown> = {}): PendingAppro
 }
 
 function bar(p: PendingApproval, onApprove = vi.fn(), onDeny = vi.fn()) {
-  return <ApprovalBar pending={p} onApprove={onApprove} onDeny={onDeny} />;
+  return <ApprovalBar pending={p} work={undefined} onApprove={onApprove} onDeny={onDeny} />;
 }
 
 const settle = () => act(async () => {});
@@ -58,7 +58,7 @@ describe("the price beside the buttons", () => {
     );
     await screen.findByText(/Up to 96/);
     expect(quoteHold).toHaveBeenCalledTimes(1);
-    const [inputs, signal] = quoteHold.mock.calls[0];
+    const [inputs, , signal] = quoteHold.mock.calls[0];
     expect(inputs).toEqual({
       proxy: "generate_video",
       args: { backend_id: "veo-3.1-generate-001", duration: 8, generate_audio: true },
@@ -211,7 +211,7 @@ describe("it asks again only when the price would change", () => {
     quoteHold.mockReturnValue(new Promise(() => {}));
     const { unmount } = render(bar(pending("generate_video", VIDEO)));
     await waitFor(() => expect(quoteHold).toHaveBeenCalled());
-    const signal = quoteHold.mock.calls[0][1] as AbortSignal;
+    const signal = quoteHold.mock.calls[0][2] as AbortSignal;
     expect(signal.aborted).toBe(false);
     unmount();
     expect(signal.aborted).toBe(true);

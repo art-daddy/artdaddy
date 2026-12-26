@@ -990,6 +990,54 @@ describe("buildRenderCommand", () => {
     ).toEqual(["/cut-2.mp4"]);
   });
 
+  // art-daddy/backlog#1100: ffmpeg rebuilt the graph where a video's picture size changed, and could then wait for ever. Such a video keeps its
+  // first graph only where every filter after it takes the new size (`takesNewSizes`; leanTransitions.smoke.e2e.ts renders it). Elsewhere, and
+  // for a file not read as stored (decodedFrames.ts `parseAsStored`), the command is today's.
+  const zoom = {
+    scale: [
+      { t: 0, v: 1 },
+      { t: 1, v: 1.5 },
+    ],
+  };
+  it.each([
+    ["fitted inside its box", {}, true, true],
+    ["turned and faded", { rotate: 10, fade: { in: 5 } }, true, true],
+    [
+      "stretched, graded and glowing",
+      { fit: "stretch", color: { exposure: 0.2 }, glow: 40 },
+      true,
+      true,
+    ],
+    ["zooming", { transform: zoom }, true, true],
+    ["covering its box", { fit: "cover" }, true, false],
+    ["cropped", { crop: { left: 0.1 } }, true, false],
+    ["mirrored", { flip: { h: true } }, true, false],
+    ["flipped upside down", { flip: { v: true } }, true, false],
+    ["stretched and flipped upside down", { fit: "stretch", flip: { v: true } }, true, false],
+    ["fitted and graded", { color: { exposure: 0.2 } }, true, false],
+    ["fitted and glowing", { glow: 40 }, true, false],
+    ["zooming and turned", { transform: zoom, rotate: 10 }, true, false],
+    ["zooming and faded", { transform: zoom, fade: { in: 5 } }, true, false],
+    ["not read as stored by the load", {}, false, false],
+  ])(
+    "a video %s keeps its first graph when its size changes: %#",
+    (_name, extra, stored, keeps) => {
+      const clip = {
+        media_ref: "/v.mp4",
+        source_in: 0,
+        source_out: 2,
+        timeline_in: 0,
+        timeline_out: 2,
+        decoded_frame: { width: 1920, height: 1080, pixFmt: "yuv420p" },
+        ...(stored ? { decoded_as_stored: true } : {}),
+        ...extra,
+      };
+      const { args } = buildRenderCommand(tl([clip]), "/o.mp4");
+      const [first] = optionsBeforeEachInput(args);
+      expect(first.options.join(" ").includes("-reinit_filter:v 0")).toBe(keeps);
+    },
+  );
+
   // The whole exporter works in seconds. Before this was normalised inside buildRenderCommand, a
   // caller that forgot toSecondsView got a silently 30x-long render plan instead of an error, and
   // the eval oracle's Tier-0 render check had been compiling exactly that plan for every scenario.
@@ -2358,7 +2406,11 @@ describe("buildRenderCommand", () => {
         memoryBytes: null,
         temporaryBytes: null,
       });
-      const history = [sample("file-sequence-v1", 111), sample("partition-pipes-v1", 222)];
+      // Three of each, so the time a person reads is what they say too (FEW_EXPORTS, art-daddy/backlog#366).
+      const history = [111, 111, 111].flatMap((one) => [
+        sample("file-sequence-v1", one),
+        sample("partition-pipes-v1", one * 2),
+      ]);
       const said = plan.selection!.backend === "partition-pipes-v1" ? 222 : 111;
       const dialog = estimateForDialog(
         workload,
@@ -2685,10 +2737,14 @@ describe("buildRenderCommand", () => {
               memoryBytes: null,
               temporaryBytes: null,
             });
+            // Three of each, so the time a person reads is what they say too (FEW_EXPORTS, art-daddy/backlog#366).
             const shown = estimateForDialog(
               plan.workload,
               { resolution, quality: "medium", fps: null, mode },
-              [sample("file-sequence-v1", 111), sample("partition-pipes-v1", 222)],
+              [111, 111, 111].flatMap((one) => [
+                sample("file-sequence-v1", one),
+                sample("partition-pipes-v1", one * 2),
+              ]),
               chip ? { chip } : {},
             );
             expect(shown.seconds, what).toBe(engine === "partition-pipes-v1" ? 222 : 111);

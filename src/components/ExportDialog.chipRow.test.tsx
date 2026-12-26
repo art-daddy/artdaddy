@@ -99,6 +99,7 @@ const wantsRow = (): ExportEncoderDecision => ({
   reason: "over_minute",
   fullSeconds: 720,
   fastSeconds: 240,
+  fullGuessed: false,
   facts: { encoder: "x264", chip: "amd", reason: "none", tests: [] },
 });
 /** The app's answer when a chip has passed for the picture's size, as the rule words it now: the chip is chosen for the person (`chip_default`) whatever the length, so it wants the old Mode row, on Fast, with a note that says only what Fast costs. */

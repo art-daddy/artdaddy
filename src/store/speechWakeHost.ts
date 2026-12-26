@@ -20,6 +20,7 @@
 import { create } from "zustand";
 
 import { exportFlag } from "../api/exportFlags";
+import { accountOfWork, workOfAccount, type Work } from "../api/sessionGate";
 import { getUsage, subscribeUsage } from "../api/usage";
 import { fileBand, recordFact, type WakeFact } from "../lib/localFacts";
 import type { ClientToolContext } from "../tools/context";
@@ -71,6 +72,8 @@ export interface WakeTarget extends ChatKey {
   /** The file's absolute path where the tool knows it, so that the card can match the file to the speech job that
    *  is transcribing it (jobs name files by path). Never shown and never sent. */
   readonly path: string | null;
+  /** Whose turn was told: the wake is a paid round, so it waits for this account (jobNotes.ts). */
+  readonly work?: Work;
 }
 
 /** What the card needs to know of one chat's waiting for words. */
@@ -206,6 +209,9 @@ export function wakeTargetOf(
   const origin = ctx.origin;
   if (!origin || !origin.chatSessionId) return null;
   if (!exportFlag("speech_wake")) return null;
+  // The account's own, so that the wake waits for it also after another sign-in of that account.
+  const owner = accountOfWork(ctx.work);
+  const work = ctx.work && owner ? workOfAccount(ctx.work.server, owner) : ctx.work;
   return {
     dir: ctx.store.projectDir,
     session: origin.chatSessionId,
@@ -214,6 +220,7 @@ export function wakeTargetOf(
     ref: safeRef(ref),
     window,
     path,
+    work,
   };
 }
 
@@ -332,6 +339,7 @@ function apply(out: readonly Release[]): void {
       kind: "words",
       startedBy: "chat",
       status: "done",
+      ...(r.work ? { work: r.work } : {}),
       ...wordsText(r.landed),
     });
   }
@@ -362,6 +370,7 @@ export function registerPendingWords(
         audioS: audioSeconds,
         window: target.window,
         path: target.path,
+        work: target.work,
       },
       wakeNow(),
     ),

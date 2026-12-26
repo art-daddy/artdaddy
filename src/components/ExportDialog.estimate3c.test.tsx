@@ -374,9 +374,14 @@ describe("with the new estimate off the dialog says what 0.27.0 said", () => {
     expect(line().textContent).toBe(legacyLine([]));
     expect(screen.queryByTestId("estimate-much-longer")).not.toBeInTheDocument();
     guess.unmount();
-    useExportJob.setState({ calibrations: [earlier()] });
+    // Three earlier exports of this project: enough of its kind for the sure time 0.27.0 said of one (exportOptions.ts `FEW_EXPORTS`).
+    const measured = [earlier(), earlier(), earlier()];
+    useExportJob.setState({ calibrations: measured });
     show();
-    expect(line().textContent).toBe(legacyLine([earlier()]));
+    expect(line().textContent).toBe(legacyLine(measured));
+    expect(line().textContent).toBe(
+      "Expected: about 3 min, a file of about 48 MB, from earlier exports on this PC.",
+    );
   });
 
   it("with the check switched off there is no speed-check line and no class, and the estimate is the guess", async () => {

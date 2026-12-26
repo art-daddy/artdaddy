@@ -207,6 +207,7 @@ async function extractStyle(
         media,
       },
       ctx.signal,
+      { work: ctx.work },
     );
   } catch (e) {
     return { ok: false, error: e instanceof Error ? e.message : String(e) };

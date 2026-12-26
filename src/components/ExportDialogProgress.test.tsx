@@ -238,6 +238,6 @@ describe("the Export dialog's panel, while its export goes", () => {
       useExportJob.getState().finish({ phase: "done", fraction: 1, savedTo: "D:/Videos/film.mp4" }),
     );
     expect(status()).toBe("Done");
-    expect(screen.getByText("Saved to D:/Videos/film.mp4")).toBeVisible();
+    expect(screen.getByText("Saved to D:\\Videos\\film.mp4")).toBeVisible();
   });
 });
