@@ -37,7 +37,9 @@ import { useExportJob, liveFeedOf } from "../store/exportJob";
 import { beginSessionActivity } from "../observability/crashWatch";
 import { recordStaging, releaseStaging } from "./exportStaging";
 import { newestProgressBlock } from "./ffmpegProgress";
+import { apiBase } from "../api/config";
 import { exportOwnerNow } from "../api/exportOwner";
+import { workOfAccount } from "../api/sessionGate";
 import { setExportsBusy } from "../tools/workGate";
 import { projectKeyOfDir } from "../tools/dataRoot";
 import { resolveExportResources, type ExportResources } from "../platform/host";
@@ -3162,6 +3164,8 @@ async function settle(x: Settle): Promise<void> {
           label: `the export ${x.filename}`,
           status: error ? "failed" : "done",
           startedBy: x.startedBy,
+          // Told to whoever asked for it. One nobody can be named for is told to nobody.
+          work: workOfAccount(apiBase(), x.owner ?? x.meta?.owner ?? ""),
           ...(error
             ? { error, ...failureForAssistant(error, chipFailure !== null) }
             : {

@@ -1,6 +1,7 @@
 import { useEffect, useSyncExternalStore } from "react";
 
 import { getUsage, subscribeUsage } from "../api/usage";
+import type { Work } from "../api/sessionGate";
 import type { PendingApproval } from "../api/types";
 import { BRAND } from "../brand";
 import { describeApproval, priceLine } from "./approvalCopy";
@@ -13,11 +14,14 @@ import { useGenerationQuote } from "./useGenerationQuote";
  *  the buttons never wait for it. */
 export default function ApprovalBar({
   pending,
+  work,
   onApprove,
   onDeny,
   onPrice,
 }: {
   pending: PendingApproval;
+  /** Whose call it is: its price is asked for them (src/api/sessionGate.ts). */
+  work: Work | undefined;
   onApprove: () => void | Promise<void>;
   onDeny: () => void | Promise<void>;
   /** Told the price once the bar shows one, so the chat can keep it with what was waiting (store/approvalNote.ts). */
@@ -26,7 +30,7 @@ export default function ApprovalBar({
   const copy = describeApproval(pending.name, pending.arguments);
   const action = copy?.action ?? pending.name;
   const detail = copy?.subject ?? pending.rationale;
-  const quote = useGenerationQuote(pending.name, pending.arguments);
+  const quote = useGenerationQuote(pending.name, pending.arguments, work);
   const usage = useSyncExternalStore(subscribeUsage, getUsage);
   useEffect(() => {
     if (quote) onPrice?.(pending.call_id, quote.credits);

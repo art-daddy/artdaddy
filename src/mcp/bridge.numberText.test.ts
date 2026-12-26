@@ -135,6 +135,7 @@ const inApp: Caller = async (name, args) => {
   return (await openToolHost("proj_active").run(name, args, {
     surface: "app",
     signal: new AbortController().signal,
+    work: undefined,
   })) as Record<string, unknown>;
 };
 

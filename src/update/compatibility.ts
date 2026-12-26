@@ -3,6 +3,7 @@ import { authedFetch } from "../api/auth";
 import { identityEpoch } from "../api/identity";
 import { noteServerAnswered } from "../api/serverContact";
 import { apiBase, onApiBaseChange } from "../api/config";
+import { accountFetch } from "../api/sessionGate";
 import { catalogIdentity } from "../contract";
 import { ArtDaddyError } from "../lib/errors";
 import { platform } from "../platform";
@@ -83,6 +84,7 @@ function remember(cacheKey: string, supported: boolean): void {
     requiredBuilds.add(cacheKey);
     supportedBuilds.delete(cacheKey);
     persist(cacheKey, false);
+    openedOnReceipt = false;
   }
 }
 
@@ -174,7 +176,11 @@ export const useCompatibility = create<CompatibilityState>((set) => ({
     const cacheKey = key();
     const alreadyAllowed = useCompatibility.getState().status === "allowed";
     let started = false;
-    set({ status: "checking", error: null });
+    // An editor that opened on this build's receipt stays open while a check runs, and through a check that got no
+    // answer: a start without a connection has one fail before the server was ever asked (art-daddy/backlog#224). It is
+    // taken away by the answer "you must update" (`remember`) or by a change of server.
+    const keepOpen = openedOnReceipt && alreadyAllowed;
+    if (!keepOpen) set({ status: "checking", error: null });
     try {
       beginCheck(cacheKey, alreadyAllowed);
       started = true;
@@ -209,6 +215,7 @@ export const useCompatibility = create<CompatibilityState>((set) => ({
 
 onApiBaseChange(() => {
   epoch += 1;
+  openedOnReceipt = false;
   useCompatibility.setState({
     status: "unverified",
     error: "Verify this build with the selected service before continuing.",
@@ -223,6 +230,30 @@ export function markUpdateRequired(): void {
 
 export function compatibilityAllowsWork(): boolean {
   return platform.name !== "tauri" || useCompatibility.getState().status === "allowed";
+}
+
+/** Whether the editor opened on the receipt and nothing has taken that back since (see `check`). */
+let openedOnReceipt = false;
+
+/** Allow work at once on the receipt a check of this very build on this server left (the server said it is supported),
+ *  so the editor can open before the session and the build are checked again (art-daddy/backlog#224). True when it did.
+ *  The receipt is what an offline start already trusts; the check still runs once the session settles, and a "required"
+ *  answer takes the editor away as it does today. No receipt (a new build, another server, one that was refused, or
+ *  storage that cannot be read): false, and nothing changes. Desktop only. */
+export function allowFromReceipt(): boolean {
+  if (platform.name !== "tauri") return false;
+  const cacheKey = key();
+  let receipt: SavedCompatibility | null;
+  try {
+    receipt = saved(cacheKey);
+  } catch {
+    return false;
+  }
+  if (receipt?.supported !== true || requiredBuilds.has(cacheKey)) return false;
+  supportedBuilds.add(cacheKey);
+  openedOnReceipt = true;
+  useCompatibility.setState({ status: "allowed", error: null });
+  return true;
 }
 
 export class ClientUpdateRequiredError extends ArtDaddyError {
@@ -249,7 +280,7 @@ export function assertCompatibleClient(): void {
 
 export async function fetchCompatibleClient(url: string, init: RequestInit): Promise<Response> {
   assertCompatibleClient();
-  if (platform.name !== "tauri") return fetch(url, init);
+  if (platform.name !== "tauri") return accountFetch(url, init);
   const service = apiBase();
   const cacheKey = key();
   try {
@@ -259,7 +290,7 @@ export async function fetchCompatibleClient(url: string, init: RequestInit): Pro
     throw error;
   }
   try {
-    const response = await fetch(url, init);
+    const response = await accountFetch(url, init);
     if (response.status === 426) {
       remember(cacheKey, false);
       if (service === apiBase()) markUpdateRequired();

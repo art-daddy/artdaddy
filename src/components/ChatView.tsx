@@ -193,6 +193,7 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
     closing,
     streaming,
     pending,
+    execWork,
     waitedNote,
     notePrice,
     session,
@@ -580,7 +581,9 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
 
   const onSend = () => {
     if (!aiReady) {
-      openSignIn();
+      // While a saved session is still being confirmed (an editor opened before it, src/api/earlyStart.ts) there is
+      // nothing to sign in to yet: the text stays in the box until the check answers.
+      if (aiStatus !== "checking") openSignIn();
       return;
     }
     if (!text.trim() || streaming || switching || uploading || readingDocs.length) return;
@@ -959,6 +962,7 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
         <ApprovalBar
           key={p.call_id}
           pending={p}
+          work={execWork}
           onApprove={() => approve(p.call_id)}
           onDeny={() => deny(undefined, p.call_id)}
           onPrice={notePrice}
@@ -1049,19 +1053,23 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
             <span>
               {aiStatus === "offline"
                 ? "Can't reach the server — editing works offline; reconnect to use AI."
-                : // MCP is no longer an alternative to signing in: that door is gated too, so
-                  // offering it here would promise something the bridge refuses.
-                  "Sign in to use AI. Editing works without it."}
+                : aiStatus === "checking"
+                  ? "Checking your sign-in…"
+                  : // MCP is no longer an alternative to signing in: that door is gated too, so
+                    // offering it here would promise something the bridge refuses.
+                    "Sign in to use AI. Editing works without it."}
             </span>
-            <Button
-              variant="ghost"
-              onClick={() => {
-                if (aiStatus === "offline") void verifyAuth();
-                else openSignIn();
-              }}
-            >
-              {aiStatus === "offline" ? "Retry" : "Sign in"}
-            </Button>
+            {aiStatus !== "checking" && (
+              <Button
+                variant="ghost"
+                onClick={() => {
+                  if (aiStatus === "offline") void verifyAuth();
+                  else openSignIn();
+                }}
+              >
+                {aiStatus === "offline" ? "Retry" : "Sign in"}
+              </Button>
+            )}
           </div>
         )}
         <input
