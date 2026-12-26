@@ -329,11 +329,21 @@ function fieldOnDrive(text, name, to) {
   return text.replace(new RegExp(`"${name}":"(?:[^"\\\\]|\\\\.)*"`), (m) => movePaths(m, stick, to));
 }
 
-/** The page's list of partial files to sweep, without the ones on the stick (a start that cannot see it). */
+/** The page's list of partial files to sweep, without the ones on the stick (a start that cannot see it): what it held of them. */
 function forgetStickStaging() {
-  if (!existsSync(stagingList)) return;
+  if (!existsSync(stagingList)) return [];
   const list = JSON.parse(readFileSync(stagingList, "utf8"));
-  list.staging = (list.staging ?? []).filter((e) => !String(e.path).toLowerCase().includes(stamp.toLowerCase()));
+  const onStick = (e) => String(e.path).toLowerCase().includes(stamp.toLowerCase());
+  const had = (list.staging ?? []).filter(onStick);
+  list.staging = (list.staging ?? []).filter((e) => !onStick(e));
+  writeFileSync(stagingList, JSON.stringify(list));
+  return had;
+}
+/** The stick is back: the page's list names its partial files again. */
+function rememberStickStaging(entries) {
+  if (!entries.length) return;
+  const list = existsSync(stagingList) ? JSON.parse(readFileSync(stagingList, "utf8")) : {};
+  list.staging = [...(list.staging ?? []), ...entries];
   writeFileSync(stagingList, JSON.stringify(list));
 }
 
@@ -412,9 +422,10 @@ async function cutOff(tag, fileName) {
   await app.waitExit(20_000);
   await sleep(3000); // its webview processes leave after it
   saveLogs();
-  forgetStickStaging();
+  const staged = forgetStickStaging();
   const left = records();
   if (left.length !== 1 || left[0].data?.state !== "prepared") throw new Error(`after the crash the journal holds ${left.map((r) => r.data?.state)}`);
+  left[0].staged = staged;
   keepScratch(left[0]);
   note(`cut off: ${fileName}, record ${left[0].name}, render folder ${left[0].data.render_scratch?.path ?? "none"}`);
   return left[0];
@@ -549,14 +560,18 @@ await scenario("S2c", "the stick is back at the next start: the cut-off export l
   // What the app wrote, whose paths answer again: the record a stick that is back leaves.
   journalHolds("S2c", [cutA]);
   giveScratch(cutA);
+  rememberStickStaging(cutA.staged ?? []);
   const t0 = performance.now();
   await start("S2c with the stick");
   const file = path.join(stick, "out", "long.mp4");
-  const done = await until(() => {
+  const end = await until(() => {
     const record = records().find((r) => r.name === cutA.name);
-    return existsSync(file) && (!record || record.data?.followups_done);
+    if (existsSync(file) && (!record || record.data?.followups_done)) return "done";
+    // Nothing more comes once the record failed or the journal was refused.
+    return record?.data?.state === "failed" || journalLines().some((l) => /admission disabled/i.test(l)) ? "failed" : null;
   }, 900_000, 1000);
-  check("the cut-off export finishes at the start that finds the stick", !!done,
+  const done = end === "done";
+  check("the cut-off export finishes at the start that finds the stick", done,
     done ? `${Math.round(performance.now() - t0)} ms after the start` : `record ${records().find((r) => r.name === cutA.name)?.data?.state ?? "gone"}; ${journalLines().join(" | ")}`);
   if (done) {
     const info = media.probe(file);
