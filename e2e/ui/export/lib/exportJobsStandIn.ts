@@ -16,6 +16,15 @@ const PROTOCOL = (() => {
   return Number(m[1]);
 })();
 
+/** The sidecar each job program runs as, from the same table the app process reads it from. */
+const SIDECARS = (() => {
+  const m = /pub const SIDECARS[^=]*=\s*&\[([^\]]*)\];/.exec(
+    readFileSync("src-tauri/src/jobs.rs", "utf8"),
+  );
+  if (!m) throw new Error("src-tauri/src/jobs.rs no longer says SIDECARS");
+  return new Map([...m[1].matchAll(/\("([^"]+)", "([^"]+)"\)/g)].map((p) => [p[1], p[2]]));
+})();
+
 interface JobView {
   id: string;
   lane: string;
@@ -93,8 +102,10 @@ export class ExportJobsStandIn {
           },
           adapters: [],
         };
+      // A dialog answers with this computer's spelling of a path, which in this shell is POSIX. The app asks with
+      // backslashes on a Windows user agent, which Playwright's chromium has on every OS.
       case "plugin:dialog|save":
-        return String((a.options as Args | undefined)?.defaultPath ?? "");
+        return String((a.options as Args | undefined)?.defaultPath ?? "").replace(/\\/g, "/");
       case "jobs_list":
         return [...this.jobs.values()];
       case "jobs_export_intents":
@@ -212,7 +223,7 @@ export class ExportJobsStandIn {
             await base(
               "sidecar_run",
               JSON.stringify({
-                program: spec.program,
+                program: SIDECARS.get(String(spec.program)),
                 args,
                 cwd: spec.cwd,
                 runId: `${job.id}-${i}`,

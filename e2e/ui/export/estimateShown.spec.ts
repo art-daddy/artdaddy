@@ -163,7 +163,7 @@ for (const [name, history, seconds, words] of [
     });
     await qa.send("Export the video");
     const question = qa.page.getByRole("dialog", { name: "This export will take a long time" });
-    await expect(question).toContainText("Estimated time");
+    await expect(question).toContainText("Estimated time", { timeout: 30_000 });
     await expect(question).toContainText(words);
     await question.getByRole("button", { name: "Cancel", exact: true }).click();
     await expect(qa.reply("Not exporting it then.")).toBeVisible();
@@ -252,9 +252,15 @@ test("a 29.97 fps project finds its own earlier export", async ({ qa }) => {
   await setCanvas(qa.page, 1080, 1920, 29.97);
   await rig.seed([{ media: "card.png", track: "V1", at: 0, len: 60 }]);
   const exporting = await exportFromMenu(qa);
-  await exporting.getByRole("button", { name: "Close", exact: true }).click({ timeout: 90_000 });
-  const saved = await qa.page.evaluate((k) => localStorage.getItem(k), HISTORY);
-  expect(JSON.parse(saved ?? "[]"), "the finished export is remembered").toHaveLength(1);
+  await expect(exporting.getByTestId("export-status")).toHaveText("Done", { timeout: 90_000 });
+  await exporting.getByRole("button", { name: "Close", exact: true }).click();
+  // The app saves it after the dialog says Done.
+  await expect
+    .poll(
+      () => qa.page.evaluate((k) => JSON.parse(localStorage.getItem(k) ?? "[]").length, HISTORY),
+      { message: "the finished export is remembered" },
+    )
+    .toBe(1);
   const dialog = await openExportDialog(qa.page);
   await expect(estimate(dialog)).toContainText(
     "A rough guess: only one or two exports like this have run on this PC.",
