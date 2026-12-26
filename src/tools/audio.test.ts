@@ -542,7 +542,10 @@ describe("generate_music — success", () => {
     for (const [asked, says] of [
       [{ lyrics: "la la" }, "takes no lyrics"],
       [{ style_instructions: "epic" }, "takes no style_instructions"],
-      [{ lyrics: "la la", style_instructions: "epic" }, "takes no lyrics and no style_instructions"],
+      [
+        { lyrics: "la la", style_instructions: "epic" },
+        "takes no lyrics and no style_instructions",
+      ],
     ] as const) {
       const r = await runTool("generate_music", { prompt: "x", ...asked }, musicCtx());
       expect(r.ok, says).toBe(false);

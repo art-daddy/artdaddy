@@ -168,7 +168,9 @@ describe.skipIf(skip)(
         expect(row.max_count, "pictures a call").toBe(m.max_images ?? 1);
         // The app sends the field only to a model it says takes one, and writes a line into the prompt for the others.
         if (m.supports_negative_prompt)
-          expect(row.refuses_negative_prompt, "the negative_prompt field the app sends").toBe(false);
+          expect(row.refuses_negative_prompt, "the negative_prompt field the app sends").toBe(
+            false,
+          );
       },
     );
 

@@ -41,8 +41,7 @@ const shape = fc.constantFrom<CanvasShape | null>(
 );
 
 /** Left out, left empty, or one of these. */
-const setting = (...values: unknown[]) =>
-  fc.constantFrom<unknown>(undefined, null, "", ...values);
+const setting = (...values: unknown[]) => fc.constantFrom<unknown>(undefined, null, "", ...values);
 
 const words = {
   prompt: fc.constantFrom("a red kite over the bay", "  a red kite \n"),

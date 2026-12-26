@@ -657,10 +657,7 @@ describe("the quote carries no content of the user's", () => {
     for (const [tool, args] of [
       ["generate_image", { prompt: secret, name: secret, reference_images: [secret] }],
       ["generate_video", { prompt: secret, start_frame: secret, name: secret }],
-      [
-        "generate_music",
-        { prompt: secret, lyrics: secret, mood: secret, model: "lyria-3-pro" },
-      ],
+      ["generate_music", { prompt: secret, lyrics: secret, mood: secret, model: "lyria-3-pro" }],
       ["generate_voiceover", { text: "hello", style: secret, voice: "Charon" }],
     ] as [string, Args][]) {
       const quoted = holdInputs(tool, args);

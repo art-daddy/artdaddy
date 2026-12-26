@@ -153,7 +153,9 @@ describe("the settings line", () => {
         model: m.id,
         negative_prompt: " text, watermark. ",
       });
-      expect(made, m.id).toMatch(new RegExp(`^${m.label.replace(/\./g, "\\.")} · \\d+:\\d+ · \\w+ · `));
+      expect(made, m.id).toMatch(
+        new RegExp(`^${m.label.replace(/\./g, "\\.")} · \\d+:\\d+ · \\w+ · `),
+      );
       expect(made, m.id).not.toMatch(/undefined|null|NaN/);
       expect(without, m.id).toBe("Do not include: text, watermark.");
       expect(more, m.id).toEqual([]);

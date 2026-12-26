@@ -24,9 +24,7 @@ export function useGenerationQuote(
 ): ShownPrice | null {
   const width = useEditor((s) => s.timeline?.canvas?.width);
   const height = useEditor((s) => s.timeline?.canvas?.height);
-  const key = JSON.stringify(
-    holdInputs(tool, args, width && height ? { width, height } : null),
-  );
+  const key = JSON.stringify(holdInputs(tool, args, width && height ? { width, height } : null));
   const inputs = useMemo(() => JSON.parse(key) as HoldInputs | null, [key]);
   const [answer, setAnswer] = useState<{ key: string; quote: ShownPrice } | null>(null);
 

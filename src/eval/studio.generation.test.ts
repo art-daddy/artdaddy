@@ -133,7 +133,10 @@ describe("generate_image refuses what the app refuses, before anything is spent,
     ["a reference that is not a name", { prompt: "x", reference_images: ["look-0.png", ""] }],
     ["references that are not a list", { prompt: "x", reference_images: "look-0.png" }],
     ["a quality the model does not offer", { prompt: "x", model: "gpt-image-2", quality: "ultra" }],
-    ["a quality from a model without one", { prompt: "x", model: "mai-image-2.7", quality: "high" }],
+    [
+      "a quality from a model without one",
+      { prompt: "x", model: "mai-image-2.7", quality: "high" },
+    ],
     [
       "a size from MAI 2.7 Flash with references, which it sizes itself",
       {

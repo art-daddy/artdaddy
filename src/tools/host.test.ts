@@ -317,10 +317,14 @@ describe("openToolHost", () => {
   )("answers a replaced $name from $surface with what replaced it", async ({ name, surface }) => {
     const host = openToolHost("p1");
     expect(host.has(name)).toBe(false);
-    const out = (await host.run(name, { project_id: "p2", name: "x" }, {
-      surface,
-      work: undefined,
-    })) as Any;
+    const out = (await host.run(
+      name,
+      { project_id: "p2", name: "x" },
+      {
+        surface,
+        work: undefined,
+      },
+    )) as Any;
     expect(out.ok).toBe(false);
     expect(out.error).toMatch(
       new RegExp(

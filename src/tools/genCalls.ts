@@ -314,8 +314,7 @@ export function voiceCall(args: Record<string, unknown>): VoiceCall | Refused {
     };
   const backend = resolveTtsBackend(args.model);
   const model = TTS_MODELS.find((m) => m.backend_id === backend);
-  if (!model)
-    return { error: `unknown tts model '${args.model}'; options: ${TTS_IDS.join(", ")}` };
+  if (!model) return { error: `unknown tts model '${args.model}'; options: ${TTS_IDS.join(", ")}` };
   return { model, voice, text, style };
 }
 
@@ -340,8 +339,7 @@ export function musicCall(args: Record<string, unknown>): MusicCall | Refused {
   const what = [noLyrics && "lyrics", noStyle && "style_instructions"].filter(Boolean);
   const instead = [noLyrics && "leave lyrics out", noStyle && "put the style in the prompt"];
   const takers = MUSIC_MODELS.filter(
-    (other) =>
-      (!lyrics || other.supports_lyrics) && (!style || other.supports_style_instructions),
+    (other) => (!lyrics || other.supports_lyrics) && (!style || other.supports_style_instructions),
   );
   return {
     error: `${model.id} takes no ${what.join(" and no ")}: use a model that takes ${what.length > 1 ? "both" : "them"} (${ids(takers)}), or ${instead.filter(Boolean).join(" and ")}`,

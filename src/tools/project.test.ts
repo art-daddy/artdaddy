@@ -990,12 +990,15 @@ describe("a copy holds the edits the person sees, or there is no copy", () => {
     };
   }
 
-  it.each(copies)("%s: it is the timeline on the screen, not the older file", async (_name, copy) => {
-    const { fs, reg } = await openAndEdited();
-    const { path } = await copy(reg);
-    const tl = JSON.parse(await fs.readTextFile(`${path}/internals/timeline.json`));
-    expect([tl.canvas.width, tl.canvas.height]).toEqual([720, 1280]);
-  });
+  it.each(copies)(
+    "%s: it is the timeline on the screen, not the older file",
+    async (_name, copy) => {
+      const { fs, reg } = await openAndEdited();
+      const { path } = await copy(reg);
+      const tl = JSON.parse(await fs.readTextFile(`${path}/internals/timeline.json`));
+      expect([tl.canvas.width, tl.canvas.height]).toEqual([720, 1280]);
+    },
+  );
 
   it.each(copies)(
     "%s: when they cannot be written it says so, and nothing is listed or left to open",

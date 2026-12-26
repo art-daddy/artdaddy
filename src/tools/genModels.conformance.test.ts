@@ -314,7 +314,8 @@ describe("what else list_models says a model can do", () => {
   );
 
   it("list_models no longer makes the agent choose a model by where it takes what to leave out", async () => {
-    for (const row of await listed()) expect(row, row.id).not.toHaveProperty("supports_negative_prompt");
+    for (const row of await listed())
+      expect(row, row.id).not.toHaveProperty("supports_negative_prompt");
   });
 
   it("a silent clip comes from the video models that say they can; the others refuse it before anything starts", async () => {

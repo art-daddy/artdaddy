@@ -102,10 +102,7 @@ export interface LoopDeps {
   /** A call the person is about to be asked about, with every setting it left open filled in; null when it has none to fill.
    *  Asked once per call, before the question: what the card showed is what an Allow runs, whatever changed in between.
    *  Optional: without it a call runs as the model wrote it. */
-  settle?: (
-    name: string,
-    args: Record<string, unknown>,
-  ) => Promise<Record<string, unknown> | null>;
+  settle?: (name: string, args: Record<string, unknown>) => Promise<Record<string, unknown> | null>;
   /** Read a tool result's `_attachments` (media the model should SEE) into
    *  inference attachments for the NEXT round. Optional. */
   collectAttachments?: (rawAttachments: unknown) => Promise<InferenceAttachment[]>;
@@ -385,10 +382,7 @@ export class ClientTurnRunner {
         const open = undecided.filter((c) => !this.settled.has(c.call_id));
         if (open.length && this.d.settle) {
           for (const c of open)
-            this.settled.set(
-              c.call_id,
-              await this.d.settle(c.name, c.arguments).catch(() => null),
-            );
+            this.settled.set(c.call_id, await this.d.settle(c.name, c.arguments).catch(() => null));
           continue; // Stop, or a switch to Autopilot, may have come meanwhile
         }
         this.d.emit("awaiting_approval", {

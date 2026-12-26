@@ -392,7 +392,10 @@ describe("generate_image — model & param resolution", () => {
       [{ width: 1080, height: 1350 }, "1:1"],
     ] as const) {
       const fs = new MockFs();
-      fs.set(joinPath(DIR, "internals/timeline.json"), JSON.stringify({ canvas: { ...canvas, fps: 30 } }));
+      fs.set(
+        joinPath(DIR, "internals/timeline.json"),
+        JSON.stringify({ canvas: { ...canvas, fps: 30 } }),
+      );
       const r = await runTool("generate_image", { prompt: "a cat" }, ctxWith(fs));
       expect(r.ok, JSON.stringify(canvas)).toBe(true);
       expect(lastCall().body.args.aspect_ratio, JSON.stringify(canvas)).toBe(aspect);
@@ -445,7 +448,11 @@ describe("generate_image — model & param resolution", () => {
       [{ quality: "max" }, "gpt-image-2.5-sunburst"],
       [{ quality: "ultra" }, "no image model has ultra"],
     ] as const) {
-      const r = await runTool("generate_image", { prompt: "x", model: "nano-banana", ...asked }, ctxWith());
+      const r = await runTool(
+        "generate_image",
+        { prompt: "x", model: "nano-banana", ...asked },
+        ctxWith(),
+      );
       expect(r.ok, JSON.stringify(asked)).toBe(false);
       expect(String(r.error), JSON.stringify(asked)).toContain("nano-banana has no choice of");
       expect(String(r.error), JSON.stringify(asked)).toContain(taker);
@@ -463,7 +470,11 @@ describe("generate_image — model & param resolution", () => {
         { quality: usual },
       ]),
     ]) {
-      const r = await runTool("generate_image", { prompt: "x", model: "nano-banana", ...asked }, ctxWith());
+      const r = await runTool(
+        "generate_image",
+        { prompt: "x", model: "nano-banana", ...asked },
+        ctxWith(),
+      );
       expect(r.ok, `${JSON.stringify(asked)}: ${String(r.error)}`).toBe(true);
       expect(lastCall().body.args.resolution, JSON.stringify(asked)).toBeUndefined();
       expect(lastCall().body.args.quality, JSON.stringify(asked)).toBeUndefined();
@@ -893,7 +904,11 @@ describe("generate_video — model & param resolution", () => {
       expect(String(r.error)).toContain(`${model} makes 8 seconds with reference_images`);
       expect(proxy, model).not.toHaveBeenCalled();
       expect(encode, model).not.toHaveBeenCalled();
-      const eight = await runTool("generate_video", { ...asked, duration: 8 }, ctxWithFiles("ref.png"));
+      const eight = await runTool(
+        "generate_video",
+        { ...asked, duration: 8 },
+        ctxWithFiles("ref.png"),
+      );
       expect(eight.ok, model).toBe(true);
       proxy.mockClear();
       encode.mockClear();
@@ -903,7 +918,11 @@ describe("generate_video — model & param resolution", () => {
   it("refuses a length the model does not make before anything is spent, never making another one instead", async () => {
     videoOk();
     for (const duration of [5, 5.7, 12, 60, -4]) {
-      const r = await runTool("generate_video", { prompt: "x", model: "veo-3.1", duration }, ctxWith());
+      const r = await runTool(
+        "generate_video",
+        { prompt: "x", model: "veo-3.1", duration },
+        ctxWith(),
+      );
       expect(r, String(duration)).toMatchObject({ ok: false });
       expect(String(r.error)).toContain("veo-3.1 duration must be one of [4,6,8] seconds");
     }

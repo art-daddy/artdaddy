@@ -168,9 +168,9 @@ describe("modelInfo", () => {
     expect(modelInfo(m).default_aspect_ratio).toBe("9:16");
     expect(modelInfo(m, { width: 1920, height: 1080 }).default_aspect_ratio).toBe("16:9");
     expect(modelInfo(m, { width: 1080, height: 1080 }).default_aspect_ratio).toBe("1:1");
-    expect(modelInfo(GEN_BY_ID[DEFAULTS.video], { width: 1080, height: 1080 }).default_aspect_ratio).toBe(
-      "9:16",
-    );
+    expect(
+      modelInfo(GEN_BY_ID[DEFAULTS.video], { width: 1080, height: 1080 }).default_aspect_ratio,
+    ).toBe("9:16");
   });
 
   it("maps every catalog model without throwing", () => {
@@ -202,7 +202,8 @@ describe("list_models says the same facts about every model", () => {
       // What to leave out can be said to every model, so no row makes the agent choose by it.
       expect(info, on).not.toHaveProperty("supports_negative_prompt");
       expect(m.aspect_ratios, on).toContain(info.default_aspect_ratio);
-      if (info.default_quality !== undefined) expect(info.qualities, on).toContain(info.default_quality);
+      if (info.default_quality !== undefined)
+        expect(info.qualities, on).toContain(info.default_quality);
       if (info.default_resolution !== undefined)
         expect(info.resolutions, on).toContain(info.default_resolution);
       if (m.kind === "image") {

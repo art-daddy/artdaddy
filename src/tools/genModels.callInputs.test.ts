@@ -132,9 +132,12 @@ describe("leaveOutLine", () => {
 
   it("keeps every word it was given, on one line", () => {
     fc.assert(
-      fc.property(fc.array(fc.stringMatching(/^[a-z,]{1,8}$/), { minLength: 1, maxLength: 6 }), (w) => {
-        expect(leaveOutLine(w.join("  \n "))).toBe(`Do not include: ${w.join(" ")}.`);
-      }),
+      fc.property(
+        fc.array(fc.stringMatching(/^[a-z,]{1,8}$/), { minLength: 1, maxLength: 6 }),
+        (w) => {
+          expect(leaveOutLine(w.join("  \n "))).toBe(`Do not include: ${w.join(" ")}.`);
+        },
+      ),
     );
   });
 });

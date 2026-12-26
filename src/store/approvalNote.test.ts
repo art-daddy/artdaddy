@@ -70,7 +70,8 @@ describe("what is kept of a waiting card", () => {
           expect(c.label.trim()).not.toBe("");
           if (c.credits !== undefined) expect(c.credits).toBeGreaterThanOrEqual(0);
           // Whether a price is an estimate is said of a price only.
-          if (c.estimate !== undefined) expect([c.estimate, typeof c.credits]).toEqual([true, "number"]);
+          if (c.estimate !== undefined)
+            expect([c.estimate, typeof c.credits]).toEqual([true, "number"]);
         }
       }),
     );
@@ -125,7 +126,9 @@ describe("the price a waiting call is said to have", () => {
   ]);
 
   it("is 'up to' one it cannot pass and 'about' one it can, as the card said it", () => {
-    expect(waitedLine(withPrice(asked, "c1", 200))).toContain("Generate a video (up to 200 credits)");
+    expect(waitedLine(withPrice(asked, "c1", 200))).toContain(
+      "Generate a video (up to 200 credits)",
+    );
     expect(waitedLine(withPrice(asked, "c1", 200, true))).toContain(
       "Generate a video (about 200 credits)",
     );
