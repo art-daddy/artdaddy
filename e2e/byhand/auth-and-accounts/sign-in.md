@@ -40,13 +40,15 @@ use, following the labels on screen (never screen positions).
 7. Click **Log in or sign up**. The button reads **Opening your browser…** and the line
    **Already finished in the browser? Check again** appears under it.
 8. The default browser opens a tab at `https://artdaddy.app/auth?...`. Because the browser is already signed in, the page
-   goes straight on (it may show the account and a **Continue** button: click it). If it asks for a password, a code
-   or a passkey: stop here (see the rules), report "not run", and leave the app on its sign-in screen for the owner.
-9. The page says it is opening ArtDaddy and the browser may ask "Open ArtDaddy?" (Chrome and Edge ask this for an
-   `artdaddy://` link). Click **Open ArtDaddy** (or the page's own **Open ArtDaddy** button if the prompt does not come).
-10. The app comes to the front and leaves the sign-in screen: the menu bar is back and the account button shows the
-    account's name. Time it from the click at step 7 (time it: "auth: sign-in round trip, button to the editor
-    (installed)").
+   goes straight on, or shows one button, **Continue as** and the account's address: click it (the address goes in no
+   file). If it asks for a password, a code or a passkey: stop here (see the rules), report "not run", and leave the app
+   on its sign-in screen for the owner.
+9. The page says that it is returning you to ArtDaddy, and the app comes to the front by itself. If the browser asks "Open
+   ArtDaddy?" instead (Chrome and Edge ask this for an `artdaddy://` link, which macOS, an older app and an older page
+   use), click **Open ArtDaddy** (or the page's own **Open ArtDaddy** button if the prompt does not come). Write in the
+   receipt which of the two happened.
+10. The app leaves the sign-in screen: the menu bar is back and the account button shows the account's name. Time it from
+    the click at step 7 (time it: "auth: sign-in round trip, button to the editor (installed)").
 
 ## Check what the person got
 

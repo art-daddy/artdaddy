@@ -31,10 +31,12 @@
       #message.error {
         color: #f87171;
       }
+      #consent,
       #handoff {
         margin-top: 16px;
         text-align: center;
       }
+      #continue,
       #open {
         display: inline-block;
         padding: 10px 18px;
@@ -44,7 +46,15 @@
         font-weight: 600;
         text-decoration: none;
       }
-      #handoff .note {
+      #continue {
+        max-width: 100%;
+        border: 0;
+        font: inherit;
+        font-weight: 600;
+        overflow-wrap: anywhere;
+        cursor: pointer;
+      }
+      .note {
         margin: 14px 0 0;
         color: #a3a3a3;
         font-size: 13px;
@@ -55,6 +65,13 @@
     <div id="app">
       <p id="message">Loading…</p>
       <div id="sign-in"></div>
+      <div id="consent" hidden>
+        <button id="continue" type="button"></button>
+        <p class="note">
+          This signs you in to the ArtDaddy app on this computer. If you didn't just choose “Log in or sign up” there, close
+          this tab.
+        </p>
+      </div>
       <div id="handoff" hidden>
         <a id="open" href="#">Open ArtDaddy</a>
         <p class="note">
@@ -66,7 +83,8 @@
     <script>
       // The desktop app cannot run Clerk at all inside its own webview (wrong origin for a
       // pk_live_ key) — this page IS the fix: a real browser at the real verified domain runs
-      // Clerk normally, then hands a short-lived one-time code back to the app via a deep link.
+      // Clerk normally, then hands a short-lived one-time code back to the app: at the app's own port
+      // on this computer when the address names one, by a deep link otherwise.
       // See artdaddy-main/src/api/desktopAuth.ts and src-tauri/src/lib.rs (open_desktop_auth)
       // for the client half of this flow, and Akaru-main/src/akaru/server/desktop_auth.py for
       // the backend half.
@@ -97,6 +115,31 @@
         return /^[A-Za-z0-9_-]{12}$/.test(value) ? value : "";
       })();
 
+      // The app's own door on this computer (src-tauri/src/sign_in_return.rs; RFC 8252, section 7.3), when it names one. A
+      // browser brings a sign-in there by itself, without the question it asks before it follows the app's link.
+      const RETURN_PORT = (() => {
+        const value = new URLSearchParams(window.location.search).get("return_port") || "";
+        // The ports that no program has for its own, and no other: the address may be one that somebody made up.
+        return /^[0-9]{5}$/.test(value) && Number(value) >= 49152 && Number(value) <= 65535 ? value : "";
+      })();
+      // A door that does not open leaves the person at the browser's own error page, which this page can neither see nor
+      // prevent. So a try is written down before it is made. After it this tab uses the link (Back, a reload), and for a
+      // while so does every new one: a browser that may not go to this computer's own address must not be sent there by
+      // every press of "Log in".
+      const DOOR_TRIED = "artdaddy.sign_in.door_tried"; // This tab: the state of the try.
+      const DOOR_TRIED_AT = "artdaddy.sign_in.door_tried_at"; // This browser: when.
+      const DOOR_REST_MS = 30 * 60 * 1000;
+      // Longer than any browser waits for a door that is not there. The one that opens leaves this page where it is.
+      const DOOR_OPENED_AFTER_MS = 25000;
+      // This tab: the state of the try it showed the sign-in form for, and a word that only the address the form leads to
+      // carries.
+      const FORM = "artdaddy.sign_in.form";
+      // This tab: the state of the try whose form the person has sent: submitted, a button of it pressed, or Enter.
+      const FORM_USED = "artdaddy.sign_in.form_used";
+      // A code that was fetched while the person still looked at the button is used up to this age. Then a fresh one is
+      // asked for, so that the link behind the door has most of its time left.
+      const CODE_FRESH_MS = 30000;
+
       // A report is a hint, never a dependency: it never throws, is never waited for, and respects the browser's
       // own Do Not Track signal, as the rest of the site does.
       function report(step, detail) {
@@ -121,9 +164,14 @@
 
       const messageEl = document.getElementById("message");
       const signInEl = document.getElementById("sign-in");
+      const consentEl = document.getElementById("consent");
+      const continueEl = document.getElementById("continue");
       const handoffEl = document.getElementById("handoff");
       const openEl = document.getElementById("open");
       let authorizationInFlight = false;
+      let authorizationReported = false;
+      // The account of this page's first code. No other one goes to the door without a press.
+      let firstSession = "";
 
       function showMessage(text, isError) {
         messageEl.textContent = text;
@@ -136,21 +184,111 @@
         signInEl.hidden = false;
       }
 
+      // Whether this try may go to the app's door. Not from a frame, where another site could lay its own page over the
+      // button, and not where nothing can be written down.
+      function doorIsUsable(state) {
+        if (!RETURN_PORT || window.top !== window.self) return false;
+        try {
+          const rested = Math.abs(Date.now() - Number(localStorage.getItem(DOOR_TRIED_AT))) >= DOOR_REST_MS;
+          return rested && sessionStorage.getItem(DOOR_TRIED) !== state;
+        } catch {
+          return false;
+        }
+      }
+
+      // The door's address for this sign-in, written down as tried; "" where the link has to do.
+      function doorFor(query, state) {
+        if (!doorIsUsable(state)) return "";
+        const now = String(Date.now());
+        try {
+          sessionStorage.setItem(DOOR_TRIED, state);
+          localStorage.setItem(DOOR_TRIED_AT, now);
+        } catch {
+          return "";
+        }
+        const opened = setTimeout(() => {
+          if (localStorage.getItem(DOOR_TRIED_AT) === now) localStorage.removeItem(DOOR_TRIED_AT);
+        }, DOOR_OPENED_AFTER_MS);
+        window.addEventListener("pagehide", () => clearTimeout(opened));
+        return `http://127.0.0.1:${RETURN_PORT}/auth/callback?${query}`;
+      }
+
+      // The word that only the address this tab's form leads to carries. It stays when the person changes between signing
+      // in and signing up, because Clerk takes the first form's address along.
+      function formWord(state) {
+        try {
+          const [of, kept] = (sessionStorage.getItem(FORM) || "").split(" ");
+          if (of === state && kept) return kept;
+          const word = crypto.randomUUID();
+          sessionStorage.setItem(FORM, `${state} ${word}`);
+          return word;
+        } catch {
+          return "";
+        }
+      }
+
+      // A click into a field, or a key that only moves the focus, sends nothing, and a session that comes after one of those
+      // alone may be another tab's.
+      function noteFormUse(state) {
+        const note = () => {
+          try {
+            sessionStorage.setItem(FORM_USED, state);
+          } catch {
+            /* the button is shown then */
+          }
+        };
+        const on = (type, sends) =>
+          signInEl.addEventListener(type, (event) => event.isTrusted && sends(event) && note(), true);
+        on("submit", () => true);
+        on("click", (event) => Boolean(event.target?.closest?.("button")));
+        on("keydown", (event) => event.key === "Enter");
+      }
+
+      // Signed in just now, with this tab's form, and in front: then the person knows which app they are signing in to.
+      // `fromForm` is for a session that came while the form was on screen; after Clerk has moved on, the word says so.
+      function signedInHere(state, fromForm) {
+        try {
+          if (!document.hasFocus() || sessionStorage.getItem(FORM_USED) !== state) return false;
+          if (fromForm) return true;
+          const word = new URLSearchParams(window.location.search).get("form");
+          return Boolean(word) && sessionStorage.getItem(FORM) === `${state} ${word}`;
+        } catch {
+          return false;
+        }
+      }
+
+      // Resolves when the person has pressed the button that names their account.
+      function askToContinue(clerk) {
+        const email = clerk.user?.primaryEmailAddress?.emailAddress;
+        continueEl.textContent = `Continue as ${email || "the account signed in here"}`;
+        messageEl.hidden = true;
+        consentEl.hidden = false;
+        return new Promise((pressed) => {
+          const press = () => {
+            consentEl.hidden = true;
+            pressed();
+          };
+          continueEl.addEventListener("click", press, { once: true });
+        });
+      }
+
       // Hand the one-time code to the app. The page cannot tell whether the browser passed the link on (a browser
       // may ask first, may refuse a link that no click led to, and the app may not be registered), so it never
       // claims it did: it says what to do if the app did not open, and offers a button, which is also a click the
       // browser accepts where it refused the script's own navigation. The code is only worth offering for as long
-      // as the server honours it.
-      function handOff(code, state) {
+      // as the server honours it, and `age` is how much of that is gone. All of this holds for the app's door too: the
+      // page sees no answer from it either. The app drops the button's link when the door has brought the same one.
+      function handOff(code, state, age, door) {
         // The SAME state the app generated, never a new one — the app checks this matches
         // exactly before it will trust the code. The attempt's name goes back too, so the app reports the try
         // that actually finished even if the person pressed "Log in" a second time.
-        const link =
-          `${DEEP_LINK_PREFIX}?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}` +
+        const query =
+          `code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}` +
           (ATTEMPT ? `&attempt=${ATTEMPT}` : "");
+        const link = `${DEEP_LINK_PREFIX}?${query}`;
         showMessage("Signed in — returning you to ArtDaddy…");
         report("handoff");
-        window.location.href = link;
+        window.location.href = (door && doorFor(query, state)) || link;
         setTimeout(() => {
           showMessage("Signed in. ArtDaddy should open by itself. If it didn't, press the button below.");
           openEl.href = link;
@@ -160,23 +298,59 @@
           handoffEl.hidden = true;
           openEl.removeAttribute("href");
           showMessage("This sign-in link has expired. Go back to ArtDaddy and choose “Log in or sign up” again.", true);
-        }, CODE_WINDOW_MS);
+        }, CODE_WINDOW_MS - age);
       }
       openEl.addEventListener("click", () => report("reopen"));
 
-      async function completeAuthorization(clerk, codeChallenge, state) {
+      async function completeAuthorization(clerk, codeChallenge, state, fromForm) {
         if (authorizationInFlight) return;
         authorizationInFlight = true;
         signInEl.hidden = true;
-        showMessage("Finishing sign-in…");
+        // The way back and the account are settled here, before the server is asked, and kept to the hand-off: the door
+        // may still give way to the link then, never the other way round, and every code is asked for this session.
+        const door = doorIsUsable(state);
+        let session = clerk.session;
+        firstSession = firstSession || session.id;
+        let code = null;
+        let age = 0;
+        // A browser that was signed in before asks nobody, and at the door the app would not either: with an address that
+        // somebody made up, a person's sign-in could go to a door of theirs unseen. So the person says yes first.
+        if (door && !(session.id === firstSession && signedInHere(state, fromForm))) {
+          let early;
+          do {
+            session = clerk.session;
+            // Asked for meanwhile, so that the press waits for nothing. What went wrong is said beside the button, and the
+            // press asks again.
+            early = requestCode(session, codeChallenge, state).then(
+              (given) => ({ code: given, at: Date.now() }),
+              () => ({ code: null, at: 0 }),
+            );
+            await askToContinue(clerk);
+            // The button named one account. Another one since then is asked about by its own name.
+          } while (clerk.session && clerk.session.id !== session.id);
+          showMessage("Finishing sign-in…");
+          const given = await early;
+          code = given.code;
+          age = Date.now() - given.at;
+        }
+        if (!code || age > CODE_FRESH_MS) {
+          showMessage("Finishing sign-in…");
+          code = await requestCode(session, codeChallenge, state);
+          age = 0;
+        }
+        if (code) handOff(code, state, age, door);
+        else authorizationInFlight = false;
+      }
+
+      // The one-time code from the server, or null when there is none, with the reason said and reported.
+      async function requestCode(session, codeChallenge, state) {
         let token;
         try {
-          token = await clerk.session.getToken();
+          token = await session.getToken();
         } catch {
-          authorizationInFlight = false;
           report("authorize", { ok: false, reason: "token" });
           showMessage("Sign-in could not be completed. Please return to the ArtDaddy app and try again.", true);
-          return;
+          return null;
         }
         let res;
         try {
@@ -190,26 +364,25 @@
             }),
           });
         } catch {
-          authorizationInFlight = false;
           report("authorize", { ok: false, reason: "network" });
           showMessage("Couldn't reach the server. Check your connection and try again.", true);
-          return;
+          return null;
         }
         if (res.status === 503) {
-          authorizationInFlight = false;
           report("authorize", { ok: false, reason: "unavailable" });
           showMessage("The server is temporarily unavailable. Please try again in a moment.", true);
-          return;
+          return null;
         }
         if (!res.ok) {
-          authorizationInFlight = false;
           report("authorize", { ok: false, reason: "rejected" });
           showMessage("Sign-in could not be completed. Please return to the ArtDaddy app and try again.", true);
-          return;
+          return null;
         }
         const body = await res.json();
-        report("authorize", { ok: true });
-        handOff(body.code, state);
+        // Once: a code that waited at the button is asked for again.
+        if (!authorizationReported) report("authorize", { ok: true });
+        authorizationReported = true;
+        return body.code;
       }
 
       async function main() {
@@ -258,7 +431,7 @@
         await clerk.load({ ui: { ClerkUI: window.__internal_ClerkUICtor } });
 
         if (clerk.session) {
-          await completeAuthorization(clerk, codeChallenge, state);
+          await completeAuthorization(clerk, codeChallenge, state, false);
           return;
         }
 
@@ -268,15 +441,20 @@
         const canonicalUrl = new URL(window.location.href);
         canonicalUrl.hash = "";
         canonicalUrl.searchParams.delete("mode");
+        canonicalUrl.searchParams.delete("form");
         const brokerRequestUrl = canonicalUrl.toString();
         const signInUrl = new URL(brokerRequestUrl);
         signInUrl.searchParams.set("mode", "sign-in");
         const signUpUrl = new URL(brokerRequestUrl);
         signUpUrl.searchParams.set("mode", "sign-up");
+        const signedInUrl = new URL(brokerRequestUrl);
+        const word = RETURN_PORT && formWord(state);
+        if (word) signedInUrl.searchParams.set("form", word);
+        if (RETURN_PORT) noteFormUse(state);
         const redirectOptions = {
           routing: "hash",
-          forceRedirectUrl: brokerRequestUrl,
-          fallbackRedirectUrl: brokerRequestUrl,
+          forceRedirectUrl: signedInUrl.toString(),
+          fallbackRedirectUrl: signedInUrl.toString(),
         };
         if (mode === "sign-up") {
           document.title = "Sign up — ArtDaddy";
@@ -291,7 +469,7 @@
           });
         }
         clerk.addListener(({ session }) => {
-          if (session) void completeAuthorization(clerk, codeChallenge, state);
+          if (session) void completeAuthorization(clerk, codeChallenge, state, true);
         });
       }
 

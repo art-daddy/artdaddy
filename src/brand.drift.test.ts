@@ -398,6 +398,8 @@ describe("the app's names have one source of truth", () => {
     const rs = read("src-tauri/src/build_profile.rs");
     expect(rs).toContain(`pub const SHIPPED_LINK_SCHEME: &str = "${IDENTITY.linkScheme}";`);
     expect(rs).toContain(`pub const DEV_LINK_SCHEME: &str = "${dev.linkScheme}";`);
+    // What comes back through the app's own door (sign_in_return.rs) reaches the page as the link it takes, below.
+    expect(rs).toContain('format!("{}://auth/callback"');
     expect(rs).toContain(`pub const TEST_IDENTIFIER: &str = "${dev.bundleIdentifier}";`);
     const bundle = read("src-tauri/src/bundle_identity.rs");
     expect(bundle).toContain(

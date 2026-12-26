@@ -304,6 +304,11 @@ only when all concurrent checks finish without a refusal. A crash with a check/r
 flight or unavailable writable app storage can require an online recheck; this fails closed.
 Checks have a 15-second deadline, and stale/superseded service replies cannot unlock a new owner.
 
+After a sign-in the question leaves while the session is still being checked, so a person does not
+wait for one answer and then for the other. That early answer is only kept: the check still runs once
+the session has settled, takes it once, and asks for itself when the sign-in, the server or the
+verdict has changed since, or when no usable answer came.
+
 Already-shipped binaries cannot gain the local/offline blocking screen remotely. The server can
 refuse their paid calls; users must install the migration build for local enforcement. Publishing
 a required update must coordinate the signed installer/manifest and compatible backend artifacts;
@@ -385,6 +390,17 @@ for the same reason the update manifest lives on `artdaddy.app` (section 16): an
 keeps the address it shipped with, so the server behind it can move without a new app. There is
 no fallback to the hosting provider's own name. A build that sets `VITE_API_BASE_URL`, and the
 **About → Server** setting, still point the app anywhere else.
+
+A sign-in happens in the person's own browser, on `https://artdaddy.app/auth` (`auth-broker/index.html`,
+which the website serves a copy of), and comes back as a one-time code. `desktopAuth.ts` is the one judge
+of what comes back: it takes a code only with the state of the newest press of **Log in**, once, within
+ten minutes, and the code is worth nothing without the PKCE key that never left the app. There are two
+ways back. On Windows and Linux the app waits at a port of its own on this computer while a sign-in is
+open (`src-tauri/src/sign_in_return.rs`) and names it in the page's address as `return_port`; whoever gets
+in there is handed to the judge as the link the page would have opened. The page goes there by itself only
+after a sign-in made on it; for one the browser already had it waits for a press that names the account,
+because anybody can write such an address. The app's link, `artdaddy://auth/callback`, is the other way:
+the only one on macOS, and the one for a page that was given no port.
 
 `usage.ts` also reads two switches from the server's `/usage` reply, each off unless the newest reply
 says exactly so, and each belonging to the server that said it and the account it said it for.

@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { authedFetch } from "../api/auth";
+import { identityEpoch } from "../api/identity";
 import { noteServerAnswered } from "../api/serverContact";
 import { apiBase, onApiBaseChange } from "../api/config";
 import { catalogIdentity } from "../contract";
@@ -95,10 +96,61 @@ function finishCheck(cacheKey: string): void {
   }
 }
 
+/** How long a question to the service may take, and how long an answer that came before its check is kept. */
+const ANSWER_WITHIN_MS = 15_000;
+type ServiceAnswer = { catalog_id?: unknown; supported?: unknown; required_update?: unknown };
+
+async function askService(service: string, signal: AbortSignal): Promise<ServiceAnswer> {
+  const response = await authedFetch(`${service}/client/compatibility`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    signal,
+    body: JSON.stringify({ catalog_id: catalogIdentity() }),
+  });
+  noteServerAnswered();
+  if (!response.ok) throw new Error("Couldn't verify this build. Check your connection and retry.");
+  return response.json();
+}
+
+interface EarlyQuestion {
+  readonly answer: Promise<ServiceAnswer | null>;
+  readonly epoch: number;
+  readonly identity: number;
+}
+let earlyQuestion: EarlyQuestion | null = null;
+
+/** Ask about this build while a sign-in's session is still being checked, so the person does not wait for one answer and
+ *  then for the other. It decides nothing: the answer is only kept for the next `check`, which runs once the session has
+ *  settled, as always, and which asks for itself when this one failed or anything it was asked under has changed. */
+export function askBesideSignIn(): void {
+  const controller = new AbortController();
+  const asked: EarlyQuestion = {
+    answer: askService(apiBase(), controller.signal).catch(() => null),
+    epoch,
+    identity: identityEpoch(),
+  };
+  earlyQuestion = asked;
+  setTimeout(() => {
+    controller.abort();
+    if (earlyQuestion === asked) earlyQuestion = null;
+  }, ANSWER_WITHIN_MS);
+}
+
+/** The early question's answer, once, and only while the check that would ask now would ask the same thing: the same
+ *  server and sign-in, with no other check or refusal of this build since. */
+function takeEarlyAnswer(): Promise<ServiceAnswer | null> | null {
+  const asked = earlyQuestion;
+  earlyQuestion = null;
+  return asked !== null && asked.epoch === epoch && asked.identity === identityEpoch()
+    ? asked.answer
+    : null;
+}
+
 export const useCompatibility = create<CompatibilityState>((set) => ({
   status: "checking",
   error: null,
   check: async () => {
+    const early = takeEarlyAnswer(); // before this check makes itself the newest
     const token = ++epoch;
     const service = apiBase();
     const cacheKey = key();
@@ -110,31 +162,16 @@ export const useCompatibility = create<CompatibilityState>((set) => ({
     try {
       beginCheck(cacheKey, alreadyAllowed);
       started = true;
-      const request = async (): Promise<{
-        catalog_id?: unknown;
-        supported?: unknown;
-        required_update?: unknown;
-      }> => {
-        const response = await authedFetch(`${service}/client/compatibility`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          signal: controller.signal,
-          body: JSON.stringify({ catalog_id: catalogIdentity() }),
-        });
-        noteServerAnswered();
-        if (!response.ok)
-          throw new Error("Couldn't verify this build. Check your connection and retry.");
-        return response.json();
-      };
+      const ask = () => askService(service, controller.signal);
       const result = await Promise.race([
-        request(),
+        early === null ? ask() : early.then((answer) => answer ?? ask()),
         new Promise<never>((_, reject) => {
           timeout = setTimeout(() => {
             controller.abort();
             reject(
               new Error("The compatibility check timed out. Check your connection and retry."),
             );
-          }, 15_000);
+          }, ANSWER_WITHIN_MS);
         }),
       ]);
       if (
