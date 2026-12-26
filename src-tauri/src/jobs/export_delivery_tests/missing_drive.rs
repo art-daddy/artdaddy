@@ -693,6 +693,7 @@ fn a_published_export_is_offered_while_its_source_share_is_gone() {
     record.state = "published".into();
     record.source = DeliverySource::Copy { path: text(&share.join("music.wav")), media_ref: "media_music".into() };
   });
+  let _gone = Gone::new(&share, ERROR_BAD_NETPATH);
   let jobs = open(&journal).unwrap();
   assert!(jobs.recover_exports().is_empty());
   assert_eq!(jobs.list().iter().map(|job| (job.id.as_str(), job.code)).collect::<Vec<_>>(), [("film", Some(0))]);
