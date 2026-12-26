@@ -28,6 +28,7 @@ import { platform } from "../platform";
 import { hostInfo } from "../platform/host";
 import { useAuth } from "../store/auth";
 import { signedInUser } from "./exportOwner";
+import { scrubPrivateText } from "./privateText";
 import {
   EXPORT_CHIPS,
   EXPORT_ENCODERS,
@@ -204,9 +205,10 @@ export function composeBody(input: Record<string, unknown>): ReportBody | null {
     width: Math.round(bounded(input.width, 16_384)),
     height: Math.round(bounded(input.height, 16_384)),
     fps: bounded(input.fps, 1_000),
-    quality: String(input.quality ?? "").slice(0, 20),
+    quality: scrubPrivateText(String(input.quality ?? "")).slice(0, 20),
     warnings: Math.round(bounded(input.warnings, 10_000)),
-    error: boundedError(scrubHardwareIdentity(String(input.error ?? ""))),
+    // Names are taken out BEFORE the text is cut: a cut through a path leaves a piece that no longer reads as one.
+    error: boundedError(scrubHardwareIdentity(scrubPrivateText(String(input.error ?? "")))),
     project_id: String(input.project_id ?? "").slice(0, 200),
     reason_code: oneOf(EXPORT_REASON_CODES, input.reason_code, "unknown"),
     operation: oneOf(EXPORT_OPERATIONS, input.operation, "unknown"),
