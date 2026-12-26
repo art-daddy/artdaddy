@@ -205,6 +205,8 @@ export async function readStateBlock(
       async (own) => {
         const options = { surface: "app" as const, signal: own, trace, work };
         const project = await host.run("get_project_state", {}, options);
+        // Stopped, or out of time: a host that ignores that and answered anyway is not asked a second read.
+        if (own.aborted) throw new DOMException("The read was stopped", "AbortError");
         const timeline = await host.run("get_timeline", {}, options);
         return { project, timeline };
       },

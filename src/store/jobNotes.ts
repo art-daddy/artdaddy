@@ -66,6 +66,9 @@ export const SETTLE_WINDOW_MS = 1500;
  *  words, not the person's, so nothing that names or summarizes a chat by its messages may use it. */
 export const JOB_WAKE_LEAD = "Background work you started earlier has finished:";
 
+/** The line that ends that prompt, telling the agent to carry on. */
+export const JOB_WAKE_CARRY_ON = "Continue what you were doing if there is more to do.";
+
 const queued = new Map<string, SettledJob[]>();
 const timers = new Map<string, ReturnType<typeof setTimeout>>();
 const sinks = new Map<string, JobSink>();

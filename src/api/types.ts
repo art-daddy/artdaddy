@@ -112,6 +112,8 @@ export interface TranscriptMessage {
   not_arrived_note?: string;
   /** The app wrote this message, not the person (a finished job's note). */
   from_app?: true;
+  /** Stop ended the turn before this message reached the model, which is never given its words. */
+  unsent?: true;
 }
 
 export interface TranscriptRequest {
