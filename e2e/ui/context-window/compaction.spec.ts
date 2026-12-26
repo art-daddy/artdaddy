@@ -436,12 +436,22 @@ test("C13: Stop while it compacts drops the request and leaves the chat as it wa
   expect(await savedCompactions(qa)).toHaveLength(0);
   // Stop sent nothing to the model either: the round the compaction stood before never went.
   expect(qa.server.modelRounds().length).toBe(rounds);
-  // The next message compacts once, from the chat as it was.
-  cw.desk.next((body) => ({ kind: "ok", answer: compactedFor(body) }));
-  qa.server.script(sayAt("Now it went.", { input: 80_000, credits: 0.5 }));
+  // The stopped words never reached the model, so it is never given them (art-daddy/backlog#1114): the next message goes
+  // with the chat as it was before them, under the line, and nothing is compacted for it.
+  qa.server.script(sayAt("Now it went.", { input: 206_000, credits: 0.5 }));
   await qa.send("again");
   await expect(qa.reply("Now it went.")).toBeVisible({ timeout: 30_000 });
-  expect(cw.desk.requests).toHaveLength(2);
+  await qa.idle();
+  expect(cw.roundText()).not.toContain("GO-ON");
+  expect(cw.desk.requests).toHaveLength(1);
+  // Stop left the automatic compaction working: the next message past the line compacts once.
+  cw.desk.next((body) => ({ kind: "ok", answer: compactedFor(body) }));
+  qa.server.script(sayAt("Summarised first.", { input: 80_000, credits: 0.5 }));
+  await qa.send(bulkText(100, "OVER-THE-LINE"));
+  await expect(qa.reply("Summarised first.")).toBeVisible({ timeout: 30_000 });
+  expect(cw.desk.triggers()).toEqual(["auto", "auto"]);
+  expect(JSON.stringify(cw.desk.requests[1].body)).not.toContain("GO-ON");
+  expect(cw.roundText()).toContain(HEAD);
 });
 
 test("C14: closing the app mid-compaction and opening the project again leaves the chat as it was", async ({
