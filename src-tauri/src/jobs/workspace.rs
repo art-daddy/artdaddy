@@ -1044,10 +1044,11 @@ pub(super) struct OutputClaim {
 }
 
 impl OutputClaim {
-  pub(super) fn retain(self) {
+  pub(super) fn retain(self) -> String {
     if let Some(output) = self.owner.state.lock().unwrap_or_else(|error| error.into_inner()).output_claims.get_mut(&self.root) {
       output.execution = true;
     }
+    self.root.clone()
   }
 }
 
