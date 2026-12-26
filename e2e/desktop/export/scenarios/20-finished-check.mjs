@@ -762,10 +762,10 @@ export const scenarios = [
     const a = path.join(out, "quit-checked.mp4");
     const b = path.join(out, "quit-running.mp4");
     let client = await door(t);
-    // A's check is held after its film is made; B renders meanwhile, its encoder suspended once its file has bytes, so it
-    // cannot finish while the question is open.
+    // A's check is held after its film is made; B renders meanwhile, its encoder suspended as it starts, so it cannot finish
+    // while the question is open. (Not by the partial's size: a directory listing shows an open file's size late.)
     const hold = await holdIpc(t, ["jobs_verify_export"]);
-    const encoder = watchDecoders(t, `$cmd -like '*quit-running*' -and $cmd -notlike '*-f null*' -and (Get-ChildItem -LiteralPath '${out}' -Force -Filter '.quit-running.*' | Where-Object Length -gt 0)`);
+    const encoder = watchDecoders(t, "$cmd -like '*quit-running*' -and $cmd -notlike '*-f null*'");
     let made;
     let pid = null;
     try {
