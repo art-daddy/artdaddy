@@ -190,6 +190,7 @@ import {
   RestartRefusedError,
   exportVia,
   isDestinationReserved,
+  isNameSpokenFor,
   submitExport,
   type ExportRetry,
   type ExportSubmission,
@@ -6352,9 +6353,9 @@ export async function exportFolder(
   return { ok: true, dir: joinPath(root, name), label: `'${name}' in your Downloads folder` };
 }
 
-/** A name in `dir` that no file has and this call has not handed out: "stem.ext", then
- *  "stem 2.ext"... Compared without case, as Windows and macOS compare names. Each look is a check
- *  of the export's start, which `cancel` (required) ends with no deadline (exportReads.ts). */
+/** A name in `dir` that no file has, this call has not handed out and no export holds or is to have (exportQueue.ts
+ *  {@link isNameSpokenFor}): "stem.ext", then "stem 2.ext"... Compared without case, as Windows and macOS compare names.
+ *  Each look is a check of the export's start, which `cancel` (required) ends with no deadline (exportReads.ts). */
 export async function freeName(
   store: Pick<ProjectStoreAccess, "exists">,
   dir: string,
@@ -6366,7 +6367,7 @@ export async function freeName(
   for (let n = 1; n <= 999; n++) {
     const filename = n === 1 ? `${stem}${ext}` : `${stem} ${n}${ext}`;
     const path = joinPath(dir, filename);
-    if (taken.has(path.toLowerCase())) continue;
+    if (taken.has(path.toLowerCase()) || isNameSpokenFor(path)) continue;
     if (await checkForExport(cancel, () => store.exists(path).catch(() => false))) continue;
     taken.add(path.toLowerCase());
     return { filename, path };
@@ -6424,6 +6425,7 @@ export async function exportDestination(
     for (let n = 1; n <= 999; n++) {
       const filename = n === 1 ? `${stem}.mp4` : `${stem} ${n}.mp4`;
       const path = await checkForExport(cancel, () => store.exportPath(filename));
+      if (isNameSpokenFor(path)) continue;
       if (!(await checkForExport(cancel, () => store.exists(path).catch(() => false))))
         return { ok: true, path, filename, defaulted: true };
     }
@@ -6632,9 +6634,7 @@ export async function exportTimelineTool(
     const at = dest.path.slice(0, dest.path.lastIndexOf("/"));
     const stem = asked.replace(/\.mp4$/i, "");
     const taken = new Set([dest.path.toLowerCase()]);
-    let free = await freeName(sure, at, stem, ".mp4", taken, ctx.signal);
-    while (isDestinationReserved(free.path))
-      free = await freeName(sure, at, stem, ".mp4", taken, ctx.signal);
+    const free = await freeName(sure, at, stem, ".mp4", taken, ctx.signal);
     Object.assign(dest, free);
     beside = besideRetryNote(asked, free.filename);
   }
@@ -6643,9 +6643,14 @@ export async function exportTimelineTool(
       ok: false,
       error: `an export to ${dest.filename} is already queued or running; wait for it or choose another name.`,
     };
-  // Only the person's own Save As for this export may replace the file it names; the app's own restart of such an export
-  // goes on with that leave, a Try again never does. The app process holds to it at the move itself (jobs.rs `move_into_place`).
-  const mayReplace = !noReplace && !folder && !dest.defaulted;
+  // Only the person's own Save As for this export may replace the file it names, and only a file that was there when they chose
+  // the name: one saved there while this renders is not theirs to lose. The app's own restart of such an export goes on with that
+  // leave, a Try again never does. The app process holds to it at the move itself (jobs.rs `move_into_place`).
+  const mayReplace =
+    !noReplace &&
+    !folder &&
+    !dest.defaulted &&
+    (await checkForExport(ctx.signal, () => ctx.store.existsSure(dest.path).catch(() => false)));
   // The plan is built against the STAGING path, so the destination only ever receives a finished
   // file. Built here, in the turn, because this is what can still refuse the request. Hidden and
   // without a video extension, so a partial left by a crash cannot pass for a video (UJ-022); the
@@ -6725,7 +6730,7 @@ export async function exportTimelineTool(
         retrying?.plain,
         retrying?.unsegmented,
         undefined,
-        noReplace || undefined,
+        noReplace || !mayReplace || undefined,
       ),
       ...(beside ? { note: beside } : {}),
     },

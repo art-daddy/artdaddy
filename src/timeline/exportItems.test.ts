@@ -506,16 +506,18 @@ describe("export delivers separate files into a folder", () => {
     release();
   });
 
-  it("refuses a second render of the same clip into the same folder while the first runs", async () => {
+  it("numbers a second render of the same clip into the same folder past the one the first holds", async () => {
     const p = await project();
     let release!: () => void;
     p.hold.gate = new Promise<void>((r) => (release = r));
     const first = (await exportTool({ clip_ids: [p.clips.a], output_dir: "scenes" }, p.ctx)) as Any;
     expect(first.ok, first.error).toBe(true);
     const again = (await exportTool({ clip_ids: [p.clips.a], output_dir: "scenes" }, p.ctx)) as Any;
-    expect(again.ok).toBe(false);
-    expect(String(again.error)).toMatch(/a\.mp4 is already queued or running/);
+    expect(again.ok, again.error).toBe(true);
+    expect(again.exports[0].saved_to).toBe("a 2.mp4");
     release();
+    await whenExportsSettle();
+    expect(Object.keys(p.disk.under(`${DL}/scenes`)).sort()).toEqual(["a 2.mp4", "a.mp4"]);
   });
 
   it("allows 50 files in one call and no more", async () => {
@@ -1060,7 +1062,7 @@ describe("export delivers separate files into a folder", () => {
     expect(p.disk.under(DL)).toEqual({ "loose.mp4": "loose bytes" });
   });
 
-  it("refuses a second call writing the same files while the first is still going", async () => {
+  it("numbers a second call's file past the one the first holds while it is still going", async () => {
     const p = await project();
     let release!: () => void;
     p.disk.gates.set(`${DIR}/library/media_aaa.mp4`, new Promise<void>((r) => (release = r)));
@@ -1073,11 +1075,14 @@ describe("export delivers separate files into a folder", () => {
       { media_refs: ["media_aaa"], output_dir: "VHS clips" },
       p.ctx,
     )) as Any;
-    expect(again.ok).toBe(false);
-    expect(String(again.error)).toMatch(/already queued or running/);
+    expect(again.ok, again.error).toBe(true);
+    expect(again.exports[0].saved_to).toBe("Tape 14 2.mp4");
     release();
     await whenExportsSettle();
-    expect(p.disk.under(`${DL}/VHS clips`)).toEqual({ "Tape 14.mp4": "bytes of Tape 14.mp4" });
+    expect(p.disk.under(`${DL}/VHS clips`)).toEqual({
+      "Tape 14.mp4": "bytes of Tape 14.mp4",
+      "Tape 14 2.mp4": "bytes of Tape 14.mp4",
+    });
   });
   it("reports a copy under the account that asked for it, even when another is signed in as it ends", async () => {
     const person = (id: string) => ({

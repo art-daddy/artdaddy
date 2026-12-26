@@ -185,6 +185,46 @@ fn a_film_kept_for_another_try_replaces_nothing() {
   assert_eq!(std::fs::read(&saved.dest_path).unwrap(), FILM);
 }
 
+/// A film kept for another try holds its name against no new export (art-daddy/backlog#545), and neither of the two is lost,
+/// whichever of them is saved first: the new one takes the name, the kept one goes beside it.
+#[test]
+fn a_film_kept_for_another_try_leaves_its_name_to_a_new_export() {
+  for (kept_first, replace) in [(false, false), (true, false), (false, true), (true, true)] {
+    let case = format!("kept first {kept_first}, replace {replace}");
+    let dir = tempfile::tempdir().unwrap();
+    let jobs = owner(&dir.path().join("journal"));
+    let kept = verified(&jobs, dir.path(), "reel");
+    assert!(!jobs.fail_checked(&kept.id, Some(true)).unwrap(), "{case}: it could not be checked");
+    let next = jobs.prepare_delivery_replacing("next".into(), "original-project".into(),
+      dir.path().join("next.partial").to_string_lossy().into(), kept.dest_path.clone(),
+      DeliverySource::Render { paths: Vec::new() }, replace).unwrap_or_else(|error| panic!("{case}: {error}"));
+    render_bytes(&jobs, &next, b"the new film");
+    jobs.verify_delivery(&next.id).unwrap();
+    let order = if kept_first { [&kept, &next] } else { [&next, &kept] };
+    for delivery in order {
+      jobs.publish_delivery_replacing(&delivery.id, delivery.id == next.id && replace)
+        .unwrap_or_else(|error| panic!("{case}: {}: {error}", delivery.id));
+    }
+    assert_eq!(std::fs::read(&kept.dest_path).unwrap(), b"the new film", "{case}");
+    assert_eq!(std::fs::read(dir.path().join("reel 2.mp4")).unwrap(), FILM, "{case}");
+  }
+}
+
+/// A kept film that may already be at its name keeps it: one at its move, or one whose partial is gone.
+#[test]
+fn a_kept_film_that_may_be_at_its_name_still_holds_it() {
+  for at_move in [false, true] {
+    let dir = tempfile::tempdir().unwrap();
+    let jobs = owner(&dir.path().join("journal"));
+    let kept = verified(&jobs, dir.path(), "reel");
+    assert!(!jobs.fail_checked(&kept.id, Some(true)).unwrap());
+    if at_move { at_its_move(&jobs, &kept.id); } else { std::fs::remove_file(&kept.stage_path).unwrap(); }
+    let next = jobs.prepare_delivery("next".into(), "original-project".into(),
+      dir.path().join("next.partial").to_string_lossy().into(), kept.dest_path.clone(), DeliverySource::Render { paths: Vec::new() });
+    assert!(next.is_err(), "at move {at_move}");
+  }
+}
+
 /// A name that was free when the export was admitted can hold a file by the time the film is moved there, so the move itself
 /// refuses to replace one: the film goes to the next free name beside it, and the record says where.
 #[test]
