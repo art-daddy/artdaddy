@@ -6,8 +6,9 @@
 //
 // A drive that goes missing, without admin rights: the app exports to a folder on C: (`<run>\stick`), and while the app
 // is closed the lane rewrites those paths in the export journal (and the command's hash) to a drive letter `subst` has not
-// mapped, or to a network share that is not there. "The drive comes back" is `subst <letter> <run>\stick`. Limits: the
-// journal's paths are rewritten, and a drive pulled while an encode holds its file open keeps that handle.
+// mapped, or to a network share that is not there. A stick that is back is what the app itself wrote, whose paths answer.
+// For a drive pulled while the app runs, the record is rewritten to plain `Q:\` paths on a mapped `subst` drive, which is
+// then unmapped. Limits: the journal is rewritten, and a drive pulled while an encode holds its file open keeps that handle.
 //
 // It never presses a paid tool: the second door to an export is the app's own MCP server on 19787, `export` only.
 import { spawnSync } from "node:child_process";
@@ -306,13 +307,17 @@ function renderJobSpan(text) {
 }
 const sha = (s) => createHash("sha256").update(s, "utf8").digest("hex");
 
-/** A record as it would read had its export gone to `to` instead of the stick. */
-function onDrive(original, to) {
+/** A record as it would read had its export gone to `to` instead of the stick. `plain` drops the `\\?\` in front of a
+ *  drive letter, for a drive that is there at the start: Windows' volume lookup answers error 123 for `\\?\Q:\` when Q: is a
+ *  `subst` drive, though it answers it for a real volume. */
+function onDrive(original, to, { plain = false } = {}) {
   let text = movePaths(original, stick, to);
+  if (plain) text = movePaths(text, `\\\\?\\${to}`, to);
+  // A finished record keeps the hash and drops the command it hashed.
   const stored = JSON.parse(original).command_sha256;
-  if (stored) {
-    const was = renderJobSpan(original);
-    if (!was || sha(was) !== stored) throw new Error("command_sha256 is not the hash of the render_job text");
+  const was = renderJobSpan(original);
+  if (stored && was) {
+    if (sha(was) !== stored) throw new Error("command_sha256 is not the hash of the render_job text");
     text = text.replace(`"command_sha256":"${stored}"`, `"command_sha256":"${sha(renderJobSpan(text))}"`);
   }
   const left = new RegExp(`${inRegex(stamp)}[\\\\/]+stick(?=[\\\\/"])`, "i").exec(text);
@@ -396,7 +401,9 @@ async function cutOff(tag, fileName) {
   await start(`cut ${tag}`);
   await openProject(made.long);
   const d = await openExport();
-  await journey.startExport(d, app.pid, path.join(stick, fileName));
+  // In a folder: the lookup of a `subst` drive's own root (an export straight into it) answers "the parameter is incorrect".
+  mkdirSync(path.join(stick, "out"), { recursive: true });
+  await journey.startExport(d, app.pid, path.join(stick, "out", fileName));
   await d.waitFor(`(() => { const s = document.querySelector('${DIALOG} [data-testid=export-status]')?.innerText ?? '';
     const m = /(\\d+)%/.exec(s); return !!m && Number(m[1]) >= 6; })()`, 600_000);
   const pids = encoders().map((p) => p.pid);
@@ -427,6 +434,9 @@ await scenario("S0", "baseline: three projects, an export, a warm restart", asyn
   const tag = Date.now().toString(36).slice(-4);
   made.short = await makeProject(`s-short-${tag}`, [red]);
   made.long = await makeProject(`s-long-${tag}`, [busy]);
+  // A title over the picture: its export stages a render folder, which the cut-off journeys need.
+  const titled = await (await mcpClient()).call("add_text_clips", { entries: [{ timeline_in: 30, duration: 90, content: "QA 321" }] });
+  check("the long project has a title", titled?.ok === true, JSON.stringify(titled).slice(0, 400));
   made.trash = await makeProject(`s-trash-${tag}`, []);
   await openProject(made.short);
   await exportWorks(path.join(pc, "s0.mp4"), "S0", "an export works on this build");
@@ -525,30 +535,29 @@ await scenario("S2b", "the waiting export keeps its file's name; other files bes
   unmapStick();
   await start("S2b");
   await openProject(made.short);
-  await exportRefused(path.join(stick, "long.mp4"), "S2b-taken", "an export to the waiting export's own name is refused");
-  await exportWorks(path.join(stick, "other.mp4"), "S2b-other", "an export beside it, to another name, works");
+  await exportRefused(path.join(stick, "out", "long.mp4"), "S2b-taken", "an export to the waiting export's own name is refused");
+  await exportWorks(path.join(stick, "out", "other.mp4"), "S2b-other", "an export beside it, to another name, works");
   mapStick();
   await sleep(10_000);
   check("the stick back while the app runs: the waiting record is left as it was (no live take-back)",
-    textOf(mixed.name) === mixed.text && !existsSync(path.join(stick, "long.mp4")));
+    textOf(mixed.name) === mixed.text && !existsSync(path.join(stick, "out", "long.mp4")));
   await quit();
 });
 
 await scenario("S2c", "the stick is back at the next start: the cut-off export lands", async () => {
   if (!cutA) throw new Error("no cut-off record from S2");
-  const back = { name: cutA.name, text: onDrive(cutA.text, Q) };
-  journalHolds("S2c", [back]);
+  // What the app wrote, whose paths answer again: the record a stick that is back leaves.
+  journalHolds("S2c", [cutA]);
   giveScratch(cutA);
-  mapStick();
   const t0 = performance.now();
   await start("S2c with the stick");
-  const file = path.join(stick, "long.mp4");
+  const file = path.join(stick, "out", "long.mp4");
   const done = await until(() => {
-    const record = records().find((r) => r.name === back.name);
+    const record = records().find((r) => r.name === cutA.name);
     return existsSync(file) && (!record || record.data?.followups_done);
   }, 900_000, 1000);
   check("the cut-off export finishes at the start that finds the stick", !!done,
-    done ? `${Math.round(performance.now() - t0)} ms after the start` : `record ${records().find((r) => r.name === back.name)?.data?.state ?? "gone"}`);
+    done ? `${Math.round(performance.now() - t0)} ms after the start` : `record ${records().find((r) => r.name === cutA.name)?.data?.state ?? "gone"}; ${journalLines().join(" | ")}`);
   if (done) {
     const info = media.probe(file);
     const want = 90 + media.endCardSeconds(1280, 720);
@@ -556,7 +565,8 @@ await scenario("S2c", "the stick is back at the next start: the cut-off export l
     const decoded = media.decodesCleanly(file);
     check("every frame of it decodes", decoded.ok, decoded.errors);
     await sleep(3000);
-    check("no partial file is left on the stick", media.partialsIn(stick).length === 0, media.partialsIn(stick).join(", "));
+    const partials = media.partialsIn(path.join(stick, "out"));
+    check("no partial file is left on the stick", partials.length === 0, partials.join(", "));
   }
   await shot("S2c");
   await quit();
@@ -565,14 +575,14 @@ await scenario("S2c", "the stick is back at the next start: the cut-off export l
 
 await scenario("S3", "the stick is pulled while the app runs, mid-render: other work goes on", async () => {
   cutB = await cutOff("B", "longb.mp4");
-  const back = { name: cutB.name, text: onDrive(cutB.text, Q) };
+  const back = { name: cutB.name, text: onDrive(cutB.text, Q, { plain: true }) };
   journalHolds("S3", [back]);
   giveScratch(cutB);
   mapStick();
   await start("S3 with the stick");
   await openProject(made.short);
   const rendering = await until(() => encoders().length > 0, 180_000);
-  check("the cut-off export renders again (the stick is there)", !!rendering);
+  check("the cut-off export renders again (the stick is there)", !!rendering, journalLines().join(" | "));
   await sleep(3000);
   unmapStick();
   note(`${Q} removed while ${encoders().length} export encode(s) ran`);
