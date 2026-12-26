@@ -5,33 +5,74 @@
 // records the tool's own ok/error, so a broken tool shows up as a failing row rather than as a
 // surprise the first time an external agent reaches for it.
 //
+// What "every tool" means is read from the app, not from this file: the tools/list the app answers must be exactly the
+// catalog's active tools (src/contract/catalog.json), a withdrawn tool must be neither listed nor callable, and every
+// listed tool is either driven here or named as skipped with its reason. A tool the lane never reaches fails it.
+//
+// What it made it puts back, and nothing else (mcpLaneHelpers.mjs): the projects the app's replies named, through the
+// app, the bundle pack_project wrote and its own media folder; then it checks that all of it is gone, in every mode,
+// and fails when something is not. The active project before and after is in its output and report.
+//
+// Every tool call goes through the run's door (mcpLaneHelpers.mjs): after the run's own creation, a call is made only
+// while the app says its current project is the one that creation made for this run; otherwise the lane stops there,
+// cleans up and fails. And every request of the lane goes through the run's one link to its app (McpLink): the lane
+// starts the app as its own child, and a request is sent only while that child runs and alone holds the MCP port, checked
+// before each request.
+//
 //   node e2e/desktop/mcpAllTools.desktop.mjs
-import { existsSync, mkdirSync, copyFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  copyFileSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import path from "node:path";
 
-import { appBinary, newSession, projectsRoot, sleep, startDriver, waitFor } from "./webdriver.mjs";
+import { LaneRun, LaneStopped, removeThroughApp, startOwnApp } from "./mcpLaneHelpers.mjs";
+import {
+  appBinary,
+  mcpPortTaken,
+  projectsRoot,
+  sleep,
+  startDriver,
+  waitFor,
+} from "./webdriver.mjs";
 
-const URL = "http://127.0.0.1:19787/mcp";
 const PROJECTS = projectsRoot();
-const MEDIA_DIR = path.join(process.cwd(), "..", "_artdaddy-alltools");
+// The run's own id is in every name it gives (qa skill, rule 6: `sweep_` names); the clean-up goes by the ids the app
+// answers, never by a name.
+const run = await LaneRun.start({ lane: "alltools", projectsRoot: PROJECTS });
+const NAME = run.name;
+// The lane's own media, in a folder new to this run.
+const MEDIA_DIR = path.join(process.cwd(), "..", `_artdaddy-alltools-${run.runId}`);
 const VIDEO = path.join(MEDIA_DIR, "clip.mp4");
 const IMAGE = path.join(MEDIA_DIR, "still.png");
 const SUBS = path.join(MEDIA_DIR, "cues.srt");
-const NAME = `alltools${Date.now().toString().slice(-5)}`;
+const EXPORTED = path.join(MEDIA_DIR, "exported.mp4");
+// pack_project writes its bundle into the person's Downloads. USERPROFILE is Windows-only.
+const DOWNLOADS = path.join(process.env.USERPROFILE || process.env.HOME || "", "Downloads");
 
-// Spend the signed-in user's credits through our proxy. Never called unattended.
-const CREDIT_TOOLS = new Set([
+const catalog = JSON.parse(
+  readFileSync(path.join(process.cwd(), "src", "contract", "catalog.json"), "utf8"),
+);
+const advertisedByCatalog = catalog.tools
+  .filter((t) => t.status === "active" && t.surfaces.includes("mcp"))
+  .map((t) => t.name);
+const withdrawn = catalog.tools.filter((t) => t.status === "withdrawn").map((t) => t.name);
+
+// Bill a vendor (Azure or Google) through our proxy: never called from a lane, whoever is watching.
+const PAID_TOOLS = new Set([
   "generate_image",
   "generate_video",
   "generate_voiceover",
   "generate_music",
   "video_ask",
   "video_find_moment",
-  "image_ask",
-  "vision_describe",
-  "find_content",
-  "extract_style",
 ]);
+const PAID_WHY = "bills a vendor — a lane never calls it";
 // Free, but too slow or too heavy to belong in a sweep.
 const HEAVY = new Map([
   ["get_transcript", "downloads a ~465 MB whisper model on first use"],
@@ -48,22 +89,22 @@ const record = (name, status, detail = "") => {
 let rpcId = 0;
 let sessionId = null;
 async function rpc(method, params) {
-  const headers = { "content-type": "application/json" };
+  const headers = {};
   if (sessionId) headers["mcp-session-id"] = sessionId;
-  const res = await fetch(URL, {
-    method: "POST",
-    headers,
-    body: JSON.stringify({ jsonrpc: "2.0", id: ++rpcId, method, params }),
-  });
+  const res = await link.post({ jsonrpc: "2.0", id: ++rpcId, method, params }, headers);
   const assigned = res.headers.get("mcp-session-id");
   if (assigned) sessionId = assigned;
   const text = await res.text();
   return text ? JSON.parse(text) : null;
 }
 
+// The only way this lane calls a tool: the run's door checks, before each call, that the app's current project is the
+// run's own, and stops the run when it is not.
+const tool = run.door((name, args) => rpc("tools/call", { name, arguments: args }));
+
 /** Call a tool and classify the outcome from the tool's OWN result, not just transport success. */
 async function call(name, args = {}) {
-  const out = await rpc("tools/call", { name, arguments: args });
+  const out = await tool(name, args);
   const block = out?.result?.content?.[0]?.text ?? "";
   let payload;
   try {
@@ -72,13 +113,31 @@ async function call(name, args = {}) {
     payload = block;
   }
   const failed =
+    !!out?.error ||
     out?.result?.isError === true ||
     (payload && typeof payload === "object" && payload.ok === false);
-  return { failed, payload, error: payload?.error ?? (failed ? String(block).slice(0, 120) : "") };
+  return {
+    failed,
+    payload,
+    error: out?.error?.message ?? payload?.error ?? (failed ? String(block).slice(0, 120) : ""),
+  };
+}
+
+/** A call that must be REFUSED: ok when the tool answers an error, FAIL when it goes through. */
+async function refused(label, name, args, pattern) {
+  try {
+    const r = await call(name, args);
+    if (!r.failed) return record(label, "fail", "was accepted, it must be refused");
+    if (pattern && !pattern.test(r.error)) return record(label, "fail", `refused, but: ${r.error}`);
+    record(label, "ok", `refused: ${r.error}`);
+  } catch (e) {
+    if (e instanceof LaneStopped) throw e;
+    record(label, "fail", e.message);
+  }
 }
 
 async function step(name, args, pick) {
-  if (CREDIT_TOOLS.has(name)) return record(name, "skip", "spends credits — not run unattended");
+  if (PAID_TOOLS.has(name)) return record(name, "skip", PAID_WHY);
   if (HEAVY.has(name)) return record(name, "skip", HEAVY.get(name));
   try {
     const r = await call(name, typeof args === "function" ? args() : args);
@@ -86,6 +145,8 @@ async function step(name, args, pick) {
     else record(name, "ok", pick ? pick(r.payload) : summarise(r.payload));
     return r.payload;
   } catch (e) {
+    // The door stopped the run: nothing more is called, the clean-up runs and the run fails.
+    if (e instanceof LaneStopped) throw e;
     record(name, "fail", e.message);
     return null;
   }
@@ -99,24 +160,42 @@ const summarise = (p) => {
   return hit.length ? hit.join(" ") : Object.keys(p).slice(0, 4).join(",");
 };
 
-mkdirSync(MEDIA_DIR, { recursive: true });
-copyFileSync(path.join(process.cwd(), "public", "test-clip.mp4"), VIDEO);
-copyFileSync(path.join(process.cwd(), "public", "parity-fg.png"), IMAGE);
-writeFileSync(
-  SUBS,
-  "1\n00:00:00,000 --> 00:00:01,000\nfirst cue\n\n2\n00:00:01,500 --> 00:00:02,500\nsecond cue\n",
-);
-
 // ATTACH mode: drive an app that is ALREADY running instead of launching one. The driver stack
-// (tauri-driver + msedgedriver) is Windows-only, but everything below the bootstrap is plain
-// HTTP on loopback — so on macOS/Linux the sweep still runs against a real app the user started.
+// (tauri-driver + msedgedriver) is Windows-only, and so is reading who holds the MCP port, which
+// every request needs: off Windows the link stops before the first request, so nothing is sent.
+// Such an app has no page this lane can drive, so the lane cannot remove what it made there: the
+// clean-up check then fails the run and names what to remove.
 const ATTACH = process.env.ARTDADDY_MCP_ATTACH === "1" || process.platform !== "win32";
+// The run's one link to its app: bound to the build this lane starts (attached, to the one app on the port), every
+// request is sent only while that app still holds the port, and the run stops at the first that it does not.
+const link = run.mcpLink({ mode: ATTACH ? "attach" : "started" });
 
 const driver = ATTACH ? null : await startDriver();
 let s;
+// The build this lane starts (webdriver.mjs appBinary: ARTDADDY_APP_BINARY, else the newest verified test build).
+let binary = null;
 try {
+  if (existsSync(MEDIA_DIR))
+    throw new Error(`${MEDIA_DIR} is already there: it is not this run's, so nothing runs`);
+  mkdirSync(MEDIA_DIR, { recursive: true });
+  run.noteFile(MEDIA_DIR, "the lane's media folder", false);
+  copyFileSync(path.join(process.cwd(), "public", "test-clip.mp4"), VIDEO);
+  copyFileSync(path.join(process.cwd(), "public", "parity-fg.png"), IMAGE);
+  writeFileSync(
+    SUBS,
+    "1\n00:00:00,000 --> 00:00:01,000\nfirst cue\n\n2\n00:00:01,500 --> 00:00:02,500\nsecond cue\n",
+  );
+
   if (!ATTACH) {
-    s = await newSession(appBinary());
+    // The lane speaks MCP only to the app it starts (the qa skill, rule 7): with another program on the port (the
+    // installed app), the run's projects would be made in that app's folder, which the clean-up check never reads.
+    if (await mcpPortTaken())
+      throw new Error(
+        "port 19787 is already held by another program: this lane starts its own app, so nothing runs",
+      );
+    binary = appBinary();
+    // The lane starts the app itself, as its own child: the MCP link binds to that process's lifetime.
+    s = await startOwnApp(binary);
     await waitFor(
       () =>
         s.exec(
@@ -124,8 +203,10 @@ try {
         ),
       { label: "the app to boot" },
     );
-  }
-  await waitFor(async () => !!(await rpc("ping", {})), { label: "the MCP port" });
+    // Only the build this lane started, running under this lane, gets a request; nothing is sent before.
+    await link.bind({ build: binary, app: s.app });
+  } else await link.bind();
+  await link.ready();
   await rpc("initialize", {
     protocolVersion: "2025-06-18",
     capabilities: {},
@@ -134,36 +215,90 @@ try {
 
   const listed = (await rpc("tools/list", {}))?.result?.tools ?? [];
   console.log(`\n${listed.length} tools advertised\n`);
-
+  const listedNames = new Set(listed.map((t) => t.name));
+  const notListed = advertisedByCatalog.filter((n) => !listedNames.has(n));
+  const notInCatalog = [...listedNames].filter((n) => !advertisedByCatalog.includes(n));
+  record(
+    "tools/list = the catalog",
+    notListed.length || notInCatalog.length ? "fail" : "ok",
+    notListed.length || notInCatalog.length
+      ? `not listed: ${notListed.join(",") || "-"}; listed but not in the catalog: ${notInCatalog.join(",") || "-"}`
+      : `${listed.length} active tools`,
+  );
   // ---- projects ----
+  // Each project the app says it made is recorded from its reply: those, and only those, are removed at the end. The door
+  // takes the run's own project from the reply to its creation (an id that is this run's, absent before it); from here
+  // on every call is made only while the app says that project is its current one, and the run stops at the first that
+  // is not, so a failed creation never goes on to edit whatever project the app has open.
   await step("manage_project", { action: "list" });
-  const made = await step("manage_project", { action: "create", name: NAME });
-  const projectId = made?.created;
-  const projectDir = path.join(PROJECTS, projectId);
+  await step("manage_project", { action: "create", name: NAME });
+  const projectId = run.project;
   await step("list_projects", {});
   await step("get_project_state", {});
   await step("set_project_settings", { fps: 30 });
   await step("rename_project", { name: `${NAME}-renamed` });
-  await step("new_project", { name: `${NAME}-second` });
+  const second = await step("new_project", { name: `${NAME}-second` });
+  run.noteCreated(second?.id, "new_project");
   await step("open_project", { project: projectId });
-  await step("duplicate_project", {});
+  const copy = await step("duplicate_project", {});
+  run.noteCreated(copy?.id, "duplicate_project");
   await step("open_project", { project: projectId });
+
+  // A withdrawn tool is gone for an agent: not listed, and a call by its name is refused as unknown (with no project
+  // open the app says so first, which is why this waits for one).
+  for (const name of withdrawn) {
+    if (listedNames.has(name)) record(`${name} (withdrawn)`, "fail", "still listed");
+    else await refused(`${name} (withdrawn)`, name, {}, /unknown tool/i);
+  }
 
   // ---- media ----
   const vid = await step("import_media", { source: { path: VIDEO } });
   const img = await step("import_media", { source: { path: IMAGE } });
   const videoRef = vid?.media_ref;
   const imageRef = img?.media_ref;
-  await step("probe_media", { media_ref: videoRef });
   await step("inspect_media", { media_ref: videoRef });
   await step("library_op", { action: "list" });
-  await step("clip_video", { media_ref: videoRef, start_s: 0, end_s: 1, output_name: "sub.mp4" });
   await step("crop_image", { media_ref: imageRef, bbox: { x: 0, y: 0, w: 50, h: 50 } });
   await step("run_ffmpeg", {
     inputs: [videoRef],
     args: ["-i", "{in0}", "-t", "1", "-c", "copy", "{out}"],
     output_name: "ff.mp4",
   });
+  // A command that writes text: its `output_ref` is the one thing read_file reads.
+  const measured = await step("run_ffmpeg", {
+    inputs: [videoRef],
+    args: [
+      "-i",
+      "{in0}",
+      "-t",
+      "1",
+      "-an",
+      "-vf",
+      "signalstats,metadata=mode=print:file={out}",
+      "-f",
+      "null",
+      "-",
+    ],
+    output_name: "stats.txt",
+  });
+  const statsRef = measured?.output_ref;
+  const read = await step(
+    "read_file",
+    { path_or_key: statsRef },
+    (p) => `${String(p?.content).length} chars`,
+  );
+  record(
+    "read_file gives what ffmpeg measured",
+    /lavfi\.signalstats/.test(String(read?.content)) ? "ok" : "fail",
+    String(read?.content).slice(0, 60),
+  );
+  // By design read_file does not read the project's own records: the timeline is get_timeline's.
+  await refused(
+    "read_file (the timeline)",
+    "read_file",
+    { path_or_key: "internals/timeline.json" },
+    /not readable|get_timeline/i,
+  );
 
   // ---- tracks ----
   await step("add_track", { kind: "video" });
@@ -178,7 +313,15 @@ try {
     ],
   });
   const clipIds = (added?.created ?? []).map((c) => c.clip_id);
-  await step("get_timeline", {});
+  const timeline = await step("get_timeline", {});
+  // The saved timeline, read the way an agent reads it: both placed clips come back by id.
+  record(
+    "get_timeline shows the placed clips",
+    clipIds.length === 2 && clipIds.every((id) => JSON.stringify(timeline).includes(id))
+      ? "ok"
+      : "fail",
+    `placed ${clipIds.join(",")}`,
+  );
   await step("inspect_timeline", {});
   await step("insert_clips", {
     at: 60,
@@ -223,21 +366,41 @@ try {
   await step("remove_tracks", { track_ids: [spare?.track_id ?? spare?.created?.track_id ?? "v3"] });
 
   // ---- deliverables + misc ----
-  await step("export", { format: "mp4", resolution: "720p" });
-  await step("manage_exports", { action: "list" });
-  await step("pack_project", {});
-  await step("read_file", { path_or_key: "internals/timeline.json" });
+  // The file goes into the lane's own folder, and the lane judges the file, not the reply.
+  const exported = await step("export", { output_path: EXPORTED, resolution: "720p" });
+  const jobs = await step("manage_exports", { action: "list", wait_seconds: 60 });
+  const delivered = existsSync(EXPORTED) ? statSync(EXPORTED).size : 0;
+  record(
+    "export delivered a file",
+    delivered > 0 ? "ok" : "fail",
+    delivered > 0
+      ? `${delivered} bytes`
+      : `no file at the destination; export said ${JSON.stringify(exported).slice(0, 80)}; list ${JSON.stringify(jobs).slice(0, 80)}`,
+  );
+  // pack_project writes the bundle into the person's Downloads under the project's name: the run removes exactly the
+  // file the reply names, and only when Downloads did not hold it before the call.
+  const downloadsBefore = new Set(existsSync(DOWNLOADS) ? readdirSync(DOWNLOADS) : []);
+  const packed = await step("pack_project", {});
+  const bundle = packed?.path ? path.basename(String(packed.path)) : "";
+  if (bundle)
+    run.noteFile(path.join(DOWNLOADS, bundle), "pack_project", downloadsBefore.has(bundle));
+  // The saved timeline, read through get_timeline (read_file refuses it by design): the title is still on it.
+  const saved = await step("get_timeline", {});
+  record(
+    "get_timeline still holds the title",
+    titleId && JSON.stringify(saved).includes(titleId) ? "ok" : "fail",
+    String(titleId),
+  );
   await step("list_models", {});
 
   // ---- network / server-backed ----
   await step("web_search", { query: "video editing" });
   await step("youtube_search", { query: "b-roll" });
-  await step("get_page", { url: "https://example.com" });
   await step("video_get_metadata", { url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ" });
   await step("get_page_image", { url: "https://example.com" });
 
-  // ---- credit tools: recorded as skipped so the report covers all 59 ----
-  for (const t of CREDIT_TOOLS) record(t, "skip", "spends credits — not run unattended");
+  // ---- paid tools: recorded as skipped, so the report names every advertised tool ----
+  for (const t of PAID_TOOLS) if (!results.some((r) => r.name === t)) record(t, "skip", PAID_WHY);
   for (const [t, why] of HEAVY) if (!results.some((r) => r.name === t)) record(t, "skip", why);
 
   // ---- coverage: every advertised tool must appear in the report ----
@@ -263,28 +426,16 @@ try {
   console.error("ERROR:", e.message);
   process.exitCode = 1;
 } finally {
+  // Put back what this run made, and nothing else: its projects through the app while it runs (the folder and the
+  // project-list entry together), then, once the app has quit, its files, and in every mode a check that all of it is
+  // gone. Something left fails the run.
+  if (s) await run.removeProjects((ids) => removeThroughApp(s, ids));
   await s?.quit();
   driver?.kill();
   await sleep(600);
-  for (const d of readdirSync(PROJECTS).filter((n) => n.startsWith("alltools"))) {
-    try {
-      rmSync(path.join(PROJECTS, d), { recursive: true, force: true });
-    } catch {
-      /* best effort */
-    }
-  }
-  rmSync(MEDIA_DIR, { recursive: true, force: true });
-  // USERPROFILE is Windows-only; on macOS/Linux it is undefined and the join threw, so the sweep
-  // crashed in teardown and left its export artifacts behind in Downloads.
-  const home = process.env.USERPROFILE || process.env.HOME || "";
-  const downloads = path.join(home, "Downloads");
-  for (const f of (existsSync(downloads) ? readdirSync(downloads) : []).filter((n) =>
-    n.startsWith("alltools"),
-  )) {
-    try {
-      rmSync(path.join(downloads, f), { force: true });
-    } catch {
-      /* best effort */
-    }
-  }
+  const { ok: putBack } = await run.finish({
+    mode: ATTACH ? "attach" : "webdriver",
+    extra: { results },
+  });
+  if (!putBack) process.exitCode = 1;
 }

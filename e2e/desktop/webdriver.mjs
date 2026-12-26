@@ -541,30 +541,35 @@ async function waitForPage(s) {
   }
 }
 
-/** A session on the app: started by the Edge WebDriver, or, with ARTDADDY_WEBVIEW2_DEBUG_PORT set, started here and
- *  attached to (launchForAttach). Either way `quit()` closes the app, and the app's page has loaded. */
-export async function newSession(application) {
-  if (ATTACH_PORT) {
-    const launched = await launchForAttach(application);
-    let attached;
-    try {
-      const v = await call("POST", "/session", { capabilities: { alwaysMatch: attachCapabilities() } });
-      const id = v.sessionId ?? v.capabilities?.sessionId;
-      if (!id) throw new Error(`no sessionId in ${JSON.stringify(v).slice(0, 200)}`);
-      attached = session(id);
-      await waitForPage(attached);
-    } catch (error) {
-      await attached?.quit();
-      await launched.stop();
-      throw error;
-    }
-    const detach = attached.quit;
-    attached.quit = async () => {
-      await detach();
-      await launched.stop();
-    };
-    return attached;
+/** A WebDriver session attached to an app that launchForAttach started (`launched`, its debugging port `port`), once
+ *  its page has loaded. `quit()` detaches and ends the app; `app` is the app's process, a child of this process (the MCP
+ *  lanes bind their requests to its lifetime: mcpLaneHelpers.mjs McpLink). When the attach fails, the app is ended. */
+export async function attachSession(launched, port = ATTACH_PORT) {
+  let attached;
+  try {
+    const v = await call("POST", "/session", { capabilities: { alwaysMatch: attachCapabilities(port) } });
+    const id = v.sessionId ?? v.capabilities?.sessionId;
+    if (!id) throw new Error(`no sessionId in ${JSON.stringify(v).slice(0, 200)}`);
+    attached = session(id);
+    await waitForPage(attached);
+  } catch (error) {
+    await attached?.quit();
+    await launched.stop();
+    throw error;
   }
+  const detach = attached.quit;
+  attached.quit = async () => {
+    await detach();
+    await launched.stop();
+  };
+  attached.app = launched.app;
+  return attached;
+}
+
+/** A session on the app: started by the Edge WebDriver, or, with ARTDADDY_WEBVIEW2_DEBUG_PORT set, started here and
+ *  attached to (launchForAttach, attachSession). Either way `quit()` closes the app, and the app's page has loaded. */
+export async function newSession(application) {
+  if (ATTACH_PORT) return attachSession(await launchForAttach(application), ATTACH_PORT);
   const v = await call("POST", "/session", {
     capabilities: { alwaysMatch: { "tauri:options": { application } } },
   });
