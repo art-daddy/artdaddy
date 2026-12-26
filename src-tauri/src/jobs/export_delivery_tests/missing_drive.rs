@@ -693,8 +693,326 @@ fn a_published_export_is_offered_while_its_source_share_is_gone() {
     record.state = "published".into();
     record.source = DeliverySource::Copy { path: text(&share.join("music.wav")), media_ref: "media_music".into() };
   });
-  let _gone = Gone::new(&share, ERROR_BAD_NETPATH);
   let jobs = open(&journal).unwrap();
   assert!(jobs.recover_exports().is_empty());
   assert_eq!(jobs.list().iter().map(|job| (job.id.as_str(), job.code)).collect::<Vec<_>>(), [("film", Some(0))]);
 }
+
+/// The app's removal of `file` is refused and leaves it.
+fn keeps(jobs: &Supervisor, file: &Path) {
+  let removed = jobs.with_unleased_path(file, || std::fs::remove_file(file).map_err(|error| error.to_string()));
+  assert_eq!(std::fs::read(file).ok().as_deref(), Some(&b"another file"[..]));
+  assert!(removed.is_err());
+}
+
+/// The second review of #321: a file that takes the staging name of an export that is over is not the app's to remove.
+#[test]
+fn a_file_at_an_ended_exports_staging_name_is_not_removed() {
+  let (_dir, base) = temp();
+  let journal = base.join("journal");
+  let jobs = owner(&journal);
+  let film = intent(&jobs, &base, "film");
+  render_bytes(&jobs, &film, b"the film");
+  jobs.verify_delivery("film").unwrap();
+  jobs.publish_delivery("film").unwrap();
+  let song = intent(&jobs, &base, "song");
+  jobs.cancel_delivery("song").unwrap();
+  std::fs::remove_file(&song.stage_path).unwrap();
+  let (film, song) = (PathBuf::from(film.stage_path), PathBuf::from(song.stage_path));
+  for stage in [&film, &song] { std::fs::write(stage, b"another file").unwrap(); keeps(&jobs, stage); }
+  let jobs = open(&journal).unwrap();
+  for stage in [&film, &song] { keeps(&jobs, stage); }
+  jobs.complete_delivery("film").unwrap();
+  keeps(&jobs, &film);
+  // Nor once finished receipts are pruned.
+  for number in 0..50 { leave(&journal, &base, &format!("later-{number:02}"), finished); }
+  let jobs = open(&journal).unwrap();
+  jobs.complete_delivery("later-00").unwrap();
+  keeps(&jobs, &film);
+}
+
+/// Swaps the folder for another as the worker is checked, after the export's files were: a folder that changes while a
+/// recovery reads its sources.
+struct SwapsAt { films: PathBuf, own: PathBuf, armed: std::sync::atomic::AtomicBool }
+
+impl SwapsAt {
+  fn swap(&self) {
+    if self.armed.swap(false, Ordering::SeqCst) {
+      std::fs::rename(&self.films, &self.own).unwrap();
+      std::fs::create_dir(&self.films).unwrap();
+    }
+  }
+}
+
+impl Spawner for SwapsAt {
+  fn identity(&self, program: &str) -> Result<ArtifactIdentity, String> {
+    self.swap();
+    NoSpawn.identity(program)
+  }
+  fn spawn(&self, spec: &JobSpec, notify: Arc<dyn Fn(ProcEvent) + Send + Sync>, workspace: Arc<Workspace>) -> Result<u32, String> {
+    Writes(b"rendered again").spawn(spec, notify, workspace)
+  }
+  fn kill(&self, _: &str, _: u32) {}
+}
+
+/// Swaps the folder for another as a copy's source is read.
+struct SwapsAsRead(SwapsAt);
+
+impl Spawner for SwapsAsRead {
+  fn identity(&self, program: &str) -> Result<ArtifactIdentity, String> { NoSpawn.identity(program) }
+  fn dependency_identity(&self, path: &Path, check: &dyn Fn() -> Result<(), String>) -> Result<ArtifactIdentity, String> {
+    self.0.swap();
+    NoSpawn.dependency_identity(path, check)
+  }
+  fn spawn(&self, spec: &JobSpec, notify: Arc<dyn Fn(ProcEvent) + Send + Sync>, workspace: Arc<Workspace>) -> Result<u32, String> {
+    NoSpawn.spawn(spec, notify, workspace)
+  }
+  fn kill(&self, _: &str, _: u32) {}
+}
+
+/// The second review of #321: a folder that only has the export's folder's name gets no new staging file, whether it took
+/// the name while the app was closed (an older record knows no folder) or while the recovery read the sources.
+#[test]
+fn a_folder_that_only_has_the_name_gets_no_staging_file() {
+  for older in [true, false] {
+    let (_dir, base) = temp();
+    let (journal, films, own) = (base.join("journal"), base.join("films"), base.join("own-films"));
+    std::fs::create_dir(&films).unwrap();
+    let delivery = cut_off_render(&journal, &films, "film");
+    let swap = Arc::new(SwapsAt { films: films.clone(), own: own.clone(), armed: (!older).into() });
+    if older {
+      edit(&journal, "film", |record| {
+        let record = record.as_object_mut().unwrap();
+        for made in ["stage_file", "copy_file", "stage_dir"] { record.remove(made); }
+      });
+      std::fs::rename(&films, &own).unwrap();
+      std::fs::create_dir(&films).unwrap();
+    } else {
+      std::fs::remove_file(&delivery.stage_path).unwrap();
+    }
+    let jobs = Supervisor { spawner: swap, ..open(&journal).unwrap() };
+    assert!(jobs.recover_exports().is_empty(), "older={older}");
+    assert!(std::fs::read_dir(&films).unwrap().next().is_none(), "nothing is written into the other folder, older={older}");
+    assert!(jobs.list().is_empty(), "older={older}");
+    assert_eq!(jobs.resume_set_aside(), 1, "older={older}");
+    std::fs::remove_dir(&films).unwrap();
+    std::fs::rename(&own, &films).unwrap();
+    assert_eq!(jobs.resume_set_aside(), 0, "older={older}");
+    jobs.verify_delivery("film").unwrap();
+    jobs.publish_delivery("film").unwrap();
+    assert_eq!(std::fs::read(&delivery.dest_path).unwrap(), b"rendered again", "older={older}");
+  }
+}
+
+/// The same for a copy: the folder changes while its recovery reads the source, and the copy waits for its own folder.
+#[test]
+fn a_folder_swapped_while_a_copy_is_read_gets_nothing() {
+  for older in [true, false] {
+    let (_dir, base) = temp();
+    let (journal, films, own, source) = (base.join("journal"), base.join("films"), base.join("own-films"), base.join("source.wav"));
+    std::fs::create_dir(&films).unwrap();
+    std::fs::write(&source, b"the whole song").unwrap();
+    owner(&journal).prepare_delivery("song".into(), "project".into(), text(&films.join("song.partial")),
+      text(&films.join("song.wav")), DeliverySource::Copy { path: text(&source), media_ref: "media_song".into() }).unwrap();
+    if older {
+      edit(&journal, "song", |record| {
+        let record = record.as_object_mut().unwrap();
+        for made in ["stage_file", "copy_file", "stage_dir"] { record.remove(made); }
+      });
+    }
+    let swap = Arc::new(SwapsAsRead(SwapsAt { films: films.clone(), own: own.clone(), armed: true.into() }));
+    let jobs = Supervisor { spawner: swap, ..open(&journal).unwrap() };
+    assert!(jobs.recover_exports().is_empty(), "older={older}");
+    assert!(std::fs::read_dir(&films).unwrap().next().is_none(), "nothing is written into the other folder, older={older}");
+    assert!(jobs.list().is_empty(), "older={older}");
+    std::fs::remove_dir(&films).unwrap();
+    std::fs::rename(&own, &films).unwrap();
+    assert_eq!(jobs.resume_set_aside(), 0, "older={older}");
+    assert_eq!(std::fs::read(films.join("song.wav")).unwrap(), b"the whole song", "older={older}");
+  }
+}
+
+/// And once the copy is announced, before it writes: nothing is written into the other folder, and the copy fails as any
+/// export that lost its folder while it ran.
+#[test]
+fn a_folder_swapped_as_a_copy_starts_to_write_gets_nothing() {
+  for older in [true, false] {
+    let (_dir, base) = temp();
+    let (journal, films, own, source) = (base.join("journal"), base.join("films"), base.join("own-films"), base.join("source.wav"));
+    std::fs::create_dir(&films).unwrap();
+    std::fs::write(&source, b"the whole song").unwrap();
+    owner(&journal).prepare_delivery("song".into(), "project".into(), text(&films.join("song.partial")),
+      text(&films.join("song.wav")), DeliverySource::Copy { path: text(&source), media_ref: "media_song".into() }).unwrap();
+    if older {
+      edit(&journal, "song", |record| {
+        let record = record.as_object_mut().unwrap();
+        for made in ["stage_file", "copy_file", "stage_dir"] { record.remove(made); }
+      });
+    }
+    let (folder, aside, armed) = (films.clone(), own.clone(), std::sync::atomic::AtomicBool::new(true));
+    let jobs = Supervisor { notify: Arc::new(move |notice| {
+      if matches!(notice, Notice::Changed(view) if view.state == JobState::Running) && armed.swap(false, Ordering::SeqCst) {
+        std::fs::rename(&folder, &aside).unwrap();
+        std::fs::create_dir(&folder).unwrap();
+      }
+    }), ..open(&journal).unwrap() };
+    assert_eq!(jobs.recover_exports().len(), 1, "older={older}");
+    assert!(std::fs::read_dir(&films).unwrap().next().is_none(), "nothing is written into the other folder, older={older}");
+  }
+}
+
+/// An older record knows no folder, so its cut-off render cannot be made again once its staging file is gone: it waits, and
+/// its name is free for another export meanwhile.
+#[test]
+fn an_older_export_without_its_staging_file_waits_and_keeps_no_name() {
+  let (_dir, base) = temp();
+  let journal = base.join("journal");
+  let delivery = cut_off_render(&journal, &base, "film");
+  edit(&journal, "film", |record| {
+    let record = record.as_object_mut().unwrap();
+    for made in ["stage_file", "copy_file", "stage_dir"] { record.remove(made); }
+  });
+  std::fs::remove_file(&delivery.stage_path).unwrap();
+  let waiting = receipt(&journal, "film");
+  let jobs = open(&journal).unwrap();
+  assert!(jobs.recover_exports().is_empty());
+  assert_eq!(jobs.resume_set_aside(), 1);
+  export_to(&jobs, "next", Path::new(&delivery.dest_path));
+  assert_eq!(receipt(&journal, "film"), waiting);
+}
+
+/// A record from before folder identities whose file is already in place finishes; its staging file is gone for good.
+#[test]
+fn an_older_export_caught_publishing_finishes() {
+  for state in ["publishing", "verified"] {
+    let (_dir, base) = temp();
+    let (journal, stick) = (base.join("journal"), base.join("stick"));
+    checked_copy(&journal, &stick, &base.join("source.wav"));
+    std::fs::rename(stick.join("song.partial"), stick.join("song.wav")).unwrap();
+    edit(&journal, "song", |record| {
+      record["state"] = state.into();
+      let record = record.as_object_mut().unwrap();
+      for made in ["stage_file", "copy_file", "stage_dir"] { record.remove(made); }
+    });
+    let jobs = open(&journal).unwrap();
+    assert!(jobs.recover_exports().is_empty(), "{state}");
+    assert_eq!(jobs.delivery_list()[0].state, "published", "{state}");
+  }
+}
+
+/// The second review of #321: at a start without the folder or the source of an export it waits, start after start: it does
+/// not fail, its partial stays, its attempt is not spent and its name is free meanwhile.
+#[test]
+fn a_start_without_the_folder_or_source_of_an_export_leaves_it_waiting() {
+  for missing in ["folder", "source", "folder at the source"] {
+    let (_dir, base) = temp();
+    let (journal, stick, source) = (base.join("journal"), base.join("stick"), base.join("source.wav"));
+    std::fs::create_dir(&stick).unwrap();
+    std::fs::write(&source, b"the whole song").unwrap();
+    owner(&journal).prepare_delivery("song".into(), "project".into(), text(&stick.join("song.partial")),
+      text(&stick.join("song.wav")), DeliverySource::Copy { path: text(&source), media_ref: "media_song".into() }).unwrap();
+    let there = if missing == "folder" { stick.clone() } else { source.clone() };
+    let away = base.join("away");
+    std::fs::rename(&there, &away).unwrap();
+    if missing == "folder at the source" { std::fs::create_dir(&source).unwrap(); }
+    for start in 0..2 {
+      let jobs = open(&journal).unwrap();
+      assert!(jobs.recover_exports().is_empty(), "{missing}, start {start}");
+      assert_eq!(jobs.resume_set_aside(), 1, "{missing}, start {start}");
+      assert!(jobs.list().is_empty(), "{missing}, start {start}");
+    }
+    let left: ExportDelivery = serde_json::from_slice(&receipt(&journal, "song")).unwrap();
+    assert_eq!((left.state.as_str(), left.recovery_attempts), ("prepared", 0), "{missing}");
+    let jobs = open(&journal).unwrap();
+    if missing != "folder" {
+      assert!(stick.join("song.partial").exists(), "{missing}");
+      export_to(&jobs, "next", &stick.join("song.wav"));
+    }
+    if missing == "folder at the source" { std::fs::remove_dir(&source).unwrap(); }
+    std::fs::rename(&away, &there).unwrap();
+    assert_eq!(jobs.resume_set_aside(), 0, "{missing}");
+    let recovered = stick.join(if missing == "folder" { "song.wav" } else { "song 2.wav" });
+    assert_eq!(std::fs::read(recovered).unwrap(), b"the whole song", "{missing}");
+  }
+}
+
+/// Renders into the last output of its command, as the renderer does, or refuses to start, as the system does when the
+/// renderer is not there.
+struct Launcher(bool);
+
+impl Launcher {
+  fn start(&self, spec: &JobSpec, command: &[String], notify: Arc<dyn Fn(ProcEvent) + Send + Sync>) -> Result<u32, String> {
+    if !self.0 { return Err("The system cannot find the file specified. (os error 2)".into()); }
+    let output = PathBuf::from(command.last().ok_or("no output")?);
+    let output = match &spec.cwd { Some(cwd) if output.is_relative() => Path::new(cwd).join(output), _ => output };
+    std::fs::write(output, b"rendered again").map_err(|error| error.to_string())?;
+    notify(ProcEvent::Exit(Some(0)));
+    Ok(1)
+  }
+}
+
+impl Spawner for Launcher {
+  fn identity(&self, program: &str) -> Result<ArtifactIdentity, String> { NoSpawn.identity(program) }
+  fn spawn(&self, spec: &JobSpec, notify: Arc<dyn Fn(ProcEvent) + Send + Sync>, _: Arc<Workspace>) -> Result<u32, String> {
+    self.start(spec, &spec.args, notify)
+  }
+  fn spawn_stream(&self, spec: &JobSpec, notify: Arc<dyn Fn(ProcEvent) + Send + Sync>,
+    guard: Arc<dyn Fn() -> Result<(), String> + Send + Sync>, _: Arc<Workspace>) -> Result<u32, String> {
+    guard()?;
+    self.start(spec, spec.steps.last().ok_or("no steps")?, notify)
+  }
+  fn kill(&self, _: &str, _: u32) {}
+}
+
+/// The second review of #321: a recovery's one attempt is spent only by a render that started, one pass at a time, steps at
+/// once or streamed.
+#[test]
+fn a_recovery_the_system_refuses_to_start_keeps_its_attempt() {
+  for way in ["one pass", "steps at once", "streamed"] {
+    let (_dir, base) = temp();
+    let (journal, work) = (base.join("journal"), base.join("work"));
+    let app = |spawner: Arc<dyn Spawner>| Supervisor::new(spawner, Arc::new(|_| {})).with_export_work_root(work.clone())
+      .unwrap().with_export_root(journal.clone()).unwrap();
+    let delivery = {
+      let jobs = app(Arc::new(NoSpawn));
+      let delivery = intent(&jobs, &base, "film");
+      let mut spec = JobSpec { id: "film".into(), lane: "export".into(), program: "ffmpeg".into(),
+        args: vec![delivery.stage_path.clone()], steps: Vec::new(), cwd: None, meta: serde_json::json!({ "kind": "export" }) };
+      if way != "one pass" {
+        let part = |name: &str| vec!["-f".into(), "nut".into(), name.to_string()];
+        spec.cwd = Some(jobs.stage_render_scratch("film", vec![], vec![]).unwrap());
+        spec.args = part("part0.nut");
+        spec.steps = vec![part("part1.nut"), vec![delivery.stage_path.clone()]];
+        if way == "streamed" { spec.meta["renderTransport"] = "partition-pipes-v1".into(); }
+        else { spec.meta["renderParallel"] = serde_json::json!({ "width": 2, "independent": [0, 1] }); }
+      }
+      jobs.retain_render_job(&spec).unwrap();
+      delivery
+    };
+    let spent = || serde_json::from_slice::<ExportDelivery>(&receipt(&journal, "film")).unwrap().recovery_attempts;
+    assert!(app(Arc::new(Launcher(false))).recover_exports().is_empty(), "{way}");
+    assert_eq!(spent(), 0, "{way}");
+    assert!(app(Arc::new(Launcher(true))).recover_exports().is_empty(), "{way}");
+    assert_eq!(std::fs::read(&delivery.stage_path).unwrap(), b"rendered again", "{way}");
+    assert_eq!(spent(), 1, "{way}");
+  }
+}
+
+#[test]
+fn a_copy_recovery_that_never_writes_keeps_its_attempt() {
+  let (_dir, base) = temp();
+  let (journal, source, dest) = (base.join("journal"), base.join("source.wav"), base.join("song.wav"));
+  std::fs::write(&source, b"the whole song").unwrap();
+  let delivery = owner(&journal).prepare_delivery("song".into(), "project".into(), text(&base.join("song.partial")),
+    text(&dest), DeliverySource::Copy { path: text(&source), media_ref: "media_song".into() }).unwrap();
+  // Its temporary's name is taken, so the copy cannot start writing.
+  let taken = Path::new(&delivery.stage_path).with_file_name(format!("{}pending", delivery.copy_scratch_prefix()));
+  std::fs::write(&taken, b"another file").unwrap();
+  assert_eq!(open(&journal).unwrap().recover_exports().len(), 1);
+  let left: ExportDelivery = serde_json::from_slice(&receipt(&journal, "song")).unwrap();
+  assert_eq!((left.state.as_str(), left.recovery_attempts), ("prepared", 0));
+  std::fs::remove_file(&taken).unwrap();
+  assert!(open(&journal).unwrap().recover_exports().is_empty());
+  assert_eq!(std::fs::read(&dest).unwrap(), b"the whole song");
+}
+

@@ -1890,6 +1890,42 @@ describe("an export outlives a crash of the page", () => {
     },
   );
 
+  // The second review of #321: a file that takes a published export's staging name is not read as its unfinished work.
+  it("offers a published copy when another file takes its staging name", async () => {
+    const t = await setup();
+    const source = "C:/source/published-copy.wav";
+    await t.fs.writeTextFile(source, "published copy samples");
+    const original = await registerLibraryClip(
+      t.store,
+      await t.store.readBytes(source),
+      "published-copy.wav",
+      "audio",
+      { kind: "import" },
+      source,
+    );
+    const id = await (
+      await openProjectJobs(t.store)
+    ).begin({ kind: "export", tool: "export", label: "published copy", session: t.jobs.launch });
+    const stage = `${DEST}.published.partial`;
+    const port = t.jobs.delivery!;
+    await port.prepare(id, DIR, stage, DEST, {
+      kind: "copy",
+      path: source,
+      media_ref: original.id,
+    });
+    await port.copy(id);
+    await port.verify(id);
+    await port.publish(id);
+    await t.fs.writeTextFile(stage, "another file");
+    pageCrashes(t.jobs);
+    expect(await adoptExports({ contextFor: t.nextPage })).toBe(1);
+    await whenExportsSettle();
+    const outcome = listExportRecords().find((record) => record.job_id === id);
+    expect(outcome, outcome?.error).toMatchObject({ state: "done", mediaRef: original.id });
+    expect(await t.fs.readTextFile(DEST)).toBe("published copy samples");
+    expect(await t.fs.readTextFile(stage)).toBe("another file");
+  });
+
   it("adopts a running native library copy after page loss without copying it twice", async () => {
     const t = await setup();
     const source = "C:/source/running-copy.wav";

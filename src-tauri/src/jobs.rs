@@ -367,13 +367,13 @@ pub struct Supervisor {
   notify: Arc<dyn Fn(Notice) + Send + Sync>,
   launch_id: Arc<str>,
   deliveries: Arc<Mutex<HashMap<String, ExportDelivery>>>,
-  /// Unfinished exports whose drive was not there when this launch read their records, as `held_stub` keeps them: they keep their
-  /// files' places, and nothing recovers, lists, charges or changes them until the drive is back (`resume_set_aside`). Locked
-  /// after `deliveries`, never before it.
+  /// Unfinished exports waiting for their drive or their files, as `held_stub` keeps them: they keep their files' places
+  /// (and their name while the drive is away), and nothing recovers, lists, charges or changes them until they are back
+  /// (`resume_set_aside`). Locked after `deliveries`, never before it.
   set_aside: Arc<Mutex<HashMap<String, ExportDelivery>>>,
   /// The app is exiting: nothing waits for a drive any more.
   closing: Arc<AtomicBool>,
-  /// Recovery renders whose first process has not started: it spends the export's one attempt as it does (`may_start`).
+  /// Recoveries whose producer has not started: each spends its export's one attempt as it does (`may_start`).
   recovering: Arc<Mutex<HashSet<String>>>,
   infrastructure: Arc<ExportInfrastructure>,
   export_root: Option<PathBuf>,
@@ -1017,12 +1017,30 @@ fn move_without_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
   if moved { return Ok(()); }
   let error = std::io::Error::last_os_error();
   if !matches!(error.raw_os_error(), Some(libc::ENOTSUP | libc::EINVAL | libc::ENOSYS)) { return Err(error); }
-  // A filesystem without such a move (exFAT, some network shares): the name is taken with an empty file, which fails when
-  // anything is there, and the file is moved onto that.
-  drop(std::fs::OpenOptions::new().write(true).create_new(true).open(to)?);
-  std::fs::rename(from, to).inspect_err(|_| {
-    if std::fs::symlink_metadata(to).is_ok_and(|entry| entry.len() == 0) { let _ = std::fs::remove_file(to); }
-  })
+  move_by_link(from, to, &|| {})
+}
+
+/// `move_without_replacing` where the system has no move that replaces nothing (some network shares, exFAT). `meanwhile`
+/// runs first, for tests.
+#[cfg(any(unix, test))]
+fn move_by_link(from: &Path, to: &Path, meanwhile: &dyn Fn()) -> std::io::Result<()> {
+  meanwhile();
+  // A second name for the file, refused when anything is at `to`, then the first name is dropped.
+  match std::fs::hard_link(from, to) {
+    Ok(()) => {
+      if let Err(error) = std::fs::remove_file(from) { log::warn!("export staging name left after its move: {error}"); }
+      Ok(())
+    }
+    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(error),
+    // No hard links either: the name is taken with an empty file and the file is moved onto that, which would replace a
+    // file saved at the name in between (later: art-daddy/backlog#1139).
+    Err(_) => {
+      drop(std::fs::OpenOptions::new().write(true).create_new(true).open(to)?);
+      std::fs::rename(from, to).inspect_err(|_| {
+        if std::fs::symlink_metadata(to).is_ok_and(|entry| entry.len() == 0) { let _ = std::fs::remove_file(to); }
+      })
+    }
+  }
 }
 
 /// A name beside `dest`, in the same folder, that no entry has and no open export holds (`taken`, as `export_path_key`s):
@@ -1090,9 +1108,12 @@ pub struct ExportDelivery {
   pub stage_file: Option<FileId>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub copy_file: Option<FileId>,
-  /// The folder the staging file was made in: another folder under its name takes nothing back and nothing new.
+  /// The folder the staging file was made in (`folder_id`): another folder under its name takes nothing back and nothing new.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub stage_dir: Option<FileId>,
+  /// Set on the short record of an export waiting for its files while its drive is there: it keeps no destination name.
+  #[serde(skip)]
+  pub waits_for_files: bool,
 }
 
 /// Its staging file is still to be written, checked or moved into place.
@@ -1113,20 +1134,53 @@ fn another_disk(record: &ExportDelivery, path: &Path) -> bool {
     .is_some_and(|now| now.volume != made.volume))
 }
 
-/// Another folder holds the name of the export's own. A folder that is not there proves nothing.
-fn another_folder(record: &ExportDelivery) -> bool {
-  record.stage_dir.is_some_and(|made| Path::new(&record.stage_path).parent()
-    .and_then(|folder| FileId::at(folder).ok().flatten()).is_some_and(|now| !made.same(&now)))
+const CHANGED: &str = "the export's files are not the ones it made; export again";
+
+/// What tells a folder from another under its name: its number on its disk, or off Windows when it was made. None where
+/// neither is known.
+fn folder_id(folder: &Path) -> Option<FileId> {
+  #[cfg(windows)]
+  {
+    FileId::at(folder).ok().flatten()
+  }
+  #[cfg(not(windows))]
+  {
+    let made = ask_disk(folder, Path::metadata).ok()?.created().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(FileId { volume: 0, index: Some(u64::try_from(made.as_nanos()).ok()?) })
+  }
 }
 
-/// The export's own folder is there under its name.
+/// Another folder holds the name of the export's own. A folder that is not there proves nothing.
+fn another_folder(record: &ExportDelivery) -> bool {
+  record.stage_dir.is_some_and(|made| Path::new(&record.stage_path).parent().and_then(folder_id)
+    .is_some_and(|now| !made.same(&now)))
+}
+
+/// The export's own folder is there under its name. A record from before folders were told apart knows its folder only by
+/// the file it has there: the staging file, or once that is moved, the file at its destination.
 fn own_folder(record: &ExportDelivery) -> bool {
-  let Some(folder) = Path::new(&record.stage_path).parent() else { return false };
-  match (record.stage_dir, FileId::at(folder)) {
-    (_, Err(_)) => false,
-    (Some(made), Ok(Some(now))) => made.same(&now),
-    _ => folder.is_dir(),
+  let stage = Path::new(&record.stage_path);
+  match record.stage_dir {
+    Some(made) => stage.parent().and_then(folder_id).is_some_and(|now| made.same(&now)),
+    None => !nothing_at(stage) ||
+      (matches!(record.state.as_str(), "verified" | "publishing") && !nothing_at(Path::new(&record.dest_path))),
   }
+}
+
+/// A file that can be read now: not a folder at its name, not refused.
+fn readable_file(path: &Path) -> bool {
+  ask_disk(path, Path::metadata).is_ok_and(|entry| entry.is_file()) && std::fs::File::open(path).is_ok()
+}
+
+/// Whether a record whose drive is here can go on now: its own folder is under its folder's name, and the files it has yet
+/// to read can be read. A render cut off before its plan was kept can't be made again whatever is there: nothing waits.
+fn ready(record: &ExportDelivery) -> bool {
+  if record.followups_done || !writes(record) { return true; }
+  if another_folder(record) { return false; }
+  let render = matches!(record.source, DeliverySource::Render { .. });
+  if render && record.state == "prepared" && !record.producer_complete && record.render_job.is_none() { return true; }
+  own_folder(record) && (record.state != "prepared" || (render && record.producer_complete) ||
+    source_paths(record).into_iter().all(|path| readable_file(Path::new(path))))
 }
 
 impl ExportDelivery {
@@ -1345,10 +1399,12 @@ fn read_receipt(path: &Path) -> Result<(ExportDelivery, u64), String> {
   Ok((delivery, bytes.len() as u64))
 }
 
-/// What an export waiting for its drive keeps in memory: its files' places and identities, not its render plan (resume reads
-/// the receipt again).
-fn held_stub(mut record: ExportDelivery) -> ExportDelivery {
-  record.render_job = None;
+/// What an export waiting for its drive or its files keeps in memory: its files' places and identities, and of its render
+/// plan only that it has one (resume reads the receipt again).
+fn held_stub(mut record: ExportDelivery, waits_for_files: bool) -> ExportDelivery {
+  record.waits_for_files = waits_for_files;
+  record.render_job = record.render_job.take()
+    .map(|job| JobSpec { args: Vec::new(), steps: Vec::new(), cwd: None, meta: serde_json::Value::Null, ..job });
   record.sources.clear();
   if let Some(scratch) = record.render_scratch.as_mut() { scratch.files.clear(); }
   if let DeliverySource::Render { paths } = &mut record.source { paths.clear(); }
@@ -2094,11 +2150,13 @@ impl Supervisor {
           continue;
         }
       };
-      if !delivery.followups_done && (away || another_disk(&delivery, Path::new(&delivery.stage_path)) ||
-          (writes(&delivery) && another_folder(&delivery))) {
-        uncounted.insert(entry.file_name());
-        set_aside.insert(delivery.id.clone(), held_stub(delivery));
-        continue;
+      if !delivery.followups_done {
+        let here = !away && !another_disk(&delivery, Path::new(&delivery.stage_path));
+        if !here || !ready(&delivery) {
+          uncounted.insert(entry.file_name());
+          set_aside.insert(delivery.id.clone(), held_stub(delivery, here));
+          continue;
+        }
       }
       installed = installed.saturating_add(size);
       if loaded.len() >= EXPORT_JOURNAL_ENTRY_LIMIT || installed > EXPORT_JOURNAL_LIMIT_BYTES {
@@ -2585,8 +2643,8 @@ impl Supervisor {
     let reserves = |entry: &ExportDelivery| destination_key(&entry.dest_path) == destination_key(&dest_path) &&
       !matches!(entry.state.as_str(), "published" | "cancelled" | "failed");
     // An export waiting for its drive keeps its destination, unless another disk or folder has taken its place since.
-    if deliveries.values().any(reserves) ||
-      self.set_aside().values().any(|entry| reserves(entry) && !another_disk(entry, &parent) && !another_folder(entry)) {
+    if deliveries.values().any(reserves) || self.set_aside().values()
+      .any(|entry| reserves(entry) && !entry.waits_for_files && !another_disk(entry, &parent) && !another_folder(entry)) {
       return Err("export destination is already reserved".into());
     }
     if deliveries.contains_key(&id) || self.infrastructure.uncounted().contains(&OsString::from(format!("{id}.json"))) {
@@ -2611,7 +2669,7 @@ impl Supervisor {
       command_sha256: None, worker_identity: None, producer_complete: false, execution_queued_at_ms, execution_queued_ms: 0,
       render_scratch: None, copy_scratch: None, stage_ownership: Some(InitialEntryOwnership::Planned),
       admitted_launch: Some(self.launch_id.to_string()), stage_file: None, copy_file: None,
-      stage_dir: FileId::at(&parent).ok().flatten() };
+      stage_dir: folder_id(&parent), waits_for_files: false };
     self.require_unleased_path(Path::new(&delivery.dest_path), deliveries.values().chain(std::iter::once(&delivery)), PathLeaseOperation::Mutation)?;
     let delivery = self.create_initial_entry(&mut deliveries, delivery, InitialEntryKind::Stage)?;
     let queued = if matches!(delivery.source, DeliverySource::Copy { .. }) { Some(self.retain_copy_job(&delivery, JobState::Queued)?) } else { None };
@@ -2657,11 +2715,14 @@ impl Supervisor {
   /// The export moves on only with the files it made. Another disk at the letter is refused whenever the disk can tell; a launch
   /// after the admitting one refuses another folder under its folder's name, and any other file at the staging name, too.
   fn require_export_files(&self, record: &ExportDelivery) -> Result<(), String> {
-    const CHANGED: &str = "the export's files are not the ones it made; export again";
     let stage = Path::new(&record.stage_path);
     if another_disk(record, stage) { return Err(CHANGED.into()); }
     if record.admitted_launch.as_deref() == Some(&*self.launch_id) { return Ok(()); }
     if another_folder(record) { return Err(CHANGED.into()); }
+    // A folder known only by its name gets nothing new: without a folder identity, only its staging file says it is the one.
+    if record.stage_dir.is_none() && record.state == "prepared" && !record.producer_complete && nothing_at(stage) {
+      return Err(CHANGED.into());
+    }
     if record.stage_file.is_some() && !nothing_at(stage) && !self.made_by_export(record, stage)? { return Err(CHANGED.into()); }
     Ok(())
   }
@@ -2700,7 +2761,10 @@ impl Supervisor {
       if actual.sha256 != expected.sha256 || actual.size != expected.size { return Err("export dependency changed during rendering".into()); }
     }
     let mut next = delivery.clone();
+    // The file checked is the export's own from now on: an export that is over keeps only its own files.
+    let checked = FileId::at(Path::new(&delivery.stage_path)).ok().flatten();
     next.identity = Some(artifact_identity_checked(Path::new(&delivery.stage_path), &check)?);
+    next.stage_file = checked.or(next.stage_file);
     if matches!(delivery.source, DeliverySource::Copy { .. }) {
       let expected = delivery.sources.first().ok_or("copy export has no source identity")?;
       let actual = next.identity.as_ref().ok_or("copy stage has no identity")?;
@@ -2875,7 +2939,16 @@ impl Supervisor {
   }
 
   fn holds_foreign_stage(&self, delivery: &ExportDelivery) -> bool {
-    delivery.state != "published" && !nothing_at(Path::new(&delivery.stage_path)) && self.require_export_files(delivery).is_err()
+    let stage = Path::new(&delivery.stage_path);
+    if nothing_at(stage) { return false; }
+    match delivery.state.as_str() {
+      // Its own file left the staging name as it was published: what is there now is not it, unless the disk says so.
+      "published" => !FileId::at(stage).ok().flatten()
+        .is_some_and(|now| delivery.stage_file.iter().chain(delivery.copy_file.iter()).any(|made| made.same(&now))),
+      // An export that is over keeps only the files it made.
+      "cancelled" | "failed" => !self.made_by_export(delivery, stage).unwrap_or(false),
+      _ => self.require_export_files(delivery).is_err(),
+    }
   }
 
   fn require_unleased_path<'a>(&self, path: &Path, deliveries: impl Iterator<Item = &'a ExportDelivery>,
@@ -2901,8 +2974,9 @@ impl Supervisor {
     // same root: a probe of any other root could wait seconds for a network drive that is gone, and this runs at every file the
     // app changes. Another disk at the letter has none of them.
     let root_of = |path: &Path| path.ancestors().last().map(key);
-    for delivery in self.set_aside().values().filter(|delivery| matches!(delivery.state.as_str(), "prepared" | "verified" | "publishing")) {
-      for held in [Some(delivery.stage_path.as_str()), Some(delivery.dest_path.as_str()), delivery.copy_scratch.as_deref()]
+    for delivery in self.set_aside().values().filter(|delivery| writes(delivery)) {
+      let dest = (!delivery.waits_for_files).then_some(delivery.dest_path.as_str());
+      for held in [Some(delivery.stage_path.as_str()), dest, delivery.copy_scratch.as_deref()]
         .into_iter().flatten().map(Path::new) {
         let name = key(held);
         let named = name == target || name.starts_with(&prefix);
@@ -3128,17 +3202,16 @@ impl Supervisor {
           let expected = delivery.sources.first().ok_or("copy export has no source fingerprint")?;
           // The one hash of recovery that no other claim covers (a normal launch has nothing to recover and takes no claim at all).
           let _busy = self.busy();
-          let actual = artifact_identity(Path::new(path))?;
+          let actual = self.spawner.dependency_identity(Path::new(path), &|| Ok(()))?;
           if actual.sha256 != expected.1.sha256 || actual.size != expected.1.size { return Err("copy source changed; recovery refused".into()); }
-          let root = self.journal()?;
           if self.closing.load(Ordering::Relaxed) { return Ok(()); }
-          {
-            let mut entries = self.deliveries.lock().map_err(|error| error.to_string())?;
-            let entry = entries.get_mut(&delivery.id).ok_or("copy intent missing")?;
-            let mut next = entry.clone(); next.recovery_attempts += 1;
-            persist_delivery(root, &next)?; *entry = next;
-          }
-          self.copy_delivery(&delivery.id)?;
+          // Looked at again after that read: a folder or a source gone meanwhile makes it wait again (`wait_again`).
+          if !ready(&delivery) { return Err(CHANGED.into()); }
+          // The one attempt is spent as the copy starts writing (`write_copy_artifact`).
+          self.recovering().insert(delivery.id.clone());
+          let copied = self.copy_delivery(&delivery.id);
+          self.recovering().remove(&delivery.id);
+          copied?;
           self.verify_delivery(&delivery.id)?;
           self.publish_delivery(&delivery.id)?;
           self.restore_delivery_view(&delivery);
@@ -3164,17 +3237,42 @@ impl Supervisor {
         if !self.closing.load(Ordering::Relaxed) { failures.push((delivery.id, error)); }
       }
     }
+    failures.retain(|(id, _)| !self.wait_again(id));
     for (id, error) in &failures { self.restore_recovery_failure(id, error); }
     failures
   }
 
+  /// A recovery that failed as its files went, before anything ran (a source unplugged as it was read, say), waits for them
+  /// again as at a start: nothing is failed or cleaned.
+  fn wait_again(&self, id: &str) -> bool {
+    let Ok(journal) = self.journal() else { return false };
+    let Some(record) = self.deliveries.lock().unwrap_or_else(|error| error.into_inner()).get(id).cloned() else { return false };
+    if record.followups_done || !writes(&record) { return false; }
+    let here = !another_disk(&record, Path::new(&record.stage_path));
+    if here && ready(&record) { return false; }
+    let mut deliveries = self.deliveries.lock().unwrap_or_else(|error| error.into_inner());
+    if !deliveries.get(id).is_some_and(|record| writes(record) && !record.followups_done) ||
+      self.lock().jobs.contains_key(id) { return false; }
+    let Some(record) = deliveries.remove(id) else { return false };
+    self.workspace.release_root(&Self::workspace_key(Path::new(&record.stage_path)));
+    if let Some(scratch) = &record.render_scratch { self.workspace.release_root(&Self::workspace_key(Path::new(&scratch.path))); }
+    journal.infrastructure.uncounted().insert(OsString::from(format!("{id}.json")));
+    self.set_aside().insert(id.to_string(), held_stub(record, here));
+    true
+  }
+
   /// The renderer writes into the staging file that is there, and removes the unfinished one of a render it ends: a recovery
-  /// makes that file anew, in the export's own folder (checked by `retain_render_job`), and never over a file that is there.
+  /// makes that file anew, in the export's own folder and never over a file that is there. A folder known only by its name
+  /// (an older record) gets none, and a folder that takes the name as the file is made keeps none.
   fn remake_stage(&self, id: &str) -> Result<(), String> {
     let root = self.journal()?;
     let mut deliveries = self.deliveries.lock().map_err(|error| error.to_string())?;
     let entry = deliveries.get_mut(id).ok_or("missing export intent")?;
-    if !nothing_at(Path::new(&entry.stage_path)) { return Ok(()); }
+    let stage = PathBuf::from(&entry.stage_path);
+    if !nothing_at(&stage) { return Ok(()); }
+    let made = entry.stage_dir;
+    let own = || made.is_some_and(|made| stage.parent().and_then(folder_id).is_some_and(|now| made.same(&now)));
+    if !own() { return Err(CHANGED.into()); }
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -3182,7 +3280,12 @@ impl Supervisor {
       use std::os::unix::fs::OpenOptionsExt;
       options.mode(0o600);
     }
-    let file = options.open(&entry.stage_path).map_err(|error| error.to_string())?;
+    let file = options.open(&stage).map_err(|error| error.to_string())?;
+    // Looked at again while the file is open: a folder cannot be swapped under an open file on Windows.
+    if !own() {
+      let _ = std::fs::remove_file(&stage);
+      return Err(CHANGED.into());
+    }
     let mut next = entry.clone();
     next.stage_file = FileId::of(&file);
     persist_delivery(root, &next)?;
@@ -3208,24 +3311,30 @@ impl Supervisor {
     self.set_aside().len()
   }
 
-  /// Whether the drive of a record is there now, with the disk that has its files on it, its own folder for what it has yet
-  /// to write there, and every file it has yet to read.
-  fn back_again(&self, record: &ExportDelivery, places: &mut RecordedPlaces) -> Result<bool, String> {
-    Ok(matches!(self.journal()?.infrastructure.recorded(record, places)?, Recorded::Here) &&
-      !another_disk(record, Path::new(&record.stage_path)) && (!writes(record) || own_folder(record)) &&
-      (record.followups_done || record.state != "prepared" ||
-        source_paths(record).into_iter().all(|path| ask_disk(Path::new(path), Path::metadata).is_ok())))
+  /// Whether the drive of a waiting record is there now with the disk of its files, and whether it can go on there (`ready`).
+  fn back_again(&self, record: &ExportDelivery, places: &mut RecordedPlaces) -> Result<(bool, bool), String> {
+    let here = matches!(self.journal()?.infrastructure.recorded(record, places)?, Recorded::Here) &&
+      !another_disk(record, Path::new(&record.stage_path));
+    Ok((here, here && ready(record)))
+  }
+
+  /// Keeps an export waiting, with its destination name only while its drive is away.
+  fn keep_waiting(&self, id: &str, here: bool) -> Option<ExportDelivery> {
+    if let Some(held) = self.set_aside().get_mut(id) { held.waits_for_files = here; }
+    None
   }
 
   /// One export back from waiting, charged as a loaded one is; it goes on waiting when the budgets have no room for it.
   fn take_back(&self, held: &ExportDelivery, places: &mut RecordedPlaces) -> Result<Option<ExportDelivery>, String> {
     // The short record first: the full one is read only once its drive answers.
-    if !self.back_again(held, places)? { return Ok(None); }
+    let (here, ready_again) = self.back_again(held, places)?;
+    if !ready_again { return Ok(self.keep_waiting(&held.id, here)); }
     let journal = self.journal()?;
     let name = OsString::from(format!("{}.json", held.id));
     let file = journal.root.join(&name);
     let (delivery, size) = read_receipt(&file)?;
-    if !self.back_again(&delivery, places)? { return Ok(None); }
+    let (here, ready_again) = self.back_again(&delivery, places)?;
+    if !ready_again { return Ok(self.keep_waiting(&held.id, here)); }
     let mut deliveries = self.deliveries.lock().map_err(|error| error.to_string())?;
     {
       let _journal = lock_export_journal(journal)?;
@@ -3533,6 +3642,10 @@ impl Supervisor {
     persist_delivery(root, &prepared)?;
     *current = prepared;
     let output = ScratchOutput::open(Path::new(&current.stage_path), 0, expected_bytes, self.workspace.clone(), &key, Some(&temporary))?;
+    // Looked at again with the copy's file open there: a folder cannot be swapped under an open file on Windows.
+    if current.admitted_launch.as_deref() != Some(&*self.launch_id) && another_folder(current) {
+      return Err(output.abort(CHANGED.into()));
+    }
     // The copy takes the staging file's place, so it is recorded as the export's own too.
     let mut next = current.clone();
     next.copy_file = FileId::of(output.file().as_file());
@@ -3551,6 +3664,12 @@ impl Supervisor {
     if actual.sha256 != expected.1.sha256 || actual.size != expected.1.size { return Err("copy source changed before execution".into()); }
     let mut source = std::fs::File::open(path).map_err(|error| error.to_string())?;
     let mut destination = self.begin_copy_output(delivery, expected.1.size)?;
+    // A recovery spends its export's one attempt as it starts to write.
+    match self.may_start(id) {
+      Ok(Some(_)) => {}
+      Ok(None) => return Err(destination.abort("copy export stopped before it wrote".into())),
+      Err(error) => return Err(destination.abort(error)),
+    }
     let mut buffer = vec![0u8; 1024 * 1024];
     let copied = (|| -> Result<(), String> {
       loop {
@@ -3718,10 +3837,11 @@ impl Supervisor {
       return;
     }
     // A streamed render starts its processes behind its guard, which asks `may_start` itself.
+    let spent = Arc::new(AtomicBool::new(false));
     if !is_streamed(&spec) {
       match self.may_start(&spec.id) {
-        Ok(true) => {}
-        Ok(false) => return self.finish(&spec.id, step, None, None),
+        Ok(Some(by_this)) => spent.store(by_this, Ordering::Relaxed),
+        Ok(None) => return self.finish(&spec.id, step, None, None),
         Err(error) => return self.finish(&spec.id, step, Some(-1), Some(error)),
       }
     }
@@ -3732,11 +3852,13 @@ impl Supervisor {
     let started = if is_streamed(&spec) {
       let owner = self.clone();
       let retained = dependency_spec;
+      let spent = spent.clone();
       let guard: stream::StartGuard = Arc::new(move || {
         owner.retain_render_job(&retained)?;
         let may_start = owner.may_start(&retained.id)?;
+        if may_start == Some(true) { spent.store(true, Ordering::Relaxed); }
         let state = owner.lock();
-        if !may_start || state.jobs.get(&retained.id).is_none_or(|job| job.kill_requested || job.state != JobState::Running || job.step != step) {
+        if may_start.is_none() || state.jobs.get(&retained.id).is_none_or(|job| job.kill_requested || job.state != JobState::Running || job.step != step) {
           return Err("streaming export was cancelled or superseded".into());
         }
         Ok(())
@@ -3759,7 +3881,10 @@ impl Supervisor {
           self.spawner.kill(&spec.id, pid);
         }
       }
-      Err(e) => self.finish(&spec.id, step, None, Some(format!("could not start {}: {e}", spec.program))),
+      Err(e) => {
+        if spent.load(Ordering::Relaxed) { self.refund_recovery(&spec.id); }
+        self.finish(&spec.id, step, None, Some(format!("could not start {}: {e}", spec.program)));
+      }
     }
   }
 
@@ -3814,22 +3939,35 @@ impl Supervisor {
     Ok(())
   }
 
-  /// The last gate before a step's process starts. A recovery's render spends its export's one attempt as its first process
-  /// starts, so a quit before that keeps the attempt; false when that job was stopped, or the app is closing, by then.
-  fn may_start(&self, id: &str) -> Result<bool, String> {
+  /// The last gate before a recovery's producer starts (a render's first process, a copy's first write): it spends the
+  /// export's one attempt there, so a quit before then keeps it. None when that job was stopped, or the app is closing, by
+  /// then; else whether this call spent the attempt, for a start the system then refuses to give it back (`refund_recovery`).
+  fn may_start(&self, id: &str) -> Result<Option<bool>, String> {
     let mut recovering = self.recovering();
-    if !recovering.contains(id) { return Ok(true); }
+    if !recovering.contains(id) { return Ok(Some(false)); }
     if self.closing.load(Ordering::Relaxed) ||
-      self.lock().jobs.get(id).is_none_or(|job| job.kill_requested || job.state != JobState::Running) { return Ok(false); }
+      self.lock().jobs.get(id).is_none_or(|job| job.kill_requested || job.state != JobState::Running) { return Ok(None); }
+    self.count_recovery_attempt(id, 1)?;
+    recovering.remove(id);
+    Ok(Some(true))
+  }
+
+  /// A producer the system refused to start spent nothing: a later start tries again.
+  fn refund_recovery(&self, id: &str) {
+    if let Err(error) = self.count_recovery_attempt(id, -1) {
+      log::warn!("export {id}: its recovery attempt stays spent: {error}");
+    }
+  }
+
+  fn count_recovery_attempt(&self, id: &str, change: i32) -> Result<(), String> {
     let root = self.journal()?;
     let mut deliveries = self.deliveries.lock().map_err(|error| error.to_string())?;
     let entry = deliveries.get_mut(id).ok_or("missing export intent")?;
     let mut next = entry.clone();
-    next.recovery_attempts += 1;
+    next.recovery_attempts = next.recovery_attempts.saturating_add_signed(change);
     persist_delivery(root, &next)?;
     *entry = next;
-    recovering.remove(id);
-    Ok(true)
+    Ok(())
   }
 
   fn on_event(&self, id: &str, step: usize, ev: ProcEvent) {
@@ -6673,6 +6811,26 @@ mod export_delivery_tests {
     assert_eq!(Path::new(&bare).file_name().unwrap(), "notes 2");
   }
 
+  // The second review of #321: where the system has no move that replaces nothing (exFAT, some network shares), a file
+  // another app saved at the name as the export was put there was replaced.
+  #[test]
+  fn without_a_no_replace_move_a_file_that_takes_the_name_is_not_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let (from, to) = (dir.path().join("film.partial"), dir.path().join("film.mp4"));
+    let saved = dir.path().join("editor.mp4");
+    std::fs::write(&from, b"the export").unwrap();
+    std::fs::write(&saved, b"the editor's film").unwrap();
+    // Editors save by writing beside the file and renaming over it.
+    let save = || if saved.exists() { std::fs::rename(&saved, &to).unwrap(); };
+    let moved = move_by_link(&from, &to, &save);
+    assert_eq!(std::fs::read(&to).unwrap(), b"the editor's film");
+    assert_eq!(std::fs::read(&from).unwrap(), b"the export");
+    assert_eq!(moved.unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+    std::fs::remove_file(&to).unwrap();
+    move_by_link(&from, &to, &|| {}).unwrap();
+    assert_eq!((std::fs::read(&to).unwrap().as_slice(), from.exists()), (&b"the export"[..], false));
+  }
+
   fn render_bytes(owner: &Supervisor, delivery: &ExportDelivery, bytes: &[u8]) {
     struct WritingSpawner(Vec<u8>);
     impl Spawner for WritingSpawner {
@@ -8401,7 +8559,14 @@ mod export_delivery_tests {
       args: vec!["-i".into(), source.to_string_lossy().into(), delivery.stage_path.clone()], steps: vec![], cwd: None,
       meta: serde_json::json!({ "kind": "export", "plan": { "sources": [{ "path": source }] } }) };
     jobs.retain_render_job(&spec).unwrap();
-    let reopened = owner(&root);
+    // The one attempt is spent by a recovery whose process starts.
+    struct Starts;
+    impl Spawner for Starts {
+      fn identity(&self, program: &str) -> Result<ArtifactIdentity, String> { NoSpawn.identity(program) }
+      fn spawn(&self, _: &JobSpec, _: Arc<dyn Fn(ProcEvent) + Send + Sync>, _: Arc<Workspace>) -> Result<u32, String> { Ok(1) }
+      fn kill(&self, _: &str, _: u32) {}
+    }
+    let reopened = Supervisor { spawner: Arc::new(Starts), ..owner(&root) };
     assert!(reopened.recover_exports().is_empty());
     assert_eq!(reopened.delivery_list()[0].recovery_attempts, 1);
     assert_eq!(reopened.list().len(), 1);
