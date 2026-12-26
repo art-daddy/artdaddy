@@ -260,3 +260,51 @@ test("a 29.97 fps project finds its own earlier export", async ({ qa }) => {
     "A rough guess: only one or two exports like this have run on this PC.",
   );
 });
+
+/** What the app built at tag v0.32.1 saved on a real PC for two exports of a 3 s 1280 x 720 video with sound, as it wrote it. */
+const SAVED_BY_0_32_1 = [
+  [2.912, 24477696],
+  [2.612, 24420352],
+].map(([elapsedSeconds, memoryBytes]) => ({
+  workload: {
+    width: 1280,
+    height: 720,
+    fps: 30,
+    durationSeconds: 3,
+    visualClips: 1,
+    captionClips: 0,
+    audioClips: 1,
+    peakVisualLayers: 1,
+    peakMediaLayers: 1,
+  },
+  output: { width: 1280, height: 720, fps: 30 },
+  quality: "medium",
+  engine: "file-sequence-v1",
+  encoder: "x264-crf",
+  revision: 2,
+  timing: "watched",
+  elapsedSeconds,
+  finalBytes: 1407149,
+  memoryBytes,
+  temporaryBytes: null,
+}));
+
+for (const [name, history, line] of [
+  [
+    "its two exports: a rough guess",
+    SAVED_BY_0_32_1,
+    /^Expected: under a minute\. A rough guess: only one or two exports like this have run on this PC\.$/,
+  ],
+  [
+    "a third like them: said as from earlier exports",
+    [...SAVED_BY_0_32_1, SAVED_BY_0_32_1[0]],
+    /^Expected: under a minute, a file of about 1 MB, from earlier exports on this PC\.$/,
+  ],
+] as const)
+  test(`history saved by 0.32.1, ${name}`, async ({ qa }) => {
+    const { rig } = await start(qa, [...history], 0, CLASSIC);
+    await setCanvas(qa.page, 1280, 720, 30);
+    await rig.seed([{ media: "card.png", track: "V1", at: 0, len: 90 }]);
+    const dialog = await openExportDialog(qa.page);
+    await expect(estimate(dialog)).toHaveText(line);
+  });
