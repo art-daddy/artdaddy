@@ -651,6 +651,37 @@ export const scenarios = [
     }
   }),
 
+  scenario("finished-quit-two", async (t) => {
+    await projectWith(t, "quittwo", [{ file: t.fixtures.busy(30), at: 0 }]);
+    const out = outDir(t);
+    const a = path.join(out, "quit-checked.mp4");
+    const b = path.join(out, "quit-running.mp4");
+    let client = await door(t);
+    // A's check is held after its film is made; B renders meanwhile.
+    const hold = await holdIpc(t, ["jobs_verify_export"]);
+    let made;
+    try {
+      await exportOne(client, { output_path: a });
+      await hold.wait("jobs_verify_export", 1, 900_000);
+      made = await sha256(path.join(out, partialsOf(out, path.basename(a))[0]));
+      await exportOne(client, { output_path: b, resolution: "2160p" });
+      const rendering = await until(t, () => partialsOf(out, path.basename(b)).some((n) => statSync(path.join(out, n)).size > 0), 300_000, 500);
+      t.check("the second export renders while the first is checked", !!rendering && !existsSync(b), partialsIn(out).join(", "));
+      nativeDialog(t.pid, ["-Kind", "close"]);
+      const asked = nativeDialog(t.pid, ["-Kind", "message", "-Title", "ArtDaddy", "-Button", "OK", "-TimeoutMs", "60000"]);
+      t.check("closing with one export running asks with the running words", asked.ok && flat(asked.text).includes("An export is still running. Quit and stop it?"), JSON.stringify(asked));
+      t.check("OK closes the app", await t.app.waitExit(60_000));
+    } finally {
+      await hold.stop();
+    }
+    if (!t.app.running()) await t.app.launch("after quit with one running and one checked");
+    client = await door(t);
+    await reopen(t, "quittwo");
+    await until(t, () => existsSync(a) && partialsOf(out, path.basename(a)).length === 0, 300_000, 1000);
+    t.check("the checked film is kept through Quit and saved by the next start, not made again", existsSync(a) && (await sha256(a)) === made, partialsIn(out).join(", "));
+    t.check("the running export was stopped: nothing saved, no partial", !existsSync(b) && partialsOf(out, path.basename(b)).length === 0, `saved ${existsSync(b)}; ${partialsIn(out).join(", ")}`);
+  }),
+
   scenario("finished-stop-late", async (t) => {
     await projectWith(t, "stoplate", [{ file: t.fixtures.busy(6), at: 0 }]);
     const out = outDir(t);
