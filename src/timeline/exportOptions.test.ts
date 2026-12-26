@@ -2369,6 +2369,23 @@ describe("the streamed engine's final x264 thread count (art-daddy/backlog#596)"
 
   it("says a run's id is the four threads exactly where its final x264 runs more threads than its frugal build, which a memory stop starts again on (property)", () => {
     let more = 0;
+    const idSaysSo = (
+      width: number,
+      height: number,
+      mode: "quality" | "fast",
+      chip: "amd" | "nvidia" | "intel" | null,
+      faster: boolean,
+      engine: "file-sequence-v1" | typeof streamed,
+    ) => {
+      const picture = { width, height };
+      const normal = finalEncoderPolicy(picture, engine, mode, { chip, faster });
+      const frugal = finalEncoderPolicy(picture, engine, mode, { chip, faster, frugal: true });
+      const extra = (normal.threads ?? 0) > (frugal.threads ?? 0);
+      if (extra) more++;
+      expect(runsExtraThreads(normal.encoder), `${width}x${height}`).toBe(extra);
+      // a frugal build is never the four threads: its stop has nothing leaner to start again on
+      expect(runsExtraThreads(frugal.encoder)).toBe(false);
+    };
     fc.assert(
       fc.property(
         fc.integer({ min: 1, max: 8192 }),
@@ -2377,18 +2394,22 @@ describe("the streamed engine's final x264 thread count (art-daddy/backlog#596)"
         fc.constantFrom(null, "amd" as const, "nvidia" as const, "intel" as const),
         fc.boolean(),
         fc.constantFrom("file-sequence-v1" as const, streamed),
-        (width, height, mode, chip, faster, engine) => {
-          const picture = { width, height };
-          const normal = finalEncoderPolicy(picture, engine, mode, { chip, faster });
-          const frugal = finalEncoderPolicy(picture, engine, mode, { chip, faster, frugal: true });
-          const extra = (normal.threads ?? 0) > (frugal.threads ?? 0);
-          if (extra) more++;
-          expect(runsExtraThreads(normal.encoder), `${width}x${height}`).toBe(extra);
-          // a frugal build is never the four threads: its stop has nothing leaner to start again on
-          expect(runsExtraThreads(frugal.encoder)).toBe(false);
-        },
+        idSaysSo,
       ),
       { numRuns: 800 },
+    );
+    // Only some of the runs above are on more threads, now and then 50 or fewer: every run below is.
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 1, max: 4096 }),
+        fc.integer({ min: 1, max: 2160 }),
+        fc.constantFrom("quality" as const, "fast" as const),
+        fc.constant(null),
+        fc.constant(false),
+        fc.constant(streamed),
+        idSaysSo,
+      ),
+      { numRuns: 100 },
     );
     expect(more, "runs on more threads than their frugal build were drawn").toBeGreaterThan(50);
     for (const encoder of ENCODER_IDS)
