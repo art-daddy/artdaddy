@@ -32,9 +32,10 @@ vi.mock("./openLink", async (importOriginal) => ({
 
 import { PLANS_SCREEN } from "../lib/outOfCredits";
 import {
-  DOWNGRADE,
   PLANS,
+  PLANS_HELD,
   PREVIEW_DOWNGRADE,
+  changeOf,
   endBilling,
   PREVIEW_UPGRADE,
   READY,
@@ -43,6 +44,7 @@ import {
   UPGRADE,
   deferred,
   harness,
+  previewOf,
   samples,
   stateOf,
 } from "../test/billingKit";
@@ -589,13 +591,14 @@ describe("the plans, side by side", () => {
       expect(keep).toHaveFocus();
     });
 
-    it("says when a move to a lower paid plan takes effect and what becomes of the credits left", async () => {
-      await open(onPlan(keyOf("Max")));
+    it("says when a move to a lower paid plan takes effect, what the plan costs from then on and what becomes of the credits left", async () => {
+      await open(onPlan(keyOf("Max")), { plans: PLANS_HELD });
       fireEvent.click(screen.getByRole("button", { name: "Downgrade to Pro" }));
       const dialog = dialogTo("Pro");
       expect(dialog).toHaveTextContent(
         `The switch happens at your next renewal, on ${formatDate(RENEWS_AT)}.`,
       );
+      expect(dialog).toHaveTextContent("From then on Pro costs $29/month.");
       expect(dialog).toHaveTextContent("Until then you keep Max and its credits.");
       expect(dialog).toHaveTextContent(
         "At the switch, Pro's 6500 credits replace your plan credits, and unused plan credits don't carry over.",
@@ -603,11 +606,43 @@ describe("the plans, side by side", () => {
       expect(dialog).toHaveTextContent("Your top-up credits stay as they are.");
     });
 
-    it("says only 'at your next renewal' when the server gave no renewal date", async () => {
+    it("says only 'at your next renewal' when the server gave no renewal date, or does not hold the change to it", async () => {
       const state = onPlan(keyOf("Max"));
-      await open({ ...state, subscription: { ...state.subscription!, renews_at: null } });
-      fireEvent.click(screen.getByRole("button", { name: "Downgrade to Starter" }));
-      expect(dialogTo("Starter")).toHaveTextContent("The switch happens at your next renewal.");
+      const undated = { ...state, subscription: { ...state.subscription!, renews_at: null } };
+      for (const [account, plans] of [
+        [undated, PLANS_HELD],
+        [state, PLANS],
+      ] as const) {
+        const { unmount } = await open(account, { plans });
+        fireEvent.click(screen.getByRole("button", { name: "Downgrade to Starter" }));
+        expect(dialogTo("Starter")).toHaveTextContent("The switch happens at your next renewal.");
+        expect(dialogTo("Starter")).not.toHaveTextContent(formatDate(RENEWS_AT));
+        unmount();
+      }
+    });
+
+    it("names the switch it takes the place of when the server holds the change to it, and only that there may be one when not", async () => {
+      const max = onPlan(keyOf("Max"));
+      const switching = {
+        ...max,
+        subscription: {
+          ...max.subscription!,
+          scheduled_plan: keyOf("Starter"),
+          scheduled_at: RENEWS_AT,
+        },
+      };
+      for (const [account, plans, says] of [
+        [switching, PLANS_HELD, "This replaces your switch to Starter."],
+        [max, PLANS_HELD, null],
+        [switching, PLANS, "This replaces any other switch of plan you have set."],
+        [max, PLANS, "This replaces any other switch of plan you have set."],
+      ] as const) {
+        const { unmount } = await open(account, { plans });
+        fireEvent.click(screen.getByRole("button", { name: "Downgrade to Pro" }));
+        if (says === null) expect(dialogTo("Pro")).not.toHaveTextContent(/replaces your switch/);
+        else expect(dialogTo("Pro")).toHaveTextContent(says);
+        unmount();
+      }
     });
 
     it("says, for Free, what the code settles (the plan credits last to the end of the paid period) and not when the plan ends", async () => {
@@ -626,16 +661,15 @@ describe("the plans, side by side", () => {
     });
 
     it("moves to a lower paid plan only after the confirm: it asks the server what the move is, then makes it once", async () => {
-      const { h } = await open(onPlan(keyOf("Max")));
-      h.api.previewChange.mockResolvedValue({
-        ...PREVIEW_DOWNGRADE,
-        from_plan: keyOf("Max"),
-        to_plan: keyOf("Pro"),
-      });
-      h.api.changePlan.mockResolvedValue({
-        ...DOWNGRADE,
-        from_plan: keyOf("Max"),
-        to_plan: keyOf("Pro"),
+      const max = onPlan(keyOf("Max"));
+      const { h } = await open(max);
+      h.api.refresh.mockResolvedValue({
+        ...max,
+        subscription: {
+          ...max.subscription!,
+          scheduled_plan: keyOf("Pro"),
+          scheduled_at: RENEWS_AT,
+        },
       });
       fireEvent.click(screen.getByRole("button", { name: "Downgrade to Pro" }));
       await pastTheWait();
@@ -643,12 +677,17 @@ describe("the plans, side by side", () => {
       expect(screen.queryByRole("dialog")).toBeNull();
       expect(
         await screen.findByText(
-          `Your plan will switch to Pro on ${formatDate(DOWNGRADE.effective_at!)}. You keep your current plan until then.`,
+          `Your plan will switch to Pro on ${formatDate(RENEWS_AT)}. You keep your current plan until then.`,
         ),
       ).toBeInTheDocument();
       expect(h.api.previewChange).toHaveBeenCalledWith(h.grant, keyOf("Pro"));
       expect(h.api.changePlan).toHaveBeenCalledTimes(1);
-      expect(h.api.changePlan.mock.calls[0][2]).toBe(keyOf("Pro"));
+      expect(h.api.changePlan.mock.calls[0][2], "the change the dialog showed").toEqual({
+        from_plan: keyOf("Max"),
+        to_plan: keyOf("Pro"),
+        kind: "downgrade",
+        new_price_cents: PLANS.plans.find((plan) => plan.label === "Pro")!.price_cents,
+      });
       expect(h.api.previewChange.mock.invocationCallOrder[0]).toBeLessThan(
         h.api.changePlan.mock.invocationCallOrder[0],
       );
@@ -657,12 +696,11 @@ describe("the plans, side by side", () => {
       expect(h.api.createCheckout).not.toHaveBeenCalled();
     });
 
-    it("changes nothing when the server says the move costs money: it shows the server's price to confirm instead", async () => {
+    it("changes nothing when the move costs money by now, as the account has moved: it says so, and shows the server's price to confirm instead", async () => {
       const { h } = await open(onPlan(keyOf("Max")));
+      h.api.state.mockResolvedValue(onPlan(keyOf("Starter")));
       h.api.previewChange.mockResolvedValue({
-        ...PREVIEW_UPGRADE,
-        from_plan: keyOf("Max"),
-        to_plan: keyOf("Pro"),
+        ...previewOf(keyOf("Starter"), keyOf("Pro")),
         total_amount: 1200,
       });
       fireEvent.click(screen.getByRole("button", { name: "Downgrade to Pro" }));
@@ -670,6 +708,9 @@ describe("the plans, side by side", () => {
       fireEvent.click(within(dialogTo("Pro")).getByRole("button", { name: "Downgrade" }));
       const panel = await screen.findByRole("group", { name: "Confirm plan change" });
       expect(panel).toHaveTextContent(/12\.00/);
+      expect(panel).toHaveTextContent(/to move from Starter to Pro\./);
+      expect(panel).toHaveTextContent("Pro costs $29/month.");
+      expect(screen.getByRole("alert")).toHaveTextContent(/so nothing was changed/);
       expect(h.api.changePlan).not.toHaveBeenCalled();
       expect(h.openLink).not.toHaveBeenCalled();
     });
@@ -984,6 +1025,7 @@ describe("changing plan", () => {
     expect(panel).toHaveTextContent(/50\.00/);
     expect(panel).toHaveTextContent(/tax included/);
     expect(panel).toHaveTextContent(/11500 credits/);
+    expect(panel).toHaveTextContent("Max costs $79/month.");
     expect(h.api.changePlan).not.toHaveBeenCalled();
     await pastTheWait();
     fireEvent.click(within(panel).getByRole("button", { name: "Continue to payment" }));
@@ -1014,7 +1056,7 @@ describe("changing plan", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "Change to Starter" }));
     const panel = await screen.findByRole("group", { name: "Confirm plan change" });
-    expect(panel).toHaveTextContent(/Your plan will switch to Starter on/);
+    expect(panel).toHaveTextContent(/Your plan will switch to Starter at your next renewal/);
     expect(panel).toHaveTextContent(/\$15\/month/);
     expect(panel).toHaveTextContent(/You keep Legacy and its credits until then/);
     expect(within(panel).getByRole("button", { name: "Switch plan" })).toBeInTheDocument();
@@ -1138,12 +1180,10 @@ describe("a billing question is answered only on purpose", () => {
         from_plan: keyOf("Pro"),
         to_plan: keyOf(to),
       });
-      h.api.changePlan.mockResolvedValue({
-        ...UPGRADE,
-        from_plan: keyOf("Pro"),
-        to_plan: keyOf(to),
+      h.api.changePlan.mockImplementation(async (_grant, id, seen) => ({
+        ...changeOf(seen, id),
         payment_link: collect === "payment_link" ? UPGRADE.payment_link : null,
-      });
+      }));
     };
   const changes = (h: Harness) => h.api.changePlan.mock.calls.length;
   const QUESTIONS: Question[] = [
@@ -1151,18 +1191,6 @@ describe("a billing question is answered only on purpose", () => {
       name: "Downgrade from Max to Pro",
       state: onPlan(keyOf("Max")),
       asker: "Downgrade to Pro",
-      replies: (h) => {
-        h.api.previewChange.mockResolvedValue({
-          ...PREVIEW_DOWNGRADE,
-          from_plan: keyOf("Max"),
-          to_plan: keyOf("Pro"),
-        });
-        h.api.changePlan.mockResolvedValue({
-          ...DOWNGRADE,
-          from_plan: keyOf("Max"),
-          to_plan: keyOf("Pro"),
-        });
-      },
       answer: inDialog("Pro"),
       acted: changes,
     },
@@ -1204,11 +1232,6 @@ describe("a billing question is answered only on purpose", () => {
       replies: (h) => {
         h.api.previewChange.mockResolvedValue({
           ...PREVIEW_DOWNGRADE,
-          from_plan: "a-plan-we-never-sold",
-          to_plan: keyOf("Starter"),
-        });
-        h.api.changePlan.mockResolvedValue({
-          ...DOWNGRADE,
           from_plan: "a-plan-we-never-sold",
           to_plan: keyOf("Starter"),
         });
@@ -1309,11 +1332,9 @@ describe("a billing question is answered only on purpose", () => {
       from_plan: keyOf("Starter"),
       to_plan: plan,
     }));
-    h.api.changePlan.mockImplementation(async (_grant, _id, plan) => ({
-      ...UPGRADE,
+    h.api.changePlan.mockImplementation(async (_grant, id, seen) => ({
+      ...changeOf(seen, id),
       payment_link: null,
-      from_plan: keyOf("Starter"),
-      to_plan: plan,
     }));
     press(screen.getByRole("button", { name: "Upgrade to Pro" }));
     await screen.findByText(/to move from Starter to Pro\./);
@@ -1327,7 +1348,10 @@ describe("a billing question is answered only on purpose", () => {
     await pastTheWait();
     press(buy);
     await waitFor(() => expect(h.api.changePlan).toHaveBeenCalledTimes(1));
-    expect(h.api.changePlan.mock.calls[0][2]).toBe(keyOf("Max"));
+    expect(h.api.changePlan.mock.calls[0][2]).toMatchObject({
+      from_plan: keyOf("Starter"),
+      to_plan: keyOf("Max"),
+    });
   });
 });
 

@@ -6,15 +6,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import fc from "fast-check";
 import { catalogIdentity } from "../contract";
 import { setApiBase } from "../api/config";
+import { identityChanged } from "../api/identity";
 
 const platform = vi.hoisted(() => ({ name: "tauri" as "tauri" | "web" }));
 vi.mock("../platform", () => ({ platform }));
 vi.mock("../api/auth", () => ({
   authedFetch: (url: string, init: RequestInit) => fetch(url, init),
+  fetchBesideSignIn: (url: string, init: RequestInit) => fetch(url, init),
 }));
 
 import {
   ClientUpdateRequiredError,
+  askBesideSignIn,
   assertCompatibleClient,
   compatibilityAllowsWork,
   fetchCompatibleClient,
@@ -520,6 +523,174 @@ describe("answers that arrive late", () => {
     await app.useCompatibility.getState().check();
     expect(app.useCompatibility.getState().status).toBe("required");
   });
+});
+
+// Right after a sign-in the build is asked about while the session is still being checked, so a person does not wait for
+// one answer and then for the other. The question only LEAVES early: until the check itself runs (the session has settled
+// by then), its answer moves nothing, and it is thrown away when anything it was asked under has changed since.
+describe("the question sent beside a sign-in", () => {
+  /** Let everything already answered run to its end. */
+  const settled = () => new Promise((done) => setTimeout(done, 20));
+
+  it.each([
+    ["someone signs out or in", () => identityChanged()],
+    ["the app is pointed at another server", () => void useNewService()],
+    ["an update becomes required", () => markUpdateRequired()],
+    ["fifteen seconds pass", () => vi.advanceTimersByTimeAsync(15_000)],
+  ] as Array<[string, () => void | Promise<unknown>]>)(
+    "is worth nothing once %s: the check asks again, and the new answer decides",
+    async (_case, happens) => {
+      vi.useFakeTimers();
+      serve(() => verdict(true));
+      askBesideSignIn();
+      await vi.advanceTimersByTimeAsync(1);
+      await happens();
+      const transport = serve(() => verdict(false));
+      await check();
+      expect(transport).toHaveBeenCalledTimes(1);
+      expect(gate().status).toBe("required");
+      expect(compatibilityAllowsWork()).toBe(false);
+    },
+  );
+
+  it("of an earlier sign-in never stands in for the one of the newest", async () => {
+    const { pending } = hold();
+    askBesideSignIn();
+    identityChanged(); // another account signs in a moment later
+    askBesideSignIn();
+    const checking = check();
+    pending[0].reply(verdict(true));
+    await settled();
+    expect(gate().status, "the first account's answer decides nothing").toBe("checking");
+    pending[1].reply(verdict(false));
+    await checking;
+    expect(gate().status).toBe("required");
+  });
+
+  it("of a sign-in that is over by the time it answers is not used: the check asks again", async () => {
+    const { pending } = hold();
+    askBesideSignIn();
+    const checking = check();
+    identityChanged(); // another account signs in while the check waits for the answer
+    pending[0].reply(verdict(true));
+    await settled();
+    expect(pending).toHaveLength(2);
+    pending[1].reply(verdict(false));
+    await checking;
+    expect(gate().status).toBe("required");
+  });
+
+  it("answers one check only: the next one asks again", async () => {
+    serve(() => verdict(true));
+    askBesideSignIn();
+    await check();
+    expect(gate().status).toBe("allowed");
+    const transport = serve(() => verdict(false));
+    await check();
+    expect(transport).toHaveBeenCalledTimes(1);
+    expect(gate().status).toBe("required");
+  });
+
+  it("moves nothing by itself, whatever its answer; the check then believes it and asks nothing more", async () => {
+    for (const supported of [true, false]) {
+      useNewService();
+      const shown: string[] = [];
+      const unwatch = useCompatibility.subscribe((state) => shown.push(state.status));
+      const transport = serve(() => verdict(supported));
+      askBesideSignIn();
+      await settled();
+      expect(transport).toHaveBeenCalledTimes(1);
+      expect(shown, "the answer alone moved the gate").toEqual([]);
+      expect(compatibilityAllowsWork()).toBe(false);
+      expect(savedVerdicts(), "the answer alone was saved").toEqual([]);
+      await check();
+      unwatch();
+      expect(shown).toEqual(["checking", supported ? "allowed" : "required"]);
+      expect(transport).toHaveBeenCalledTimes(1);
+      localStorage.clear();
+    }
+  });
+
+  it("answered with a no, blocks the build like any refusal, also after a restart without a connection", async () => {
+    serve(() => verdict(false));
+    askBesideSignIn();
+    await settled();
+    goOffline();
+    await check();
+    expect(gate()).toMatchObject({ status: "required", error: null });
+    const app = await restart();
+    await app.useCompatibility.getState().check();
+    expect(app.useCompatibility.getState().status).toBe("required");
+  });
+
+  it("answered about another build's catalog, leaves this one unverified, as a check does", async () => {
+    serve(
+      () =>
+        new Response(
+          JSON.stringify({ catalog_id: "another", supported: true, required_update: false }),
+        ),
+    );
+    askBesideSignIn();
+    await check();
+    expect(gate().status).toBe("unverified");
+    expect(gate().error).toMatch(/invalid compatibility result/);
+  });
+
+  it.each([
+    ["the session is refused", () => new Response("signed out", { status: 401 })],
+    ["the server is busy", () => new Response("busy", { status: 503 })],
+    ["there is no connection", () => Promise.reject(new TypeError("Failed to fetch"))],
+    ["something else answers", () => new Response("<html>a hotel's sign-in page</html>")],
+  ] as Array<[string, () => Response | Promise<Response>]>)(
+    "that fails (%s) says nothing and costs nothing: the check asks again and decides",
+    async (_case, reply) => {
+      const first = serve(reply);
+      askBesideSignIn();
+      await settled();
+      expect(first).toHaveBeenCalledTimes(1);
+      expect(gate()).toMatchObject({ status: "checking", error: null });
+      const transport = serve(() => verdict(true));
+      await check();
+      expect(transport).toHaveBeenCalledTimes(1);
+      expect(gate()).toMatchObject({ status: "allowed", error: null });
+    },
+  );
+
+  it("still out when the check runs, is waited for and not asked twice", async () => {
+    const { transport, pending } = hold();
+    askBesideSignIn();
+    const checking = check();
+    await settled();
+    expect(gate().status).toBe("checking");
+    pending[0].reply(verdict(true));
+    await checking;
+    expect(gate().status).toBe("allowed");
+    expect(transport).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["is never answered", 15_000, true],
+    ["fails after ten seconds", 10_000, false],
+  ])(
+    "still out when the check runs and then %s, is asked again with the whole fifteen seconds",
+    async (_case, after, silent) => {
+      vi.useFakeTimers();
+      const { pending } = hold();
+      askBesideSignIn();
+      const checking = check();
+      await vi.advanceTimersByTimeAsync(after);
+      if (!silent) pending[0].fail(new TypeError("Failed to fetch"));
+      await vi.advanceTimersByTimeAsync(14_999);
+      expect(pending).toHaveLength(2);
+      expect(gate().status).toBe("checking");
+      await vi.advanceTimersByTimeAsync(1);
+      await checking;
+      expect(gate().status).toBe("unverified");
+      expect(gate().error).toMatch(/timed out/);
+      expect(pending.map((request) => request.init?.signal?.aborted)).toEqual([silent, true]);
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
 });
 
 describe("a paid request", () => {
