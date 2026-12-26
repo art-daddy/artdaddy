@@ -179,11 +179,6 @@ impl Supervisor {
     if let Err(error) = self.admit_step(&mut spec, &dependency_spec, step, &mut output_claim) {
       return self.member_ended(id, step, Some(-1), Some(error));
     }
-    match self.may_start(id) {
-      Ok(true) => {}
-      Ok(false) => return self.member_ended(id, step, None, None),
-      Err(error) => return self.member_ended(id, step, Some(-1), Some(error)),
-    }
     let group = self.lock().jobs.get(id).and_then(|job| job.parallel.as_ref()).and_then(|run| run.group.clone());
     let me = self.clone();
     let owner = id.to_string();

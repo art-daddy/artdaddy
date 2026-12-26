@@ -141,7 +141,7 @@ fn whatever_a_missing_drive_answers_exports_go_on() {
 fn a_share_that_hides_only_its_top_folder_is_there() {
   let (_dir, base) = temp();
   let journal = base.join("journal");
-  intent(&owner(&journal), &base, "film");
+  leave(&journal, &base, "film", |_| {});
   let _top = Gone::only(base.ancestors().last().unwrap(), ERROR_ACCESS_DENIED);
   assert_eq!(ids(&open(&journal).unwrap()), ["film"]);
 }
@@ -326,33 +326,26 @@ fn a_file_that_took_the_staging_name_is_not_deleted() {
   assert!(jobs.delivery_list().iter().all(|record| record.followups_done));
 }
 
-/// Renders as the app's renderer does: into the output file that is there (stream/output/broker.rs makes none).
+/// Renders by writing its bytes to the command's output.
 struct Writes(&'static [u8]);
 
 impl Spawner for Writes {
   fn identity(&self, program: &str) -> Result<ArtifactIdentity, String> { NoSpawn.identity(program) }
   fn spawn(&self, spec: &JobSpec, notify: Arc<dyn Fn(ProcEvent) + Send + Sync>, _: Arc<Workspace>) -> Result<u32, String> {
-    let output = Path::new(spec.args.last().ok_or("no output")?).canonicalize().map_err(|error| error.to_string())?;
-    std::fs::write(output, self.0).map_err(|error| error.to_string())?;
+    std::fs::write(spec.args.last().ok_or("no output")?, self.0).map_err(|error| error.to_string())?;
     notify(ProcEvent::Exit(Some(0)));
     Ok(1)
   }
   fn kill(&self, _: &str, _: u32) {}
 }
 
-/// An export `id` to `folder` whose render was admitted and then cut off.
-fn cut_off_render(journal: &Path, folder: &Path, id: &str) -> ExportDelivery {
-  let jobs = owner(journal);
-  let delivery = intent(&jobs, folder, id);
-  jobs.retain_render_job(&JobSpec { id: id.into(), lane: "export".into(), program: "ffmpeg".into(),
-    args: vec![delivery.stage_path.clone()], steps: Vec::new(), cwd: None, meta: serde_json::json!({ "kind": "export" }) }).unwrap();
-  delivery
-}
-
-/// That export of "film", and the app of the next start that renders it again.
+/// An export whose render was admitted and then cut off, and the app of the next start that renders it again.
 fn crashed_render(folder: &Path) -> (ExportDelivery, Supervisor) {
   let journal = folder.join("journal");
-  let delivery = cut_off_render(&journal, folder, "film");
+  let jobs = owner(&journal);
+  let delivery = intent(&jobs, folder, "film");
+  jobs.retain_render_job(&JobSpec { id: "film".into(), lane: "export".into(), program: "ffmpeg".into(),
+    args: vec![delivery.stage_path.clone()], steps: Vec::new(), cwd: None, meta: serde_json::json!({ "kind": "export" }) }).unwrap();
   (delivery, Supervisor { spawner: Arc::new(Writes(b"rendered again")), ..owner(&journal) })
 }
 
@@ -479,222 +472,4 @@ fn a_source_another_program_keeps_to_itself_stops_no_other_change() {
   remove(&jobs, &base.join("old.tmp"));
   drop(kept);
   assert!(jobs.with_unleased_path(&source, || Ok(())).unwrap_err().contains("leased by an active export"));
-}
-
-#[test]
-fn a_file_saved_at_the_chosen_name_during_a_recovery_is_kept() {
-  // The chosen name is the destination, or the number beside it when a song is there already.
-  for old in [false, true] {
-    let (_dir, base) = temp();
-    let (journal, stick) = (base.join("journal"), base.join("stick"));
-    checked_copy(&journal, &stick, &base.join("source.wav"));
-    let dest = stick.join("song.wav");
-    if old { std::fs::write(&dest, b"the first song").unwrap(); }
-    let chosen = if old { stick.join("song 2.wav") } else { dest.clone() };
-    let mut jobs = open(&journal).unwrap();
-    let at = chosen.clone();
-    // Saved by another program after the recovery chose the name, before it moved its file there.
-    jobs.move_hook = Some(Arc::new(move |to: &Path| {
-      if export_path_key(to) == export_path_key(&at) && nothing_at(to) { std::fs::write(to, b"another song").unwrap(); }
-    }));
-    assert!(jobs.recover_exports().is_empty());
-    assert_eq!(std::fs::read(&chosen).unwrap(), b"another song");
-    if old { assert_eq!(std::fs::read(&dest).unwrap(), b"the first song"); }
-    let landed = stick.join(if old { "song 3.wav" } else { "song 2.wav" });
-    assert_eq!(std::fs::read(&landed).unwrap(), b"the whole song");
-    let record = jobs.delivery_list().pop().unwrap();
-    assert_eq!((record.state.as_str(), export_path_key(Path::new(&record.dest_path))), ("published", export_path_key(&landed)));
-  }
-}
-
-/// The page removes a failed export's staging file: not a file native refused as none of the export's own.
-#[test]
-fn a_file_the_export_was_refused_for_is_not_removed() {
-  for (restart, followed_up) in [(false, false), (true, false), (false, true), (true, true)] {
-    let (_dir, base) = temp();
-    let (delivery, mut jobs) = crashed_render(&base);
-    let stage = PathBuf::from(&delivery.stage_path);
-    std::fs::rename(&stage, base.join("kept.partial")).unwrap();
-    std::fs::write(&stage, b"another file").unwrap();
-    let failures = jobs.recover_exports();
-    assert!(failures[0].1.contains("not the ones it made"), "{failures:?}");
-    assert!(jobs.fail_delivery("film").unwrap());
-    if followed_up { assert!(jobs.complete_delivery("film").unwrap()); }
-    if restart { jobs = open(&base.join("journal")).unwrap(); }
-    let removed = jobs.with_unleased_path(&stage, || std::fs::remove_file(&stage).map_err(|error| error.to_string()));
-    assert_eq!(std::fs::read(&stage).unwrap(), b"another file", "restart={restart} followed_up={followed_up}");
-    assert!(removed.is_err());
-  }
-}
-
-#[test]
-fn a_failed_export_removes_its_own_staging_file() {
-  let (_dir, base) = temp();
-  let (delivery, jobs) = crashed_render(&base);
-  let stage = PathBuf::from(&delivery.stage_path);
-  assert!(jobs.fail_delivery("film").unwrap());
-  jobs.with_unleased_path(&stage, || std::fs::remove_file(&stage).map_err(|error| error.to_string())).unwrap();
-  assert!(!stage.exists());
-}
-
-/// Another folder under the name, on the same disk, is not the export's own: nothing is written into it, and the export
-/// waits for its own folder.
-#[test]
-fn another_folder_under_the_name_takes_no_export_back() {
-  for restart in [false, true] {
-    let (_dir, base) = temp();
-    let (journal, films, own) = (base.join("journal"), base.join("films"), base.join("own-films"));
-    std::fs::create_dir(&films).unwrap();
-    let delivery = cut_off_render(&journal, &films, "film");
-    let gone = Gone::new(&films, ERROR_NOT_READY);
-    let renders = |jobs: Supervisor| Supervisor { spawner: Arc::new(Writes(b"rendered again")), ..jobs };
-    let mut jobs = renders(open(&journal).unwrap());
-    drop(gone);
-    std::fs::rename(&films, &own).unwrap();
-    std::fs::create_dir(&films).unwrap();
-    if restart {
-      jobs = renders(open(&journal).unwrap());
-      assert!(jobs.recover_exports().is_empty());
-    }
-    assert_eq!(jobs.resume_set_aside(), 1, "restart={restart}");
-    assert!(std::fs::read_dir(&films).unwrap().next().is_none(), "nothing is written into the other folder");
-    std::fs::remove_dir(&films).unwrap();
-    std::fs::rename(&own, &films).unwrap();
-    assert_eq!(jobs.resume_set_aside(), 0);
-    jobs.verify_delivery("film").unwrap();
-    jobs.publish_delivery("film").unwrap();
-    assert_eq!(std::fs::read(&delivery.dest_path).unwrap(), b"rendered again");
-  }
-}
-
-/// Renders as `Writes` does, and quits the app as the worker is checked the `at`th time: a quit that comes while a recovery
-/// is on its way to its render.
-struct ClosesAt { at: usize, checks: std::sync::atomic::AtomicUsize, starts: std::sync::atomic::AtomicUsize,
-  app: Mutex<Option<Supervisor>> }
-
-impl Spawner for ClosesAt {
-  fn identity(&self, program: &str) -> Result<ArtifactIdentity, String> {
-    if self.checks.fetch_add(1, Ordering::SeqCst) + 1 == self.at {
-      let app = self.app.lock().unwrap().take();
-      if let Some(app) = app { app.kill_all(); }
-    }
-    NoSpawn.identity(program)
-  }
-  fn spawn(&self, spec: &JobSpec, notify: Arc<dyn Fn(ProcEvent) + Send + Sync>, workspace: Arc<Workspace>) -> Result<u32, String> {
-    self.starts.fetch_add(1, Ordering::SeqCst);
-    Writes(b"rendered again").spawn(spec, notify, workspace)
-  }
-  fn kill(&self, _: &str, _: u32) {}
-}
-
-#[test]
-fn quitting_before_a_recovery_renders_keeps_its_attempt() {
-  // As the recovery binds its render, queues it, and admits its step.
-  for at in 1..=3 {
-    let (_dir, base) = temp();
-    let (delivery, jobs) = crashed_render(&base);
-    let quit = Arc::new(ClosesAt { at, checks: Default::default(), starts: Default::default(), app: Mutex::new(None) });
-    let jobs = Supervisor { spawner: quit.clone(), ..jobs };
-    *quit.app.lock().unwrap() = Some(jobs.clone());
-    jobs.recover_exports();
-    assert!(quit.app.lock().unwrap().is_none(), "the quit came, at={at}");
-    assert_eq!(quit.starts.load(Ordering::SeqCst), 0, "at={at}");
-    let left: ExportDelivery = serde_json::from_slice(&receipt(&base.join("journal"), "film")).unwrap();
-    assert_eq!((left.state.as_str(), left.recovery_attempts), ("prepared", 0), "at={at}");
-    let next = Supervisor { spawner: Arc::new(Writes(b"rendered again")), ..owner(&base.join("journal")) };
-    assert!(next.recover_exports().is_empty(), "at={at}");
-    next.verify_delivery("film").unwrap();
-    next.publish_delivery("film").unwrap();
-    assert_eq!(std::fs::read(&delivery.dest_path).unwrap(), b"rendered again");
-  }
-}
-
-/// Starts and never ends.
-struct Hangs;
-
-impl Spawner for Hangs {
-  fn identity(&self, program: &str) -> Result<ArtifactIdentity, String> { NoSpawn.identity(program) }
-  fn spawn(&self, _: &JobSpec, _: Arc<dyn Fn(ProcEvent) + Send + Sync>, _: Arc<Workspace>) -> Result<u32, String> { Ok(1) }
-  fn kill(&self, _: &str, _: u32) {}
-}
-
-#[test]
-fn quitting_keeps_the_attempt_of_a_recovery_still_queued() {
-  let (_dir, base) = temp();
-  let journal = base.join("journal");
-  for id in ["film", "song"] { cut_off_render(&journal, &base, id); }
-  let jobs = Supervisor { spawner: Arc::new(Hangs), ..owner(&journal) };
-  assert!(jobs.recover_exports().is_empty());
-  let queued = jobs.list().into_iter().find(|job| job.state == JobState::Queued).expect("one waits").id;
-  jobs.kill_all();
-  let next = Supervisor { spawner: Arc::new(Writes(b"rendered again")), ..owner(&journal) };
-  next.recover_exports();
-  let waited = next.list().into_iter().find(|job| job.id == queued).unwrap();
-  assert_eq!(waited.code, Some(0), "{}{}", waited.stderr_head, waited.stderr_tail);
-}
-
-#[test]
-fn a_quit_before_a_copys_recovery_keeps_its_attempt() {
-  let (_dir, base) = temp();
-  let (journal, source, dest) = (base.join("journal"), base.join("source.wav"), base.join("song.wav"));
-  std::fs::write(&source, b"the whole song").unwrap();
-  owner(&journal).prepare_delivery("song".into(), "project".into(), text(&base.join("song.partial")), text(&dest),
-    DeliverySource::Copy { path: text(&source), media_ref: "media_song".into() }).unwrap();
-  let jobs = open(&journal).unwrap();
-  jobs.kill_all();
-  jobs.recover_exports();
-  let left: ExportDelivery = serde_json::from_slice(&receipt(&journal, "song")).unwrap();
-  assert_eq!((left.state.as_str(), left.recovery_attempts, dest.exists()), ("prepared", 0, false));
-  assert!(open(&journal).unwrap().recover_exports().is_empty());
-  assert_eq!(std::fs::read(&dest).unwrap(), b"the whole song");
-}
-
-#[test]
-fn a_waiting_export_is_taken_back_only_once_its_source_is_there_too() {
-  // Whether the stick is out at the start too, whether it returns before the source, and whether only the source file is
-  // missing, its folder there.
-  for (stick_out, stick_first, file_only) in [(true, true, false), (true, false, false), (false, true, false), (true, true, true)] {
-    let case = format!("stick_out={stick_out} stick_first={stick_first} file_only={file_only}");
-    let (_dir, base) = temp();
-    let (journal, stick, card) = (base.join("journal"), base.join("stick"), base.join("card"));
-    std::fs::create_dir(&stick).unwrap();
-    std::fs::create_dir(&card).unwrap();
-    let source = card.join("source.wav");
-    std::fs::write(&source, b"the whole song").unwrap();
-    owner(&journal).prepare_delivery("song".into(), "project".into(), text(&stick.join("song.partial")),
-      text(&stick.join("song.wav")), DeliverySource::Copy { path: text(&source), media_ref: "media_song".into() }).unwrap();
-    let (there, away) = if file_only { (source.clone(), base.join("away.wav")) } else { (card.clone(), base.join("away")) };
-    std::fs::rename(&there, &away).unwrap();
-    let mut card_gone = (!file_only).then(|| Gone::new(&card, ERROR_NOT_READY));
-    let mut stick_gone = stick_out.then(|| Gone::new(&stick, ERROR_NOT_READY));
-    let jobs = open(&journal).unwrap();
-    assert!(jobs.recover_exports().is_empty(), "{case}");
-    let mut back = |the_stick: bool| {
-      if the_stick { stick_gone = None; return; }
-      std::fs::rename(&away, &there).unwrap();
-      card_gone = None;
-    };
-    back(stick_first);
-    assert_eq!(jobs.resume_set_aside(), 1, "{case}");
-    assert!(jobs.list().is_empty(), "{case}");
-    back(!stick_first);
-    assert_eq!(jobs.resume_set_aside(), 0, "{case}");
-    assert_eq!(std::fs::read(stick.join("song.wav")).unwrap(), b"the whole song", "{case}");
-  }
-}
-
-/// A published export needs no source for its follow-ups: it is offered while its source's share is gone.
-#[test]
-fn a_published_export_is_offered_while_its_source_share_is_gone() {
-  let (_dir, base) = temp();
-  let journal = base.join("journal");
-  let share = PathBuf::from(r"\\?\UNC\nas\media\");
-  leave(&journal, &base, "film", |record| {
-    record.state = "published".into();
-    record.source = DeliverySource::Copy { path: text(&share.join("music.wav")), media_ref: "media_music".into() };
-  });
-  let _gone = Gone::new(&share, ERROR_BAD_NETPATH);
-  let jobs = open(&journal).unwrap();
-  assert!(jobs.recover_exports().is_empty());
-  assert_eq!(jobs.list().iter().map(|job| (job.id.as_str(), job.code)).collect::<Vec<_>>(), [("film", Some(0))]);
 }
