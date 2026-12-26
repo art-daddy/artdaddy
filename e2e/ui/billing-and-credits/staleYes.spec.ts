@@ -17,12 +17,15 @@ const samples = (
 
 const priceOf = (key: unknown) =>
   (samples.plans.plans as Sample[]).find((plan) => plan.key === key)?.price_cents;
+const rankOf = (key: unknown) =>
+  (samples.plans.plans as Sample[]).find((plan) => plan.key === key)?.rank as number;
 
 /** A subscriber whose plan can move elsewhere (the website, another computer) while a question is open. */
 function subscriber(qa: AgentRig, from: string) {
   const sub = samples.state_subscribed;
   let plan = from;
   let scheduled: unknown = null;
+  let changesFail = false;
   const state = () => ({
     ...sub,
     subscription: {
@@ -38,15 +41,19 @@ function subscriber(qa: AgentRig, from: string) {
     if (method === "GET" && p === "/billing/plans") return { status: 200, body: samples.plans };
     if (p === "/billing/state" || p === "/billing/refresh") return { status: 200, body: state() };
     if (method === "POST" && p === "/billing/plan-change/preview") {
-      const preview = {
-        ...samples.preview_downgrade,
-        from_plan: plan,
-        to_plan: asked.plan,
-        new_price_cents: priceOf(asked.plan),
-      };
+      const preview =
+        rankOf(asked.plan) > rankOf(plan)
+          ? { ...samples.preview_upgrade, from_plan: plan, to_plan: asked.plan }
+          : {
+              ...samples.preview_downgrade,
+              from_plan: plan,
+              to_plan: asked.plan,
+              new_price_cents: priceOf(asked.plan),
+            };
       return { status: 200, body: preview };
     }
     if (method === "POST" && p === "/billing/plan-change") {
+      if (changesFail) return { status: 503, body: { detail: "Service Unavailable" } };
       scheduled = asked.plan;
       const change = {
         ...samples.change_downgrade,
@@ -62,6 +69,9 @@ function subscriber(qa: AgentRig, from: string) {
     moveElsewhere(to: string) {
       plan = to;
     },
+    failChanges() {
+      changesFail = true;
+    },
   };
 }
 
@@ -73,43 +83,53 @@ const planChanges = (qa: AgentRig) =>
       return { plan, seen };
     });
 
-/** A Max subscriber asks "Downgrade to Starter", the account moves to Pro elsewhere, and they say yes. */
-async function yesAfterTheAccountMoved(qa: AgentRig) {
-  const account = subscriber(qa, "max");
-  await qa.page.setViewportSize({ width: 1280, height: 820 });
+const DESKTOP = { width: 1280, height: 820 };
+/** The desktop window's smallest size. */
+const NARROW = { width: 900, height: 600 };
+
+/** Opens the plans screen and presses a plan's button, having scrolled no further than a person needs to reach it. */
+async function pressPlanButton(qa: AgentRig, name: string, size = DESKTOP) {
+  await qa.page.setViewportSize(size);
   await qa.open();
   await qa.page.locator('button[aria-haspopup="menu"]', { hasText: "QA" }).click();
   await qa.page.getByRole("menuitem", { name: PLANS_SCREEN, exact: true }).click();
-  const asker = qa.page.getByRole("button", { name: "Downgrade to Starter", exact: true });
+  const asker = qa.page.getByRole("button", { name, exact: true });
   await expect(asker).toBeVisible({ timeout: 15_000 });
-  // Scrolled no further than a person needs to reach the button, which is below the window at this size.
+  // The button is below the window at this size.
   await asker.evaluate((el) => el.scrollIntoView({ block: "end" }));
   await asker.click();
+}
+
+/** A Max subscriber asks "Downgrade to Starter", the account moves to Pro elsewhere, and they say yes. */
+async function yesAfterTheAccountMoved(qa: AgentRig, size = DESKTOP) {
+  const account = subscriber(qa, "max");
+  await pressPlanButton(qa, "Downgrade to Starter", size);
   const dialog = qa.page.getByRole("dialog", { name: "Downgrade to Starter?" });
   await expect(dialog).toBeVisible();
   account.moveElsewhere("pro");
   await dialog.getByRole("button", { name: "Downgrade", exact: true }).click();
+  // Asked again, and it says why.
   const why = qa.page.getByRole("alert").filter({ hasText: "so nothing was changed" });
   await expect(why).toBeVisible({ timeout: 15_000 });
-  return why;
+  return { dialog, why };
 }
 
 test.describe("a yes to a plan change the account has moved past", () => {
   test.setTimeout(120_000);
 
-  test("changes nothing, says so and asks the question as it is now; a yes to that changes exactly it", async ({
+  test("changes nothing, says so and asks again in the same dialog; a yes to that changes exactly it", async ({
     qa,
   }) => {
-    await yesAfterTheAccountMoved(qa);
+    const { dialog } = await yesAfterTheAccountMoved(qa);
     expect(planChanges(qa)).toEqual([]);
-    const question = qa.page.getByRole("group", { name: "Confirm plan change" });
-    await expect(question).toContainText("switch to Starter");
-    await expect(question).toContainText("You keep Pro");
+    await expect(dialog).toContainText("Until then you keep Pro and its credits.");
+    await expect(dialog).toContainText("unused plan credits don't carry over");
 
-    await question.getByRole("button", { name: "Switch plan", exact: true }).click();
-    await expect(qa.page.getByText(/Your plan will switch to Starter on/)).toBeVisible({
-      timeout: 15_000,
-    });
+    await dialog.getByRole("button", { name: "Downgrade", exact: true }).click();
+    const done = qa.page.getByText(/Your plan will switch to Starter on/);
+    await expect(done).toBeVisible({ timeout: 15_000 });
+    await expect(done).toBeInViewport();
+    await expect(qa.page.getByRole("dialog")).toHaveCount(0);
     expect(planChanges(qa)).toEqual([
       {
         plan: "starter",
@@ -124,10 +144,45 @@ test.describe("a yes to a plan change the account has moved past", () => {
   });
 
   test("shows the reason where the person is looking", async ({ qa }) => {
-    const why = await yesAfterTheAccountMoved(qa);
-    // Messages sit at the top of the page, above the plan buttons the person scrolled down to (as before this change).
-    // Marked after the setup, so only this last check is expected to fail.
-    test.fail(true, "Billing: the reason a plan change was not made is above the visible window");
+    const { why } = await yesAfterTheAccountMoved(qa);
     await expect(why).toBeInViewport({ timeout: 5_000 });
+  });
+
+  test("shows the whole question asked again in the narrowest window", async ({ qa }) => {
+    const { dialog, why } = await yesAfterTheAccountMoved(qa, NARROW);
+    for (const part of [
+      dialog.getByRole("heading"),
+      why,
+      dialog.getByRole("button", { name: "Downgrade", exact: true }),
+      dialog.getByRole("button", { name: "Keep Pro", exact: true }),
+    ])
+      await expect(part).toBeInViewport({ ratio: 1, timeout: 5_000 });
+  });
+
+  test("shows that a move down failed where the person is looking", async ({ qa }) => {
+    subscriber(qa, "max").failChanges();
+    await pressPlanButton(qa, "Downgrade to Starter");
+    const dialog = qa.page.getByRole("dialog", { name: "Downgrade to Starter?" });
+    await dialog.getByRole("button", { name: "Downgrade", exact: true }).click();
+    const failed = qa.page.getByRole("alert");
+    await expect(failed).toBeVisible({ timeout: 15_000 });
+    await expect(dialog).toHaveCount(0);
+    await expect(failed).toBeInViewport({ timeout: 5_000 });
+    expect(planChanges(qa)).toHaveLength(1);
+  });
+
+  test("brings an upgrade's question, asked and asked again, into view with its reason", async ({
+    qa,
+  }) => {
+    const account = subscriber(qa, "starter");
+    await pressPlanButton(qa, "Upgrade to Max");
+    const question = qa.page.getByRole("group", { name: "Confirm plan change" });
+    await expect(question).toBeInViewport({ ratio: 1, timeout: 15_000 });
+    account.moveElsewhere("pro");
+    await question.getByRole("button", { name: "Continue to payment", exact: true }).click();
+    await expect(question).toContainText("to move from Pro to Max", { timeout: 15_000 });
+    await expect(question).toBeInViewport({ ratio: 1, timeout: 5_000 });
+    await expect(qa.page.getByRole("alert")).toBeInViewport({ timeout: 5_000 });
+    expect(planChanges(qa)).toEqual([]);
   });
 });

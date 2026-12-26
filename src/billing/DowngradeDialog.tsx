@@ -31,6 +31,8 @@ export interface DowngradeDialogProps {
   /** What is said of the switch of plan this one takes the place of; null when there is nothing to say. */
   replaces: string | null;
   busy: boolean;
+  /** Why this is asked again; null or left out the first time. */
+  why?: string | null;
   onKeep: () => void;
   onDowngrade: () => void;
 }
@@ -43,6 +45,7 @@ export default function DowngradeDialog({
   startsAt,
   replaces,
   busy,
+  why = null,
   onKeep,
   onDowngrade,
 }: DowngradeDialogProps) {
@@ -70,7 +73,10 @@ export default function DowngradeDialog({
 
   // Keep is the answer Enter gives. When the question goes, the keyboard goes back to where it was.
   useEffect(() => {
-    panel.current?.querySelector<HTMLButtonElement>("button[data-keep]")?.focus();
+    // Without scrolling: in a window too short for the whole question, it is read from its top.
+    panel.current
+      ?.querySelector<HTMLButtonElement>("button[data-keep]")
+      ?.focus({ preventScroll: true });
     return () => opener?.focus();
   }, [opener]);
 
@@ -107,6 +113,7 @@ export default function DowngradeDialog({
       ];
   // Everything the question says, so that a word of it that changes while it is open makes Downgrade wait again.
   const question = JSON.stringify([
+    why,
     fromLabel,
     toLabel,
     from?.monthly_credits ?? null,
@@ -132,12 +139,17 @@ export default function DowngradeDialog({
         aria-labelledby={titleId}
         aria-describedby={bodyId}
         onKeyDown={keepTabInside}
-        className="w-[440px] max-w-[92vw] rounded-xl border border-edge bg-panel p-6 text-ink shadow-2xl"
+        className="max-h-full w-[440px] max-w-[92vw] overflow-y-auto rounded-xl border border-edge bg-panel p-6 text-ink shadow-2xl"
       >
         <h2 id={titleId} className="text-lg font-semibold tracking-tight text-ink">
           {`Downgrade to ${toLabel}?`}
         </h2>
         <div id={bodyId} className="mt-3 space-y-3 text-sm leading-normal text-ink">
+          {why && (
+            <p role="alert" className="for-person border-l-2 border-red-400 pl-2">
+              {why}
+            </p>
+          )}
           {from && (
             <p className="font-semibold">
               {`Credits each month: ${formatCredits(from.monthly_credits)} → ${formatCredits(to?.monthly_credits ?? 0)}`}
