@@ -9,7 +9,14 @@ import { create } from "zustand";
 import { fetchProfile, verifyAccess, type Profile } from "../api/auth";
 import { apiBase } from "../api/config";
 import { identityEpoch } from "../api/identity";
-import { confirmedAccount, sessionSettled, setSessionChecker } from "../api/sessionGate";
+import {
+  confirmedAccount,
+  resumedWork,
+  sessionHeld,
+  sessionSettled,
+  setSessionChecker,
+  type Work,
+} from "../api/sessionGate";
 import { clearUsage, refreshUsage } from "../api/usage";
 
 export type AuthStatus = "checking" | "unlocked" | "locked" | "offline";
@@ -33,6 +40,9 @@ interface AuthState {
   profileFor: ProfileScope | null;
   /** The sign-in /me is being read for right now; null when nothing is on its way. */
   profileAsked: ProfileScope | null;
+  /** How many checks of the saved sign-in are out: verify() here, and a renewal of the session before one (AuthProvider). Until they
+   *  have answered, who is signed in may not be known yet, also when `status` already says offline. */
+  checksPending: number;
   /** This device holds a stored session it just cannot verify. Only meaningful with
    *  `offline`: it is what separates "you are signed in, the server is down" from
    *  "we have no idea who you are". */
@@ -53,12 +63,24 @@ interface AuthState {
 /** The checks that are out, each for the server and the sign-in it was asked under. */
 const checksOut = new Set<ProfileScope>();
 
+/** A check of the saved sign-in has started; call what comes back once it has answered, whatever it said (again does nothing). */
+export function holdSignInCheck(): () => void {
+  useAuth.setState((s) => ({ checksPending: s.checksPending + 1 }));
+  let out = true;
+  return () => {
+    if (!out) return;
+    out = false;
+    useAuth.setState((s) => ({ checksPending: Math.max(0, s.checksPending - 1) }));
+  };
+}
+
 export const useAuth = create<AuthState>((set) => ({
   status: "checking",
   account: null,
   profile: null,
   profileFor: null,
   profileAsked: null,
+  checksPending: 0,
   hasStoredSession: false,
   early: false,
   verify: async () => {
@@ -68,6 +90,7 @@ export const useAuth = create<AuthState>((set) => ({
     // ONLY the gate check decides the status. A failure loading the profile or the balance is
     // cosmetic and must never read as "the server is unreachable" and lock the app.
     let ok: boolean | null; // null: the server could not be reached
+    const answered = holdSignInCheck(); // over once the verdict is written down below, before /me is asked
     checksOut.add(asked);
     try {
       ok = await verifyAccess();
@@ -83,11 +106,13 @@ export const useAuth = create<AuthState>((set) => ({
     if (asked.server !== apiBase() || asked.epoch !== identityEpoch()) {
       if (asked.server !== apiBase() && useAuth.getState().status === "checking")
         void useAuth.getState().verify();
+      answered(); // after the check asked again, so that nothing waiting sees a gap between the two
       return;
     }
     if (ok === null) {
       sessionSettled("unreachable");
       set({ status: "offline" }); // server unreachable — local editing still works
+      answered();
       return;
     }
     // Requests held for the confirmation go first, so the profile and the balance read below are not queued behind it.
@@ -103,6 +128,7 @@ export const useAuth = create<AuthState>((set) => ({
       ...(ok ? { profileAsked: asked } : {}),
       ...(left ? { profile: null, profileFor: null } : {}),
     });
+    answered();
     // The balance belongs to the identity, so every transition that changes who
     // we are must move it — not just the meter's mount. Signing in mid-session
     // left the readout blank until a reload; a revoked token left the previous
@@ -191,27 +217,65 @@ export function isSignedOutGate(
   return s.status === "locked" || (s.status === "offline" && !s.hasStoredSession);
 }
 
+/** Who is signed in, as far as it is known: the account the server's check confirmed, else the one /me named. */
+export function signedInAccount(
+  s: Pick<AuthState, "account" | "profile"> = useAuth.getState(),
+): string | null {
+  return s.account ?? s.profile?.user_id ?? null;
+}
+
 /** An editor that opened before its saved session was confirmed (src/api/earlyStart.ts) does not know whose account it
- *  works for until the check answers and /me names it. What depends on that (an export's branding) waits for it, for
- *  at most `ms` or until `signal` aborts, and then goes on with what is known. Never rejects. Anywhere else, and once
- *  nothing more is on its way, it resolves at once. */
-export function whenAccountKnown(ms: number, signal?: AbortSignal): Promise<void> {
-  const unknown = (s: AuthState) =>
-    s.status === "checking" || (s.status === "unlocked" && !s.profile && s.profileAsked !== null);
-  const now = useAuth.getState();
-  if (!now.early || !unknown(now) || signal?.aborted) return Promise.resolve();
+ *  works for until the check answers. What depends on that (an export's branding, for `work`) waits for a check that is
+ *  out for as long as it takes, or until `signal` aborts; `onWait` hears when such a wait starts and ends. With no check
+ *  out, what is still due (/me on the web) is waited for at most `ms`. Never rejects. With nothing to wait for, it
+ *  resolves at once. */
+export function whenAccountKnown(
+  ms: number,
+  signal?: AbortSignal,
+  work?: Work,
+  onWait?: (waiting: boolean) => void,
+): Promise<void> {
+  const unknown = (s: AuthState) => {
+    if (authBypassed() || isSignedOutGate(s)) return false;
+    const who = signedInAccount(s);
+    // A check is out and nobody the export could be for is confirmed yet, whatever the status says by now: a start
+    // shows Offline after 15 s with its check still out (AuthProvider).
+    if (s.checksPending > 0) {
+      const owner = resumedWork(work);
+      if (who === null || (owner !== null && sessionHeld(owner))) return true;
+    }
+    return (
+      s.early &&
+      (s.status === "checking" ||
+        (s.status === "unlocked" && who === null && s.profileAsked !== null))
+    );
+  };
+  if (!unknown(useAuth.getState()) || signal?.aborted) return Promise.resolve();
+  onWait?.(true);
   return new Promise<void>((resolve) => {
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let due = false;
     let unsubscribe = () => {};
     const finish = () => {
       clearTimeout(timer);
       unsubscribe();
       signal?.removeEventListener("abort", finish);
+      onWait?.(false);
       resolve();
     };
-    timer = setTimeout(finish, ms);
-    unsubscribe = useAuth.subscribe((s) => {
-      if (!unknown(s)) finish();
+    const arm = () => {
+      clearTimeout(timer);
+      due = false;
+      timer = setTimeout(() => {
+        due = true;
+        if (useAuth.getState().checksPending === 0) finish();
+      }, ms);
+    };
+    arm();
+    unsubscribe = useAuth.subscribe((s, before) => {
+      // A yes has just had /me asked: it gets `ms` of its own, after a check that can have taken longer than that.
+      if (s.profileAsked !== null && s.profileAsked !== before.profileAsked) arm();
+      if (!unknown(s) || (due && s.checksPending === 0)) finish();
     });
     signal?.addEventListener("abort", finish, { once: true });
   });
