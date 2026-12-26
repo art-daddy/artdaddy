@@ -37,7 +37,8 @@ export type EncoderKind = "x264" | "x264_fast" | ChipMaker;
 export type X264Threads = 1 | 2 | 4;
 
 /** The id names x264's pinned thread count, so each count keeps its own measurements: four threads read a run at the count before them only
- *  while they have no time of their own, and the leaner counts never read four's (exportOptions.ts `estimateExport`; art-daddy/backlog#596). */
+ *  while they have no time of their own, and the leaner counts never read four's as their own: this PC's pace reads it only carried by the
+ *  most the count before took longer (exportOptions.ts `estimateExport`, `FOUR_THREADS_CARRY`; art-daddy/backlog#596, #366). */
 export function encoderIdFor(
   input:
     | { kind: "x264"; threads: X264Threads | null }

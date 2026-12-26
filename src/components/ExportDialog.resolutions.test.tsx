@@ -14,7 +14,11 @@ import { useEditor } from "../store/editor";
 import { useExportJob } from "../store/exportJob";
 import { __resetExportAsk } from "../timeline/exportAsk";
 import { decideExportEncoder, type ExportEncoderDecision } from "../timeline/exportChoice";
-import { EXPORT_SPEED_REVISION, type ExportCalibration } from "../timeline/exportOptions";
+import {
+  EXPORT_SPEED_REVISION,
+  FEW_EXPORTS,
+  type ExportCalibration,
+} from "../timeline/exportOptions";
 import { emptyTimeline, type Timeline } from "../timeline/model";
 import type { RenderWorkload } from "../timeline/renderPlan";
 
@@ -506,12 +510,15 @@ describe("the estimate and the app's question, after a pick has fallen back", ()
   });
   const askedAbout = () =>
     vi.mocked(decideExportEncoder).mock.calls.map(([question]) => question.settings.resolution);
+  /** Enough exports of exactly one kind for their time to be said as sure, with the file's size (exportOptions.ts `sureOfKind`). */
+  const sure = (one: ExportCalibration): ExportCalibration[] =>
+    Array.from({ length: FEW_EXPORTS }, () => one);
 
   it("are for Same as project, and the app is never asked about a size that is not on offer", async () => {
     useExportJob.setState({
       calibrations: [
-        measured({ width: 1920, height: 1080 }, 150, 48_000_000),
-        measured({ width: 1280, height: 720 }, 70, 20_000_000),
+        ...sure(measured({ width: 1920, height: 1080 }, 150, 48_000_000)),
+        ...sure(measured({ width: 1280, height: 720 }, 70, 20_000_000)),
       ],
     });
     const view = render(dialog(project(1920, 1080)));

@@ -18,7 +18,7 @@ const caseBlind = (path: string): boolean => /^([A-Za-z]:|[\\/]{2}[^\\/])/.test(
  *  wrote it, when the export went there. Where it really went when it did not (the question about the room for the
  *  file lets them choose another folder, and a file already in the folder they chose makes the name numbered): the
  *  queue's own record of it, written the way their system writes a path. With nothing chosen (the web build has no
- *  Save As) the place as it was given. Null when neither is known. */
+ *  Save As) the place the export went, written that way too. Null when neither is known. */
 export function savedToPath(
   chosen: string | null | undefined,
   actual: string | null | undefined,
@@ -26,7 +26,7 @@ export function savedToPath(
   const picked = chosen?.trim() ? chosen : null;
   const real = actual?.trim() ? actual : null;
   if (!real) return picked;
-  if (!picked) return real;
+  if (!picked) return displayFolder(real);
   const lower = caseBlind(picked) || caseBlind(real);
   const sameName = lower
     ? leafOf(picked).toLowerCase() === leafOf(real).toLowerCase()

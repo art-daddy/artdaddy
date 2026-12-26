@@ -1,7 +1,7 @@
 // Waking the agent when background work lands.
 //
 // A generation finishes long after the turn that started it ended, so its result has to re-enter
-// the conversation from outside. Five rules decide when:
+// the conversation from outside. Six rules decide when:
 //
 //   this chat only - the wake says "background work YOU started has finished ... continue what you
 //                  were doing", so it may only fire for work THIS chat started. Two other drivers
@@ -22,7 +22,11 @@
 //                  told were not ready) is asked at the moment of delivery, not when it was queued: a draft
 //                  the person began meanwhile, an empty balance or the hourly cap decide then. The answer is
 //                  deliver, hold (it stays queued until something flushes again) or drop. A job of any other
-//                  kind is never asked and never held: exports and generations behave as they always did.
+//                  kind is never asked.
+//   its account  - a wake is a billed round of whoever is signed in. A job that says whose work it was (`work`) is
+//                  told to the chat only while the server has confirmed that account, and waits for it until then.
+import { onSessionConfirmed, sessionHeld, type Work } from "../api/sessionGate";
+
 export interface SettledJob {
   id: string;
   tool: string;
@@ -32,6 +36,8 @@ export interface SettledJob {
    *  submitter that cannot say defaults to "elsewhere" — the fail-safe direction (a missed wake
    *  costs a message, a wrong one costs a billed round that edits the project). */
   startedBy: "chat" | "elsewhere";
+  /** Whose work it was (see "its account" above). Absent: whoever has the chat open. */
+  work?: Work;
   /** A kind with its own delivery rules (see "guarded" above). Absent: an export or a generation. */
   kind?: "words";
   media_refs?: string[];
@@ -64,6 +70,7 @@ const queued = new Map<string, SettledJob[]>();
 const timers = new Map<string, ReturnType<typeof setTimeout>>();
 const sinks = new Map<string, JobSink>();
 const settledListeners = new Set<(projectDir: string, job: SettledJob) => void | Promise<void>>();
+let stopWatchingSession: (() => void) | null = null;
 
 export function subscribeJobSettled(
   listener: (projectDir: string, job: SettledJob) => void | Promise<void>,
@@ -77,6 +84,9 @@ export function subscribeJobSettled(
 /** Attach a project's chat. Delivers anything that landed while it was away. */
 export function registerJobSink(projectDir: string, sink: JobSink): void {
   sinks.set(projectDir, sink);
+  stopWatchingSession ??= onSessionConfirmed(() => {
+    for (const dir of [...sinks.keys()]) flushJobNotes(dir);
+  });
   flushJobNotes(projectDir);
 }
 
@@ -118,11 +128,12 @@ export function flushJobNotes(projectDir: string): void {
   const sink = sinks.get(projectDir);
   const q = queued.get(projectDir);
   if (!sink || !q?.length || !sink.isIdle()) return;
-  // A job with a kind is asked now, one by one; a held one waits for the next flush.
+  // Whose work it was, and a job with a kind, are asked now, one by one; a held one waits for the next flush.
   const now: SettledJob[] = [];
   const later: SettledJob[] = [];
   for (const j of q) {
-    const verdict = j.kind && sink.admit ? sink.admit(j) : "deliver";
+    const verdict =
+      j.work && sessionHeld(j.work) ? "hold" : j.kind && sink.admit ? sink.admit(j) : "deliver";
     if (verdict === "deliver") now.push(j);
     else if (verdict === "hold") later.push(j);
   }
@@ -144,4 +155,6 @@ export function __resetJobNotes(): void {
   timers.clear();
   queued.clear();
   sinks.clear();
+  stopWatchingSession?.();
+  stopWatchingSession = null;
 }

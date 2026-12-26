@@ -37,7 +37,9 @@ import { useExportJob, liveFeedOf } from "../store/exportJob";
 import { beginSessionActivity } from "../observability/crashWatch";
 import { recordStaging, releaseStaging } from "./exportStaging";
 import { newestProgressBlock } from "./ffmpegProgress";
+import { apiBase } from "../api/config";
 import { exportOwnerNow } from "../api/exportOwner";
+import { workOfAccount } from "../api/sessionGate";
 import { setExportsBusy } from "../tools/workGate";
 import { projectKeyOfDir } from "../tools/dataRoot";
 import { resolveExportResources, type ExportResources } from "../platform/host";
@@ -90,6 +92,8 @@ import {
   expectationOf,
   peakSamples,
   roomNeeded,
+  shownEstimate,
+  sureOfKind,
   type ExportAssessment,
   type ExportCalibration,
   type ExportEstimates,
@@ -140,6 +144,9 @@ import {
   SleepWatch,
   STAGE_CODES,
   STANDSTILL_SECONDS,
+  agreedSpanMs,
+  markClocks,
+  type ClockMark,
   type StallKind,
 } from "./exportTrace";
 import {
@@ -209,6 +216,14 @@ const stories = new Map<string, ExportStory>();
  *  started again is the same export to the person, so its hours go on from there, and a Keep going holds for it. */
 const longRuns = new Map<string, { ranMs: number; keptGoing: boolean }>();
 const longRunKey = (jobId: string): string => attempts.chainOf(jobId)[0] ?? jobId;
+
+/** The exports of this page that are on the PC, by job id, from the start of each one's run until its file is saved (or its run has
+ *  failed or been cancelled): whether it is still rendering, and whether another started beside it while it rendered (`inRender`) or
+ *  while its file was checked and saved (`afterRender`). Exports render one at a time, but the next one's render starts as soon as the
+ *  last one's process is over, while that one's file is still checked (a decode of the whole file) and saved, and a copy runs beside
+ *  either. Neither run's time then says this PC's pace to the person (exportOptions.ts `paceSeconds`); the app decides with it as
+ *  before (art-daddy/backlog#366). */
+const onThePc = new Map<string, { rendering: boolean; inRender: boolean; afterRender: boolean }>();
 
 /** Serializes encodes across every project in the process. */
 let queueTail: Promise<unknown> = Promise.resolve();
@@ -489,11 +504,15 @@ export interface ExportRecord {
   cancelling?: boolean;
   /** The setting the export runs at when it is below the normal one (exportPlan.ts), so the card can say so. */
   rung?: 1 | 2;
-  /** What the export is expected to take, worked out once as it was admitted ({@link estimateOf}): what the card says
+  /** What the export is expected to take, worked out once as it was admitted ({@link estimateRead}'s shown estimate): what the card says
    *  under the status line for the whole run. Absent for an export nothing describes (a copy, one adopted after a
-   *  restart), which is then said nothing about. A guess is kept (the slow watch and the automatic restart read it); the card
+   *  restart), which is then said nothing about. A guess is kept (the help banner's slow watch reads it); the card
    *  leaves it out, and so does an assistant's list and answer (`expectationForAssistant`, exportWords.ts). */
   expected?: Expectation;
+  /** The decision estimate's time when the export was admitted (exportOptions.ts `estimateExport`, or the held honest time; staging's
+   *  `expected.seconds`, exactly): what the app's own restart judges a route's length on. `expected` is what a person reads, and the
+   *  correction it carries never moves the restart (art-daddy/backlog#366). Absent where `expected` would have had no time. */
+  decisionSeconds?: number;
   /** The honest estimate the export was admitted with: its range and where the number came from. `expected` carries its central value for the
    *  readers that only need a number. Absent when the new estimate is off or could not be made. */
   estimate?: HonestEstimate;
@@ -1683,6 +1702,12 @@ async function reportSettledExport(
     /** The run's time, as `elapsedMs` measures it, was the export working: its watch saw it working until the render ended
      *  (RunWatch.timedWork) and the PC did not sleep through the check and the saving after it (art-daddy/backlog#366). */
     timed?: boolean;
+    /** Another export was on the PC beside this one from its run's start until its file was saved. */
+    overlapped?: boolean;
+    /** The span of `elapsedMs` by the monotonic clock: null when the wall clock and the monotonic one disagree about it (exportTrace.ts
+     *  `agreedSpanMs`), absent for an export no watch followed. Like `overlapped`, it changes only what a person reads of this PC's pace
+     *  (exportOptions.ts `paceSeconds`), never what the app decides with. */
+    workMs?: number | null;
   },
 ): Promise<void> {
   try {
@@ -1705,14 +1730,17 @@ async function reportSettledExport(
       outcome.status === "done"
         ? (outcome.finalSizeBytes ?? (await spec.store.byteSize(spec.destPath)) ?? 0)
         : 0;
-    // What the estimate learns: this run's time, as this PC's pace for that kind of project. The estimator keeps the MAXIMUM
-    // of the matching samples, so one run whose time was not the export working would make every later estimate for that
-    // kind of project read as hours or days (art-daddy/backlog#366). Only a run this page watched from its start to its end,
+    // What the estimate learns: this run's time, as this PC's pace. The estimate reads the upper middle of what this PC's
+    // exports say (exportOptions.ts; the MAXIMUM of the matching samples before, and still behind the switch in estimateRule.ts),
+    // so one run whose time was not the export working, while its kind has two runs or fewer, would make every later estimate
+    // read as hours or days (art-daddy/backlog#366). Only a run this page watched from its start to its end,
     // and saw working all along, teaches it (`timed`): not one that stood still long enough to be asked about or waited (a
     // shorter standstill with its processes idle), one past the four-hour question or one the PC slept through (the check and
     // the saving included), and not one a later launch finished (`recovered`: its elapsed time spans however long the app was
-    // closed) or a reloaded page took over (no watch saw its run). What it learns says so (`timing`), with its longest
-    // standstill, when it had one the watch could not call waiting: a later export of its kind can disprove the time that explains.
+    // closed) or a reloaded page took over (no watch saw its run). What it learns says so (`timing`), with its longest standstill, when
+    // it had one the watch could not call waiting: a later export of its kind can disprove the time that explains. A run another export
+    // shared the PC with, or one whose two clocks disagree, is learned as before, for what the app decides with; what a person reads as
+    // this PC's pace takes none of it, or the time the monotonic clock measured (`paceSeconds`).
     if (
       outcome.status === "done" &&
       !spec.copyOf &&
@@ -1723,9 +1751,18 @@ async function reportSettledExport(
     ) {
       const queuedMs = native?.started_at ? Math.max(0, native.started_at - native.queued_at) : 0;
       const standstill = spec.story?.longestGapS ?? 0;
+      // Absent where it says nothing `elapsedSeconds` does not: the wall clock was within a second of the monotonic one.
+      const paceMs =
+        outcome.overlapped === true || outcome.workMs === null
+          ? 0
+          : typeof outcome.workMs === "number" &&
+              Math.abs(outcome.elapsedMs - outcome.workMs) >= 1000
+            ? Math.max(0, outcome.workMs - queuedMs)
+            : undefined;
       useExportJob.getState().rememberCalibration({
         ...spec.meta.calibration,
         elapsedSeconds: Math.max(0, outcome.elapsedMs - queuedMs) / 1000,
+        ...(paceMs !== undefined ? { paceSeconds: paceMs / 1000 } : {}),
         finalBytes: size,
         memoryBytes: facts.residentPeakBytes ?? null,
         temporaryBytes: facts.temporaryPeakBytes ?? null,
@@ -1827,6 +1864,7 @@ async function reportSettledExport(
 export function __resetExportQueue(): void {
   stories.clear();
   longRuns.clear();
+  onThePc.clear();
   retries.clear();
   reserved.clear();
   inflight.clear();
@@ -1891,36 +1929,52 @@ function workloadOf(spec: ExportSpec): RenderWorkload {
  *  not. The ONE reading of the estimate: the pre-start check and the expectation the export is admitted with both come
  *  from here, so what a person was told before it started and what the card says while it runs cannot disagree. Nothing
  *  for an export no plan describes (a copy). With the new estimate on, the time is the honest one (see estimateAdmission.ts):
- *  the sizes and the memory are still 0.27.0's. `legacy` is 0.27.0's figures alone (see {@link estimateOf}). */
+ *  the sizes and the memory are still 0.27.0's. `legacy` is 0.27.0's figures alone (see {@link estimateOf}). `estimates` and `legacy`
+ *  are decision estimates (exportOptions.ts `estimateExport`): the check, its questions and the restart read them. `shown` is what a
+ *  person reads of the same export (the card, the assistant, the help banner): this PC's corrected time (`shownEstimate`), or the
+ *  honest one where the new estimate is on, which is already both. */
 function estimateRead(spec: ExportSpec): {
   estimates: ExportEstimates;
   read: Admission3c;
   legacy: ExportEstimates;
+  shown: ExportEstimates;
 } {
   const descriptor = spec.meta?.calibration;
   if (!descriptor) {
     const none = { memoryBytes: null, temporaryBytes: null, finalBytes: null, seconds: null };
-    return { estimates: none, read: NOT_ADMITTED_3C, legacy: none };
+    return { estimates: none, read: NOT_ADMITTED_3C, legacy: none, shown: none };
   }
   const workload = workloadOf(spec);
+  const history = useExportJob.getState().calibrations;
   const legacy = estimateExport(
     workload,
     descriptor.output,
     descriptor.quality,
     descriptor.engine,
-    useExportJob.getState().calibrations,
+    history,
     descriptor.encoder,
   );
+  const honest = withHonestTime(legacy, {
+    workload,
+    output: descriptor.output,
+    quality: descriptor.quality,
+    engine: descriptor.engine,
+    encoder: descriptor.encoder,
+    rung: descriptor.rung,
+  });
   return {
-    ...withHonestTime(legacy, {
-      workload,
-      output: descriptor.output,
-      quality: descriptor.quality,
-      engine: descriptor.engine,
-      encoder: descriptor.encoder,
-      rung: descriptor.rung,
-    }),
+    ...honest,
     legacy,
+    shown: honest.read.v2
+      ? honest.estimates
+      : shownEstimate(
+          workload,
+          descriptor.output,
+          descriptor.quality,
+          descriptor.engine,
+          history,
+          descriptor.encoder,
+        ),
   };
 }
 
@@ -1928,10 +1982,29 @@ function estimateRead(spec: ExportSpec): {
  *  figure for its time: the hard warning that it cannot finish inside the PC's execution limit reads it as it always did
  *  (the honest one prices the gentler setting, or the slower encoder after a chip failure, it goes to). Its time raises
  *  no heads-up whatever the figure ({@link raisedFor}). Its card and the assistant still say the honest time (the record
- *  is made from {@link estimateRead}). */
-function estimateOf(spec: ExportSpec): ExportEstimates {
-  const { estimates, legacy } = estimateRead(spec);
-  return spec.restart?.kind === "auto" ? legacy : estimates;
+ *  is made from {@link estimateRead}).
+ *  `sure`: whether that time may be said without "a rough guess": it comes from enough of this PC's exports of exactly its
+ *  kind, the one rule the Export dialog's line also says its time by (exportOptions.ts `sureOfKind`). The honest estimate,
+ *  held off in this build, keeps its own meaning: its basis. Both come from ONE reading of the estimate, so the check reads
+ *  it once per export, as it did before the words had a label (an estimate that fails to be worked out stops the check where
+ *  it always did, and the admission's own reading is the next one). */
+function estimateOf(spec: ExportSpec): { estimates: ExportEstimates; sure: boolean } {
+  const { estimates, legacy, read } = estimateRead(spec);
+  const auto = spec.restart?.kind === "auto";
+  const descriptor = spec.meta?.calibration;
+  const sure = !descriptor
+    ? false
+    : !auto && read.v2
+      ? estimates.secondsGuessed !== true
+      : sureOfKind(
+          workloadOf(spec),
+          descriptor.output,
+          descriptor.quality,
+          descriptor.engine,
+          useExportJob.getState().calibrations,
+          descriptor.encoder,
+        );
+  return { estimates: auto ? legacy : estimates, sure };
 }
 
 /** What the check found for one export, as far as it may be raised. A copy renders nothing: it has no size, rate or length to be outside what ArtDaddy was
@@ -1958,6 +2031,7 @@ async function measurePreflight(
 ): Promise<Preflight> {
   const checks: ExportAssessment[] = [];
   const snapshots: ExportResources[] = [];
+  const sure: boolean[] = [];
   for (const spec of specs) {
     if (spec.submissionSignal?.aborted || !spec.store.sessionLive()) return refuse("cancelled");
     const resources = await resolveExportResources(spec.destPath, spec.submissionSignal);
@@ -1965,7 +2039,9 @@ async function measurePreflight(
     spec.story?.noteMachine(resources);
     const workload = workloadOf(spec);
     const descriptor = spec.meta?.calibration;
-    const estimates = estimateOf(spec);
+    const judged = estimateOf(spec);
+    const estimates = judged.estimates;
+    sure.push(judged.sure);
     // The plan the check reads is the one of the rung the command was CAPTURED at (it cannot change now). It holds no export for
     // memory (the owner, 16 Dec 2026: "dont pause exports on low memory, let the pc handle it"); it says only whether this PC measured
     // anything like the export. A command that spends no extra memory for speed is read with what today's command measured (render.ts
@@ -2044,6 +2120,7 @@ async function measurePreflight(
       movable: specs.length === 1 && specs[0].movable === true,
       seconds,
       secondsGuessed: checks.some((check) => check.estimates.secondsGuessed === true),
+      secondsSure: sure.every(Boolean),
       executionLimitSeconds: least(snapshots.map((snapshot) => snapshot.budgets.executionSeconds)),
     },
   };
@@ -2566,13 +2643,16 @@ async function admitExport(
   // It is information, so working it out can fail without stopping an export that has already been checked and
   // admitted.
   let expected: Expectation | undefined;
+  let decisionSeconds: number | undefined;
   let admission: Admission3c = NOT_ADMITTED_3C;
   try {
     const read = estimateRead(spec);
-    expected = expectationOf(read.estimates) ?? undefined;
+    expected = expectationOf(read.shown) ?? undefined;
+    decisionSeconds = expectationOf(read.estimates)?.seconds;
     admission = read.read;
   } catch {
     expected = undefined;
+    decisionSeconds = undefined;
     admission = NOT_ADMITTED_3C;
   }
   records.push({
@@ -2594,6 +2674,7 @@ async function admitExport(
       ? { encoder: spec.meta.choice.encoder, reason: spec.meta.choice.reason }
       : {}),
     ...(expected ? { expected } : {}),
+    ...(decisionSeconds !== undefined ? { decisionSeconds } : {}),
     ...(expected && admission.honest
       ? { estimate: admission.honest.estimate, estimateClass: admission.honest.pcClass }
       : {}),
@@ -2671,6 +2752,8 @@ interface RunOutcome {
 
 async function encode(spec: ExportSpec, ledger: Ledger, jobId: string, key: string): Promise<void> {
   const startedAt = Date.now();
+  // The same moment on the monotonic clock too, for what a person reads of this run's time (exportOptions.ts `paceSeconds`).
+  const startMark = markClocks();
   const staged = spec.stagePath !== spec.destPath;
   const signal = controllers.get(jobId)?.signal ?? new AbortController().signal;
   const story = spec.story;
@@ -2695,6 +2778,13 @@ async function encode(spec: ExportSpec, ledger: Ledger, jobId: string, key: stri
   const begin = (): void => {
     if (begun) return;
     begun = true;
+    // From here this export shares the PC with whatever else is on it, and they with it.
+    const beside = onThePc.size > 0;
+    for (const other of onThePc.values()) {
+      if (other.rendering) other.inRender = true;
+      else other.afterRender = true;
+    }
+    onThePc.set(jobId, { rendering: true, inRender: beside, afterRender: false });
     patch(jobId, { ranAt: Date.now() });
     if (!story) return;
     const waited = Math.round(
@@ -2762,6 +2852,8 @@ async function encode(spec: ExportSpec, ledger: Ledger, jobId: string, key: stri
     if (watchTimer !== undefined) clearInterval(watchTimer);
     watchTimer = undefined;
     if (renderEndedAt === undefined) renderEndedAt = Date.now();
+    const mine = onThePc.get(jobId);
+    if (mine) mine.rendering = false;
     endHelp3c(jobId);
     if (story?.watch && story.longestGapS === undefined) {
       story.longestGapS = story.watch.finish();
@@ -2874,9 +2966,11 @@ async function encode(spec: ExportSpec, ledger: Ledger, jobId: string, key: stri
       story,
       renderEndedAt,
       afterRender,
+      startMark,
     });
   } finally {
     if (afterTimer !== undefined) clearInterval(afterTimer);
+    onThePc.delete(jobId);
   }
 }
 
@@ -2910,6 +3004,8 @@ interface Settle {
   /** Watches the PC from the render's end through the check and the saving, which the estimate learns as part of the export's time
    *  (absent for an export no watch followed). */
   afterRender?: SleepWatch;
+  /** The export's start on both clocks ({@link markClocks}; absent for an adopted export, which no watch followed). */
+  startMark?: ClockMark;
 }
 
 /** Commit the file, then the project's records. The one path for an export this page ran and for
@@ -2991,6 +3087,10 @@ async function settle(x: Settle): Promise<void> {
       );
     }
   }
+  // The file is saved, or the run is over: an export that starts from here does not share the PC with this one. What shared it with
+  // this one is read now, for what a person is told of this PC's pace below.
+  const shared = onThePc.get(x.jobId);
+  onThePc.delete(x.jobId);
   // What the app process kept of a failed run (all it printed, its own word on how the encoder ended, and the evidence of the step it
   // failed on alone): the one rule for a failure the graphics chip can cause reads that step's, for every export that failed, a clip
   // of a call or an export a later page adopted included. And the decision to start the export again by itself wants the whole of it
@@ -3141,6 +3241,10 @@ async function settle(x: Settle): Promise<void> {
       percentDone: error ? (live ? Math.round(producedFraction(live) * 100) : 0) : 100,
       // Read with the elapsed time above: the watch's word on the render, and no sleep of the PC since it ended.
       timed: x.story?.timedWork === true && x.afterRender?.slept() === false,
+      // Read with them too: whether another export was on the PC beside this one from its run's start until its file was saved, and the
+      // same span on the monotonic clock.
+      overlapped: shared?.inRender === true || shared?.afterRender === true,
+      workMs: x.startMark ? agreedSpanMs(x.startMark, markClocks()) : undefined,
     });
     beacons.add(beacon);
     void beacon.finally(() => beacons.delete(beacon));
@@ -3165,6 +3269,8 @@ async function settle(x: Settle): Promise<void> {
           label: `the export ${x.filename}`,
           status: error ? "failed" : "done",
           startedBy: x.startedBy,
+          // Told to whoever asked for it. One nobody can be named for is told to nobody.
+          work: workOfAccount(apiBase(), x.owner ?? x.meta?.owner ?? ""),
           ...(error
             ? { error, ...failureForAssistant(error, chipFailure !== null) }
             : {
@@ -3302,7 +3408,7 @@ function startRestart(
       producedFraction: live ? producedFraction(live) : Number.NaN,
       elapsedSeconds: Math.max(0, Math.round((now - x.startedAt) / 1000)),
       activeSeconds: Math.max(0, Math.round((now - (record?.ranAt ?? x.startedAt)) / 1000)),
-      expectedSeconds: record?.expected?.seconds ?? null,
+      expectedSeconds: record?.decisionSeconds ?? null,
     },
     machine: {
       freeBytes: run.freeBytes,

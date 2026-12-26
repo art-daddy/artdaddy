@@ -7,6 +7,7 @@
 // other, and is checked against it a last time right before the request leaves (after the token and every other await
 // of the request): a change of server or account in between, or billing closing, sends nothing.
 import { authedFetch, notifyAuthFailure } from "../api/auth";
+import { accountFetch } from "../api/sessionGate";
 import { BillingError, errorFromResponse } from "./errors";
 import {
   BillingParseError,
@@ -46,7 +47,7 @@ async function call<T>(
       },
       (url, init) => {
         assertBilling(grant); // the last moment before it leaves
-        return fetch(url, init);
+        return accountFetch(url, init);
       },
     );
   } catch (e) {

@@ -5,6 +5,7 @@
 // in now", and it never throws: nothing that decides an owner may be able to fail an export.
 import { useAuth } from "../store/auth";
 import { lastKnownUser } from "./exportOutbox";
+import { accountOfWork, type Work } from "./sessionGate";
 
 type SessionUserReader = () => string | null;
 let sessionUserReader: SessionUserReader | null = null;
@@ -34,4 +35,11 @@ export function signedInUser(): string {
  *  this device last saw signed in. Empty when nobody is known. */
 export function exportOwnerNow(): string {
   return signedInUser() || lastKnownUser();
+}
+
+/** The account whose call asked for an export (`work`, the call's own). An export is planned for a while before it is
+ *  submitted, and the account signed in by then may be another. Undefined when the call does not say: then
+ *  {@link exportOwnerNow} answers as it is submitted. */
+export function exportOwnerOf(work: Work | undefined): string | undefined {
+  return accountOfWork(work) || undefined;
 }

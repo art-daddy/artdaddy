@@ -36,7 +36,7 @@ import { endProjectSession } from "../tools/coordinator";
 import { useExportJob } from "../store/exportJob";
 import { useAuth } from "../store/auth";
 import { formatActivityMark } from "./exportActivity";
-import { EXPORT_SPEED_REVISION, type ExportCalibration } from "./exportOptions";
+import { EXPORT_SPEED_REVISION, FEW_EXPORTS, type ExportCalibration } from "./exportOptions";
 import { roundTimeLeft } from "./exportTimeLeft";
 import * as options from "./exportOptions";
 import { attempts } from "./exportAttempts";
@@ -252,10 +252,12 @@ describe("required export preflight", () => {
     budgets: { memoryBytes: 4e9, temporaryBytes: 500, executionSeconds: 28800 },
   };
 
-  /** Submit one in-scope export and report what the user was asked, and whether it then started. */
+  /** Submit one in-scope export and report what the user was asked, and whether it then started. `times`: how many such exports this PC
+   *  has made (`history`), one when left out. */
   async function submitAsked(opts: {
     fps?: number;
     history?: Partial<ExportCalibration>;
+    times?: number;
     scratch?: number;
     duration?: number;
     size?: { width: number; height: number };
@@ -268,16 +270,14 @@ describe("required export preflight", () => {
     });
     useExportJob.setState({
       calibrations: opts.history
-        ? [
-            {
-              ...calibration,
-              elapsedSeconds: 10,
-              finalBytes: 100,
-              memoryBytes: 100,
-              temporaryBytes: 10,
-              ...opts.history,
-            },
-          ]
+        ? Array.from({ length: opts.times ?? 1 }, () => ({
+            ...calibration,
+            elapsedSeconds: 10,
+            finalBytes: 100,
+            memoryBytes: 100,
+            temporaryBytes: 10,
+            ...opts.history,
+          }))
         : [],
     });
     let shown: { message: string; warning: boolean } | undefined;
@@ -396,14 +396,25 @@ describe("required export preflight", () => {
 
     it("lets a measurement beat the guess, in both directions", async () => {
       // A small output, so storage is not what is being asked about.
-      // 10 s of video took 10 s: an hour of it is an hour, so it asks, as a measurement.
+      // 10 s of video took 10 s, on three exports like it: an hour of it is an hour, so it asks, as a measurement.
       const slow = await submitAsked({
         duration: 3600,
         history: { elapsedSeconds: 10, finalBytes: 1 },
+        times: FEW_EXPORTS,
       });
       expect(slow.shown?.warning).toBe(false);
       expect(slow.shown?.message).toContain("Estimated time: about 1 h (from earlier exports");
       expect(slow.shown?.message).not.toContain("rough guess");
+      // On one export like it the app decides the same (it asks, about the same hour), and says the hour is a rough guess: one is too few
+      // to be sure (art-daddy/backlog#366).
+      const once = await submitAsked({
+        duration: 3600,
+        history: { elapsedSeconds: 10, finalBytes: 1 },
+      });
+      expect(once.shown?.warning).toBe(false);
+      expect(once.shown?.message).toContain(
+        "Estimated time: about 1 h (a rough guess from earlier exports on this PC: too few like it to be sure)",
+      );
       // 10 s of video took 1 s: the same hour is six minutes, and the guess no longer asks.
       const quick = await submitAsked({
         duration: 3600,
@@ -445,7 +456,8 @@ describe("required export preflight", () => {
             calibration,
           },
           run: async () => {
-            vi.setSystemTime(21000);
+            // Both clocks move: what the estimate learns is the span they agree on.
+            vi.advanceTimersByTime(16_000);
             if (!succeeds) throw new Error("render failed");
             await fs.writeBytes(STAGE, new Uint8Array([1, 2, 3]));
             return {};
@@ -565,7 +577,8 @@ describe("required export preflight", () => {
           },
           run: async (_, id) => {
             await jobs.submit({ id, lane: "measurement", program: "ffmpeg", args: [], meta: {} });
-            vi.setSystemTime(21000);
+            // Both clocks move: what the estimate learns is the span they agree on.
+            vi.advanceTimersByTime(16_000);
             jobs.exit(
               id,
               0,

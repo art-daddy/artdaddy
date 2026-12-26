@@ -23,19 +23,22 @@ export function isStoppedAnswer(answer: unknown): boolean {
   );
 }
 
-/** Why a call never ran: the person sent a new message while it waited for their OK, or went back to an earlier point in
- *  the chat (a Restore Checkpoint or an undo took its turn back). */
-export type NotRunCause = "new_message" | "rewind";
+/** Why a call never ran: the person sent a new message while it waited for their OK, went back to an earlier point in
+ *  the chat (a Restore Checkpoint or an undo took its turn back), or another account signed in while it waited: an
+ *  approval is only its own account's to give (src/api/sessionGate.ts). */
+export type NotRunCause = "new_message" | "rewind" | "other_account";
 
 const NOT_RUN_REASON: Record<NotRunCause, string> = {
   new_message:
     "the user sent a new message before this call ran; call it again if the new message still needs it",
   rewind:
     "the user went back to an earlier point in the chat before this call ran; call it again if it is still needed",
+  other_account:
+    "not approved: another account signed in before this call ran, so it did not run and nothing was spent; call it again if it is still needed",
 };
 
-/** The answer of a call that never ran because the person sent a new message, or went back, while it waited for their
- *  OK. It reads like a stopped call (the person's own action), and tells the model it was not run, why, and that it
+/** The answer of a call that never ran because the person sent a new message, went back or another account signed in
+ *  while it waited for their OK. It reads like a stopped call (the person's own action), and tells the model it was not run, why, and that it
  *  may be asked for again. */
 export function notRunAnswer(cause: NotRunCause = "new_message"): {
   ok: false;

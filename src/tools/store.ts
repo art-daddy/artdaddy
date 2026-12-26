@@ -144,6 +144,29 @@ function baseName(p: string): string {
   return parts[parts.length - 1] ?? "";
 }
 
+/** Windows by the webview's agent, as tools/tauri.ts asks it. Not `platform/host`: the test setup loads this module
+ *  before a test file's mocks apply, and `host` would be loaded, unmocked, along with it. */
+function onWindows(): boolean {
+  return typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent);
+}
+
+/** The folder a write at `path` must make first, or "" where there is none to make (a bare name, or a file right at a
+ *  drive's, a share's or the filesystem's root). Windows' rules hold on Windows and for a path spelled its way; Mac and
+ *  Linux read `//x/y` as `/x/y`, an ordinary folder, and `\` as part of a name. */
+function parentDir(path: string): string {
+  const windows = onWindows() || /^([a-z]:|\\\\)/i.test(path);
+  const cut = windows
+    ? Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"))
+    : path.lastIndexOf("/");
+  if (cut <= 0) return "";
+  const parent = path.slice(0, cut).replace(windows ? /[\\/]+$/ : /\/+$/, "");
+  return windows && WINDOWS_ROOT.test(parent) ? "" : parent;
+}
+
+/** A drive, a share (`\\server\share`) or the extended spelling of one (`\\?\UNC\server\share`): nothing to make. */
+const WINDOWS_ROOT =
+  /^(?:[a-z]:|[\\/]{2}\?[\\/]UNC(?:[\\/]+[^\\/]+){0,2}|[\\/]{2}[^\\/]*(?:[\\/]+[^\\/]+)?)$/i;
+
 /** True when `ref` is a raw system path an AGENT must never supply — a bare absolute path or a
  *  `..` escape. Absolute paths are INTERNAL only; the agent deals in library refs (media id /
  *  filename) and contained project-relative paths. Single source of the agent-ref rule, shared by
@@ -153,6 +176,12 @@ function baseName(p: string): string {
 export function isUnsafeAgentRef(ref: string): boolean {
   const s = (ref ?? "").trim();
   return isAbsolute(s) || s.split(/[\\/]+/).some((seg) => seg === "..");
+}
+
+/** `path` as a native file dialog takes it. The Windows one refuses forward slashes, and the dialog plugin leaves a
+ *  share's leading `//`, so the chooser would start elsewhere. Mac and Linux get the path as it is. */
+export function dialogPath(path: string): string {
+  return onWindows() ? path.replace(/\//g, "\\") : path;
 }
 
 /** Join path segments with POSIX separators (accepted by Tauri fs on Windows). */
@@ -854,7 +883,7 @@ export class ProjectStoreAccess {
   async writeBytes(path: string, data: Uint8Array): Promise<void> {
     if (this.dead) return; // deleted project: drop the write (RF4)
     if (!this.fs.writeBytes) throw new Error("this filesystem does not support binary writes");
-    const parent = path.slice(0, path.lastIndexOf("/"));
+    const parent = parentDir(path);
     if (parent) await this.fs.mkdir(parent);
     await this.fs.writeBytes(path, data);
   }
@@ -865,7 +894,7 @@ export class ProjectStoreAccess {
   async writeBytesAtomic(path: string, data: Uint8Array): Promise<void> {
     if (this.dead) return; // deleted project: drop the write (RF4)
     if (!this.fs.writeBytes) throw new Error("this filesystem does not support binary writes");
-    const parent = path.slice(0, path.lastIndexOf("/"));
+    const parent = parentDir(path);
     if (parent) await this.fs.mkdir(parent);
     await atomicWriteBytes(this.fs, path, data);
   }
@@ -875,7 +904,7 @@ export class ProjectStoreAccess {
   async appendBytes(path: string, data: Uint8Array): Promise<boolean> {
     if (this.dead) return false;
     if (!this.fs.appendBytes) return false;
-    const parent = path.slice(0, path.lastIndexOf("/"));
+    const parent = parentDir(path);
     if (parent) await this.fs.mkdir(parent);
     await this.fs.appendBytes(path, data);
     return true;
@@ -973,7 +1002,7 @@ export class ProjectStoreAccess {
   async copyFile(src: string, dst: string): Promise<void> {
     if (this.dead) return;
     if (!this.fs.copyFile) throw new Error("this filesystem does not support copy");
-    const parent = dst.slice(0, dst.lastIndexOf("/"));
+    const parent = parentDir(dst);
     if (parent) await this.fs.mkdir(parent);
     await this.fs.copyFile(src, dst);
   }
@@ -1031,7 +1060,7 @@ export class ProjectStoreAccess {
    *  owning session closed mid-write; returns whether the write committed. */
   async writeProjectText(full: string, contents: string, guard?: () => boolean): Promise<boolean> {
     if (this.dead) return false; // deleted project: drop the write (RF4)
-    const parent = full.slice(0, full.lastIndexOf("/"));
+    const parent = parentDir(full);
     if (parent) await this.fs.mkdir(parent);
     return atomicWriteText(this.fs, full, contents, guard);
   }
