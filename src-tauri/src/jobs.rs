@@ -8064,6 +8064,87 @@ mod export_delivery_tests {
     assert!(!Path::new(&sequence.dest_path).exists());
     assert_eq!(std::fs::metadata(&sequence.stage_path).unwrap().len(), 0);
   }
+
+  type Ended = Arc<dyn Fn(ProcEvent) + Send + Sync>;
+
+  /// Hands each started job's events to the test, which ends the job when it chooses.
+  struct Handed(Mutex<std::sync::mpsc::Sender<(String, Ended)>>);
+  impl Spawner for Handed {
+    fn identity(&self, program: &str) -> Result<ArtifactIdentity, String> { NoSpawn.identity(program) }
+    fn spawn(&self, spec: &JobSpec, ended: Ended, _: Arc<Workspace>) -> Result<u32, String> {
+      self.0.lock().unwrap().send((spec.id.clone(), ended)).unwrap();
+      Ok(123)
+    }
+    fn kill(&self, _: &str, _: u32) {}
+  }
+
+  fn handed(dir: &Path) -> (Supervisor, std::sync::mpsc::Receiver<(String, Ended)>) {
+    let (sender, started) = std::sync::mpsc::channel();
+    let jobs = Supervisor::new(Arc::new(Handed(Mutex::new(sender))), Arc::new(|_| {}))
+      .with_export_work_root(dir.join("work")).unwrap().with_export_root(dir.join("journal")).unwrap();
+    (jobs, started)
+  }
+
+  fn render_of(id: &str, stage: &str, source: Option<&Path>) -> JobSpec {
+    let mut args: Vec<String> = source.map(|path| vec!["-i".into(), path.to_string_lossy().into()]).unwrap_or_default();
+    args.push(stage.into());
+    let sources: Vec<_> = source.iter().map(|path| serde_json::json!({ "path": path })).collect();
+    JobSpec { id: id.into(), lane: "export".into(), program: "ffmpeg".into(), args, steps: vec![], cwd: None,
+      meta: serde_json::json!({ "kind": "export", "plan": { "sources": sources } }) }
+  }
+
+  // art-daddy/backlog#1120: the claim is let go under the root it was taken under. A destination reached through a drive that
+  // has gone (as a `subst` letter goes) no longer resolves there, and the claim it kept held every later export.
+  #[test]
+  fn an_export_whose_drive_is_gone_gives_back_its_output_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let (volume, drive) = (dir.path().join("volume"), dir.path().join("drive"));
+    std::fs::create_dir_all(volume.join("clips")).unwrap();
+    #[cfg(windows)]
+    assert!(std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&drive).arg(&volume)
+      .stdout(std::process::Stdio::null()).status().unwrap().success());
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&volume, &drive).unwrap();
+    let (jobs, started) = handed(dir.path());
+    intent(&jobs, &volume.join("clips"), "film");
+    let stage = drive.join("clips").join("film.partial").to_string_lossy().into_owned();
+    jobs.deliveries.lock().unwrap().get_mut("film").unwrap().stage_path = stage.clone();
+    jobs.submit(render_of("film", &stage, None)).unwrap();
+    let (_, ended) = started.recv_timeout(HANG).unwrap();
+    #[cfg(windows)]
+    std::fs::remove_dir(&drive).unwrap();
+    #[cfg(unix)]
+    std::fs::remove_file(&drive).unwrap();
+    ended(ProcEvent::Exit(Some(-1)));
+    let polls = std::cell::Cell::new(0);
+    let next = jobs.workspace.claim_output("next", &|| {
+      polls.set(polls.get() + 1);
+      if polls.get() > 20 { Err("the export on the gone drive still holds its claim".into()) } else { Ok(()) }
+    });
+    assert_eq!(next.err(), None);
+  }
+
+  // art-daddy/backlog#1120: an export refused as it starts (its source went with the drive) ends on the thread that starts
+  // the next one, so a claim still held at that moment is never dropped and the next export waits for ever.
+  #[test]
+  fn an_export_refused_at_its_start_gives_back_its_output_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let (jobs, started) = handed(dir.path());
+    let source = dir.path().join("source.mp4");
+    std::fs::write(&source, b"on the stick").unwrap();
+    for (id, source) in [("running", None), ("refused", Some(source.as_path())), ("next", None)] {
+      let delivery = intent(&jobs, dir.path(), id);
+      jobs.submit(render_of(id, &delivery.stage_path, source)).unwrap();
+    }
+    let (_, running) = started.recv_timeout(HANG).unwrap();
+    std::fs::remove_file(&source).unwrap();
+    std::thread::spawn(move || running(ProcEvent::Exit(Some(-1))));
+    let next = started.recv_timeout(HANG).map(|(id, _)| id);
+    assert_eq!(next.as_deref(), Ok("next"), "the export after the refused one never started");
+    let refused = jobs.list().into_iter().find(|job| job.id == "refused").unwrap();
+    assert_eq!((refused.state, refused.code), (JobState::Exited, Some(-1)));
+  }
+
   #[test]
   fn changed_source_or_staged_font_blocks_recovery_without_output() {
     let dir = tempfile::tempdir().unwrap();
