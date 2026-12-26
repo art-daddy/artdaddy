@@ -5,6 +5,7 @@ import { api } from "../api/client";
 import { creditWall, creditWallFromBody } from "../api/creditWall";
 import { identityEpoch } from "../api/identity";
 import { noteServerAnswered } from "../api/serverContact";
+import { owned, type Work } from "../api/sessionGate";
 import {
   fetchRound,
   fetchWithRetry,
@@ -21,16 +22,22 @@ import { ClientUpdateRequiredError } from "../update/updater";
 import { RoundHttpError, serverCodeOf } from "./failureCopy";
 import { withShownText } from "./cutReply";
 
-async function postJson<T>(url: string, body: unknown, signal?: AbortSignal): Promise<T> {
+async function postJson<T>(
+  url: string,
+  body: unknown,
+  signal?: AbortSignal,
+  work?: Work,
+): Promise<T> {
   // Who the round is asked for: a refusal for credits heard after that changed is another account's (../api/creditWall.ts).
   const askedUnder = identityEpoch();
   const res = await authedFetch(
     url,
-    {
+    owned(work, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
-    },
+      signal,
+    }),
     (u, init) => fetchWithRetry(u, init, signal),
   );
   if (!res.ok) {
@@ -105,8 +112,13 @@ function withClientInfo(body: InferBody): InferBody & Record<string, unknown> {
 }
 
 /** Run ONE model round on the stateless proxy. Returns the round result plus a
- *  refreshed continuity token (the caller stores it for the next round). */
-export async function inferRound(body: InferBody, signal?: AbortSignal): Promise<RoundResultDTO> {
+ *  refreshed continuity token (the caller stores it for the next round). `work` is whose
+ *  round it is (api/sessionGate.ts): by default, whoever is signed in when it is asked for. */
+export async function inferRound(
+  body: InferBody,
+  signal?: AbortSignal,
+  work?: Work,
+): Promise<RoundResultDTO> {
   // Same deadline as the streaming path: a POST that never answers hangs the turn exactly
   // as a silent stream does, and this is also the fallback an older server lands on.
   const deadline = withDeadline(signal, ROUND_TIMEOUT_MS);
@@ -115,6 +127,7 @@ export async function inferRound(body: InferBody, signal?: AbortSignal): Promise
       api.inferenceUrl(),
       withClientInfo(body),
       deadline.signal,
+      work,
     );
   } catch (e) {
     return deadline.rethrow(e);
@@ -130,6 +143,7 @@ export async function inferRound(body: InferBody, signal?: AbortSignal): Promise
 export async function compactConversation(
   body: CompactRequestBody,
   signal?: AbortSignal,
+  work?: Work,
 ): Promise<unknown> {
   const deadline = withDeadline(signal, ROUND_TIMEOUT_MS);
   try {
@@ -145,6 +159,7 @@ export async function compactConversation(
         surface: "app",
       },
       deadline.signal,
+      work,
     );
   } catch (e) {
     return deadline.rethrow(e);
@@ -247,13 +262,14 @@ export async function inferRoundStreaming(
   onDelta: (d: RoundDelta) => void,
   signal?: AbortSignal,
   observer?: RoundObserver,
+  work?: Work,
 ): Promise<RoundResultDTO> {
   const base = api.base;
-  if (noStreamRoute.has(base)) return inferRound(body, signal);
+  if (noStreamRoute.has(base)) return inferRound(body, signal, work);
 
   const deadline = withDeadline(signal, ROUND_TIMEOUT_MS);
   try {
-    return await streamRound(base, body, onDelta, deadline.signal, signal, observer);
+    return await streamRound(base, body, onDelta, deadline.signal, signal, observer, work);
   } catch (e) {
     return deadline.rethrow(e);
   } finally {
@@ -268,6 +284,7 @@ async function streamRound(
   signal: AbortSignal,
   userSignal: AbortSignal | undefined,
   observer: RoundObserver | undefined,
+  work: Work | undefined,
 ): Promise<RoundResultDTO> {
   const askedUnder = identityEpoch();
   const payload = JSON.stringify(withClientInfo(body));
@@ -275,7 +292,7 @@ async function streamRound(
   observer?.reached?.(false); // the sign-in is read first, which can take a while
   const res = await authedFetch(
     api.inferenceStreamUrl(),
-    {
+    owned(work, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -283,7 +300,7 @@ async function streamRound(
       },
       body: payload,
       signal,
-    },
+    }),
     // The server's typed busy answers (account_busy, server_busy) mean nothing ran: wait them out, bounded. A connection
     // that never answered, or a 502/503/504, is tried once more (http.ts fetchRound); nothing after the first byte is.
     (u, init) => fetchRound(u, init, signal, observer?.wait, observer?.reached, observer?.lost),
@@ -295,7 +312,7 @@ async function streamRound(
     // goes through inferRound rather than a second copy of the non-streaming request.
     noStreamRoute.add(base);
     observer?.reached?.(true);
-    return inferRound(body, userSignal);
+    return inferRound(body, userSignal, work);
   }
   if (!res.ok) {
     if (res.status === 426) throw failedCall(new ClientUpdateRequiredError(), res);

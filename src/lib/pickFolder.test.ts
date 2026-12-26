@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const openDialog = vi.hoisted(() => vi.fn());
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: (...a: unknown[]) => openDialog(...a) }));
 
+import { onMachine } from "../test/machine";
 import { pickFolder } from "./pickFolder";
 
 type Marked = { __TAURI_INTERNALS__?: unknown };
@@ -28,12 +29,18 @@ describe("pickFolder", () => {
     });
   });
 
-  it("starts where it is told, written the way Windows writes a path", async () => {
+  it("starts where it is told: with backslashes on Windows, as written on Mac and Linux", async () => {
     openDialog.mockResolvedValue("E:\\Elsewhere");
-    await pickFolder("t", "D:/Videos/Cuts");
-    expect(openDialog.mock.calls[0][0]).toMatchObject({ defaultPath: "D:\\Videos\\Cuts" });
-    await pickFolder("t", "/Users/me/Movies");
-    expect(openDialog.mock.calls[1][0]).toMatchObject({ defaultPath: "/Users/me/Movies" });
+    for (const [machine, from, start] of [
+      ["windows", "D:/Videos/Cuts", "D:\\Videos\\Cuts"],
+      ["windows", "//nas/media/Cuts", "\\\\nas\\media\\Cuts"],
+      ["macos", "/Users/me/Movies", "/Users/me/Movies"],
+      ["linux", "//mnt/Deliverables", "//mnt/Deliverables"],
+    ] as const) {
+      onMachine(machine);
+      await pickFolder("t", from);
+      expect(openDialog.mock.calls.at(-1)![0], from).toMatchObject({ defaultPath: start });
+    }
   });
 
   it("does not pass a starting folder it cannot use", async () => {

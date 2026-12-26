@@ -21,6 +21,9 @@ mod macos_quit;
 mod os_exit_cause;
 #[cfg(all(unix, desktop))]
 mod exit_signal;
+// A second launch brings the window back (raise_window.rs).
+#[cfg(desktop)]
+mod raise_window;
 mod reload_guard;
 #[cfg(desktop)]
 mod runtime_health;
@@ -750,9 +753,7 @@ pub fn run() {
     if let Some(deep_link) = app.try_state::<tauri_plugin_deep_link::DeepLink<tauri::Wry>>() {
       deep_link.handle_cli_arguments(argv.iter());
     }
-    if let Some(w) = app.webview_windows().values().next() {
-      let _ = w.set_focus();
-    }
+    raise_window::raise_main(app);
   }));
 
   let builder = builder
@@ -777,7 +778,7 @@ pub fn run() {
     .plugin(tauri_plugin_deep_link::init());
 
   #[cfg(target_os = "macos")]
-  let builder = builder.plugin(macos_quit::plugin());
+  let builder = builder.plugin(macos_quit::plugin()).plugin(raise_window::plugin());
 
   let guard = std::sync::Arc::new(reload_guard::GuardState::default());
   #[cfg(target_os = "macos")]
@@ -2189,7 +2190,7 @@ mod tests {
     let mut parent = Command::new("cmd").args(["/C", "cmd /C ping -n 120 127.0.0.1 > nul"])
       .creation_flags(0x0800_0000).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
     let pid = parent.id();
-    std::thread::sleep(std::time::Duration::from_millis(1500));
+    let (child, ping) = wait_for_ping_tree(pid);
     let mut captured = Vec::new();
     let witness = (|| -> Result<_, String> {
       captured = super::windows_process_tree(pid)?;
@@ -2210,7 +2211,8 @@ mod tests {
     let stopped = super::verify_windows_tree_stopped(&captured, ExitStatus::from_raw(255));
     let reaped = parent.wait();
     let (parent_stopped, survivors, false_success) = witness.unwrap();
-    assert!(captured.len() >= 3, "the real root/child/grandchild fixture did not exist");
+    assert!([pid, child, ping].iter().all(|wanted| captured.iter().any(|(id, _)| id == wanted)),
+      "the tree walk missed part of root {pid} > child {child} > grandchild {ping}");
     assert!(parent_stopped && survivors > 0, "the fixture must leave a live descendant behind a dead parent");
     assert!(false_success.is_err(), "a zero command status hid a surviving captured descendant");
     assert!(stopped.is_ok(), "a nonzero status hid verified termination: {stopped:?}; cleanup: {cleanup:?}");
@@ -2241,15 +2243,12 @@ mod tests {
       .spawn()
       .expect("spawn parent");
     let pid = parent.id();
-    sleep(Duration::from_millis(1500)); // let the grandchild come up
-
-    let descendants = descendant_pids(pid);
-    assert!(!descendants.is_empty(), "expected at least one descendant to kill");
+    let (child, ping) = wait_for_ping_tree(pid);
 
     kill_tree(pid).expect("kill_tree should succeed");
     sleep(Duration::from_millis(1500));
 
-    for d in descendants {
+    for d in [child, ping] {
       assert!(!pid_alive(d), "descendant {d} survived the tree kill");
     }
     assert!(!pid_alive(pid), "the parent survived the tree kill");
@@ -2289,15 +2288,13 @@ mod tests {
       .spawn()
       .expect("spawn parent");
     let pid = parent.id();
-    sleep(Duration::from_millis(1500)); // let the grandchild come up
-    let descendants = descendant_pids(pid);
-    assert!(!descendants.is_empty(), "expected at least one descendant to kill");
+    let (child, ping) = wait_for_ping_tree(pid);
 
     let result = kill_tree_with(pid, |pid| run_taskkill(pid).map(|_| Some(255)), |pid| process_gone(pid, 5_000));
 
     assert_eq!(result, Ok(()), "a stop that left nothing running must not be reported as failed");
     sleep(Duration::from_millis(1500));
-    for d in descendants {
+    for d in [child, ping] {
       assert!(!pid_alive(d), "descendant {d} survived the tree kill");
     }
     assert!(!pid_alive(pid), "the parent survived the tree kill");
@@ -2363,24 +2360,51 @@ mod tests {
     String::from_utf8_lossy(&out.stdout).contains(&pid.to_string())
   }
 
+  /// The child cmd and the ping it started under `root`, once both run: they take longer than any fixed wait on a busy
+  /// PC. Found by a snapshot of the test's own, not by the tree walk under test.
   #[cfg(windows)]
-  fn descendant_pids(pid: u32) -> Vec<u32> {
-    // NOT wmic: Windows has removed it, so this returned an empty list on a current build and the
-    // test failed its own precondition ("expected at least one descendant") while kill_tree --
-    // which uses taskkill, not wmic -- was working perfectly well.
-    let out = std::process::Command::new("powershell")
-      .args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        &format!("(Get-CimInstance Win32_Process -Filter 'ParentProcessId={pid}').ProcessId"),
-      ])
-      .output();
-    let Ok(out) = out else { return Vec::new() };
-    String::from_utf8_lossy(&out.stdout)
-      .lines()
-      .filter_map(|l| l.trim().parse::<u32>().ok())
-      .collect()
+  fn wait_for_ping_tree(root: u32) -> (u32, u32) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+      let processes = running_processes();
+      let child_of = |parent: u32, name: &str| processes.iter()
+        .find(|(of, _, image)| *of == parent && image.eq_ignore_ascii_case(name))
+        .map(|(_, id, _)| *id);
+      let child = child_of(root, "cmd.exe");
+      if let (Some(child), Some(ping)) = (child, child.and_then(|id| child_of(id, "ping.exe"))) {
+        return (child, ping);
+      }
+      if std::time::Instant::now() >= deadline {
+        let _ = std::process::Command::new("taskkill").args(["/PID", &root.to_string(), "/T", "/F"]).status();
+        let missing = if child.is_none() { "the child cmd and the grandchild ping" } else { "the grandchild ping" };
+        panic!("after 30 s {missing} of the fixture under process {root} did not exist");
+      }
+      std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+  }
+
+  /// (parent id, id, image name) of every process running now.
+  #[cfg(windows)]
+  fn running_processes() -> Vec<(u32, u32, String)> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+      CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    };
+
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    assert!(snapshot != INVALID_HANDLE_VALUE, "process snapshot: {}", std::io::Error::last_os_error());
+    let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+    let mut processes = Vec::new();
+    let mut found = unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) };
+    while found != 0 {
+      let end = entry.szExeFile.iter().position(|&unit| unit == 0).unwrap_or(entry.szExeFile.len());
+      processes.push((entry.th32ParentProcessID, entry.th32ProcessID, String::from_utf16_lossy(&entry.szExeFile[..end])));
+      found = unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) };
+    }
+    processes
   }
 
   // ── data-folder migration ──────────────────────────────────────────────────
