@@ -1,20 +1,27 @@
 import fc from "fast-check";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   __resetWorkGate,
   adoptTurn,
   backgroundTurn,
   backgroundWorkActive,
+  copiesStopped,
+  holdCopiesBack,
   lookActiveNow,
   lookWhisper,
+  onCopiesGiveWay,
   setExportsBusy,
   subscribeBackgroundWork,
   WordsWait,
   type BackgroundKind,
 } from "./workGate";
 
-afterEach(() => __resetWorkGate());
+afterEach(() => {
+  __resetWorkGate();
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
 
 const tick = () => new Promise((r) => setTimeout(r, 0));
 
@@ -121,6 +128,133 @@ describe("the work gate (4i)", () => {
     expect(!!l2.got()).toBe(true);
   });
 
+  // Nobody waits for the lighter copy of a large video (store/lighterLane.ts), so it goes after all else and never
+  // beside it, whichever of the two came first.
+  it("starts a lighter copy only when neither a whisper nor a measurement runs or waits, and starts neither beside it", async () => {
+    const w = ask("whisper");
+    const l = ask("loudness");
+    const copy = ask("lighter");
+    await tick();
+    w.got()!();
+    await tick();
+    expect(copy.settled(), "the measurement still runs").toBe(false);
+    l.got()!();
+    await tick();
+    expect(!!copy.got()).toBe(true);
+    const [copy2, w2, l2] = [ask("lighter"), ask("whisper"), ask("loudness")];
+    await tick();
+    expect([w2.settled(), l2.settled()], "the copy's process still runs").toEqual([false, false]);
+    copy.got()!();
+    await tick();
+    expect([!!w2.got(), !!l2.got(), copy2.settled()]).toEqual([true, true, false]);
+    w2.got()!();
+    l2.got()!();
+    await tick();
+    expect(!!copy2.got()).toBe(true);
+  });
+
+  it.each<[string, () => () => void]>([
+    [
+      "an export",
+      () => {
+        setExportsBusy(true);
+        return () => setExportsBusy(false);
+      },
+    ],
+    [
+      "a look's whisper",
+      () => {
+        const one = look();
+        return () => one.finish();
+      },
+    ],
+    [
+      "somebody who waits for words",
+      () => {
+        const wait = new WordsWait();
+        return () => wait.end();
+      },
+    ],
+    [
+      "a transcription of the indexer",
+      () => {
+        const one = ask("whisper");
+        return () => one.got()!();
+      },
+    ],
+    ["a transcription a crashed page left at work", () => adoptTurn("whisper")],
+    ["any other process of the app", () => holdCopiesBack()],
+  ])("%s tells the copy being made to end, and none starts until it is over", async (_, begin) => {
+    const copy = ask("lighter");
+    await tick();
+    const told = vi.fn(() => copy.got()!()); // as the lane does, once its process is gone
+    const off = onCopiesGiveWay(told);
+    const over = begin();
+    await tick();
+    expect(told).toHaveBeenCalled();
+    off();
+    const next = ask("lighter");
+    await tick();
+    expect(next.settled()).toBe(false);
+    over();
+    await tick();
+    expect(!!next.got()).toBe(true);
+  });
+
+  it("holds copies back until the last process is over, however often one of them says it is", async () => {
+    const [first, second] = [holdCopiesBack(), holdCopiesBack()];
+    const copy = ask("lighter");
+    first();
+    first();
+    await tick();
+    expect(copy.settled()).toBe(false);
+    second();
+    await tick();
+    expect(!!copy.got()).toBe(true);
+  });
+
+  it("drops a job that waited for a copy's end and was closed meanwhile, and lets the next copy start", async () => {
+    const copy = ask("lighter");
+    await tick();
+    const close = new AbortController();
+    const dropped = ask("whisper", close.signal);
+    await tick();
+    const next = ask("lighter");
+    close.abort();
+    copy.got()!();
+    await tick();
+    expect(dropped.got()).toBeNull();
+    expect(!!next.got()).toBe(true);
+  });
+
+  // Windows cannot end a process that hangs on a drive which does not answer. The export that waits for it must not hang too.
+  it("waits for the end of a copy that will not end only for a few seconds", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const copy = ask("lighter");
+    await vi.advanceTimersByTimeAsync(0);
+    const over = holdCopiesBack();
+    let free = false;
+    void copiesStopped().then(() => (free = true));
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(free, "a process can take a moment to end").toBe(false);
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(free).toBe(true);
+    const words = ask("whisper");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(!!words.got()).toBe(true);
+    // It ends after all: the next copy is waited for like any other.
+    copy.got()!();
+    words.got()!();
+    over();
+    const next = ask("lighter");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(!!next.got()).toBe(true);
+    const later = ask("whisper");
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(later.settled()).toBe(false);
+  });
+
   it("releases a turn once, however often the release is called", async () => {
     const w1 = ask("whisper");
     await tick();
@@ -222,7 +356,7 @@ describe("the work gate (4i)", () => {
       fc.record({ op: fc.constant("export" as const), on: fc.boolean() }),
       fc.record({
         op: fc.constant("ask" as const),
-        kind: fc.constantFrom<BackgroundKind>("whisper", "loudness"),
+        kind: fc.constantFrom<BackgroundKind>("whisper", "loudness", "lighter"),
       }),
       fc.record({ op: fc.constant("release" as const), pick: fc.nat() }),
       fc.record({ op: fc.constant("look" as const) }),
@@ -234,7 +368,7 @@ describe("the work gate (4i)", () => {
         let exporting = false;
         let looksActive = 0; // asked for and not yet finished running
         let looksRunning = 0;
-        const held: Record<BackgroundKind, number> = { whisper: 0, loudness: 0 };
+        const held: Record<BackgroundKind, number> = { whisper: 0, loudness: 0, lighter: 0 };
         const releases: Array<() => void> = [];
         const finishers: Array<() => void> = [];
         const lookStarts: number[] = [];
@@ -259,6 +393,8 @@ describe("the work gate (4i)", () => {
               if (exporting) violations.push(`${kind} started during an export`);
               if (looksActive > 0) violations.push(`${kind} started during a look`);
               if (held[kind] > 0) violations.push(`two ${kind} at once`);
+              if (kind === "lighter" ? held.whisper + held.loudness > 0 : held.lighter > 0)
+                violations.push("a lighter copy and another job at once");
               held[kind]++;
               releases.push(() => {
                 held[kind]--;
@@ -421,7 +557,7 @@ describe("a request waiting for words", () => {
     const op = fc.oneof(
       fc.record({
         op: fc.constant("ask" as const),
-        kind: fc.constantFrom<BackgroundKind>("whisper", "loudness"),
+        kind: fc.constantFrom<BackgroundKind>("whisper", "loudness", "lighter"),
       }),
       fc.record({ op: fc.constant("release" as const), pick: fc.nat() }),
       fc.record({
@@ -447,7 +583,7 @@ describe("a request waiting for words", () => {
         const requests: Request[] = [];
         /** Each ride not over yet, by the request it was made for: every drop is taken back once (`riding`). */
         const rides: Request[] = [];
-        const held: Record<BackgroundKind, number> = { whisper: 0, loudness: 0 };
+        const held: Record<BackgroundKind, number> = { whisper: 0, loudness: 0, lighter: 0 };
         const releases: Array<() => void> = [];
         const violations: string[] = [];
         let asked = 0;
@@ -469,6 +605,8 @@ describe("a request waiting for words", () => {
               granted++;
               if (anyHolds()) violations.push(`${kind} started while a request waited for words`);
               if (held[kind] > 0) violations.push(`two ${kind} at once`);
+              if (kind === "lighter" ? held.whisper + held.loudness > 0 : held.lighter > 0)
+                violations.push("a lighter copy and another job at once");
               held[kind]++;
               releases.push(() => {
                 held[kind]--;
@@ -501,7 +639,9 @@ describe("a request waiting for words", () => {
           }
           await settle();
           expect(lookActiveNow()).toBe(anyHolds());
-          expect(backgroundWorkActive()).toBe(anyHolds() || held.whisper + held.loudness > 0);
+          expect(backgroundWorkActive()).toBe(
+            anyHolds() || held.whisper + held.loudness + held.lighter > 0,
+          );
         }
         // Every request ends, in whatever state it is, and every ride is over: everything asked for then runs.
         for (const r of requests) {
@@ -527,7 +667,7 @@ describe("a request waiting for words", () => {
 describe("the background work the gate can be asked about", () => {
   it("is quiet until something takes a turn, and quiet again when it is given back, for each kind of work", async () => {
     expect(backgroundWorkActive()).toBe(false);
-    for (const kind of ["whisper", "loudness"] as const) {
+    for (const kind of ["whisper", "loudness", "lighter"] as const) {
       const turn = ask(kind);
       await tick();
       expect(backgroundWorkActive(), kind).toBe(true);
@@ -619,7 +759,7 @@ describe("the background work the gate can be asked about", () => {
     const op = fc.oneof(
       fc.record({
         op: fc.constant("ask" as const),
-        kind: fc.constantFrom<BackgroundKind>("whisper", "loudness"),
+        kind: fc.constantFrom<BackgroundKind>("whisper", "loudness", "lighter"),
       }),
       fc.record({ op: fc.constant("release" as const), pick: fc.nat() }),
       fc.record({ op: fc.constant("look" as const) }),

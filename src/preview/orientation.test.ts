@@ -19,6 +19,7 @@ import {
   mp4Orientation,
   orientationOf,
   textureUv,
+  wholeTurn,
 } from "./orientation";
 import { CORNERS, ROTATION_FIXTURES, type RotationExpected, parseMp4 } from "./__rotationFixtures";
 
@@ -216,6 +217,30 @@ describe("orientationOf: properties", () => {
         },
       ),
     );
+  });
+
+  // Asked before a lighter copy is made (pictureTimes.ts): ffmpeg makes it, and turns a picture by any angle.
+  it("tells a file it shows as ffmpeg does, stretched or not, from one it cannot turn", () => {
+    const stretch = fc.double({ min: 0.25, max: 4, noNaN: true });
+    fc.assert(
+      fc.property(base, base, stretch, stretch, (t, m, across, down) => {
+        const stretched = t.map((v, i) => Math.round(v * [across, down, 1][i % 3]));
+        expect(wholeTurn(stretched, m)).not.toBeNull();
+        same(wholeTurn(stretched, m)!, orientationOf(t, m));
+      }),
+    );
+    fc.assert(
+      fc.property(
+        base,
+        fc.constantFrom(0, 90, 180, 270),
+        fc.double({ min: 0.55, max: 89.45, noNaN: true }),
+        (m, q, e) => {
+          expect(wholeTurn(turned(q + e), m)).toBeNull();
+          expect(wholeTurn(m, turned(q + e)), "in the movie's header").toBeNull();
+        },
+      ),
+    );
+    expect(wholeTurn([65536, 65536, 0, 0, 65536, 0, 0, 0, 0x40000000]), "a slant").toBeNull();
   });
 
   it("never throws on a missing or malformed matrix, and shows it as stored", () => {

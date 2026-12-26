@@ -22,6 +22,7 @@ import { decodeAnswers, decodesHere } from "./nativeDecode";
 import type { StreamFacts } from "./decodeKinds";
 import { fragmentedMp4 } from "./mp4Fragments";
 import { announceMediaDerived } from "./mediaDerived";
+import { COPY_PICTURE } from "./copyRecipe";
 import { makeStillFramePack } from "./stillFramePack";
 
 import { extAlternation, kindOf, needsPreviewProxy } from "../media/formats";
@@ -220,18 +221,7 @@ async function deriveArtifacts(
           abs,
           "-vf",
           "scale=-2:'max(2,trunc(min(720,ih)/2)*2)'",
-          "-c:v",
-          "libx264",
-          "-profile:v",
-          "baseline",
-          "-preset",
-          "veryfast",
-          "-crf",
-          "24",
-          "-pix_fmt",
-          "yuv420p",
-          "-g",
-          "15", // ~0.5s keyframe interval so a seek/play only decodes a few frames (x264 default is ~250)
+          ...COPY_PICTURE,
           "-c:a",
           "aac",
           "-b:a",
