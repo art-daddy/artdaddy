@@ -26,6 +26,7 @@ import {
   deliveredPicture,
   estimateForDialog,
   extraThreadsSwitchedOn,
+  logicalProcessors,
   promiseLineOf,
   promiseMultipleOf,
   type DialogEstimate,
@@ -194,7 +195,12 @@ export async function decideExportEncoder(
   const real = input.preview ? [] : takeChipTestEvents();
   const tests = real.length > 0 ? real : found.events;
 
-  const full = estimateForDialog(input.workload, { ...settings, mode: "quality" }, input.history);
+  // The processor's estimate reads the population the planner builds on this PC, whose logical processors decide whether its long export is
+  // drawn in segments (art-daddy/backlog#606).
+  const processors = logicalProcessors();
+  const full = estimateForDialog(input.workload, { ...settings, mode: "quality" }, input.history, {
+    processors,
+  });
   const fast = chip
     ? estimateForDialog(input.workload, { ...settings, mode: "fast" }, input.history, {
         chip: chip.maker,
@@ -231,6 +237,7 @@ export async function decideExportEncoder(
     !onChip && extraThreadsSwitchedOn()
       ? estimateForDialog(input.workload, { ...settings, mode: "quality" }, input.history, {
           threadsBefore: true,
+          processors,
         })
       : null;
   const choiceBefore = fullBefore ? choose(fullBefore) : null;

@@ -53,6 +53,7 @@ import {
   extraThreadsSwitchedOn,
   finalEncoderKind,
   finalEncoderPolicy,
+  logicalProcessors,
   outputFps,
   outputSize,
   runsExtraThreads,
@@ -75,6 +76,7 @@ import {
   predictPeak,
   rungOf,
   type Ladder,
+  type PeakSample,
   type Rung,
 } from "./exportPlan";
 import {
@@ -101,11 +103,13 @@ import { refusalReport, type ExportRefusalFacts } from "../api/agentEvents";
 import { decideRung, type RungDecision } from "./exportRung";
 import { decodePlan, sampleSpots } from "./finishedFileSample";
 import {
+  SEGMENT_X264_ENCODER,
   SEGMENTS_AT_ONCE,
   segmentFile,
   segmentPrefix,
   segmentRefusal,
   segmentsConcat,
+  segmentWriterOf,
   type SegmentFacts,
 } from "./exportSegments";
 import { keyframeInterval, segmentKeyframeArgs } from "./keyframeGrid";
@@ -1830,13 +1834,24 @@ function planRenderCommandOnce(
     const streamOptions: ExportOptions = { ...options, engine: "partition-pipes-v1" };
     const beforeParts = budget ? { ...budget } : null;
     const streamed = segmentedRenderPlan(raw, outPath, streamOptions, plan);
-    // A long export the graphics chip encodes is drawn in parts and each part is encoded into a segment of its own, its key frames forced onto
-    // the streamed final's grid, joined by copying (exportSegments.ts): cut on that grid where every clip it draws is read alike during this
-    // export's preparation, else at today's parts (`segmentedOnTheSameBudget`); only where the rule admits it, and only where every segment's
-    // command can be built. Everywhere else the plan is today's streamed one, byte for byte.
+    // A long export the graphics chip encodes, or the processor's x264 on a PC with 16 logical processors (art-daddy/backlog#606), is drawn
+    // in parts and each part is encoded into a segment of its own by the final's own encoder, joined by copying (exportSegments.ts): where the
+    // chip encodes, its key frames forced onto the streamed final's grid and cut on that grid where every clip it draws is read alike during
+    // this export's preparation, else at today's parts; where x264 encodes, at today's parts, its key frames x264's own
+    // (`segmentedOnTheSameBudget`); only where the rule admits it, and only where every segment's command can be built. Everywhere else the
+    // plan is today's streamed one, byte for byte.
+    const facts = segmentFacts(raw, streamOptions, policy, streamed, encoder);
     const segmented =
-      segmentRefusal(segmentFacts(raw, streamOptions, policy, streamed)) === null
-        ? segmentedOnTheSameBudget(raw, outPath, streamOptions, plan, streamed, beforeParts)
+      segmentRefusal(facts) === null
+        ? segmentedOnTheSameBudget(
+            raw,
+            outPath,
+            streamOptions,
+            plan,
+            streamed,
+            beforeParts,
+            segmentWriterOf(facts) === SEGMENT_X264_ENCODER ? "own" : "grid",
+          )
         : null;
     if (segmented)
       return {
@@ -1851,14 +1866,16 @@ function planRenderCommandOnce(
   return { ...segmentedRenderPlan(raw, outPath, options, plan), selection, workload, encoder };
 }
 
-/** What the rule of exportSegments.ts reads about an export the planner streams, from its streamed plan. The project's own rate is read as it
- *  states it (`canvasFps`, never cut): the render's clock (`streamedWindow`) and the delivered rate are counted at its whole part, where a
- *  rate that is not whole reads as one that is (29.97 as 29, review of #170, S1). */
+/** What the rule of exportSegments.ts reads about an export the planner streams, from its streamed plan and the encoder id the plan is given
+ *  (`finalEncoderPolicy`, read once by the door). The project's own rate is read as it states it (`canvasFps`, never cut): the render's clock
+ *  (`streamedWindow`) and the delivered rate are counted at its whole part, where a rate that is not whole reads as one that is (29.97 as 29,
+ *  review of #170, S1). */
 function segmentFacts(
   raw: Timeline,
   options: ExportOptions,
   policy: string,
   streamed: CompiledRenderPlan,
+  encoderId: ExportEncoder,
 ): SegmentFacts {
   const timeline = toSecondsView(raw);
   const { fps, frames } = streamedWindow(timeline, options);
@@ -1873,6 +1890,8 @@ function segmentFacts(
     switchedOff: options.segments === false,
     encoder: finalEncoderKind(streamed.output, options.mode, { chip: options.chip }),
     maker: options.chip ?? null,
+    encoderId,
+    processors: options.processors ?? 0,
     fps,
     canvasFps: canvasFps(timeline),
     outFps: streamed.output.fps,
@@ -1880,6 +1899,8 @@ function segmentFacts(
     width: streamed.output.width,
     height: streamed.output.height,
     sound: streamed.audio !== undefined,
+    // The quality the final's encoder is told (the chip's `chipVideoArgs`, x264's rate factor).
+    quality: options.quality ?? "medium",
   };
 }
 
@@ -1991,17 +2012,24 @@ function joinsMayMove(
   return false;
 }
 
-/** The segmented plan (`segmentedChipPlan`) and where its parts are cut. Where every clip the export draws is read alike during this export's
- *  preparation (`joinsMayMove`), on the streamed final's key frame grid (`keyframeInterval`): the streamed engine's parts, a part that is cut
- *  again cut at the frame of the grid nearest its middle (`segmentedRenderPlan` with the grid), so every segment starts on a key frame of the
- *  one-piece file and its pictures are the one-piece file's from its first frame on (art-daddy/backlog#831; the decision of 18 Dec 2026 on door
- *  bar 8 of art-daddy/artdaddy#174). Everywhere else, or where that cut fails, at today's parts, the streamed plan's own (the old cut): each
- *  segment draws exactly the clips its producer draws, so ffmpeg settles every command as today, and only the frames at the joins may differ
- *  from the one-piece file's. Either way the segments' key frames are forced onto the grid. Its segments spend the lean mask budget from where
- *  the streamed plan's producers started (`before`), as producers over the same parts do, and leave it where those leave it: a segment is drawn
- *  by the builder its producer is drawn by, so it must decide every mask as that producer decides it. Null, with the budget where the streamed
- *  plan's producers left it, when the grid is not known, a segment cannot be built, or the segments of the old cut did not spend exactly what
- *  the streamed plan's producers spent: the export then keeps its streamed plan. */
+/** Where a segment's key frames fall: on the streamed final's grid (keyframeGrid.ts), where the graphics chip encodes, or where its encoder
+ *  puts them, where x264 does (art-daddy/backlog#606). */
+type SegmentKeyframes = "grid" | "own";
+
+/** The segmented plan (`segmentedPlan`) and where its parts are cut. Where the graphics chip encodes (`keyframes` "grid") and every clip the
+ *  export draws is read alike during this export's preparation (`joinsMayMove`), on the streamed final's key frame grid (`keyframeInterval`):
+ *  the streamed engine's parts, a part that is cut again cut at the frame of the grid nearest its middle (`segmentedRenderPlan` with the grid),
+ *  so every segment starts on a key frame of the one-piece file and its pictures are the one-piece file's from its first frame on
+ *  (art-daddy/backlog#831; the decision of 18 Dec 2026 on door bar 8 of art-daddy/artdaddy#174). Everywhere else, or where that cut fails, at
+ *  today's parts, the streamed plan's own (the old cut): each segment draws exactly the clips its producer draws, so ffmpeg settles every
+ *  command as today, and only the frames at the joins may differ from the one-piece file's. Either way the chip's segments' key frames are
+ *  forced onto the grid. Where x264 encodes (`keyframes` "own", art-daddy/backlog#606), at today's parts, each segment's key frames x264's
+ *  own: x264 has no grid a segment could share (keyframeGrid.ts), so its segments are x264's own encodes of today's parts (exportSegments.ts
+ *  says how close to the one-piece file they were measured). Its segments spend the lean mask budget from where the streamed plan's producers
+ *  started (`before`), as producers over the same parts do, and leave it where those leave it: a segment is drawn by the builder its producer
+ *  is drawn by, so it must decide every mask as that producer decides it. Null, with the budget where the streamed plan's producers left it,
+ *  when the chip's grid is not known, a segment cannot be built, or the segments of the old cut did not spend exactly what the streamed plan's
+ *  producers spent: the export then keeps its streamed plan. */
 function segmentedOnTheSameBudget(
   raw: Timeline,
   outPath: string,
@@ -2009,6 +2037,7 @@ function segmentedOnTheSameBudget(
   original: CompiledRenderPlan,
   streamed: CompiledRenderPlan,
   before: LeanMaskBudget | null,
+  keyframes: SegmentKeyframes,
 ): CompiledRenderPlan | null {
   const budget = options.lean?.budget;
   const after = budget ? { ...budget } : null;
@@ -2026,7 +2055,7 @@ function segmentedOnTheSameBudget(
     if (!ranges) return null;
     try {
       restart();
-      const segmented = segmentedChipPlan(raw, outPath, options, streamed, ranges);
+      const segmented = segmentedPlan(raw, outPath, options, streamed, ranges, keyframes);
       if (segmented && (!budget || JSON.stringify(budget) === JSON.stringify(spent)))
         return segmented;
     } catch {
@@ -2035,6 +2064,7 @@ function segmentedOnTheSameBudget(
     putBack();
     return null;
   };
+  if (keyframes === "own") return over(streamedParts.get(streamed), after);
   const grid = keyframeInterval(streamed.args);
   if (grid === null) return null;
   if (joinsMayMove(raw, options)) {
@@ -3667,13 +3697,14 @@ function buildSingleRenderCommandOnce(
   if (options.engine === "partition-pipes-v1") {
     // The final x264's threads are the policy's (at the normal setting four up to DCI 4K; above it, built frugal or on the threads before, and
     // at the faster setting, the count before: one up to 1080p, two above and one above 4096x4096, art-daddy/backlog#599), whatever the rung: the
-    // streamed engine has only the normal rung (`ladderOf`), and its gentler command is its frugal build (art-daddy/backlog#596). A producer (not
-    // composed) encodes its part's lossless intermediate, whose threads `sliceIntermediate` sets.
+    // streamed engine has only the normal rung (`ladderOf`), and its gentler command is its frugal build (art-daddy/backlog#596). A segment of a
+    // long export (ExportOptions `segmentPart`) encodes its frames as the final encodes them, on the final's threads (art-daddy/backlog#606). A
+    // producer (not composed) encodes its part's lossless intermediate, whose threads `sliceIntermediate` sets.
     if (!chip)
       cmd.push(
         "-threads:v",
         String(
-          composed
+          composed || options.segmentPart === true
             ? finalEncoderPolicy({ width: ow, height: oh }, options.engine, options.mode, {
                 faster: options.faster,
                 frugal: onThreadsBefore(options),
@@ -3694,9 +3725,10 @@ function buildSingleRenderCommandOnce(
     const crf = crfFor(options.quality);
     if (crf !== null) cmd.push("-crf", String(crf));
     // A streamed final above LARGE_PICTURE_PIXELS (exportOptions.ts says why) looks at most LARGE_PICTURE_LOOKAHEAD frames ahead, and so does the
-    // one command that draws such an export as the streamed engine draws it (planRenderCommand's one pass): the same encoder, the same file.
+    // one command that draws such an export as the streamed engine draws it (planRenderCommand's one pass), and a segment, which encodes as
+    // the final does: the same encoder, the same file.
     if (
-      (composed || (!win && filePrefix === "")) &&
+      (composed || options.segmentPart === true || (!win && filePrefix === "")) &&
       options.engine === "partition-pipes-v1" &&
       ow * oh > LARGE_PICTURE_PIXELS &&
       (X264_PRESET_LOOKAHEAD[preset ?? "medium"] ?? Infinity) > LARGE_PICTURE_LOOKAHEAD
@@ -4201,42 +4233,47 @@ function soundThroughEndCard(aout: string, capped: number | null, totalDuration:
   return `[${aout}]asetpts=N/SR/TB${capped !== null ? `,atrim=duration=${capped.toFixed(6)}` : ""},apad=whole_dur=${totalDuration.toFixed(9)},atrim=duration=${totalDuration.toFixed(9)}[abrand]`;
 }
 
-/** A long export the graphics chip encodes, drawn in segments (exportSegments.ts, art-daddy/backlog#474 phase 3): each of its parts (`ranges`:
- *  today's parts, or those cut on the streamed final's key frame grid where every clip is read alike, `segmentedOnTheSameBudget`) is drawn by
- *  the builder its producer is drawn by, finished as the streamed final finishes those frames (the step that drops the colour tags the lossless
- *  intermediate drops, the delivery scale, the watermark, and the end card on the last segment), and encoded by the chip with the export's own
- *  settings into a file of its own, its key frames forced onto the streamed final's grid (keyframeGrid.ts, art-daddy/backlog#831); the sound
- *  is today's continuous mix, written once; the join copies the segments' video in order, each at its exact length (`segments.ffconcat`), and
- *  finishes and encodes the sound as today's final does. No lossless intermediate is written or read. The lean mask budget is spent part by
- *  part, as the producers spend it. Null when there are fewer than two parts, a segment's command does not fit the command budget or the
- *  final's key frame grid is not known: the export then keeps its streamed plan. */
-function segmentedChipPlan(
+/** A long export drawn in segments (exportSegments.ts, art-daddy/backlog#474 phase 3), where the graphics chip encodes it or, since
+ *  art-daddy/backlog#606, the processor's x264 at the normal setting on its four threads: each of its parts (`ranges`: today's parts, or
+ *  those cut on the streamed final's key frame grid where the chip encodes and every clip is read alike, `segmentedOnTheSameBudget`) is drawn
+ *  by the builder its producer is drawn by, finished as the streamed final finishes those frames (the step that drops the colour tags the
+ *  lossless intermediate drops, the delivery scale, the watermark, and the end card on the last segment), and encoded by the streamed final's
+ *  own encoder, told what the final is told, into a file of its own: the chip's key frames forced onto the streamed final's grid
+ *  (keyframeGrid.ts, art-daddy/backlog#831, `keyframes` "grid"), x264's where x264 puts them (`keyframes` "own"); the sound is today's
+ *  continuous mix, written once; the join copies the segments' video in order, each at its exact length (`segments.ffconcat`), and finishes
+ *  and encodes the sound as today's final does. No lossless intermediate is written or read. The lean mask budget is spent part by part, as
+ *  the producers spend it. Null when there are fewer than two parts, a segment's command does not fit the command budget or, where the chip
+ *  encodes, the final's key frame grid is not known: the export then keeps its streamed plan. */
+function segmentedPlan(
   raw: Timeline,
   outPath: string,
   options: ExportOptions,
   streamed: CompiledRenderPlan,
   ranges: ReadonlyArray<{ from: number; to: number }>,
+  keyframes: SegmentKeyframes,
 ): CompiledRenderPlan | null {
   const lean = options.lean;
-  if (!lean) return segmentedChipPlanOnce(raw, outPath, options, streamed, ranges);
+  if (!lean) return segmentedPlanOnce(raw, outPath, options, streamed, ranges, keyframes);
   const budget = lean.budget ?? freshMaskBudget();
   return ownMaskBudget(budget, () =>
-    segmentedChipPlanOnce(
+    segmentedPlanOnce(
       raw,
       outPath,
       { ...options, lean: { ...lean, budget } },
       streamed,
       ranges,
+      keyframes,
     ),
   );
 }
 
-function segmentedChipPlanOnce(
+function segmentedPlanOnce(
   raw: Timeline,
   outPath: string,
   options: ExportOptions,
   streamed: CompiledRenderPlan,
   ranges: ReadonlyArray<{ from: number; to: number }>,
+  keyframes: SegmentKeyframes,
 ): CompiledRenderPlan | null {
   if (ranges.length < 2) return null;
   const timeline = toSecondsView(raw);
@@ -4263,7 +4300,9 @@ function segmentedChipPlanOnce(
     // them (fix 3, decoderBudget.ts) on the export's memory ceiling shared by the segments that may run at once (SEGMENTS_AT_ONCE), so those
     // segments' decoders together hold no more than one command's may. One segment of the 10-minute vertical edit on this PC's AMD chip took
     // 40.0 s on one decoder thread a clip and 19.6 s on four, every packet the chip made the same (E-THREADS, 10 Dec 2026). Without a ceiling
-    // (a plan not built for this PC's memory) they keep their producer's one thread a clip.
+    // (a plan not built for this PC's memory) they keep their producer's one thread a clip. Where x264 encodes, it paces the segment as it
+    // paces the streamed final, so the ceiling never reaches its decoders (buildSingleRenderCommand reads it only where the chip encodes) and
+    // they keep their producer's one thread a clip, while its x264 runs the final's own threads (art-daddy/backlog#606).
     const branding =
       options.branding && index < ranges.length - 1
         ? { ...options.branding, endcard: null, endcardDuration: 0 }
@@ -4287,12 +4326,16 @@ function segmentedChipPlanOnce(
       prefix,
       sound ? "video" : "all",
     );
-    // The segment's key frames fall on the one-piece file's grid (keyframeGrid.ts): its frames are the export's from `range.from - from` on.
-    const keyframes = segmentKeyframeArgs(streamed.args, segment.args, range.from - from);
-    if (keyframes === null) return null;
+    // The chip's segment's key frames fall on the one-piece file's grid (keyframeGrid.ts): its frames are the export's from `range.from - from`
+    // on. x264's fall where x264 puts them, as in the one-piece file (`segmentedOnTheSameBudget`).
+    const forced =
+      keyframes === "own"
+        ? []
+        : segmentKeyframeArgs(streamed.args, segment.args, range.from - from);
+    if (forced === null) return null;
     const args = [...segment.args];
     const format = args.lastIndexOf("-f");
-    args.splice(format, 2, ...keyframes, "-f", "nut");
+    args.splice(format, 2, ...forced, "-f", "nut");
     let staged = graphFromFile(args, segment.assFiles, `${prefix}${GRAPH_FILE}`, true);
     if (commandLength(staged.args) > COMMAND_BUDGET)
       staged = shortInputPaths(staged, segment.stillImages, prefix);
@@ -4321,7 +4364,7 @@ function segmentedChipPlanOnce(
   };
 }
 
-/** The join of a segmented export: the segments' video copied as the chip made it, in the order and at the lengths `segments.ffconcat` lists
+/** The join of a segmented export: the segments' video copied as their encoder made it, in the order and at the lengths `segments.ffconcat` lists
  *  (frame k at k / fps), and the continuous sound (`audio.nut`) finished as the streamed final finishes it (`composedSound`, and
  *  `soundThroughEndCard` when the last segment drew the end card) and encoded once, as the final encodes it. The file's frames and length are
  *  the final's: the video's frames, then the card's (`brandedFrameCount`). */
@@ -5349,6 +5392,9 @@ async function prepareRender(
     engine: r.engine,
     ...picked,
     branding: r.branding,
+    // Read once, here, for a deliverable: the processor's x264 draws a long export in segments only on a PC with enough logical processors
+    // (exportSegments.ts SEGMENT_X264_MIN_PROCESSORS, art-daddy/backlog#606), and every rebuild of the plan keeps this reading.
+    ...(kind === "deliverable" ? { processors: logicalProcessors() } : {}),
   };
   // A working render is a frame source nobody watches: it keeps 0.27.0's recipe. A deliverable gets the lean render paths.
   const plan =
@@ -6816,7 +6862,7 @@ export interface Carried {
 }
 
 /** The population this PC's measurements of a plan's export are kept under and read from (exportOptions.ts `CalibrationEngine`): its
- *  selection's backend, except a long export drawn in segments (`segmentedChipPlan`), which runs on the one-pass engine's backend as a plain
+ *  selection's backend, except a long export drawn in segments (`segmentedPlan`), which runs on the one-pass engine's backend as a plain
  *  step sequence but is measured apart, as `segments-v1`. The ONE reading for a plan: what its run is learned under (`prepareRenderSubmission`)
  *  and what its rung, its frugal build and its estimate read (`planned`, the queue through the recorded descriptor). */
 export function calibrationEngineOf(plan: RenderPlan): CalibrationEngine {
@@ -6847,16 +6893,22 @@ async function planned(
   const within = (free !== null ? rebuildWithin(job.plan, ceilingBytes(free)) : null) ?? job.plan;
   const history = useExportJob.getState().calibrations;
   const quality = job.quality || "medium";
+  // A long export the processor's x264 draws in segments holds two of its encoders at once: kept only where this PC's runs say they fit
+  // ({@link segmentsKept}), else the streamed export it replaces, whose four threads are read next.
+  const kept = segmentsKept(within, { quality, history, free })
+    ? within
+    : (rebuilders.get(within)?.({ segments: false }) ?? within);
   // With a switch of the four threads off, and wherever they are not kept, the export is built as one started with the switches off is, its
   // encoder's choice included. The old count with the choice made while they were on was a third command, which neither switch position
   // runs: an 8K canvas delivered at 4K whose four threads did not fit ran x264's own preset on two threads, where the same export started with
   // a switch off runs veryfast on them, because the choice read the four threads' history and not the old count's (review of
   // art-daddy/artdaddy#190, round 6). The preset changes the file, not only the time. The frugal build below, and the app's own restart after
-  // a memory stop (built frugal), take the choice made on the old count from the builder (`choiceOnItsThreads`).
+  // a memory stop (built frugal), take the choice made on the old count from the builder (`choiceOnItsThreads`). A segmented export the
+  // processor draws is built so too: on the old count it is the streamed export it replaces (exportSegments.ts refuses the old count).
   const built =
-    extraThreadsSwitchedOn() && fourThreadsKept(within, { quality, history, free, restartable })
-      ? within
-      : (rebuildSwitchedOff(within) ?? within);
+    extraThreadsSwitchedOn() && fourThreadsKept(kept, { quality, history, free, restartable })
+      ? kept
+      : (rebuildSwitchedOff(kept) ?? kept);
   const shape = {
     workload: built.workload,
     output: built.output,
@@ -6907,7 +6959,9 @@ async function planned(
  *    whose producers hand their frames over raw, spends nothing a frugal build leaves out) speaks as one kept with it. Runs at four threads
  *    speak for themselves (the frugal choice of `planned` reads them) once one of them measured its peak: one that measured none (a time and a
  *    file only) says nothing about their memory, so the old count's runs are read as if it were not there. With nothing measured the four
- *    threads run, the restart their net.
+ *  threads run, the restart their net. The old count's runs are read where the export the old count builds is filed: for a segmented
+ *  export the processor draws (art-daddy/backlog#606), the streamed export it replaces, never in segments ({@link segmentsKept} reads them
+ *  for its two encoders at once).
  *  True for every plan that does not run them. Pure but for the plan's rebuild. */
 function fourThreadsKept(
   plan: RenderPlan,
@@ -6920,20 +6974,61 @@ function fourThreadsKept(
 ): boolean {
   if (!runsExtraThreads(plan.encoder)) return true;
   if (!on.restartable) return false;
-  const engine = calibrationEngineOf(plan);
-  const of = (encoder: ExportEncoder) =>
+  const of = (engine: CalibrationEngine, encoder: ExportEncoder) =>
     [plan.workload, plan.output, on.quality, engine, on.history, encoder] as const;
   if (
     on.free === null ||
-    predictPeak(extraMemoryPeaks(...of(plan.encoder ?? "x264-crf")), rungOf(plan.rung)) !== null
+    predictPeak(
+      extraMemoryPeaks(...of(calibrationEngineOf(plan), plan.encoder ?? "x264-crf")),
+      rungOf(plan.rung),
+    ) !== null
   )
     return true;
   const before = rebuildThreadsBefore(plan);
   if (!before) return true;
-  const withFour = encoderPeaks(...of(before.encoder ?? "x264-crf")).map((sample) =>
+  const withFour = encoderPeaks(
+    ...of(calibrationEngineOf(before), before.encoder ?? "x264-crf"),
+  ).map((sample) =>
     sample.bytes === null ? sample : { ...sample, bytes: sample.bytes + STREAMED_X264_EXTRA_BYTES },
   );
   return peaksFit(withFour, on.free, rungOf(plan.rung));
+}
+
+/** Whether a long export the processor's x264 draws in segments (exportSegments.ts, art-daddy/backlog#606) keeps them. SEGMENTS_AT_ONCE
+ *  segments run side by side, each its own producer and its own x264 on the streamed final's four threads, so the export holds up to that many
+ *  times what the streamed export it replaces holds (on L10, 20 Dec 2026, each piece's x264 peaked within 4% of the one-piece encode's), and
+ *  the plan cannot see that on a PC that never ran them. So, where this PC can say what it has free:
+ *  - its own runs in segments decide once one of them measured its peak, finished or stopped (the reading of `peaksFit`);
+ *  - else its runs of the streamed export on the same four threads, each peak taken SEGMENTS_AT_ONCE times;
+ *  - else its runs of the streamed export on the old count, each with what four threads may add (STREAMED_X264_EXTRA_BYTES), taken
+ *    SEGMENTS_AT_ONCE times.
+ *  Where that does not fit, the export is the streamed one (`segments: false`, today's command), whose four threads {@link fourThreadsKept}
+ *  reads next. With nothing measured the segments run, the restart their net: a memory stop of one is started again frugal, streamed on the
+ *  old count (exportRestart.ts, the row `extra_memory`, render.ts `spendsExtraMemory`), at whatever point it comes. Every count errs high: two
+ *  segments hold two encoders but no more producers than the streamed export's parts. True for every plan that is not one of the processor's
+ *  in segments, a chip's included (its segments run each on the chip, under the same ceiling as before). Pure. */
+function segmentsKept(
+  plan: RenderPlan,
+  on: { quality: string; history: readonly ExportCalibration[]; free: number | null },
+): boolean {
+  if (!plan.segments || !runsExtraThreads(plan.encoder) || on.free === null) return true;
+  const rung = rungOf(plan.rung);
+  const of = (engine: CalibrationEngine, encoder: ExportEncoder) =>
+    [plan.workload, plan.output, on.quality, engine, on.history, encoder] as const;
+  const own = encoderPeaks(...of("segments-v1", plan.encoder ?? "x264-crf"));
+  if (predictPeak(own, rung) !== null) return peaksFit(own, on.free, rung);
+  const side = (samples: PeakSample[], add: number) =>
+    samples.map((sample) =>
+      sample.bytes === null
+        ? sample
+        : { ...sample, bytes: (sample.bytes + add) * SEGMENTS_AT_ONCE },
+    );
+  const streamed = encoderPeaks(...of("partition-pipes-v1", plan.encoder ?? "x264-crf"));
+  if (predictPeak(streamed, rung) !== null) return peaksFit(side(streamed, 0), on.free, rung);
+  const before = rebuildThreadsBefore(plan);
+  if (!before) return true;
+  const old = encoderPeaks(...of(calibrationEngineOf(before), before.encoder ?? "x264-crf"));
+  return peaksFit(side(old, STREAMED_X264_EXTRA_BYTES), on.free, rung);
 }
 
 /** What the PC has for an export now, or null when it cannot be read; never throws. */

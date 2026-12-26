@@ -109,10 +109,11 @@
 //               (speechVoiceFilter.ts) (off: as in 0.29.1: every transcription runs without the voice filter, and
 //               transcripts made with it are no longer read)
 //   segments
-//               a long export that the graphics chip encodes is drawn and encoded in segments, each into a file of
-//               its own, and the segments are joined into the file without encoding again, a key frame at each join
-//               (exportSegments.ts decides which exports: this switch only takes it away) (off: as in 0.31.0: a long
-//               export is drawn in parts and encoded once, into one file)
+//               a long export that the graphics chip encodes, or that the processor's x264 encodes on its four threads
+//               on a PC of 16 logical processors or more up to 1080p's pixels, is drawn and encoded in segments, each
+//               into a file of its own, and the segments are joined into the file without encoding again, a key frame
+//               at each join (exportSegments.ts decides which exports: this switch only takes it away) (off: as in
+//               0.31.0: a long export is drawn in parts and encoded once, into one file)
 //   chip_apple
 //               a Mac's own graphics chip (Apple's VideoToolbox encoder) may be tested, offered and chosen (off: never;
 //               the processor encodes, as before)

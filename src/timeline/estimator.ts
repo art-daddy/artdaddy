@@ -43,6 +43,7 @@ import { CHIP_MAKERS, FASTER_X264_GAIN, type ChipMaker, type ExportEncoder } fro
 import {
   CALIBRATION_ENGINES,
   dialogCalibrationEngine,
+  encoderEngineOf,
   estimateExport,
   estimateExportFromHistory,
   exceedsOnePass,
@@ -172,21 +173,27 @@ function readBase(req: EstimateRequest): Base | null {
       : null;
   const mode = maker ? "fast" : "quality";
   // The population the history is read from (a segmented export's own runs), and the engine the price reads: the plan's where the caller
-  // knows it, else the dialog's readings of the project, the engine as before segments were measured apart.
+  // knows it, else the dialog's readings of the project, the engine as before segments were measured apart. The encoder is the one that
+  // encodes the plan's frames: a segment's is the streamed final's (exportOptions.ts `encoderEngineOf`, art-daddy/backlog#606).
   const known =
     req.engine !== undefined && CALIBRATION_ENGINES.includes(req.engine) ? req.engine : null;
   const population: CalibrationEngine =
-    known ?? dialogCalibrationEngine(workload, picture, mode, { chip: maker });
+    known ?? dialogCalibrationEngine(workload, picture, mode, { chip: maker }, quality);
   const engine: ExportEngine =
     known !== null
       ? executionEngineOf(known)
       : exceedsOnePass(workload, workload, finalEncoderKind(picture, mode, { chip: maker }))
         ? "partition-pipes-v1"
         : "file-sequence-v1";
-  const { encoder } = finalEncoderPolicy(picture, engine, mode, {
-    chip: maker,
-    faster: route.faster === true,
-  });
+  const { encoder } = finalEncoderPolicy(
+    picture,
+    known !== null ? encoderEngineOf(known) : engine,
+    mode,
+    {
+      chip: maker,
+      faster: route.faster === true,
+    },
+  );
   const history = Array.isArray(req.history) ? req.history.filter(isCalibration) : [];
   return { workload, picture, quality, engine, population, encoder, history };
 }
@@ -464,10 +471,10 @@ function fromHistory(context: Context, route: Route): HonestEstimate | null {
     });
   }
   // Nothing measured for this encoder, but the processor's normal setting has run this export: keep its level and move only what the route
-  // changes, the encode term. The bytes are not claimed for an encoder that has not run here. The processor never draws an export in segments:
-  // its run of one the chip segments is a streamed one. The run read is the export built frugal, on the threads the streamed engine gave x264
-  // before art-daddy/backlog#596 (exportOptions.ts `processorEquivalent`): a run on its four threads is faster and would promise the faster
-  // setting or the chip more than they give, and the four threads read it until they have run here.
+  // changes, the encode term. The bytes are not claimed for an encoder that has not run here. A frugal build is never drawn in segments, so
+  // the processor's frugal run of an export drawn in segments is a streamed one. The run read is the export built frugal, on the threads the
+  // streamed engine gave x264 before art-daddy/backlog#596 (exportOptions.ts `processorEquivalent`): a run on its four threads is faster and
+  // would promise the faster setting or the chip more than they give, and the four threads read it until they have run here.
   const onProcessor = processorPopulationOf(base.population);
   const normal = finalEncoderPolicy(base.picture, executionEngineOf(onProcessor), "quality", {
     chip: null,

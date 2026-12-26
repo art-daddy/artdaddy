@@ -1,10 +1,11 @@
-// Long exports in segments (exportSegments.ts, art-daddy/backlog#474 phase 3): the plan a long export the AMD chip encodes gets, against
-// today's streamed plan of the same export. The rules held here are the ones the owner's choice A keeps: the segments are today's parts, each
-// drawn by its producer's own graph and finished by the streamed final's own chain, their key frames forced onto the streamed final's key
-// frame grid, and cut on that grid only where moving a join cannot change a picture (art-daddy/backlog#831, review of #236 round 2) by the
-// colour read from the files during the export's own preparation (round 3); the sound is today's command; the delivered file's frames, length
-// and sound are the streamed final's; and every export outside the rule, a frugal build and a rebuild on the processor are today's plans. The
-// frames themselves are compared on real ffmpeg in exportSegments.smoke.e2e.ts; the whole table of exports in the guard.
+// Long exports in segments (exportSegments.ts, art-daddy/backlog#474 phase 3): the plan a long export the AMD chip encodes gets, and since
+// art-daddy/backlog#606 one the processor's x264 encodes on a PC with 16 logical processors, against today's streamed plan of the same export.
+// The rules held here are the ones the owner's choice A keeps: the segments are today's parts, each drawn by its producer's own graph and
+// finished by the streamed final's own chain; the chip's key frames are forced onto the streamed final's key frame grid, and its segments cut
+// on that grid only where moving a join cannot change a picture (art-daddy/backlog#831, review of #236 round 2) by the colour read from the
+// files during the export's own preparation (round 3), while x264's keep today's parts and their own key frames; the sound is today's command;
+// the delivered file's frames, length and sound are the streamed final's; and every export outside the rule and a frugal build are today's
+// plans. The frames themselves are compared on real ffmpeg in exportSegments.smoke.e2e.ts; the whole table of exports in the guard.
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { __setExportFlag, exportFlag } from "../api/exportFlags";
@@ -36,6 +37,7 @@ import {
   rebuildAtRung,
   rebuildFrugal,
   rebuildOnProcessor,
+  rebuildSwitchedOff,
   rebuildWithin,
   spendsExtraMemory,
   type RenderPlan,
@@ -332,77 +334,179 @@ const unprefixed = (text: string): string => text.replace(/\b(part|seg)(\d+)_/g,
 const BOUNDARY =
   "scale=out_range=tv,format=yuv420p,setparams=range=tv:colorspace=unknown:color_primaries=unknown:color_trc=unknown:chroma_location=unspecified[intermediate]";
 
-describe("a long export the AMD chip encodes is drawn in segments", () => {
-  it("cuts it at today's parts, a step of sound and one step per part, joined last, and says so on the plan", () => {
-    const plan = build(LONG);
-    const streamed = streamedOf(LONG);
-    expect(streamed.transport).toBe("partition-pipes-v1");
-    expect(streamed.steps?.length).toBe(2);
-    expect(plan.transport).toBeUndefined();
-    expect(plan.selection).toEqual({ ...streamed.selection, backend: "file-sequence-v1" });
-    expect(plan.encoder).toBe("chip-amd");
-    expect(plan.steps?.map((step) => step.role)).toEqual(["audio", "segment", "segment"]);
-    expect(plan.segments).toEqual({ count: 2, frames: [1200, 1200] });
-    expect(plan.lean?.segmented).toBe(true);
-    // Each part's frames are the segment's: the producers' own lengths.
-    expect(streamed.steps?.map((step) => Math.round(step.duration * 30))).toEqual(
-      plan.segments?.frames,
-    );
-  });
+/** The same deliverable where the processor makes the file (no chip passed its test, or the Graphics chip set to Off): Quality, x264 at the
+ *  normal setting on the streamed engine's four threads, on a PC with 16 logical processors (art-daddy/backlog#606). */
+const DELIVERABLE_X264 = {
+  ...DELIVERABLE,
+  mode: "quality",
+  chip: undefined,
+  processors: 16,
+} as const;
 
-  it("delivers the streamed final's file: the same picture size, rate, length, frames and sound", () => {
-    const plan = build(LONG);
-    const streamed = streamedOf(LONG);
-    expect(plan.segments?.count, "drawn in segments").toBe(2);
-    for (const key of [
-      "output",
-      "duration",
-      "audioExpected",
-      "audioMustSpanVideo",
-      "frame",
-      "contractVersion",
-      "sources",
-      "dependencies",
-      "stillImages",
-      "warnings",
-    ] as const)
-      expect(plan[key], key).toEqual(streamed[key]);
-    const framesOf = (args: string[]) => args[args.indexOf("-frames:v") + 1];
-    const lengthOf = (args: string[]) => args[args.lastIndexOf("-t") + 1];
-    expect(framesOf(plan.args)).toBe(framesOf(streamed.args));
-    expect(lengthOf(plan.args)).toBe(lengthOf(streamed.args));
-    expect(plan.args.slice(-3)).toEqual(["-f", "mp4", "C:/out/film.partial"]);
-  });
+/** The encoders whose long exports are drawn in segments, each with the id its runs are kept under and the codec its segments are encoded with. */
+const MADE_BY: Array<[string, Any, { encoder: string; codec: string }]> = [
+  ["the AMD chip", DELIVERABLE, { encoder: "chip-amd", codec: "h264_amf" }],
+  [
+    "the processor of a PC with 16 logical processors",
+    DELIVERABLE_X264,
+    { encoder: "x264-crf-threads4", codec: "libx264" },
+  ],
+];
 
-  it("makes the sound with today's command, and finishes it with the streamed final's own chain", () => {
-    const plan = build(LONG);
-    const streamed = streamedOf(LONG);
-    expect(plan.steps?.[0].args).toEqual(streamed.audio?.args);
-    const graph = (name: string, of: RenderPlan) =>
-      of.assFiles.find((one) => one.name === name)?.content;
-    expect(graph("audio_graph.ffgraph", plan)).toBe(graph("audio_graph.ffgraph", streamed));
-    // The final's sound: the same chains, in the same order, as the streamed final's (which also draws the picture).
-    const sound = (text: string) =>
-      text.split(";").filter((chain) => /\[a\w*\]$|asetpts|apad/.test(chain));
-    expect(sound(plan.filterComplex)).toEqual(sound(graphOf(streamed, streamed.args)));
-    expect(plan.args).toContain("audio.nut");
-    expect(plan.args[plan.args.indexOf("-c:a") + 1]).toBe("aac");
-  });
+/** A command's video encoder and what it is told: from `-c:v` up to the sound's codec, or `-an` where it has none. */
+function videoEncodeOf(args: string[]): string[] {
+  const from = args.indexOf("-c:v");
+  const to = args.findIndex((arg, index) => index > from && (arg === "-c:a" || arg === "-an"));
+  return args.slice(from, to);
+}
 
-  it("copies the segments' video as the chip made it, in order, each at its own frames over the rate", () => {
-    const plan = build(LONG);
-    expect(plan.args[plan.args.indexOf("-c:v") + 1]).toBe("copy");
-    expect(plan.args).toEqual(
-      expect.arrayContaining(["-f", "concat", "-safe", "1", "-i", "segments.ffconcat"]),
-    );
-    expect(plan.args).not.toContain("h264_amf");
-    const list = plan.assFiles.find((one) => one.name === "segments.ffconcat")?.content;
-    expect(list).toBe(
-      "ffconcat version 1.0\nfile 'seg0.nut'\nduration 40.000000\nfile 'seg1.nut'\nduration 40.000000\n",
-    );
-  });
+describe.each(MADE_BY)(
+  "a long export %s encodes is drawn in segments",
+  (_who, deliverable, made) => {
+    it("cuts it at today's parts, a step of sound and one step per part, joined last, and says so on the plan", () => {
+      const plan = build(LONG, deliverable);
+      const streamed = streamedOf(LONG, deliverable);
+      expect(streamed.transport).toBe("partition-pipes-v1");
+      expect(streamed.steps?.length).toBe(2);
+      expect(plan.transport).toBeUndefined();
+      expect(plan.selection).toEqual({ ...streamed.selection, backend: "file-sequence-v1" });
+      expect(plan.encoder).toBe(made.encoder);
+      expect(streamed.encoder).toBe(made.encoder);
+      expect(plan.steps?.map((step) => step.role)).toEqual(["audio", "segment", "segment"]);
+      expect(plan.segments).toEqual({ count: 2, frames: [1200, 1200] });
+      expect(plan.lean?.segmented).toBe(true);
+      // Each part's frames are the segment's: the producers' own lengths.
+      expect(streamed.steps?.map((step) => Math.round(step.duration * 30))).toEqual(
+        plan.segments?.frames,
+      );
+    });
 
-  it("starts each of an hour's segments, as ffmpeg reads the plan's list, within half a microsecond of its first frame's time", () => {
+    it("delivers the streamed final's file: the same picture size, rate, length, frames and sound", () => {
+      const plan = build(LONG, deliverable);
+      const streamed = streamedOf(LONG, deliverable);
+      expect(plan.segments?.count, "drawn in segments").toBe(2);
+      for (const key of [
+        "output",
+        "duration",
+        "audioExpected",
+        "audioMustSpanVideo",
+        "frame",
+        "contractVersion",
+        "sources",
+        "dependencies",
+        "stillImages",
+        "warnings",
+      ] as const)
+        expect(plan[key], key).toEqual(streamed[key]);
+      const framesOf = (args: string[]) => args[args.indexOf("-frames:v") + 1];
+      const lengthOf = (args: string[]) => args[args.lastIndexOf("-t") + 1];
+      expect(framesOf(plan.args)).toBe(framesOf(streamed.args));
+      expect(lengthOf(plan.args)).toBe(lengthOf(streamed.args));
+      expect(plan.args.slice(-3)).toEqual(["-f", "mp4", "C:/out/film.partial"]);
+    });
+
+    it("makes the sound with today's command, and finishes it with the streamed final's own chain", () => {
+      const plan = build(LONG, deliverable);
+      const streamed = streamedOf(LONG, deliverable);
+      expect(plan.steps?.[0].args).toEqual(streamed.audio?.args);
+      const graph = (name: string, of: RenderPlan) =>
+        of.assFiles.find((one) => one.name === name)?.content;
+      expect(graph("audio_graph.ffgraph", plan)).toBe(graph("audio_graph.ffgraph", streamed));
+      // The final's sound: the same chains, in the same order, as the streamed final's (which also draws the picture).
+      const sound = (text: string) =>
+        text.split(";").filter((chain) => /\[a\w*\]$|asetpts|apad/.test(chain));
+      expect(sound(plan.filterComplex)).toEqual(sound(graphOf(streamed, streamed.args)));
+      expect(plan.args).toContain("audio.nut");
+      expect(plan.args[plan.args.indexOf("-c:a") + 1]).toBe("aac");
+    });
+
+    it("copies the segments' video as their encoder made it, in order, each at its own frames over the rate", () => {
+      const plan = build(LONG, deliverable);
+      expect(plan.args[plan.args.indexOf("-c:v") + 1]).toBe("copy");
+      expect(plan.args).toEqual(
+        expect.arrayContaining(["-f", "concat", "-safe", "1", "-i", "segments.ffconcat"]),
+      );
+      expect(plan.args).not.toContain(made.codec);
+      const list = plan.assFiles.find((one) => one.name === "segments.ffconcat")?.content;
+      expect(list).toBe(
+        "ffconcat version 1.0\nfile 'seg0.nut'\nduration 40.000000\nfile 'seg1.nut'\nduration 40.000000\n",
+      );
+    });
+
+    it("starts each of an hour's segments, as ffmpeg reads the plan's list, within half a microsecond of its first frame's time", () => {
+      // An hour at 30 is cut as the research's LONG is, into 64 parts of 1,687 and 1,688 frames. The concat demuxer keeps whole microseconds
+      // of each duration (av_parse_time drops the further digits) and starts each segment at their sum: with the lengths written to nine
+      // places LONG's join drifted a tick of its time base by segment 17 (review of #170, P4).
+      const plan = build(cuts(60, 60), deliverable);
+      const frames = plan.segments!.frames;
+      expect(frames).toHaveLength(64);
+      const list = plan.assFiles.find((one) => one.name === "segments.ffconcat")!.content;
+      const durations = [...list.matchAll(/^duration (\d+)(?:\.(\d+))?$/gm)].map(
+        ([, whole, fraction = ""]) =>
+          Number(whole) * 1_000_000 + Number(fraction.slice(0, 6).padEnd(6, "0")),
+      );
+      expect(durations).toHaveLength(64);
+      const off: number[] = [];
+      let start = 0;
+      let frame = 0;
+      for (let index = 0; index <= durations.length; index++) {
+        if (Math.abs(start * 30 - frame * 1_000_000) * 2 > 30) off.push(index);
+        start += durations[index] ?? 0;
+        frame += frames[index] ?? 0;
+      }
+      expect(off, "the segments (and the end, 64) off their first frame's time").toEqual([]);
+    });
+
+    it("draws each segment with its producer's own graph and inputs, then finishes it with the final's chain and encodes it with the final's encoder", () => {
+      const plan = build(LONG, deliverable);
+      const streamed = streamedOf(LONG, deliverable);
+      const segments = plan.steps!.filter((step) => step.role === "segment");
+      expect(segments, "one segment for each of the streamed engine's parts").toHaveLength(
+        streamed.steps!.length,
+      );
+      for (const [index, segment] of segments.entries()) {
+        const producer = streamed.steps![index];
+        const drawn = unprefixed(graphOf(streamed, producer.args)).split(";");
+        const ours = unprefixed(graphOf(plan, segment.args)).split(";");
+        // The producer's last chain puts its picture in standard range for the lossless intermediate; the segment's drops the tags the
+        // intermediate drops (the step the one pass on the chip takes) and goes on as the final does.
+        const last = drawn[drawn.length - 1];
+        expect(last).toMatch(/scale=out_range=tv,format=yuv420p\[tv\]$/);
+        expect(ours.slice(0, drawn.length - 1), `segment ${index}`).toEqual(drawn.slice(0, -1));
+        expect(ours[drawn.length - 1]).toBe(
+          last.replace("scale=out_range=tv,format=yuv420p[tv]", BOUNDARY),
+        );
+        // The same inputs with the same options, then the brand's.
+        const producerInputs = inputsOf(producer.args).map((one) => unprefixed(one.join(" ")));
+        const segmentInputs = inputsOf(segment.args).map((one) => unprefixed(one.join(" ")));
+        expect(segmentInputs.slice(0, producerInputs.length)).toEqual(producerInputs);
+        const brand = segmentInputs.slice(producerInputs.length).join(" ");
+        expect(brand).toContain(BRAND.watermark);
+        expect(brand.includes(BRAND.endcard), `segment ${index}`).toBe(
+          index === segments.length - 1,
+        );
+        expect(segment.args[segment.args.indexOf("-c:v") + 1]).toBe(made.codec);
+        // The streamed final's own encoder, told exactly what the final is told: the same codec, picture format, rate, threads and quality.
+        expect(videoEncodeOf(segment.args), `segment ${index}`).toEqual(
+          videoEncodeOf(streamed.args),
+        );
+        expect(segment.args.slice(-3)).toEqual(["-f", "nut", `seg${index}.nut`]);
+        expect(segment.args).toContain("-an");
+      }
+    });
+
+    it("segments a section of a long project over the section's own frames", () => {
+      const plan = build(LONG, { ...deliverable, range: { from: 300, to: 2400 } });
+      const streamed = streamedOf(LONG, { ...deliverable, range: { from: 300, to: 2400 } });
+      expect(plan.segments?.frames.reduce((sum, frames) => sum + frames, 0)).toBe(2100);
+      expect(plan.duration).toBe(streamed.duration);
+      expect(plan.output).toEqual(streamed.output);
+    });
+  },
+);
+
+describe("a long export the AMD chip encodes is cut on the streamed final's key frame grid where its clips are read alike, and x264's keep their own key frames (art-daddy/backlog#831, art-daddy/backlog#606)", () => {
+  it("starts each of an hour's segments cut on the grid, as ffmpeg reads the plan's list, within half a microsecond of its first frame's time", () => {
     // An hour of clips read alike is cut on the key frame grid of 240 frames into parts of at most a minute: at 30 frames a second 66 parts of
     // 960 and 1,680 frames, at 18 frames a second 78 of 480, 720 and 960, whose lengths (26.666... s) are no whole number of microseconds. The
     // concat demuxer keeps whole microseconds of each duration (av_parse_time drops the further digits) and starts each segment at their sum:
@@ -430,46 +534,6 @@ describe("a long export the AMD chip encodes is drawn in segments", () => {
       }
       expect(off, `${fps}: the segments (and the end) off their first frame's time`).toEqual([]);
     }
-  });
-
-  it("draws each segment with its producer's own graph and inputs, then finishes it with the final's chain and encodes it on the chip", () => {
-    const plan = build(LONG);
-    const streamed = streamedOf(LONG);
-    const segments = plan.steps!.filter((step) => step.role === "segment");
-    expect(segments, "one segment for each of the streamed engine's parts").toHaveLength(
-      streamed.steps!.length,
-    );
-    for (const [index, segment] of segments.entries()) {
-      const producer = streamed.steps![index];
-      const drawn = unprefixed(graphOf(streamed, producer.args)).split(";");
-      const made = unprefixed(graphOf(plan, segment.args)).split(";");
-      // The producer's last chain puts its picture in standard range for the lossless intermediate; the segment's drops the tags the
-      // intermediate drops (the step the one pass on the chip takes) and goes on as the final does.
-      const last = drawn[drawn.length - 1];
-      expect(last).toMatch(/scale=out_range=tv,format=yuv420p\[tv\]$/);
-      expect(made.slice(0, drawn.length - 1), `segment ${index}`).toEqual(drawn.slice(0, -1));
-      expect(made[drawn.length - 1]).toBe(
-        last.replace("scale=out_range=tv,format=yuv420p[tv]", BOUNDARY),
-      );
-      // The same inputs with the same options, then the brand's.
-      const producerInputs = inputsOf(producer.args).map((one) => unprefixed(one.join(" ")));
-      const segmentInputs = inputsOf(segment.args).map((one) => unprefixed(one.join(" ")));
-      expect(segmentInputs.slice(0, producerInputs.length)).toEqual(producerInputs);
-      const brand = segmentInputs.slice(producerInputs.length).join(" ");
-      expect(brand).toContain(BRAND.watermark);
-      expect(brand.includes(BRAND.endcard), `segment ${index}`).toBe(index === segments.length - 1);
-      expect(segment.args[segment.args.indexOf("-c:v") + 1]).toBe("h264_amf");
-      expect(segment.args.slice(-3)).toEqual(["-f", "nut", `seg${index}.nut`]);
-      expect(segment.args).toContain("-an");
-    }
-  });
-
-  it("segments a section of a long project over the section's own frames", () => {
-    const plan = build(LONG, { ...DELIVERABLE, range: { from: 300, to: 2400 } });
-    const streamed = streamedOf(LONG, { ...DELIVERABLE, range: { from: 300, to: 2400 } });
-    expect(plan.segments?.frames.reduce((sum, frames) => sum + frames, 0)).toBe(2100);
-    expect(plan.duration).toBe(streamed.duration);
-    expect(plan.output).toEqual(streamed.output);
   });
 
   it("cuts every segment of an export whose clips are read alike on the streamed final's key frame grid and forces its key frames onto it, so the segments joined have exactly its key frames (#831)", () => {
@@ -573,6 +637,26 @@ describe("a long export the AMD chip encodes is drawn in segments", () => {
         label,
       ).toEqual(Array(3).fill("expr:eq(mod(n+0,240),0)"));
     }
+  });
+
+  it("keeps x264's segments at today's parts, each with x264's own key frames, where the chip's joins would move onto its grid (art-daddy/backlog#606)", () => {
+    // x264 has no key frame grid (keyframeGrid.ts), so where every clip is read alike the chip's export of an hour is cut on the grid and
+    // x264's keeps today's parts, no segment forcing a key frame: each is x264's own encode of its part, as the one-piece file is of the whole.
+    const hour = cuts(60, 60);
+    for (const [label, unread] of [
+      ["LONG at 30", LONG],
+      ["an hour at 30", hour],
+    ] as Array<[string, Timeline]>) {
+      const timeline = seen(unread, "bt709-tv");
+      const plan = build(timeline, DELIVERABLE_X264);
+      expect(plan.encoder, label).toBe("x264-crf-threads4");
+      expect(plan.segments?.frames, label).toEqual(todaysParts(timeline, DELIVERABLE_X264));
+      for (const segment of plan.steps!.filter((step) => step.role === "segment"))
+        expect(segment.args, label).not.toContain("-force_key_frames");
+    }
+    const chip = build(seen(hour, "bt709-tv"));
+    expect(chip.segments?.frames).toHaveLength(66);
+    expect(chip.segments?.frames).not.toEqual(todaysParts(hour));
   });
 });
 
@@ -937,9 +1021,10 @@ describe("everything outside the rule keeps today's plan", () => {
     return plan;
   };
 
-  it("the processor, the other makers, a frugal or plain or capped build, no lean paths, a hand-picked engine, a frame-rate change, the switch off", () => {
+  it("the processor on a PC that has not said it has 16 logical processors, the other makers, a frugal or plain or capped build, no lean paths, a hand-picked engine, a frame-rate change, the switch off", () => {
     const variants: Any[] = [
       { ...DELIVERABLE, mode: "quality", chip: undefined },
+      { ...DELIVERABLE_X264, processors: 8 },
       { ...DELIVERABLE, chip: "nvidia" },
       { ...DELIVERABLE, chip: "intel" },
       { ...DELIVERABLE, frugal: true },
@@ -951,6 +1036,48 @@ describe("everything outside the rule keeps today's plan", () => {
     ];
     for (const options of variants) today(LONG, options);
     expect(today(LONG, { ...DELIVERABLE, segments: false }).transport).toBe("partition-pipes-v1");
+  });
+
+  it("the processor's export on 16 logical processors where x264 is not told the four threads, on fewer, past 1080p's pixels, or with the switches of the four threads off (art-daddy/backlog#606)", () => {
+    // The PC's count: fewer than 16, or one it could not read (absent, 0 or not a number), keeps today's plan.
+    for (const processors of [15, 12, 8, 4, 1, 0, Number.NaN, undefined]) {
+      const plan = today(LONG, { ...DELIVERABLE_X264, processors });
+      expect(plan.transport, `${processors}`).toBe("partition-pipes-v1");
+      expect(plan.encoder, `${processors}`).toBe("x264-crf-threads4");
+    }
+    // x264 told anything but the normal setting on the four threads: the faster setting, the threads before art-daddy/backlog#596, built frugal.
+    for (const change of [{ faster: true }, { threadsBefore: true }, { frugal: true }]) {
+      const plan = today(LONG, { ...DELIVERABLE_X264, ...change });
+      expect(plan.encoder, JSON.stringify(change)).not.toBe("x264-crf-threads4");
+    }
+    // A picture above 1080p's pixels: 1440p and 4K as they are, and 4K delivered at 1440p.
+    const fourK = cuts(10, 8, { width: 3840, height: 2160, fps: 30 });
+    const qhd = cuts(40, 2, { width: 2560, height: 1440, fps: 30 });
+    for (const [timeline, options] of [
+      [fourK, DELIVERABLE_X264],
+      [qhd, DELIVERABLE_X264],
+      [fourK, { ...DELIVERABLE_X264, resolution: "1440p" }],
+    ] as Array<[Timeline, Any]>) {
+      const plan = today(timeline, options);
+      expect(plan.transport).toBe("partition-pipes-v1");
+      expect(plan.encoder).toBe("x264-crf-threads4");
+    }
+    // The same 4K project delivered at 1080p is drawn in segments: the picture x264 encodes is what the rule reads.
+    const delivered = build(fourK, { ...DELIVERABLE_X264, resolution: "1080p" });
+    expect(delivered.output).toMatchObject({ width: 1920, height: 1080 });
+    expect(delivered.segments?.count).toBeGreaterThan(1);
+    // The switches of the four threads off: x264 runs the threads before, as an export started with them off does.
+    for (const name of ["auto_restart", "memory_restart"] as const) {
+      const was = exportFlag(name);
+      try {
+        __setExportFlag(name, false);
+        const plan = today(LONG, DELIVERABLE_X264);
+        expect(plan.encoder, name).toBe("x264-crf");
+      } finally {
+        __setExportFlag(name, was);
+      }
+    }
+    expect(build(LONG, { ...DELIVERABLE_X264, processors: 32 }).segments?.count).toBe(2);
   });
 
   it("an export the streamed engine draws in one part, a minute or less it draws in two, and one it does not stream", () => {
@@ -1055,6 +1182,44 @@ describe("the ways back from a segmented export are today's commands", () => {
   it("a gentler rung is still segmented, at today's parts", () => {
     const gentle = rebuildAtRung(build(LONG), 2)!;
     expect(gentle.segments).toEqual({ count: 2, frames: [1200, 1200] });
+  });
+
+  it("where the processor encodes it, its frugal build and its build with the switches of the four threads off are today's streamed commands on the threads before (art-daddy/backlog#606)", () => {
+    const plan = build(LONG, DELIVERABLE_X264);
+    expect(plan.segments?.count, "drawn in segments").toBe(2);
+    expect(plan.encoder).toBe("x264-crf-threads4");
+    const frugal = rebuildFrugal(plan)!;
+    expect(frugal.transport).toBe("partition-pipes-v1");
+    expect(frugal.segments).toBeUndefined();
+    expect(frugal.encoder).toBe("x264-crf");
+    expect(JSON.stringify(frugal)).toBe(
+      JSON.stringify(build(LONG, { ...DELIVERABLE_X264, frugal: true })),
+    );
+    expect(spendsExtraMemory(plan)).toBe(true);
+    const off = rebuildSwitchedOff(plan)!;
+    expect(off.transport).toBe("partition-pipes-v1");
+    expect(off.segments).toBeUndefined();
+    expect(off.encoder).toBe("x264-crf");
+    expect(JSON.stringify(off)).toBe(
+      JSON.stringify(build(LONG, { ...DELIVERABLE_X264, threadsBefore: true })),
+    );
+  });
+
+  it("a chip's rebuild on the processor of a PC with 16 logical processors is the processor's own segmented export", () => {
+    const chip = build(LONG, { ...DELIVERABLE, processors: 16 });
+    expect(chip.encoder).toBe("chip-amd");
+    const back = rebuildOnProcessor(chip)!;
+    expect(back.segments).toEqual({ count: 2, frames: [1200, 1200] });
+    expect(back.encoder).toBe("x264-crf-threads4");
+    expect(JSON.stringify(back)).toBe(JSON.stringify(build(LONG, DELIVERABLE_X264)));
+  });
+
+  it("where the processor encodes it, no memory ceiling and no gentler rung reach its segments: x264 paces them, and their clips keep one decoder thread", () => {
+    const plan = build(LONG, DELIVERABLE_X264);
+    expect(plan.segments?.count, "drawn in segments").toBe(2);
+    for (const free of [64, 32, 8, 3])
+      expect(rebuildWithin(plan, ceilingBytes(free * GIB)), `${free} GiB free`).toBe(plan);
+    expect(ladderOf(plan)).toEqual([0]);
   });
 
   it("under a memory ceiling only its segments' clip decoders take more threads, so many segments at once within one command's share, and the ways back stay today's", () => {
@@ -1163,6 +1328,15 @@ describe("the Export dialog reads a segmented export's own runs exactly where th
     ["HD, 41 sources, 80 s, AMD", LONG, DELIVERABLE],
     ["HD, 41 sources, 80 s, NVIDIA", LONG, { ...DELIVERABLE, chip: "nvidia" }],
     ["HD, 41 sources, 80 s, processor", LONG, { ...DELIVERABLE, mode: "quality", chip: undefined }],
+    // The processor's x264 on a PC with 16 logical processors, up to 1080p's pixels (art-daddy/backlog#606).
+    ["HD, 41 sources, 80 s, processor on 16", LONG, DELIVERABLE_X264],
+    ["HD, 41 sources, 80 s, processor on 8", LONG, { ...DELIVERABLE_X264, processors: 8 }],
+    ["4K, 11 sources, 80 s, processor on 16", cuts(10, 8, fourK(30)), DELIVERABLE_X264],
+    [
+      "4K, 11 sources, 80 s, processor on 16, to 1080p",
+      cuts(10, 8, fourK(30)),
+      { ...DELIVERABLE_X264, resolution: "1080p" },
+    ],
     ["HD, 41 sources, 80 s, AMD at 25", LONG, { ...DELIVERABLE, fps: 25 }],
     ["HD, 41 sources, 40 s, AMD", cuts(40, 1), DELIVERABLE],
     ["HD, 31 sources, 90 s, AMD (one pass)", cuts(30, 3), DELIVERABLE],
@@ -1179,16 +1353,16 @@ describe("the Export dialog reads a segmented export's own runs exactly where th
     ],
     ["4K, 11 sources, 80 s at 59.94, AMD", cuts(10, 8, fourK(59.94)), DELIVERABLE],
     ["4K, 5 sources, 40 s, AMD", cuts(4, 10, fourK(30)), DELIVERABLE],
-    // Twenty minutes of 4K: its segments alone fit the scratch, with its sound they do not (exportSegments.ts `segmentScratchBytes`).
+    // An hour of 4K: its segments alone fit the scratch, with its sound they do not (exportSegments.ts `segmentScratchBytes`).
     [
-      "4K, 11 sources, 20 min, AMD (past the scratch with its sound)",
-      cuts(10, 120, fourK(30)),
+      "4K, 11 sources, 60 min, AMD (past the scratch with its sound)",
+      cuts(10, 360, fourK(30)),
       DELIVERABLE,
     ],
-    // The same twenty minutes without its sound: within the scratch, so drawn in segments (confirm review of #178, N1).
+    // The same hour without its sound: within the scratch, so drawn in segments (confirm review of #178, N1).
     [
-      "4K, 10 sources, 20 min without sound, AMD (within the scratch)",
-      silent(cuts(10, 120, fourK(30))),
+      "4K, 10 sources, 60 min without sound, AMD (within the scratch)",
+      silent(cuts(10, 360, fourK(30))),
       DELIVERABLE,
     ],
     // A slideshow below 4 frames a second keeps today's path (the owner's choice of 11 Dec 2026); at 4 the same project is drawn in segments.
@@ -1225,9 +1399,13 @@ describe("the Export dialog reads a segmented export's own runs exactly where th
       resolution: options.resolution,
       fps: options.fps ?? null,
     });
-    const read = dialogCalibrationEngine(plan.workload, output, options.mode ?? "quality", {
-      chip: options.chip,
-    });
+    const read = dialogCalibrationEngine(
+      plan.workload,
+      output,
+      options.mode ?? "quality",
+      { chip: options.chip, processors: options.processors },
+      options.quality,
+    );
     expect(read === "segments-v1", "the dialog reads the segmented runs").toBe(
       plan.segments !== undefined,
     );
@@ -1239,7 +1417,7 @@ describe("the Export dialog reads a segmented export's own runs exactly where th
     expect(segmented.length).toBeLessThan(rows.length - 3);
   });
 
-  it("holds the edges on the side their rows name: 32 sources one pass, 33 and three songs streamed in segments, 20 min of 4K streamed whole", () => {
+  it("holds the edges on the side their rows name: 32 sources one pass, 33 and three songs streamed in segments, an hour of 4K with its sound streamed whole", () => {
     const of = (name: string) =>
       build(...(rows.find(([row]) => row === name)!.slice(1) as [Timeline, Any]));
     const thirtyTwo = of("HD, 32 sources, 62 s, AMD (one pass)");
@@ -1249,12 +1427,12 @@ describe("the Export dialog reads a segmented export's own runs exactly where th
       expect(of(name).sources, name).toHaveLength(33);
       expect(of(name).segments, name).toBeDefined();
     }
-    const twenty = of("4K, 11 sources, 20 min, AMD (past the scratch with its sound)");
-    expect(twenty.transport).toBe("partition-pipes-v1");
-    expect(twenty.segments).toBeUndefined();
+    const hour = of("4K, 11 sources, 60 min, AMD (past the scratch with its sound)");
+    expect(hour.transport).toBe("partition-pipes-v1");
+    expect(hour.segments).toBeUndefined();
   });
 
-  it("counts the sound in the scratch where the planner counts it: twenty minutes of 4K without sound drawn in segments and with its sound streamed whole, each read by the dialog as its plan's own population (confirm review of #178, N1)", () => {
+  it("counts the sound in the scratch where the planner counts it: an hour of 4K without sound drawn in segments and with its sound streamed whole, each read by the dialog as its plan's own population (confirm review of #178, N1)", () => {
     const of = (name: string) => {
       const [, timeline, options] = rows.find(([row]) => row === name)!;
       const plan = build(timeline, options);
@@ -1262,13 +1440,17 @@ describe("the Export dialog reads a segmented export's own runs exactly where th
         resolution: options.resolution,
         fps: options.fps ?? null,
       });
-      const read = dialogCalibrationEngine(plan.workload, output, options.mode, {
-        chip: options.chip,
-      });
+      const read = dialogCalibrationEngine(
+        plan.workload,
+        output,
+        options.mode,
+        { chip: options.chip, processors: options.processors },
+        options.quality,
+      );
       return { plan, read };
     };
-    const without = of("4K, 10 sources, 20 min without sound, AMD (within the scratch)");
-    const withSound = of("4K, 11 sources, 20 min, AMD (past the scratch with its sound)");
+    const without = of("4K, 10 sources, 60 min without sound, AMD (within the scratch)");
+    const withSound = of("4K, 11 sources, 60 min, AMD (past the scratch with its sound)");
     // The same picture, rate, length and layers, told apart only by the sound: the planner draws the one without it in segments, and the one
     // with it is past the scratch (exportSegments.ts `segmentScratchBytes`).
     expect({ ...without.plan.workload, audioClips: 1 }).toEqual(withSound.plan.workload);
@@ -1307,7 +1489,7 @@ describe("the Export dialog reads a segmented export's own runs exactly where th
         fps: options.fps ?? null,
       });
       const read = (chip: ChipMaker) =>
-        dialogCalibrationEngine(plan.workload, output, options.mode, { chip });
+        dialogCalibrationEngine(plan.workload, output, options.mode, { chip }, options.quality);
       return { plan, read };
     };
     for (const [name, segmented] of sides) {
@@ -1342,15 +1524,22 @@ describe("the Export dialog reads a segmented export's own runs exactly where th
         resolution: options.resolution,
         fps: options.fps ?? null,
       });
-      return dialogCalibrationEngine(plan.workload, output, options.mode, { chip });
+      return dialogCalibrationEngine(
+        plan.workload,
+        output,
+        options.mode,
+        { chip, processors: options.processors },
+        options.quality,
+      );
     };
     // The rows drawn in segments while the switch is on, by why the planner streams them: their picture, which the dialog sees, or only their
     // many sources, which it counts for the segments alone and otherwise reads as one pass, as before phase 3.
     const byPicture = [
       "4K, 11 sources, 80 s, AMD",
       "4K, 11 sources, 80 s, AMD, to 480p",
-      "4K, 10 sources, 20 min without sound, AMD (within the scratch)",
+      "4K, 10 sources, 60 min without sound, AMD (within the scratch)",
       "4K, two clips of 31 s at 4, AMD, to 480p",
+      "4K, 11 sources, 80 s, processor on 16, to 1080p",
     ];
     const bySources = [
       "HD, 41 sources, 80 s, AMD",
@@ -1358,6 +1547,7 @@ describe("the Export dialog reads a segmented export's own runs exactly where th
       "HD, 30 cuts and 3 songs, 90 s, AMD",
       "HD, 41 sources, 80 s at 4, AMD",
       "320 by 180, 42 sources, 82 s, 40 in one cell of the grid, AMD",
+      "HD, 41 sources, 80 s, processor on 16",
     ];
     const segmented = rows.filter(([, timeline, options]) => build(timeline, options).segments);
     expect(segmented.map(([name]) => name).sort()).toEqual([...byPicture, ...bySources].sort());
