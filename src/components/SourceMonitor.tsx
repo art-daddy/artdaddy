@@ -120,14 +120,6 @@ export default function SourceMonitor({ mediaRef }: { mediaRef: string }) {
   // extension to classify. Resolve it to a real path and classify THAT.
   const [resolved, setResolved] = useState<string>("");
 
-  // News of another file's picture or copy changes nothing here, and a look at this one costs a read of the library.
-  useEffect(() => {
-    return onSourceUrlsChanged((what) => {
-      if (!what || what.refs.includes(ref) || what.file === sourceFile(resolved))
-        setAttempt((value) => value + 1);
-    });
-  }, [ref, resolved]);
-
   useEffect(() => {
     setUrl(null);
     setResolved("");
@@ -140,14 +132,31 @@ export default function SourceMonitor({ mediaRef }: { mediaRef: string }) {
       return;
     }
     let cancelled = false;
+    // News of another file's picture or copy changes nothing here, and a look at this one costs a read of the library.
+    // Which file is this tab's is itself looked up, and what is shown may already be older than news that arrives
+    // meanwhile, so such news is kept and judged once the file is known.
+    let file = "";
+    const early = new Set<string>();
+    const again = () => setAttempt((value) => value + 1);
+    const unsubscribe = onSourceUrlsChanged((what) => {
+      if (!what || what.refs.includes(ref) || what.file === file) again();
+      else if (!file) early.add(what.file);
+    });
     void resolvePreviewUrl(store, ref).then((u) => {
       if (!cancelled) setUrl(u ?? "");
     });
-    void store.resolveRef(ref).then((p) => {
-      if (!cancelled) setResolved(p ?? ref);
-    });
+    void store
+      .resolveRef(ref)
+      .catch(() => null)
+      .then((p) => {
+        if (cancelled) return;
+        setResolved(p ?? ref);
+        file = sourceFile(p ?? ref);
+        if (early.has(file)) again();
+      });
     return () => {
       cancelled = true;
+      unsubscribe();
     };
   }, [ref, store, attempt]);
 

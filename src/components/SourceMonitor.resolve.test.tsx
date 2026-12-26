@@ -145,6 +145,41 @@ describe("Source Monitor runtime normalization", () => {
     expect(container.querySelector("video")).toBe(player);
   });
 
+  it.each([
+    ["its library path", SOURCE],
+    ["its file name", "source.mp4"],
+  ])(
+    "plays a film reopened by %s whose preview copy lands before the tab has found its file",
+    async (_how, ref) => {
+      const fs = await project();
+      const original = joinPath(DIR, SOURCE);
+      const first = render(<SourceMonitor mediaRef={ref} />);
+      await screen.findByText("Couldn't resolve this file.");
+      first.unmount();
+
+      // Reopened, the tab shows the kept "no preview yet" at once, while its own look for the file is held.
+      let release = () => {};
+      const held = new Promise<void>((done) => (release = done));
+      const exists = fs.exists.bind(fs);
+      const asked = vi.spyOn(fs, "exists").mockImplementation(async (path) => {
+        if (path === original) await held;
+        return exists(path);
+      });
+      const { container } = render(<SourceMonitor mediaRef={ref} />);
+      await waitFor(() => expect(asked).toHaveBeenCalledWith(original));
+      await screen.findByText("Couldn't resolve this file.");
+
+      await fs.writeTextFile(PROXY, "normalized media");
+      await act(async () => {
+        announceMediaDerived(SOURCE, ["media_source"]);
+        release();
+      });
+      await waitFor(() =>
+        expect(container.querySelector("video")?.getAttribute("src")).toBe(`asset://${PROXY}`),
+      );
+    },
+  );
+
   it("re-resolves an already-open source when its logical ref is relinked", async () => {
     const fs = await project();
     await fs.writeTextFile(PROXY, "normalized media");
