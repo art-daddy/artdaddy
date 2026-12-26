@@ -1296,6 +1296,38 @@ mod tests {
     assert_eq!(workspace.available_bytes(), cap);
   }
 
+  // art-daddy/backlog#1120: a drive pulled while its export runs. The dead export must give back its claim and its temporary
+  // space, or every later export waits for it (or gets almost no space) until the app restarts.
+  #[test]
+  fn an_output_whose_drive_is_gone_leaves_no_claim_or_space_behind() {
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = super::super::Workspace::with_admission_headroom(16 * 1024 * 1024, 64 * 1024);
+    let export = |name: &str| {
+      let stage = directory.path().join(name);
+      std::fs::File::create(&stage).unwrap();
+      let key = super::super::Supervisor::workspace_key(&stage);
+      let polls = std::cell::Cell::new(0);
+      let claim = workspace.claim_output(&key, &|| {
+        polls.set(polls.get() + 1);
+        if polls.get() > 20 { Err("it still waits for the export before it".into()) } else { Ok(()) }
+      })?;
+      let mut admitted = spec(directory.path());
+      admitted.meta["_native_final_stage"] = serde_json::json!(stage.to_string_lossy());
+      let mut args = vec![stage.to_string_lossy().into_owned()];
+      let final_output = FinalOutput::open(&admitted, &mut args, workspace.clone())?.ok_or("no final output")?;
+      Ok::<_, String>((key, claim, final_output))
+    };
+    let (key, claim, mut first) = export("first.mp4").unwrap();
+    let limit = first.limit;
+    first.path = directory.path().join("gone-drive").join("first.mp4");
+    assert!(first.finish(false).is_err());
+    drop(first);
+    drop(claim);
+    workspace.finish_output_claim(&key);
+    let (_, _claim, next) = export("next.mp4").unwrap_or_else(|error| panic!("the next export could not start: {error}"));
+    assert!(next.limit >= limit, "the next export got {} of the {limit} bytes of temporary space", next.limit);
+  }
+
   #[test]
   fn output_write_limit_blocks_encoder_overshoot_and_preserves_a_fitting_movie() {
     let root = tempfile::tempdir().unwrap();
