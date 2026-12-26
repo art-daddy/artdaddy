@@ -11,7 +11,15 @@ import type { Locator } from "@playwright/test";
 import { addTitle } from "./fixtures/replies/addTitle";
 import { plainText } from "./fixtures/replies/plainText";
 import { type AgentRig, expect, test } from "./lib/qa";
-import { callTools, httpAnswer, type Reply, type Round, say, stream } from "./lib/reply";
+import {
+  callTools,
+  httpAnswer,
+  type Reply,
+  type Round,
+  say,
+  stream,
+  textResult,
+} from "./lib/reply";
 import { inBrowser, record } from "./lib/waits";
 
 const STILL = path.resolve("e2e/ui/agent-and-models/fixtures/media/still.png");
@@ -186,6 +194,40 @@ test.describe("Stop pressed before the message is sent", () => {
     await qa.idle();
     expect(asked(qa)).toEqual([NEXT]);
     expect(JSON.stringify(sent(qa))).not.toContain(STOPPED);
+  });
+
+  test("Continue under a cut reply, stopped before it goes: the model is never told to carry on", async ({
+    qa,
+  }) => {
+    const HALF = "Your timeline has one title, and then";
+    const cut = stream("cuts its reply at the length limit", {
+      result: { ...textResult(HALF), finish_reason: "max_output_tokens" },
+    });
+    qa.server.script(cut, answer, answer);
+    await qa.openProject();
+    await qa.send(EARLIER);
+    const carryOn = qa.pane.getByRole("button", { name: "Continue", exact: true });
+    await expect(carryOn).toBeVisible({ timeout: 15_000 });
+    await qa.idle();
+
+    const reads = holdProjectReads(qa);
+    await carryOn.click();
+    await expect.poll(reads.waiting).toBeGreaterThan(0);
+    await qa.stopButton.click();
+    await expect(qa.stopButton).toHaveCount(0, { timeout: 3_000 });
+    reads.release();
+    await qa.idle();
+    await qa.page.waitForTimeout(1_000);
+    expect.soft(qa.server.modelRounds().length, "the stopped Continue was sent").toBe(1);
+    await expect(qa.pane.getByRole("alert")).toHaveCount(0);
+
+    await qa.send(NEXT);
+    await expect(qa.reply(`Reply to: ${NEXT}`)).toBeVisible({ timeout: 15_000 });
+    await qa.idle();
+    expect(asked(qa)).toEqual([EARLIER, NEXT]);
+    const round = sent(qa).at(-1)!;
+    expect(JSON.stringify(round)).not.toContain("Carry on from exactly where it stopped");
+    expect(JSON.stringify(round.transcript)).toContain(HALF);
   });
 
   test("with a file attached: the file stays with the chat and reaches the model without the words", async ({
