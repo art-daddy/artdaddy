@@ -2007,7 +2007,10 @@ mod tests {
     let frame = 320 * 180 * 3 / 2;
     assert_eq!(decoded.stdout.len(), frame * 240, "the delivered file is not 8 s at 30 frames a second");
     assert_ne!(&decoded.stdout[..frame], &decoded.stdout[frame * 239..], "the first and last pictures are the same");
-    assert!(took >= Duration::from_secs(7), "the export did not take the time of its pictures: {took:?}");
+    // `-re` hands over a part's first 0.5 s at once and each later picture when its time has come. So the last of a part's 4 s is read
+    // that 0.5 s and one picture's time before the 4 s are over, and the two parts are read one after the other.
+    let paced = Duration::from_secs_f64(2.0 * (4.0 - 0.5 - 1.0 / 30.0));
+    assert!(took >= paced, "the export's pictures were not read at their own pace, which takes {paced:?}: {took:?}");
     println!("short-memory real export finished after {took:?}: 240 frames");
   }
 

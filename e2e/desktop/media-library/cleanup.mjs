@@ -56,6 +56,7 @@ import {
   signInLinkTarget,
 } from "../mcp/app.mjs";
 import { projectsRoot, root } from "../webdriver.mjs";
+import { noFileWatcher } from "../../../scripts/qa/exporterVite.mjs";
 
 const IDENTIFIER = "com.artdaddy.qa.cleanup";
 const LINK_SCHEME = "artdaddy-qa-cleanup";
@@ -294,6 +295,7 @@ async function startPage(apiBase) {
     configFile: path.join(root, "vite.config.ts"),
     mode: "development",
     logLevel: "warn",
+    plugins: [noFileWatcher()],
     server: { host: "127.0.0.1", port: PAGE_PORT, strictPort: true, hmr: false, ws: false },
   });
   await server.listen();

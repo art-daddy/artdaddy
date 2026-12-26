@@ -14,6 +14,21 @@ async function pageUrl(port) {
   return page.webSocketDebuggerUrl;
 }
 
+/** A driver over the connection `open` makes; `open` is given the callback that takes the page's events. */
+export async function driverOver(open) {
+  const events = [];
+  let driver = null;
+  const cdp = await open((m) => {
+    events.push(m);
+    if (events.length > 500) events.splice(0, events.length - 500);
+    driver?.onEvent?.(m);
+  });
+  await cdp.send("Runtime.enable").catch(() => {});
+  await cdp.send("Page.enable").catch(() => {});
+  driver = new Driver(cdp, events);
+  return driver;
+}
+
 /** Connect to the app's page once its debugging port answers. `gone()` ends the wait early when the app
  *  process has already exited (a crash at start, a single-instance hand-over). */
 export async function connectPage(port, ms = 60_000, gone = () => false) {
@@ -22,17 +37,7 @@ export async function connectPage(port, ms = 60_000, gone = () => false) {
   while (Date.now() < end) {
     if (gone()) throw new Error("the app exited before its page could be reached");
     try {
-      const events = [];
-      let driver = null;
-      const cdp = await connect(await pageUrl(port), (m) => {
-        events.push(m);
-        if (events.length > 500) events.splice(0, events.length - 500);
-        driver?.onEvent?.(m);
-      });
-      await cdp.send("Runtime.enable").catch(() => {});
-      await cdp.send("Page.enable").catch(() => {});
-      driver = new Driver(cdp, events);
-      return driver;
+      return await driverOver(async (onEvent) => connect(await pageUrl(port), onEvent));
     } catch (e) {
       last = e;
       await sleep(300);
