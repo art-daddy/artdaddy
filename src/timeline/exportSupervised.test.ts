@@ -3291,13 +3291,17 @@ describe("what an export reports about how it ended when the app was not running
       );
     });
 
-    it("still holds its name when its partial is gone: the film may be there", async () => {
+    it("leaves its name to a Save As once its drive is back, when the drive was away as it was kept", async () => {
       const t = await setup();
+      let encodes = 0;
+      t.jobs.onStart = (spec) => t.fs.writeTextFile(spec.args.at(-1)!, `video ${++encodes}`);
       madeByTheProcess(t);
       const port = t.jobs.delivery!;
+      let partial = "";
       vi.spyOn(port, "verify").mockRejectedValueOnce(new Error("the drive did not answer"));
       vi.spyOn(port, "fail").mockImplementationOnce(async () => {
-        await t.fs.rename(partials(t)[0], DEST);
+        partial = partials(t)[0];
+        await t.fs.rename(partial, "E:/away");
         return false;
       });
       const id: string = (await t.exportNow()).job_id;
@@ -3305,14 +3309,12 @@ describe("what an export reports about how it ended when the app was not running
       t.jobs.exit(id, 0);
       await whenExportEnds(id);
       await whenExportsSettle();
-      const { runner } = t.nextPage();
-      const refused = (await exportTimelineTool(
-        { output_path: DEST },
-        { store: t.store, runner },
-      )) as Any;
-      expect(refused).toMatchObject({ ok: false });
-      expect(refused.error).toMatch(/already queued or running/);
-      expect(await t.fs.readTextFile(DEST)).toBe("a whole video");
+      await t.fs.rename("E:/away", partial);
+
+      const started = await exportAgain(t, { output_path: DEST });
+      await done(t, started.job_id);
+      expect(await t.fs.readTextFile(DEST)).toBe("video 2");
+      expect(await t.fs.readTextFile(partial)).toBe("video 1");
     });
 
     it("is saved, not failed, when the app process can confirm only later that its move happened", async () => {
