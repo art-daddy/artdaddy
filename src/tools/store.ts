@@ -4,6 +4,7 @@
 // fs plugin in production, a mock/Node fs in tests. Ports the Python
 // `_resolve_media_ref` + `Library.resolve` logic (src/akaru).
 
+import { rememberPrivateNames } from "../api/privateText";
 import { type AppCache, appCacheFor } from "./appCache";
 import { currentProjectSession } from "./coordinator";
 import { workRoot } from "./workFolder";
@@ -125,6 +126,12 @@ export interface LibraryClip {
    *  (imported by reference, not copied in). */
   external?: boolean;
   [k: string]: unknown;
+}
+
+/** The library's file names, so a report can take one out of an error's words (api/privateText.ts). */
+function rememberNames(clips: LibraryClip[]): LibraryClip[] {
+  rememberPrivateNames(clips.flatMap((c) => [c?.filename, c?.path]));
+  return clips;
 }
 
 function normSep(p: string): string {
@@ -488,7 +495,7 @@ export class ProjectStoreAccess {
     try {
       if (!(await this.fs.exists(p))) return [];
       const data = JSON.parse(await this.fs.readTextFile(p)) as { clips?: LibraryClip[] };
-      return Array.isArray(data.clips) ? data.clips : [];
+      return Array.isArray(data.clips) ? rememberNames(data.clips) : [];
     } catch {
       return [];
     }
@@ -514,7 +521,7 @@ export class ProjectStoreAccess {
       throw new Error(`${p} is not a library`);
     if (data.clips == null) return [];
     if (!Array.isArray(data.clips)) throw new Error(`${p} lists no clips`);
-    return data.clips as LibraryClip[];
+    return rememberNames(data.clips as LibraryClip[]);
   }
 
   /**

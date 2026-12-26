@@ -1,8 +1,8 @@
 // Why an export ended the way it did: the closed list of reasons, which of them the report files, and the
-// rule that reads one off the text a failure arrives in. Its two imports import nothing, on purpose, for the
-// same reason as exportVocabulary.ts: the report (exportEvents.ts) and the places that explain a failure to
-// the person (the chat card, the assistant's export list) share ONE rule, and the report is replaced
-// wholesale in tests that exercise the queue.
+// rule that reads one off the text a failure arrives in. Its imports, and theirs, import nothing but a list
+// of file endings, on purpose, for the same reason as exportVocabulary.ts: the report (exportEvents.ts) and
+// the places that explain a failure to the person (the chat card, the assistant's export list) share ONE
+// rule, and the report is replaced wholesale in tests that exercise the queue.
 import {
   BLOCKED_OPENING,
   endedByCodeIntegrity,
@@ -148,9 +148,10 @@ const NO_MEMORY: Readonly<Record<System, readonly number[]>> = {
 };
 /** The last number of Linux (macOS ends at 106): one past it is Windows'. */
 const LAST_OF_THE_OTHERS = 133;
-/** What is left of a path once the names are out of it (failureNames.ts): its root, which no other system writes that way. */
+/** What is left of a path once the names are out of it (failureNames.ts): its root, which no other system writes that way, before
+ *  the label that stands for its name. */
 const WINDOWS_ROOT = /(?:^|[\s'"(=,[])(?:[a-z]\\*:[\\/]|\\\\)/;
-const UNIX_ROOT = /(?:^|[\s'"(=,[])\/(?=$|[:"'\s])/;
+const UNIX_ROOT = /(?:^|[\s'"(=,[])\/(?=$|[:"'\s[])/;
 
 const DISK_FULL = /no space left|enospc|\bdisk (?:is )?full\b|not enough space on the disk/;
 const LEASED = /leased by an active export/;

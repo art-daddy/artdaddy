@@ -57,7 +57,7 @@ describe("the names in a failure's words", () => {
 
   it("leaves every word that is not a name", () => {
     expect(withoutNames(ENCODER_FAILURE_LOG)).toBe(
-      ENCODER_FAILURE_LOG.replace("D:\\Exports\\film.mp4.partial", "D:\\"),
+      ENCODER_FAILURE_LOG.replace("D:\\Exports\\film.mp4.partial", "D:\\[file].partial"),
     );
     for (const text of [
       "[fc#0 @ 0000021] Unknown encoder 'h264_amf'",
@@ -77,26 +77,28 @@ describe("the names in a failure's words", () => {
       ["C:/My looks/warm, 2.cube", "C:/"],
       ["/Users/mia/My looks/warm: 2.cube", "/"],
     ]) {
-      expect(withoutNames(`a.lut: ${name}: ${missing}`)).toBe(`a.lut: ${root}: ${missing}`);
+      expect(withoutNames(`a.lut: ${name}: ${missing}`)).toBe(
+        `[file].lut: ${root}[file].cube: ${missing}`,
+      );
       const beside = " | [mp4 @ 0x14f] moov atom not found";
       expect(withoutNames(`${WORKER}a.lut: ${name}: ${missing}${beside}`)).toBe(
-        `${WORKER}a.lut: ${root}: ${missing}${beside}`,
+        `${WORKER}[file].lut: ${root}[file].cube: ${missing}${beside}`,
       );
     }
     expect(withoutNames('{"from":"/Users/mia/My films/a.mp4","code":28}')).toBe(
-      '{"from":"/","code":28}',
+      '{"from":"/[file].mp4","code":28}',
     );
   });
 
   it("leaves nothing of a name that a worker's last words were cut inside", () => {
     expect(
       withoutNames(`${WORKER}[lut3d @ 0x14f] /Users/mia/looks/render failed: no space le...`),
-    ).toBe(`${WORKER}[lut3d @ 0x14f] /`);
+    ).toBe(`${WORKER}[lut3d @ 0x14f] /[path]...`);
     expect(
       withoutNames(
         `${WORKER}...p: no space left on device.cube: No such file or directory | x264 failed`,
       ),
-    ).toBe(`${WORKER}: No such file or directory | x264 failed`);
+    ).toBe(`${WORKER}...: No such file or directory | x264 failed`);
     expect(withoutNames(`${WORKER}...disk is full, take 2: no space left on dev...`)).toBe(
       `${WORKER}...`,
     );

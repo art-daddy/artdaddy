@@ -15,6 +15,7 @@ import {
 } from "../tools/command";
 import { causeAt } from "../api/exportReason";
 import { withoutNames } from "../api/failureNames";
+import { rememberPrivateNames } from "../api/privateText";
 import {
   INTERNAL_DIR,
   isAbsolutePath,
@@ -6333,9 +6334,11 @@ export async function freeName(
     if (taken.has(path.toLowerCase())) continue;
     if (await checkForExport(cancel, () => store.exists(path).catch(() => false))) continue;
     taken.add(path.toLowerCase());
+    rememberPrivateNames([filename]);
     return { filename, path };
   }
   const filename = `${stem} ${Date.now()}${ext}`;
+  rememberPrivateNames([filename]);
   return { filename, path: joinPath(dir, filename) };
 }
 
@@ -6387,6 +6390,7 @@ export async function exportDestination(
     // free, which is exactly today's behaviour rather than a refusal to export.
     for (let n = 1; n <= 999; n++) {
       const filename = n === 1 ? `${stem}.mp4` : `${stem} ${n}.mp4`;
+      rememberPrivateNames([filename]);
       const path = await checkForExport(cancel, () => store.exportPath(filename));
       if (!(await checkForExport(cancel, () => store.exists(path).catch(() => false))))
         return { ok: true, path, filename, defaulted: true };
@@ -6422,6 +6426,7 @@ export async function exportDestination(
   if (ext && ext !== "mp4")
     return { ok: false, error: `mp4 exports must end in .mp4 (got '.${ext}').` };
   const filename = ext ? base : `${base}.mp4`;
+  rememberPrivateNames([filename]);
   // Deliberately NOT checking that the parent folder exists: `isDirectory` degrades to
   // "listing it yields children" on a filesystem without stat, which cannot tell an EMPTY
   // folder from a missing one — and refusing a valid empty destination is worse than
