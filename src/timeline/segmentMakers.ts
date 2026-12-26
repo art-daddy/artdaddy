@@ -3,9 +3,9 @@
 // switches, which exportFlags.ts holds: nothing here builds a command, reads the PC or starts anything.
 //
 // A maker is let in by a measurement and never by a switch: a switch can only take segments away, so a maker without a measurement draws none
-// with every switch on. Letting one in is data, written together: its measurement here, its name in SEGMENT_MAKERS (exportSegments.ts) and
-// its key frame interval (keyframeGrid.ts); segmentMakers.test.ts fails while they disagree. The measurement is made by
-// `npm run kit:segments` (scripts/qa/segmentKit.ts) on a PC with that maker's chip.
+// with every switch on. Letting one in is data, written together: its measurement here, its name in SEGMENT_MAKERS and its rows in
+// SEGMENT_PICTURE_BITS (exportSegments.ts) and its key frame interval (keyframeGrid.ts); segmentMakers.test.ts and the types fail while they
+// disagree. The measurement is made by `npm run kit:segments` (scripts/qa/segmentKit.ts) on a PC with that maker's chip.
 //
 // The processor has no row: what its x264 encodes is no maker's, so no maker's switch and no maker's number touches it.
 
