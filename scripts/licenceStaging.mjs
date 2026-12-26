@@ -92,6 +92,12 @@ export const spdxIds = (expression) => [
   ),
 ];
 
+/** Words only a licence's own text has: a file without any of them only points to it. */
+const LICENCE_BODY =
+  /permission is hereby granted|permission to use, copy, modify|redistribution and use in source and binary|terms and conditions for (use, reproduction|copying)|each contributor hereby grants|unencumbered software|this software is provided ['‘]as-is|creative commons legal code|open font license version/i;
+
+const carriesLicence = (path) => nonEmpty(path) && LICENCE_BODY.test(readFileSync(path, "utf8").replace(/\s+/g, " "));
+
 const licenceFiles = (dir) =>
   readdirSync(dir, { withFileTypes: true })
     .filter(
@@ -156,7 +162,7 @@ export function cargoPackages(metadata) {
     return {
       name: p.name,
       version: p.version,
-      licence: p.license ?? (p.license_file ? "see its licence file" : undefined),
+      licence: p.license ?? (p.license_file ? "see its license file" : undefined),
       dir: dirname(p.manifest_path),
       licenceFile: p.license_file,
       authors: p.authors ?? [],
@@ -165,7 +171,8 @@ export function cargoPackages(metadata) {
   });
 }
 
-/** One library's entry: its own licence files, or the standard texts of the licence it declares. */
+/** One library's entry: its own licence files, plus the standard texts of the licence it declares when those
+ *  files carry none of it. */
 export function libraryEntry(root, pkg, problems) {
   const files = licenceFiles(pkg.dir);
   if (pkg.licenceFile && !files.includes(pkg.licenceFile)) files.push(pkg.licenceFile);
@@ -178,22 +185,51 @@ export function libraryEntry(root, pkg, problems) {
     covers: [],
     texts: files.map((f) => ({ title: f, path: join(pkg.dir, f) })),
   };
-  if (!pkg.licence) problems.push(`${pkg.name} ${pkg.version} declares no licence`);
-  else if (!entry.texts.length) {
-    entry.note = `This package ships no licence file: below is the standard text of the licence it declares.${
-      pkg.authors.length ? ` Its authors: ${pkg.authors.join(", ")}.` : ""
-    }`;
+  const addStandardTexts = (why) => {
     for (const id of spdxIds(pkg.licence)) {
       if (!SPDX_FALLBACKS.includes(id)) {
         problems.push(
-          `${pkg.name} ${pkg.version} ships no licence file and there is no standard text for "${id}": add it to SPDX_FALLBACKS`,
+          `${pkg.name} ${pkg.version} ${why} and there is no standard text for "${id}": add it to SPDX_FALLBACKS`,
         );
         continue;
       }
       entry.texts.push({ title: `${id} (standard text)`, path: join(root, "licences", "texts", `spdx-${id}.txt`) });
     }
+  };
+  if (!pkg.licence) problems.push(`${pkg.name} ${pkg.version} declares no license`);
+  else if (!entry.texts.length) {
+    entry.note = `This package ships no license file: below is the standard text of the license it declares.${
+      pkg.authors.length ? ` Its authors: ${pkg.authors.join(", ")}.` : ""
+    }`;
+    addStandardTexts("ships no license file");
+  } else if (!/^see /i.test(pkg.licence) && !entry.texts.some((t) => carriesLicence(t.path))) {
+    // siphasher's only file, COPYING, names LICENSE-MIT and LICENSE-APACHE, which its crate does not ship.
+    addStandardTexts("ships a notice without the license text");
   }
   return entry;
+}
+
+/** Playwright's ffmpeg. Its build recipe is private (browser_patches/ffmpeg left the public repository in 2022), so
+ *  the source named is FFmpeg's release tag and the libraries linked into it, at the versions the binary names. */
+export function playwrightFfmpegFacts(versionOutput, binary) {
+  const version = /^ffmpeg version (n(\d+(?:\.\d+)+)-playwright-build-\d+)/m.exec(versionOutput);
+  const configuration = /^configuration: (.*)$/m.exec(versionOutput)?.[1];
+  if (!version || !configuration) throw new Error("cannot tell which source Playwright's ffmpeg was built from");
+  const linked = [
+    ["libvpx", /WebM Project VP[89] Encoder v(\d+(?:\.\d+)+)/, "https://chromium.googlesource.com/webm/libvpx/+/refs/tags/v"],
+    ["zlib", /deflate (\d+(?:\.\d+)+) Copyright/, "https://github.com/madler/zlib/tree/v"],
+  ]
+    .filter(([name]) => configuration.includes(`--enable-${name}`))
+    .map(([name, marker, tags]) => {
+      const found = marker.exec(binary)?.[1];
+      if (!found) throw new Error(`cannot tell which ${name} is linked into Playwright's ffmpeg`);
+      return `${name} ${found}, linked in: ${tags}${found}`;
+    });
+  return {
+    version: version[1],
+    source: [`https://github.com/FFmpeg/FFmpeg/tree/n${version[2]}`, ...linked].join("\n"),
+    buildConfiguration: versionOutput,
+  };
 }
 
 const fill = (template, version) => template.replaceAll("{version}", version ?? "");
@@ -224,16 +260,23 @@ async function nodeLicence(version, staged, node, fetchBytes) {
   }
   const url = `https://raw.githubusercontent.com/nodejs/node/v${version}/LICENSE`;
   const bytes = await fetchBytes(url);
-  if (!NODE_LICENCE.test(String(bytes))) throw new Error(`${url} is not Node's licence`);
+  if (!NODE_LICENCE.test(String(bytes))) throw new Error(`${url} is not Node's license`);
   return bytes;
 }
 
-function factsOf(component, { binaries, tauriDir, triple, run }) {
+function factsOf(component, { binaries, files, tauriDir, triple, run }) {
   const playwright = join(tauriDir, "resources", "node_modules", "playwright-core");
   switch (component.facts) {
     case "ffmpeg": {
       const path = binaries.get(component.covers[0]);
       return ffmpegFacts(run(path, ["-version"]), run(path, ["-hide_banner", "-buildconf"]), ffmpegPin(triple));
+    }
+    case "playwright-ffmpeg": {
+      const program = globToRegExp("resources/ms-playwright/ffmpeg-*/ffmpeg-*");
+      const found = files.filter((f) => program.test(f));
+      if (found.length !== 1) throw new Error(`expected one staged Playwright ffmpeg, found ${found.length}`);
+      const path = join(tauriDir, found[0]);
+      return playwrightFfmpegFacts(run(path, ["-version"]), readFileSync(path, "latin1"));
     }
     case "node": {
       const version = run(binaries.get(component.covers[0]), ["--version"]).trim().replace(/^v/, "");
@@ -279,15 +322,18 @@ export async function collect({ root, triple, run, node, cargoMetadata, fetchByt
     const { id, name, group, note, covers } = component;
     let facts = { version: component.version, licence: component.licence, source: component.source };
     try {
-      facts = { ...facts, ...factsOf(component, { binaries, tauriDir, triple, run }) };
+      facts = { ...facts, ...factsOf(component, { binaries, files, tauriDir, triple, run }) };
     } catch (error) {
       problems.push(`${id}: ${error.message}`);
       continue;
     }
+    const { buildConfiguration, ...shown } = facts;
     const texts = [];
     for (const text of component.texts) {
       if (text.when && text.when !== facts.licence) continue;
-      if (text.node) {
+      if (text.buildConfiguration) {
+        texts.push({ title: "Build configuration (ffmpeg -version)", bytes: Buffer.from(buildConfiguration) });
+      } else if (text.node) {
         try {
           texts.push({
             title: "LICENSE",
@@ -307,8 +353,8 @@ export async function collect({ root, triple, run, node, cargoMetadata, fetchByt
         texts.push({ title: file, path: join(root, "licences", "texts", file) });
       }
     }
-    if (!texts.length) problems.push(`${id} has no licence text`);
-    entries.push({ name, group, note, covers, ...facts, texts });
+    if (!texts.length) problems.push(`${id} has no license text`);
+    entries.push({ name, group, note, covers, ...shown, texts });
   }
 
   const libraries = [...npmPackages(root), ...cargoPackages(cargoMetadata())]
@@ -322,7 +368,7 @@ export async function collect({ root, triple, run, node, cargoMetadata, fetchByt
         if (nonEmpty(text.path)) text.bytes = readFileSync(text.path);
         else
           problems.push(
-            `${entry.name}: the licence text ${text.path} is missing or empty (npm run licences -- --fetch gets the committed ones)`,
+            `${entry.name}: the license text ${text.path} is missing or empty (npm run licences -- --fetch gets the committed ones)`,
           );
       }
   if (problems.length) throw new Error(`licences: ${problems.length} problem(s)\n - ${problems.join("\n - ")}`);
@@ -346,11 +392,11 @@ export function verifyBundle(resourceDir, externalBin) {
   try {
     index = readJson(join(dir, "index.json"));
   } catch {
-    return [`there is no licence list at ${join(dir, "index.json")}`];
+    return [`there is no license list at ${join(dir, "index.json")}`];
   }
   const problems = [];
   for (const c of index.components) {
-    if (!c.texts?.length) problems.push(`${c.name} has no licence text`);
+    if (!c.texts?.length) problems.push(`${c.name} has no license text`);
     for (const t of c.texts ?? [])
       if (!nonEmpty(join(dir, t.file))) problems.push(`${c.name}: ${t.file} is missing or empty`);
   }
@@ -360,6 +406,6 @@ export function verifyBundle(resourceDir, externalBin) {
     ...walk(join(resourceDir, "resources"), "resources").filter((f) => !f.startsWith(OUT)),
   ];
   for (const item of items)
-    if (!matches(IGNORED, item) && !matches(covers, item)) problems.push(`${item} is in the app with no licence`);
+    if (!matches(IGNORED, item) && !matches(covers, item)) problems.push(`${item} is in the app with no license`);
   return problems;
 }

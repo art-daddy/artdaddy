@@ -38,12 +38,12 @@ beforeEach(() => {
   files.set(at("texts/a.txt"), "GNU GENERAL PUBLIC LICENSE");
 });
 
-describe("Open-source licences", () => {
+describe("Open-source licenses", () => {
   it("lists what the installer carries, shows a licence's text and where its source is, and goes back", async () => {
     render(<LicencesDialog onClose={() => {}} />);
     fireEvent.click(await screen.findByRole("button", { name: /FFmpeg/ }));
     const text = await screen.findByRole<HTMLTextAreaElement>("textbox", {
-      name: /Licence of FFmpeg/,
+      name: /License of FFmpeg/,
     });
     expect(text.value).toContain("GNU GENERAL PUBLIC LICENSE");
     expect(screen.getByText(new RegExp(source))).toBeTruthy();
@@ -51,11 +51,21 @@ describe("Open-source licences", () => {
     expect(screen.getByRole("button", { name: /FFmpeg/ })).toBeTruthy();
   });
 
+  it("goes back to the same place in the list", async () => {
+    render(<LicencesDialog onClose={() => {}} />);
+    const entry = await screen.findByRole("button", { name: /FFmpeg/ });
+    screen.getByRole("list").scrollTop = 5434;
+    fireEvent.click(entry);
+    await screen.findByRole("textbox", { name: /License of FFmpeg/ });
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    expect(screen.getByRole("list").scrollTop).toBe(5434);
+  });
+
   it("says so when the list is not there, and Close still works", async () => {
     files.clear();
     const onClose = vi.fn();
     render(<LicencesDialog onClose={onClose} />);
-    expect(await screen.findByText(/licence list could not be read/)).toBeTruthy();
+    expect(await screen.findByText(/license list could not be read/)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
     expect(onClose).toHaveBeenCalled();
   });

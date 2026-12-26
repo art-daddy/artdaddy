@@ -42,7 +42,7 @@ async function main([mode, argument]) {
     if (!argument) throw new Error("--verify needs the app's resource folder");
     const problems = verifyBundle(argument, bundleConfig(root, triple).externalBin);
     if (problems.length) throw new Error(`licences:\n - ${problems.join("\n - ")}`);
-    console.log(`[licences] every bundled item under ${argument} has its licence text`);
+    console.log(`[licences] every bundled item under ${argument} has its license text`);
     return;
   }
   if (mode) throw new Error(`unknown argument ${mode}`);

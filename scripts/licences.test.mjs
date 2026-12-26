@@ -136,11 +136,11 @@ describe("the collector", () => {
     };
     put("package.json", { dependencies: { dep: "1.0.0" } });
     put("node_modules/dep/package.json", { version: "1.0.0", license: "MIT", dependencies: { bare: "2.0.0" } });
-    put("node_modules/dep/LICENSE", "dep licence");
+    put("node_modules/dep/LICENSE", "dep: Permission is hereby granted");
     put("node_modules/bare/package.json", { version: "2.0.0", license: "(MIT OR Apache-2.0)", author: "Ann" });
     put("node_modules/tailwindcss/package.json", { version: "3.0.0", license: "MIT" });
-    put("node_modules/tailwindcss/LICENSE", "tailwind licence");
-    put("crates/c/LICENSE-MIT", "crate licence");
+    put("node_modules/tailwindcss/LICENSE", "tailwind: Permission is hereby granted");
+    put("crates/c/LICENSE-MIT", "crate: Permission is hereby granted");
     put("licences/texts/spdx-MIT.txt", "MIT text");
     put("licences/texts/spdx-Apache-2.0.txt", "Apache text");
     put("licences/texts/a-OFL.txt", "OFL text");
@@ -200,9 +200,50 @@ describe("the collector", () => {
         .texts.map((t) => readFileSync(join(resourceDir, "resources/licences", t.file), "utf8"));
     expect(texts("Node.js")).toEqual(["Node.js is licensed for use as follows"]);
     expect(texts("bare")).toEqual(["MIT text", "Apache text"]);
-    expect(texts("linked-crate")).toEqual(["crate licence"]);
+    expect(texts("linked-crate")).toEqual(["crate: Permission is hereby granted"]);
     expect(components.find((c) => c.name === "bare").note).toContain("Ann");
     expect(verifyBundle(resourceDir, externalBin)).toEqual([]);
+  });
+
+  it("adds the standard texts when a package's own file only points to its license", async () => {
+    const { put, options } = fixture();
+    put(
+      "node_modules/bare/COPYING",
+      "Licensed under the Apache License, Version 2.0 <LICENSE-APACHE> or the MIT license <LICENSE-MIT>.",
+    );
+    const { components } = await collect(options);
+    expect(components.find((c) => c.name === "bare").texts.map((t) => t.title)).toEqual([
+      "COPYING",
+      "MIT (standard text)",
+      "Apache-2.0 (standard text)",
+    ]);
+  });
+
+  /** Stages Playwright's ffmpeg as `bundle:browser` does, with the given program bytes. */
+  function stagePlaywrightFfmpeg({ put, options }, binary) {
+    put("src-tauri/resources/ms-playwright/ffmpeg-1013/ffmpeg-linux", binary);
+    put("src-tauri/resources/ms-playwright/ffmpeg-1013/COPYING.LGPLv2.1", "LGPL text");
+    options.components = [...FIXTURE, COMPONENTS.find((c) => c.id === "playwright-ffmpeg")];
+    const run = options.run;
+    options.run = (path, args) =>
+      path.includes("ms-playwright")
+        ? "ffmpeg version n7.0.1-playwright-build-1013 Copyright\nconfiguration: --enable-libvpx --enable-zlib\n"
+        : run(path, args);
+  }
+
+  it("names upstream FFmpeg and the libraries linked into Playwright's, with its build configuration", async () => {
+    const made = fixture();
+    stagePlaywrightFfmpeg(made, "\0WebM Project VP9 Encoder v1.14.1\0 deflate 1.3.1 Copyright 1995-2024\0");
+    const { components } = await collect(made.options);
+    const entry = components.find((c) => c.name === "FFmpeg build that comes with Playwright");
+    expect(entry.source.split("\n")).toEqual([
+      "https://github.com/FFmpeg/FFmpeg/tree/n7.0.1",
+      "libvpx 1.14.1, linked in: https://chromium.googlesource.com/webm/libvpx/+/refs/tags/v1.14.1",
+      "zlib 1.3.1, linked in: https://github.com/madler/zlib/tree/v1.3.1",
+    ]);
+    const texts = entry.texts.map((t) => readFileSync(join(made.resourceDir, "resources/licences", t.file), "utf8"));
+    expect(texts[0]).toContain("configuration: --enable-libvpx --enable-zlib");
+    expect(texts[1]).toBe("LGPL text");
   });
 
   it("takes Node's licence through a linked install, and from what fetch-sidecars kept, with no network", async () => {
@@ -248,8 +289,8 @@ describe("the collector", () => {
     put("src-tauri/resources/extra.exe", "program");
     const problems = verifyBundle(resourceDir, [...externalBin, "binaries/artdaddy-new"]).join("\n");
     expect(problems).toContain("FFmpeg: texts/");
-    expect(problems).toContain("resources/extra.exe is in the app with no licence");
-    expect(problems).toContain("bin:artdaddy-new is in the app with no licence");
+    expect(problems).toContain("resources/extra.exe is in the app with no license");
+    expect(problems).toContain("bin:artdaddy-new is in the app with no license");
   });
 
   it.each([
@@ -282,12 +323,17 @@ describe("the collector", () => {
     [
       "a licence page that is not Node's",
       ({ options }) => (options.fetchBytes = async () => Buffer.from("404: Not Found")),
-      /is not Node's licence/,
+      /is not Node's license/,
     ],
     [
       "a package with no licence file under a licence we have no text for",
       ({ put }) => put("node_modules/bare/package.json", { version: "2.0.0", license: "Proprietary" }),
       /no standard text for "Proprietary"/,
+    ],
+    [
+      "a Playwright ffmpeg that does not say which libvpx is in it",
+      (made) => stagePlaywrightFfmpeg(made, "deflate 1.3.1 Copyright"),
+      /cannot tell which libvpx/,
     ],
   ])("stops the build on %s, leaving no list", async (_, breakIt, message) => {
     const made = fixture();

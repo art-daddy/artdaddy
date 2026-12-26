@@ -803,7 +803,7 @@ function AboutDialog({ onClose }: { onClose: () => void }) {
         onClick={() => setShowLicences(true)}
         className="mt-2 text-sm text-ink underline underline-offset-2"
       >
-        Open-source licences
+        Open-source licenses
       </button>
       <div className="mt-4 border-t border-neutral-800 pt-3">
         <button

@@ -5,7 +5,7 @@ those licenses are why this application is distributed under the GPL: the bundle
 ffmpeg builds are GPL, and a work that conveys them must be GPL-compatible.
 
 Every installer carries the exact license text of each program, library, font and model in it, under
-`resources/licences/`; the app shows them under **Help → About → Open-source licences**. The list is written at build
+`resources/licences/`; the app shows them under **Help → About → Open-source licenses**. The list is written at build
 time by `scripts/licences.mjs` from what is really staged, and the build stops when something has no text
 (`scripts/licenceComponents.mjs` names the programs, fonts and models).
 
@@ -68,7 +68,7 @@ which the app already uses for project bundles.
 ## Obtaining the source of bundled GPL components
 
 The ffmpeg builds are unmodified upstream releases. The exact source of each bundled GPL program is linked in the app
-(Help → About → Open-source licences), at the projects above, which is where these binaries come from. If you cannot
+(Help → About → Open-source licenses), at the projects above, which is where these binaries come from. If you cannot
 get it there, open an issue at [art-daddy/artdaddy](https://github.com/art-daddy/artdaddy/issues) and we will give it
 to you.
 

@@ -564,15 +564,15 @@ describe("MenuBar", () => {
     expect(screen.queryByText(/AI video editor/)).not.toBeInTheDocument();
   });
 
-  it("Help → About → Open-source licences shows the licences in place of About, and Close leaves both", () => {
+  it("Help → About → Open-source licenses shows the licenses in place of About, and Close leaves both", () => {
     renderBar();
     fireEvent.click(screen.getByRole("button", { name: "Help" }));
     fireEvent.click(screen.getByText(`About ${BRAND.displayName}`));
-    fireEvent.click(screen.getByRole("button", { name: "Open-source licences" }));
-    expect(screen.getByRole("heading", { name: "Open-source licences" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Open-source licenses" }));
+    expect(screen.getByRole("heading", { name: "Open-source licenses" })).toBeInTheDocument();
     expect(screen.queryByText(/AI video editor/)).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
-    expect(screen.queryByRole("heading", { name: "Open-source licences" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Open-source licenses" })).not.toBeInTheDocument();
   });
 
   // The MCP panel's own Close used to clear another dialog's flag and do nothing: only Esc or a click outside closed it.

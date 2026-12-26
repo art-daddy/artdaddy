@@ -6,7 +6,7 @@
 //
 // Text sources: `repo` a file of this repository; `file` + `url` a copy committed under licences/texts/, fetched with
 // `npm run licences -- --fetch` (never typed by hand); `staged` a file inside a bundled package; `node` the licence of
-// the Node.js version that is bundled.
+// the Node.js version that is bundled; `buildConfiguration` what the staged program says it was built with.
 import { YT_DLP_PIN } from "./sidecarStaging.mjs";
 
 /** The whisper.cpp the three installers build; a test holds it equal to fetch-sidecars.mjs and the release workflows. */
@@ -86,7 +86,7 @@ export const COMPONENTS = [
     id: "yt-dlp",
     name: "yt-dlp",
     group: "program",
-    licence: "Unlicense, with parts under their own licences",
+    licence: "Unlicense, with parts under their own licenses",
     version: YT_DLP_PIN.version,
     source: `https://github.com/yt-dlp/yt-dlp/tree/${YT_DLP_PIN.version}`,
     note: "A separate program that ArtDaddy runs. Not changed by us.",
@@ -142,7 +142,7 @@ export const COMPONENTS = [
     id: "node",
     name: "Node.js",
     group: "program",
-    licence: "MIT, with parts under their own licences",
+    licence: "MIT, with parts under their own licenses",
     facts: "node",
     covers: ["bin:artdaddy-browser"],
     texts: [{ node: true }],
@@ -164,7 +164,7 @@ export const COMPONENTS = [
     id: "chromium",
     name: "Chromium (headless shell)",
     group: "program",
-    licence: "BSD-3-Clause, with parts under their own licences",
+    licence: "BSD-3-Clause, with parts under their own licenses",
     facts: "chromium",
     covers: ["resources/ms-playwright/chromium_headless_shell-*/**"],
     texts: [{ staged: "resources/ms-playwright/chromium_headless_shell-*/**LICENSE.headless_shell" }],
@@ -174,9 +174,9 @@ export const COMPONENTS = [
     name: "FFmpeg build that comes with Playwright",
     group: "program",
     licence: "LGPL-2.1-or-later",
-    source: "https://github.com/microsoft/playwright (browser_patches/ffmpeg)",
+    facts: "playwright-ffmpeg",
     covers: ["resources/ms-playwright/ffmpeg-*/**"],
-    texts: [{ staged: "resources/ms-playwright/ffmpeg-*/**COPYING.LGPLv2.1" }],
+    texts: [{ buildConfiguration: true }, { staged: "resources/ms-playwright/ffmpeg-*/**COPYING.LGPLv2.1" }],
   },
   {
     id: "rust-std",

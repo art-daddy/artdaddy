@@ -346,7 +346,7 @@ jobs:
           rm -rf deb-root && dpkg-deb -x "$DEB" deb-root
           for root in squashfs-root deb-root; do
             INDEX="$(find "$root" -type f -path '*/resources/licences/index.json' | head -n1)"
-            test -n "$INDEX" || { echo "::error::no licence list in $root"; exit 1; }
+            test -n "$INDEX" || { echo "::error::no license list in $root"; exit 1; }
             node scripts/licences.mjs --verify "${INDEX%/resources/licences/index.json}"
           done
           # The AppImage also carries the runner's system libraries; say which of them came without a text.
