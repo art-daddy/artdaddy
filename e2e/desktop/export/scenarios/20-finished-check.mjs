@@ -922,6 +922,16 @@ export const scenarios = [
       const [row] = await ended(t, client, [job.id], 600_000);
       t.check("a file the assistant named replaces it, in the run that asked", row?.state === "done" && !(await untouched(dest)) && decodesCleanly(dest).ok && !existsSync(path.join(out, "named 2.mp4")), `${row?.state} ${row?.error ?? ""}; ${readdirSync(out).join(", ")}`);
     }
+    {
+      const dest = path.join(out, "saveas.mp4");
+      copyFileSync(red, dest);
+      await openExportDialog(t.d);
+      await startExport(t.d, t.pid, dest, { overwrite: true });
+      const s = await waitForEnd(t.d, { ms: 600_000 });
+      t.check("a fresh Save As over an existing file replaces it", s.status === "Done" && !(await untouched(dest)) && decodesCleanly(dest).ok && !existsSync(path.join(out, "saveas 2.mp4")), `${s.status} ${s.error ?? ""}; ${readdirSync(out).join(", ")}`);
+      await t.d.key("Escape");
+      await t.sleep(1000);
+    }
 
     // Names the app picks: a file that turns up at the name while the film is being saved stays as it is.
     const cases = [
