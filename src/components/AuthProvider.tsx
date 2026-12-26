@@ -5,7 +5,11 @@
 // web domain nor a browser Clerk trusts — see api/desktopAuth.ts), so sign-in happens in the
 // system browser at the real https://artdaddy.app/auth origin and hands a one-time code back
 // here via an `artdaddy://` deep link.
-import { useEffect, useRef, useState } from "react";
+//
+// A process that opened the editor before its saved session was confirmed (src/api/earlyStart.ts) keeps the editor
+// for its whole life: when a sign-in is needed, the sign-in screen takes the editor's place and the editor waits
+// underneath, hidden and as it was (KeptUnderSignIn), so nothing done in it is lost.
+import { Fragment, useEffect, useRef, useState } from "react";
 
 import {
   ensureFreshAccessToken,
@@ -18,6 +22,8 @@ import {
 } from "../api/desktopAuth";
 import { onAuthFailure, setClerkTokenProvider, setSessionRenewer } from "../api/auth";
 import { reportLaunchOnce } from "../api/appEvents";
+import { earlyAccount } from "../api/earlyStart";
+import { clearSignInHint, writeSignInHint } from "../api/signInHint";
 import { handleBillingLink } from "../billing/returnLink";
 import { identifyUser } from "../observability/sentry";
 import { platform } from "../platform";
@@ -31,12 +37,28 @@ import { WaitingOnPerson } from "./useAttention";
 import { wakingLine } from "./waking";
 import WakingLine from "./WakingLine";
 
-/** How long launch waits on the session before opening (offline) for one that is stored. */
+/** How long launch waits on the session, its renewal and the server's check of it together, before opening (offline) for one
+ *  that is stored. */
 const BOOT_PATIENCE_MS = 15_000;
 /** The longest a server has been seen to take to wake (UJ-010). Past it, a launch screen still waiting offers the controls again. */
 const STUCK_AFTER_MS = 45_000;
 /** How long after the keychain did not answer before the restore asks it again. */
 const KEYCHAIN_RETRY_MS = 3_000;
+/** What the person can do to the editor. None of it reaches a kept editor while the sign-in screen stands in for it. */
+const GUARDED_EVENTS = [
+  "keydown",
+  "keyup",
+  "pointerdown",
+  "click",
+  "dblclick",
+  "paste",
+  "drop",
+  "input",
+  "change",
+] as const;
+/** The sign-in screen of a kept editor, and the two questions that can come up over it: a close that needs an answer
+ *  and an export's question. */
+const SIGN_IN_PERMITS = "[data-sign-in-gate], [data-close-recovery], [data-export-question]";
 
 /** A view shown before there is a session, with the update bar above it. An update can be the very fix for what stops
  *  someone signing in, so an old build must be offered it here too: the bar used to be part of the signed-in app only. A
@@ -67,6 +89,16 @@ export default function AuthProvider({ children }: { children: React.ReactNode }
   // Nothing bounds a renewal that was answered and then never completes (the verify after it, a second renewal after a superseded one):
   // after this long the controls come back whatever the cause.
   const [stuck, setStuck] = useState(false);
+  // The editor opened before the sign-in was confirmed: it stays for the whole process, and the sign-in screen takes
+  // its place whenever one is needed (`gated`).
+  const openedEarly = useAuth((s) => s.early);
+  const gated = openedEarly && isSignedOutGate({ status, hasStoredSession });
+  // The account the editor was opened for, and the key that builds it afresh for another one. Who is signed in is what
+  // the server's check said, so a /me that fails does not leave the editor with the account before.
+  const editorAccount = useRef<string | null>(earlyAccount());
+  const [editorKey, setEditorKey] = useState(0);
+  const signedInAs = useAuth((s) => s.account ?? s.profile?.user_id ?? null);
+  const gate = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const restoreDesktopSession = async (): Promise<void> => {
       const result = await refreshDesktopSession();
@@ -185,27 +217,16 @@ export default function AuthProvider({ children }: { children: React.ReactNode }
     automaticRetry.current = false;
     setKeychainUnanswered(false);
     attemptInFlight.current = true;
+    const patience = setTimeout(() => {
+      // The server is still waking (up to ~45 s, UJ-010): a stored session opens offline now, and the renewal or the
+      // check that carries on brings AI back by itself.
+      if (useAuth.getState().status !== "checking" || storedSessionKnown() !== true) return;
+      useAuth.getState().setStoredSession(true);
+      useAuth.getState().markOffline();
+    }, BOOT_PATIENCE_MS);
     void (async () => {
-      const restoring = refreshDesktopSession();
-      let patience: ReturnType<typeof setTimeout> | undefined;
-      let result = await Promise.race([
-        restoring,
-        new Promise<null>((resolve) => {
-          patience = setTimeout(() => resolve(null), BOOT_PATIENCE_MS);
-        }),
-      ]);
-      clearTimeout(patience);
+      let result = await refreshDesktopSession();
       if (cancelled) return;
-      if (result === null) {
-        // The server is still waking (up to ~45 s, UJ-010): a stored session opens offline now,
-        // and the renewal that carries on brings AI back by itself.
-        if (storedSessionKnown() === true) {
-          useAuth.getState().setStoredSession(true);
-          useAuth.getState().markOffline();
-        }
-        result = await restoring;
-        if (cancelled) return;
-      }
       if (result.status === "superseded") {
         result = await refreshDesktopSession();
         if (cancelled) return;
@@ -222,20 +243,24 @@ export default function AuthProvider({ children }: { children: React.ReactNode }
         setKeychainUnanswered(true);
         return;
       }
+      let checking: Promise<void> | undefined;
       if (result.status === "unavailable") useAuth.getState().markOffline();
       else if (result.status === "missing" || result.status === "invalid")
         useAuth.getState().markLocked();
-      else void useAuth.getState().verify();
+      else checking = useAuth.getState().verify();
       identifyUser(getDesktopUserId(), getDesktopUserEmail()); // so an issue names a real person
       // Fired here rather than at startup: before the session restores there is nobody to
       // attribute the launch to, and an unattributed launch answers none of the questions
       // this marker exists for.
       if (getDesktopUserId()) reportLaunchOnce();
+      await checking;
     })().finally(() => {
+      clearTimeout(patience);
       if (!cancelled) attemptInFlight.current = false;
     });
     return () => {
       cancelled = true;
+      clearTimeout(patience);
     };
   }, [restoreAttempt]);
 
@@ -254,8 +279,9 @@ export default function AuthProvider({ children }: { children: React.ReactNode }
     };
   }, [status, restoreAttempt]);
 
-  // Re-reads the clock each second while this screen waits, so the line below appears and counts by itself.
-  const now = useNow(1000, status === "checking");
+  // Re-reads the clock each second while this screen waits, so the line below appears and counts by itself. A kept
+  // editor has no such screen.
+  const now = useNow(1000, status === "checking" && !openedEarly);
 
   // Signed in, by any route: whatever was said about a sign-in that did not finish is no longer true.
   useEffect(() => {
@@ -280,7 +306,108 @@ export default function AuthProvider({ children }: { children: React.ReactNode }
     };
   }, [keychainUnanswered, status]);
 
+  // What the next start goes on (src/api/signInHint.ts): who was signed in here, kept once the server has said yes and
+  // forgotten once it says no.
+  useEffect(() => {
+    if (platform.name !== "tauri" || authBypassed()) return;
+    // Without an early start the sign-in screen replaces the editor, so the next one is new whoever signs in.
+    if (!openedEarly && isSignedOutGate({ status, hasStoredSession })) editorAccount.current = null;
+    if (status === "locked") {
+      clearSignInHint();
+      return;
+    }
+    if (status !== "unlocked") return;
+    const account = getDesktopUserId();
+    if (!account) return;
+    writeSignInHint(account);
+    // Signed in as someone other than the one the editor was opened for (a sign-in link can do that over an open editor):
+    // nothing of theirs stays on screen or in memory. The open project is saved and closed as on any change of route,
+    // then opened again for the one now here.
+    if (editorAccount.current !== null && editorAccount.current !== account)
+      setEditorKey((key) => key + 1);
+    editorAccount.current = account;
+  }, [status, hasStoredSession, signedInAs, openedEarly]);
+
+  // While the sign-in screen stands in for the kept editor, nothing reaches the editor: no click, key or paste
+  // (CompatibilityGate guards the same way).
+  useEffect(() => {
+    if (!openedEarly) return;
+    const guard = (event: Event) => {
+      if (!isSignedOutGate()) return;
+      const target = event.target;
+      const permitted = target instanceof Element && target.closest(SIGN_IN_PERMITS);
+      if (!permitted) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      } else if (event instanceof KeyboardEvent) {
+        event.stopImmediatePropagation();
+      }
+    };
+    for (const name of GUARDED_EVENTS) window.addEventListener(name, guard, true);
+    return () => {
+      for (const name of GUARDED_EVENTS) window.removeEventListener(name, guard, true);
+    };
+  }, [openedEarly]);
+
+  // The keys go to the sign-in screen once it is up, not to an editor that cannot be seen.
+  useEffect(() => {
+    if (gated) gate.current?.focus();
+  }, [gated]);
+
   if (authBypassed()) return <>{children}</>;
+  if (openedEarly) {
+    // The editor is already open: a session that is slow to read is said in a line over it, with the same two ways on,
+    // and the AI waits for it (ChatView) while the editing does not.
+    const serverIsSlow = storedSessionKnown() === true;
+    const explain =
+      status === "checking" &&
+      (stuck || (restoreUnavailable && !(attemptInFlight.current && serverIsSlow)));
+    return (
+      <>
+        <Fragment key={editorKey}>{children}</Fragment>
+        {explain ? (
+          <div
+            data-session-notice
+            role="status"
+            className="fixed bottom-9 left-1/2 z-[60] flex max-w-xl -translate-x-1/2 flex-col gap-2 rounded-md border border-edge bg-neutral-900 px-4 py-3 text-xs text-neutral-200 shadow-xl"
+          >
+            <div className="for-person">
+              ArtDaddy couldn't read your saved session. Editing works; AI starts once it is read.
+            </div>
+            {hostInfo().os === "macos" ? (
+              <div className="for-person">
+                If macOS asks to use your saved sign-in, enter your Mac password and click Always
+                Allow. ArtDaddy then continues by itself.
+              </div>
+            ) : null}
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                className="rounded-md bg-brand px-3 py-1.5 font-semibold text-black"
+                onClick={() => setRestoreAttempt((attempt) => attempt + 1)}
+              >
+                Retry
+              </button>
+              <button
+                type="button"
+                className="rounded-md border border-neutral-700 px-3 py-1.5 text-neutral-200"
+                onClick={() => useAuth.getState().markLocked()}
+              >
+                Sign in again
+              </button>
+            </div>
+          </div>
+        ) : null}
+        {gated ? (
+          <div ref={gate} data-sign-in-gate tabIndex={-1} className="h-full outline-none">
+            <BeforeSignIn update>
+              <SignInScreen offline={status === "offline"} />
+            </BeforeSignIn>
+          </div>
+        ) : null}
+      </>
+    );
+  }
   if (status === "checking") {
     // The keychain has answered and a session is stored while an attempt is out: what this screen waits on is the server, and it says so
     // (not that the session could not be read). Without an attempt in flight, or after STUCK_AFTER_MS, the person gets the controls.
@@ -335,5 +462,5 @@ export default function AuthProvider({ children }: { children: React.ReactNode }
         <SignInScreen offline={status === "offline"} />
       </BeforeSignIn>
     );
-  return <>{children}</>;
+  return <Fragment key={editorKey}>{children}</Fragment>;
 }

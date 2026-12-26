@@ -7,6 +7,7 @@
 // Carries NO identity: the server takes that from the authenticated request.
 import { apiBase } from "./config";
 import { authedFetch, hasSession } from "./auth";
+import { accountFetch, owned, workNow } from "./sessionGate";
 import { platform } from "../platform";
 import { hostInfo, resolveHostInfo } from "../platform/host";
 import { useAuth } from "../store/auth";
@@ -96,6 +97,7 @@ export async function reportAppEvent(
   if (detail.ownerId && submitted.profile?.user_id && detail.ownerId !== submitted.profile.user_id)
     return "discarded";
   const snapshot = { ...detail };
+  const work = workNow();
   const controller = new AbortController();
   let discarded = false;
   let owner = detail.ownerId ?? submitted.profile?.user_id ?? "";
@@ -142,11 +144,11 @@ export async function reportAppEvent(
     if (snapshot.ownerId) {
       const verification = await authedFetch(
         `${apiBase()}/me`,
-        { signal: controller.signal },
+        owned(work, { signal: controller.signal }),
         (url, init) => {
           if (controller.signal.aborted) throw new Error("event session ended before verification");
           verifiedAuthorization = new Headers(init.headers).get("Authorization");
-          return fetch(url, init);
+          return accountFetch(url, init);
         },
       );
       if (!verification.ok || !verifiedAuthorization) return "unavailable";
@@ -158,7 +160,7 @@ export async function reportAppEvent(
     }
     const response = await authedFetch(
       `${apiBase()}/telemetry/app`,
-      {
+      owned(work, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -178,7 +180,7 @@ export async function reportAppEvent(
           ...(snapshot.occurredAt === undefined ? {} : { occurred_at: snapshot.occurredAt }),
         }),
         signal: controller.signal,
-      },
+      }),
       (url, init) => {
         if (controller.signal.aborted) throw new Error("event session ended before delivery");
         const currentUser = useAuth.getState().profile?.user_id;
@@ -194,7 +196,7 @@ export async function reportAppEvent(
           snapshot.onVerifiedSend?.();
         } catch {}
         if (controller.signal.aborted) throw new Error("event session ended before delivery");
-        return fetch(url, init);
+        return accountFetch(url, init);
       },
     );
     if (!response.ok) return "unavailable";

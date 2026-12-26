@@ -13,6 +13,7 @@
 // identity it takes from the body.
 import { apiBase } from "./config";
 import { authedFetch, hasSession } from "./auth";
+import { accountFetch, owned, workNow, workOfAccount } from "./sessionGate";
 import {
   lastKnownUser,
   noteFailure,
@@ -343,12 +344,14 @@ async function deliver(report: PendingReport): Promise<Outcome> {
   const user = signedInUser();
   // Another account is signed in on this machine: this report waits for its own.
   if (user && report.owner && user !== report.owner) return "blocked";
+  // With nobody known to have run it, it goes for the sign-in of now: settled here, before the wait for a token.
+  const work = report.owner ? workOfAccount(apiBase(), report.owner) : workNow();
   try {
     // Signed out: there is no account to file the row under and the server would answer 401.
     if (!(await hasSession())) return "blocked";
     const response = await authedFetch(
       `${apiBase()}/telemetry/export`,
-      {
+      owned(work, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -359,7 +362,7 @@ async function deliver(report: PendingReport): Promise<Outcome> {
         }),
         // A background beacon must not be able to hang a shutdown drain on a stalled socket.
         signal: AbortSignal.timeout(10_000),
-      },
+      }),
       (target, request) => {
         // Fetching the session's token takes time, and in it another account can sign in or the
         // session can end: look again as late as possible, at the token this request carries. A
@@ -368,7 +371,7 @@ async function deliver(report: PendingReport): Promise<Outcome> {
         const carried = new Headers(request.headers).has("Authorization");
         const now = signedInUser();
         if (!carried || (now && report.owner && now !== report.owner)) throw new SessionChanged();
-        return fetch(target, request);
+        return accountFetch(target, request);
       },
     );
     return await classify(response);

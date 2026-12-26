@@ -16,6 +16,7 @@ import {
   useExportQuestions,
 } from "../store/exportQuestionHost";
 import { amdChip, flush, setupExport, type Any, type ExportRig } from "../test/chipExportKit";
+import { withoutKeptGraph } from "../test/keptGraph";
 import { resetTestDocuments } from "../test/timelineKit";
 import { __resetProjectJobs } from "../tools/genJobs";
 import { __resetJobSupervisor } from "../tools/jobSupervisor";
@@ -101,7 +102,8 @@ async function longCuts(): Promise<ExportRig> {
   return t;
 }
 
-/** What the app process is handed for a job, the staging file's random part set aside: its commands and the files staged for them. */
+/** What the app process is handed for a job, the staging file's random part set aside: its commands and the files staged for them, without
+ *  what art-daddy/backlog#1100 adds (keptGraph.ts), so that staging's hash holds the rest. */
 function handed(t: ExportRig, spec: (typeof t.jobs.submitted)[number]): string {
   const unstaged = (text: string) => text.replace(/\.[a-z0-9]{1,6}\.partial/g, ".X.partial");
   const at = spec.cwd ? `${joinPath(spec.cwd)}/` : null;
@@ -111,7 +113,8 @@ function handed(t: ExportRig, spec: (typeof t.jobs.submitted)[number]): string {
         .map(([key, value]) => `${key.slice(at.length)}\n${unstaged(String(value))}`)
         .sort()
     : [];
-  return JSON.stringify([unstaged(JSON.stringify([spec.args, spec.steps ?? []])), files]);
+  const commands = withoutKeptGraph([spec.args, spec.steps ?? []]);
+  return JSON.stringify([unstaged(JSON.stringify(commands)), withoutKeptGraph(files)]);
 }
 const hashOf = (text: string): string => createHash("sha256").update(text).digest("hex");
 
