@@ -21,6 +21,16 @@ export const REAL_MEASURED_MESSAGE = [
   "Continue?",
 ].join("\n\n");
 
+// The same question after only one or two exports like it on this PC: the time comes from this PC's own history, said as a rough guess
+// (art-daddy/backlog#366). Pinned to the product's output by exportQuestions.test.ts as the two above are.
+export const REAL_FEW_MESSAGE = [
+  "This export will take a long time",
+  "This export is expected to take a long time.",
+  "Estimated time: about 25 min (a rough guess from earlier exports on this PC: too few like it to be sure)",
+  "Lowering the resolution or exporting a smaller section makes it faster. Cancel to change the settings.",
+  "Continue?",
+].join("\n\n");
+
 // The payload allowance the native Workspace reported before a real Windows promise export (payload less held entries).
 export const REAL_ALLOWANCE_BYTES = 17_998_794_382;
 export const REAL_CAPTION_SAMPLES = [0, 270];

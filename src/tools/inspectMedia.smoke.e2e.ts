@@ -41,6 +41,9 @@ const GOP = 120;
  *  that still holds when the pre-push hook runs every e2e file at once. A 1.5x end-vs-start TIME
  *  ratio here failed that run on a correct build (one look took 3.2 s, another 0.8 s). */
 const LOOK_CEILING_MS = 30_000;
+/** The storyboard's own ceiling: it took 15 s in one run on a full PC and 60 s in the next. Its
+ *  guarantee is the count of decoded frames. */
+const OVERVIEW_CEILING_MS = 120_000;
 // One level under the OS temp dir, so the data root (two levels up) is where the app's own e2e
 // runs keep the whisper model.
 const proj = joinPath(os.tmpdir(), `artdaddy-inspect-media-${Date.now()}`);
@@ -564,7 +567,7 @@ describe("overview: one storyboard of the span's scenes", () => {
     // The work: a keyframe per candidate, not the file (25,200 frames) — a pass over the whole file
     // took 33.8 s on the 80-minute recording, the seeks ~3-4 s.
     expect(total).toBeLessThan((14 * 60 * FPS) / 20);
-    expect(ms).toBeLessThan(LOOK_CEILING_MS);
+    expect(ms).toBeLessThan(OVERVIEW_CEILING_MS);
   });
 
   it("keeps a portrait source's shape", async () => {

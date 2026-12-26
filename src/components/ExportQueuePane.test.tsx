@@ -168,6 +168,17 @@ describe("ExportQueuePane", () => {
       expect(listed).toHaveAttribute("title", "/out/made.mp4");
     });
 
+    it("writes a Windows path on a row's tooltip with backslashes, failed or done", () => {
+      made.rows = [
+        row({ job_id: "a", filename: "a.mp4", destPath: "D:/Exports/a.mp4" }),
+        row({ job_id: "b", filename: "b.mp4", destPath: "//nas/share/b.mp4", state: "done" }),
+      ];
+      render(<ExportQueuePane />);
+      const titled = (name: string) => screen.getByText(name).closest("li")!;
+      expect(titled("a.mp4")).toHaveAttribute("title", "D:\\Exports\\a.mp4");
+      expect(titled("b.mp4")).toHaveAttribute("title", "\\\\nas\\share\\b.mp4");
+    });
+
     it("says the card's sentence for a place with no Try again for a row the graphics chip stopped, whatever its text says", () => {
       made.rows = [row({ error: "ENOSPC: no space left on device", chipFailed: true })];
       render(<ExportQueuePane />);

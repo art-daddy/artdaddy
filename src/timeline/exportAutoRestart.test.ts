@@ -32,6 +32,7 @@ import {
   type Way,
 } from "../test/exportReadKit";
 import { FakeJobs } from "../test/fakeJobs";
+import { withoutKeptGraph } from "../test/keptGraph";
 import { AMF_B_FRAME_WARNING, FAILURE_TEXTS, H264_SLICES_WARNING } from "../test/failureTexts";
 import { findClipById, MemFs, registerTestDocument, resetTestDocuments } from "../test/timelineKit";
 import { agentToolContext } from "../tools/agentStore";
@@ -3224,7 +3225,8 @@ describe("a long export drawn in segments, when it stops", () => {
     ]);
     return { t, first: first.job_id as string };
   }
-  /** What the app process is handed for a job: its commands and the files staged for them, the staging file's random part set aside, hashed. */
+  /** What the app process is handed for a job: its commands and the files staged for them, the staging file's random part set aside, hashed,
+   *  without what art-daddy/backlog#1100 adds (keptGraph.ts), so that staging's hashes hold the rest. */
   const handed = (
     t: Awaited<ReturnType<typeof setup>>,
     spec: (typeof t.jobs.submitted)[number],
@@ -3237,7 +3239,8 @@ describe("a long export drawn in segments, when it stops", () => {
           .map(([key, value]) => `${key.slice(at.length)}\n${unstaged(String(value))}`)
           .sort()
       : [];
-    const text = JSON.stringify([unstaged(JSON.stringify([spec.args, spec.steps ?? []])), files]);
+    const commands = withoutKeptGraph([spec.args, spec.steps ?? []]);
+    const text = JSON.stringify([unstaged(JSON.stringify(commands)), withoutKeptGraph(files)]);
     return createHash("sha256").update(text).digest("hex");
   };
   /** The app process reports the sound made, and the first segment started with no picture yet. */

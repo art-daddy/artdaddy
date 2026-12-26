@@ -32,6 +32,8 @@ import {
   type MovedTo,
 } from "./exportQueue";
 import { refusalReport, type ExportRefusalFacts } from "../api/agentEvents";
+import { exportOwnerOf } from "../api/exportOwner";
+import type { Work } from "../api/sessionGate";
 import type { ExportStory } from "./exportTrace";
 import type { RestartLink } from "./exportAttempts";
 import { awaitingReply, type Lane } from "./exportAwaiting";
@@ -150,12 +152,13 @@ export async function exportToolCall(args: Args, ctx: ClientToolContext | null):
   }
   const files = exportLaneFiles(lane);
   void work.then(
-    (result) => settleLane(lane, result),
+    (result) => settleLane(lane, result, ctx.work),
     (error: unknown) =>
-      settleLane(lane, {
-        ok: false,
-        error: error instanceof Error ? error.message : String(error),
-      }),
+      settleLane(
+        lane,
+        { ok: false, error: error instanceof Error ? error.message : String(error) },
+        ctx.work,
+      ),
   );
   return awaitingReply(
     files,
@@ -166,8 +169,8 @@ export async function exportToolCall(args: Args, ctx: ClientToolContext | null):
 
 /** How a request ended whose caller was answered while it waited on the person. Its files that were not admitted end in
  *  manage_exports as the request did, and each is reported as any refused export is: the call's own trace saw only the
- *  answer that it was waiting, so nothing else reports them. */
-function settleLane(lane: Lane, result: Result): void {
+ *  answer that it was waiting, so nothing else reports them. `asked` is that call's own: whose the report is. */
+function settleLane(lane: Lane, result: Result, asked: Work | undefined): void {
   if (result.ok !== false) {
     endExportLane(lane, null);
     return;
@@ -182,7 +185,12 @@ function settleLane(lane: Lane, result: Result): void {
     .then(({ reportExport }) => {
       for (const file of ended)
         void reportExport(
-          refusalReport(facts, { elapsed_ms: elapsed, operation: file.operation, error }),
+          refusalReport(facts, {
+            elapsed_ms: elapsed,
+            operation: file.operation,
+            error,
+            work: asked,
+          }),
         ).catch(() => undefined);
     })
     .catch(() => undefined);
@@ -612,6 +620,7 @@ async function exportItemsTool(args: Args, ctx: ClientToolContext | null): Promi
               stagePath: p.stage,
               filename: p.filename,
               origin: ctx.origin,
+              owner: exportOwnerOf(ctx.work),
               via: exportVia(ctx),
               submissionSignal: ctx.signal,
               copyOf: p.ref,

@@ -42,6 +42,7 @@ vi.mock("../store/editor", () => ({
 }));
 
 import StagePanel from "./StagePanel";
+import { useAuth } from "../store/auth";
 import { beginSessionActivity, installCrashWatch } from "../observability/crashWatch";
 import { emptyTimeline } from "../timeline/model";
 
@@ -182,6 +183,23 @@ describe("StagePanel", () => {
     render(<StagePanel projectId="p1" />);
     fireEvent.click(screen.getByRole("button", { name: "play" }));
     expect(screen.getByRole("button", { name: "pause" })).toBeInTheDocument();
+  });
+
+  // An editor opened before its saved sign-in was confirmed (art-daddy/backlog#224) is kept, hidden, under the sign-in
+  // screen when the session is refused: its preview stops there rather than playing on where nobody can see it.
+  it("stops playback when the sign-in screen takes the editor's place", () => {
+    const before = useAuth.getState();
+    try {
+      useAuth.setState({ early: true, status: "checking" });
+      h.timeline = timeline;
+      render(<StagePanel projectId="p1" />);
+      fireEvent.click(screen.getByRole("button", { name: "play" }));
+      expect(screen.getByRole("button", { name: "pause" })).toBeInTheDocument();
+      act(() => useAuth.setState({ status: "locked" }));
+      expect(screen.getByRole("button", { name: "play" })).toBeInTheDocument();
+    } finally {
+      useAuth.setState(before, true);
+    }
   });
 
   it("seeks via the transport scrubber -> setPlayhead", () => {

@@ -347,7 +347,7 @@ describe("readStateBlock: reading it without a model round and without pretendin
 
   it("reads the project and the whole timeline through the same tools the model would have called", async () => {
     const h = host();
-    const block = await readStateBlock(h as Any);
+    const block = await readStateBlock(h as Any, undefined);
     expect(h.calls.map((c) => [c.name, c.args])).toEqual([
       ["get_project_state", {}],
       ["get_timeline", {}],
@@ -357,29 +357,33 @@ describe("readStateBlock: reading it without a model round and without pretendin
   });
 
   it("leaves no tool-call event behind: the analytics must not count the app's own look as the model's", async () => {
-    await readStateBlock(host() as Any);
+    await readStateBlock(host() as Any, undefined);
     expect(__bufferedAgentEvents()).toEqual([]);
   });
 
   it("control: a read that is not silenced does leave events (the check above is not vacuous)", async () => {
     const h = host();
-    await h.run("get_timeline", {}, { surface: "app" });
+    await h.run("get_timeline", {}, { surface: "app", work: undefined });
     expect(__bufferedAgentEvents().length).toBeGreaterThan(0);
   });
 
   it("gives no block, and makes no read, when the host cannot run one of the tools", async () => {
     const h = host({ has: (n) => n !== "get_project_state" });
-    expect(await readStateBlock(h as Any)).toBeNull();
+    expect(await readStateBlock(h as Any, undefined)).toBeNull();
     expect(h.run).not.toHaveBeenCalled();
   });
 
   it("gives no block when a read fails or throws: the turn goes on and the model reads for itself", async () => {
     expect(
-      await readStateBlock(host({ reply: async () => ({ ok: false, error: "closing" }) }) as Any),
+      await readStateBlock(
+        host({ reply: async () => ({ ok: false, error: "closing" }) }) as Any,
+        undefined,
+      ),
     ).toBeNull();
     expect(
       await readStateBlock(
         host({ reply: async () => Promise.reject(new Error("disk gone")) }) as Any,
+        undefined,
       ),
     ).toBeNull();
   });
@@ -388,7 +392,7 @@ describe("readStateBlock: reading it without a model round and without pretendin
     const already = new AbortController();
     already.abort();
     const h1 = host();
-    expect(await readStateBlock(h1 as Any, already.signal)).toBeNull();
+    expect(await readStateBlock(h1 as Any, undefined, already.signal)).toBeNull();
     expect(h1.run).not.toHaveBeenCalled();
 
     const live = new AbortController();
@@ -398,7 +402,7 @@ describe("readStateBlock: reading it without a model round and without pretendin
         return MAIN[n];
       },
     });
-    expect(await readStateBlock(h2 as Any, live.signal)).toBeNull();
+    expect(await readStateBlock(h2 as Any, undefined, live.signal)).toBeNull();
   });
 
   it("does not hold the first message hostage: a read that never answers is given up on, and told to stop", async () => {
@@ -411,7 +415,7 @@ describe("readStateBlock: reading it without a model round and without pretendin
         return new Promise<unknown>(() => undefined);
       }),
     };
-    const pending = readStateBlock(h as Any);
+    const pending = readStateBlock(h as Any, undefined);
     await vi.advanceTimersByTimeAsync(60_000);
     expect(await pending).toBeNull();
     expect(seen?.aborted).toBe(true);
