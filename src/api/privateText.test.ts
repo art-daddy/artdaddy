@@ -368,6 +368,22 @@ const CASES: ReadonlyArray<readonly [string, string, string]> = [
     "see http://nas:5000?to=a@b.org&token=Zqtk",
     "see http://nas:5000/[path]",
   ],
+  [
+    "an @ in the fragment of a server name without a dot",
+    "see http://nas#s@Zqx.org",
+    "see http://nas/[path]",
+  ],
+  // What holds "&" or "=" past the login's "@" is a query's rest, not a server.
+  [
+    "a login, then an @ in a query and no path",
+    "see http://Zqmia:Zqpw@example.com?to=a@b.org&token=Zqtk",
+    "see http://",
+  ],
+  [
+    "a login, then a quoted address and a setting",
+    "request to 'https://Zqmia:Zqpw@nas',retries=3 failed",
+    "request to 'https://nas',retries=3 failed",
+  ],
 ];
 
 const KEPT = [

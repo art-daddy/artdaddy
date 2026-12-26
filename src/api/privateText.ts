@@ -183,11 +183,11 @@ function replaceKnownNames(line: string): string {
 /** Our server, and the app's own pages and commands: a path there is a route. */
 const OUR_HOST = /(?:^|\.)(?:artdaddy\.app|(?:tauri|ipc)\.localhost)(?::\d+)?$/i;
 
-/** A web address's login: all up to the last "@" before its path, as a URL is read, a password with a
- *  raw "?" or "#" included. An "@" in the query or fragment of a server name is not one: a name with a
- *  dot, localhost or [::1], or any name, with or without a port, whose query starts as key=value. */
+/** A web address's login: all up to the last "@" before its path, a password with a raw "?" or "#"
+ *  included. Right after a server name, "?" or "#" begins a query or fragment instead. What holds "&"
+ *  or "=" past that "@" is the rest of a query, not a server, and goes too. */
 const LOGIN =
-  /(:(?:\\*\/){2})(?!(?:[^\s/?#:@"<>.]*\.[^\s/?#:@"<>]*|localhost|\[[^\]\s]*\])(?::\d+)?[?#]|[^\s/?#:@"<>]+(?::\d+)?[?#][^\s/"<>@=]*=)[^\s/"<>]*@/giu;
+  /(:(?:\\*\/){2})(?!(?:\[[^\]\s]*\]|[^\s/?#:@"<>]+)(?::\d+)?[?#])[^\s/"<>]*@(?:[\p{L}\p{N}_.%:[\]-]*[&=][^\s"<>]*)?/giu;
 const withoutLogins = (text: string) => text.replace(LOGIN, "$1");
 
 /** A cut can leave the end of a login at the start of the line after it, and at the end of the line
