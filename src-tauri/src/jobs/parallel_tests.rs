@@ -698,6 +698,21 @@ fn a_failed_steps_evidence_is_its_own_whatever_a_step_before_it_warned() {
   assert_eq!(recorder.started(), ["seg1.nut", "seg2.nut"], "the join started after a segment failed");
 }
 
+#[test]
+fn a_recovered_parallel_render_spends_its_attempt_as_its_steps_start() {
+  let dir = tempfile::tempdir().unwrap();
+  let recorder = Arc::new(Recorder::default());
+  let jobs = traced(&recorder, dir.path());
+  let mut spec = admitted(&jobs, dir.path(), "p-recover", &["part0.nut", "part1.nut"]);
+  parallel(&mut spec, 2, 0, 1);
+  jobs.retain_render_job(&spec).unwrap();
+  drop(jobs);
+  let next = traced(&recorder, dir.path());
+  assert!(next.recover_exports().is_empty());
+  assert_eq!(recorder.running(), ["part0.nut", "part1.nut"]);
+  assert_eq!(next.delivery_list()[0].recovery_attempts, 1);
+}
+
 /// What `a_sequence_without_parallel_steps_runs_exactly_as_it_did_before` printed on staging c9f79d60, line by line.
 const UNCHANGED_TRACE: &[&str] = &[
   r#"changed trace-ok Queued step=0 code=None killed=false committed=false"#,
