@@ -484,11 +484,18 @@ async function overIpc(jobs: FakeJobs) {
       case "jobs_stage_render_scratch":
         return delivery.stageScratch(id, args.files, args.fonts);
       case "jobs_prepare_export":
-        return delivery.prepare(id, args.projectDir, args.stagePath, args.destPath, args.source);
+        return delivery.prepare(
+          id,
+          args.projectDir,
+          args.stagePath,
+          args.destPath,
+          args.source,
+          args.replace,
+        );
       case "jobs_verify_export":
         return delivery.verify(id);
       case "jobs_publish_export":
-        return delivery.publish(id);
+        return delivery.publish(id, args.replace);
       case "jobs_cancel_export":
         return delivery.cancel(id);
       case "jobs_fail_export":

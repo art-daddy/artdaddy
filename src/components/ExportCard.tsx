@@ -54,6 +54,8 @@ import {
   describeTryAgain,
   describeWaiting,
   failureOf,
+  KEPT_COPY_LINE,
+  KEPT_FILM_LINE,
   nextWordsChangeAt,
   SAVE_ELSEWHERE_LINE,
   STATUS_REFRESH_MS,
@@ -300,6 +302,8 @@ export default function ExportCard({
           elapsedMs: (r.endedAt ?? now) - (r.ranAt ?? r.startedAt),
           error: r.error,
         });
+        // A film that was made and is kept: nothing is to be made again, lighter or elsewhere.
+        const kept = r.state === "failed" && r.kept === true;
         // A restart the app made that failed the same way says so in the reason's own words.
         const failedAgain =
           r.state === "failed" &&
@@ -308,9 +312,14 @@ export default function ExportCard({
           failureOf(r.error).code === "memory_limit"
             ? (restartWords(r.restartReason)?.failedAgain ?? null)
             : null;
-        const detail = failedAgain ?? result.detail;
-        const tryAgain =
-          r.state === "failed" && r.canRetry
+        const detail = kept
+          ? r.copy
+            ? KEPT_COPY_LINE
+            : KEPT_FILM_LINE
+          : (failedAgain ?? result.detail);
+        const tryAgain = kept
+          ? ""
+          : r.state === "failed" && r.canRetry
             ? r.chipFailed
               ? describeChipFailure("card")
               : describeTryAgain(
@@ -323,10 +332,15 @@ export default function ExportCard({
               ? describeChipFailure("again")
               : "";
         const elsewhere =
-          r.state === "failed" && r.canRetry === true && canSaveElsewhere(failureOf(r.error).code);
+          !kept &&
+          r.state === "failed" &&
+          r.canRetry === true &&
+          canSaveElsewhere(failureOf(r.error).code);
         // What to lower, after the plain sentence and Try again's line, where there is something true to say.
         const lower =
-          r.state === "failed" ? lowerAdvice3c(failureOf(r.error).code, r.chipFailed === true) : "";
+          !kept && r.state === "failed"
+            ? lowerAdvice3c(failureOf(r.error).code, r.chipFailed === true)
+            : "";
         return (
           <div key={r.job_id} className="flex items-start justify-between gap-2">
             <div className="min-w-0">

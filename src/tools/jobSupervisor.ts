@@ -86,6 +86,8 @@ export interface ExportDelivery {
   created_at: number;
   followups_done: boolean;
   source?: ExportDeliverySource;
+  /** The encoder ended well: the finished film is whole on the disk, saved or not. */
+  producer_complete?: boolean;
 }
 
 export type ExportDeliverySource =
@@ -100,11 +102,16 @@ export interface ExportDeliveryPort {
     stagePath: string,
     destPath: string,
     source: ExportDeliverySource,
+    /** The person chose `destPath` with Save As for this export (see `publish`). */
+    replace?: boolean,
   ): Promise<ExportDelivery>;
   verify(id: string): Promise<ExportDelivery>;
-  publish(id: string): Promise<ExportDelivery>;
+  /** Saves the checked film. Nothing at its destination is replaced - it is saved under a new name beside it, returned as
+   *  `dest_path` - unless `replace` is asked and the export was admitted with it. */
+  publish(id: string, replace?: boolean): Promise<ExportDelivery>;
   cancel(id: string): Promise<boolean>;
-  fail(id: string): Promise<boolean>;
+  /** `unchecked`: how the page's own check of the film ended, when it made one and failed (exportQueue.ts `RunOutcome`). */
+  fail(id: string, options?: { unchecked?: boolean }): Promise<boolean>;
   complete(id: string): Promise<boolean>;
   copy(id: string): Promise<void>;
   list(): Promise<ExportDelivery[]>;
@@ -134,7 +141,7 @@ class TauriJobSupervisor implements JobSupervisor {
       refuseCopyPaths([...files.flatMap((f) => listedFiles(f.content)), ...fonts]);
       return this.invoke<string>("jobs_stage_render_scratch", { id, files, fonts });
     },
-    prepare: async (id, projectDir, stagePath, destPath, source) => {
+    prepare: async (id, projectDir, stagePath, destPath, source, replace) => {
       refuseCopyPaths(source.kind === "copy" ? [source.path] : source.paths);
       return this.invoke<ExportDelivery>("jobs_prepare_export", {
         id,
@@ -142,12 +149,21 @@ class TauriJobSupervisor implements JobSupervisor {
         stagePath,
         destPath,
         source,
+        ...(replace ? { replace } : {}),
       });
     },
     verify: (id) => this.invoke<ExportDelivery>("jobs_verify_export", { id }),
-    publish: (id) => this.invoke<ExportDelivery>("jobs_publish_export", { id }),
+    publish: (id, replace) =>
+      this.invoke<ExportDelivery>("jobs_publish_export", {
+        id,
+        ...(replace ? { replace } : {}),
+      }),
     cancel: (id) => this.invoke<boolean>("jobs_cancel_export", { id }),
-    fail: (id) => this.invoke<boolean>("jobs_fail_export", { id }),
+    fail: (id, options) =>
+      this.invoke<boolean>("jobs_fail_export", {
+        id,
+        ...(options?.unchecked === undefined ? {} : { unchecked: options.unchecked }),
+      }),
     complete: (id) => this.invoke<boolean>("jobs_complete_export", { id }),
     copy: (id) => this.invoke<void>("jobs_copy_export", { id }),
     list: () => this.invoke<ExportDelivery[]>("jobs_export_intents"),
