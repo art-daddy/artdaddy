@@ -47,6 +47,7 @@ import { canvasFps, isNum, toSecondsView } from "./frames";
 import {
   EXPORT_SPEED_REVISION,
   LARGE_PICTURE_PIXELS,
+  compositeSize,
   crfFor,
   decoderThreads,
   encoderPeaks,
@@ -57,6 +58,7 @@ import {
   finalEncoderPolicy,
   outputFps,
   outputSize,
+  renderedFps,
   runsExtraThreads,
   STREAMED_PART_SECONDS,
   STREAMED_SOURCE_INPUTS,
@@ -86,7 +88,12 @@ import {
   withinBudget,
   type DecodedFrameFacts,
 } from "./decoderBudget";
-import { DECODED_FRAME_FIELD, noteDecodedFrames, readFramesNow } from "./decodedFrames";
+import {
+  AS_STORED_FIELD,
+  DECODED_FRAME_FIELD,
+  noteDecodedFrames,
+  readFramesNow,
+} from "./decodedFrames";
 import { resolveExportResources, type ExportResources } from "../platform/host";
 import { chipVideoArgs, sizeClassOf, type ChipMaker, type ModeRequest } from "./exportEncoder";
 import { decideExportEncoder, type ChoiceFacts } from "./exportChoice";
@@ -290,12 +297,14 @@ function timingOfStill(clip: Clip): StillTiming | null {
   return t && typeof t === "object" && Array.isArray(t.pts) && t.pts.length > 1 ? t : null;
 }
 
-/** The canvas the render composites at, in pixels: the authored size made even. */
+/** The canvas the render composites at, in pixels: the authored size made even (exportOptions.ts `compositeSize`, which the Export dialog
+ *  reads too). */
 export function canvasPx(timeline: Timeline): { w: number; h: number } {
-  return {
-    w: evenPx(Math.trunc(Number(timeline.canvas.width))),
-    h: evenPx(Math.trunc(Number(timeline.canvas.height))),
-  };
+  const { width, height } = compositeSize({
+    width: Number(timeline.canvas.width),
+    height: Number(timeline.canvas.height),
+  });
+  return { w: width, h: height };
 }
 
 /** An ffmpeg `enable` window that is open on frames `first` through `end - 1`. UJ-026: a bound
@@ -1232,6 +1241,8 @@ interface Input {
   marginS?: number;
   /** A video's decoded frame in bytes (decoderBudget.ts): what each of its decoder's threads is counted at. */
   frameBytes?: number;
+  /** A video whose fresh read showed no display matrix, rotation or crop: ffmpeg adds no filter of its own, sized at the first frame. */
+  asStored?: true;
 }
 /** How far a frame window moves one clip's stream: K of its output frames are never produced. */
 interface Shift {
@@ -1275,6 +1286,27 @@ interface VRec {
   shift: Shift | null;
   /** Frames its temporal effects need before the one shown ({@link temporalPreroll}). */
   preroll: number;
+}
+/** Whether a video whose picture size changes partway may run on through the graph it started with (`-reinit_filter:v 0`, art-daddy/backlog#1100):
+ *  ffmpeg otherwise rebuilds the whole graph there, and the rebuild can wait for ever on an input that has ended. Every filter after the input must
+ *  then take the new size. A crop or a flip before the first scale reads the size it was set up with (a flip then fails or writes wrong rows). A
+ *  stretched picture keeps one size from its first scale on. A contained picture's size follows its shape, so only the pad right after its scale
+ *  (`eval=frame`), or a zoom that places each frame on its own, may come next: a grade, effect or glow before the pad, or a turn, opacity, fade or
+ *  transition before a zoom, was sized at the first frame. Such a clip keeps today's rebuild. */
+function takesNewSizes(r: VRec): boolean {
+  if (r.cropExpr !== null || r.flipH || r.flipV) return false;
+  if (r.box.fit === "stretch") return true;
+  if (r.box.fit !== "contain" || r.preAlpha.length > 0 || parseGlow(r.glow) !== null) return false;
+  const zoomed =
+    (r.sizeW !== undefined && !isNum(r.sizeW)) || (r.sizeH !== undefined && !isNum(r.sizeH));
+  if (!zoomed) return true;
+  return (
+    r.rotate === undefined &&
+    (r.opacity === undefined || (isNum(r.opacity) && r.opacity >= 1)) &&
+    !r.transition &&
+    r.fadeIn === 0 &&
+    r.fadeOut === 0
+  );
 }
 interface ARec {
   inputIdx: number;
@@ -1644,7 +1676,7 @@ function streamedWindow(
   timeline: Timeline,
   options: Pick<ExportOptions, "range" | "maxDurationSec">,
 ): { fps: number; from: number; frames: number } {
-  const fps = Math.trunc(canvasFps(timeline));
+  const fps = renderedFps(canvasFps(timeline));
   const from = options.range ? Math.max(0, Math.trunc(options.range.from)) : 0;
   const available = options.range
     ? Math.trunc(options.range.to) - from
@@ -2108,7 +2140,7 @@ function buildSingleRenderCommandOnce(
   const composite = window?.composite ? smallerComposite(window.composite, canvasSize) : null;
   const { w: cw, h: ch } = composite ?? canvasSize;
   const pxScale = composite ? composite.w / canvasSize.w : 1;
-  const fps = Math.trunc(canvasFps(timeline));
+  const fps = renderedFps(canvasFps(timeline));
   const duration = composed?.duration ?? canvasDuration(timeline);
   const win = window
     ? {
@@ -2359,7 +2391,10 @@ function buildSingleRenderCommandOnce(
             const fitted = fittedPixels(box, ta.sizeW, ta.sizeH, pc.media.crop, facts);
             return { reader, loop: stillLoop(reader, fps, facts, fitted) };
           })()
-        : { frameBytes: decodedFrameBytes(frameFactsOf(clip[DECODED_FRAME_FIELD])) }),
+        : {
+            frameBytes: decodedFrameBytes(frameFactsOf(clip[DECODED_FRAME_FIELD])),
+            ...(clip[AS_STORED_FIELD] === true ? { asStored: true as const } : {}),
+          }),
     };
     const span = onCanvasSec(pc);
     if (win) {
@@ -2516,6 +2551,12 @@ function buildSingleRenderCommandOnce(
   const videoInputIndices = new Set(
     vrecs.filter((rec) => !inputs[rec.inputIdx].isImage).map((rec) => rec.inputIdx),
   );
+  // The videos whose picture size may change partway without ffmpeg rebuilding the graph (`takesNewSizes`).
+  const keepsGraph = new Set(
+    pass === "audio"
+      ? []
+      : vrecs.filter((r) => inputs[r.inputIdx].asStored && takesNewSizes(r)).map((r) => r.inputIdx),
+  );
   // Today's count (exportOptions.ts `decoderThreads`), raised to what a share of the ceiling holds for these inputs' decoded frames
   // (decoderBudget.ts), then capped by the rung.
   const todaysThreads =
@@ -2572,6 +2613,7 @@ function buildSingleRenderCommandOnce(
       );
     else
       cmd.push(
+        ...(keepsGraph.has(index) ? ["-reinit_filter:v", "0"] : []),
         "-ss",
         inp.seekArg ?? inp.si.toFixed(6),
         "-to",
@@ -2821,7 +2863,7 @@ function buildSingleRenderCommandOnce(
           // passes), wrote that wider frame wrongly: a third of the picture's alpha came out 0 and the frames changed from run
           // to run (measured on the bundled ffmpeg; CI run 50341033359). With `copy` the grade writes a frame of its own, and
           // copy copies it whole into the pad's.
-          const pad = `pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2:color=black@0`;
+          const pad = `pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2:color=black@0${keepsGraph.has(r.inputIdx) ? ":eval=frame" : ""}`;
           const customFrom = r.customs.length > 0 ? r.customs[0] : null;
           if (customFrom === null) {
             if (glow !== null) barsAfterGlow = [BARS_FORMAT, "copy", pad];
@@ -4307,7 +4349,7 @@ function buildJoinCommand(
   composed: { duration: number; sound: boolean },
 ): CompiledRenderPlan {
   const { w: cw, h: ch } = canvasPx(timeline);
-  const fps = Math.trunc(canvasFps(timeline));
+  const fps = renderedFps(canvasFps(timeline));
   const outFps = outputFps(fps, options.fps);
   const size = outputSize(cw, ch, options.resolution);
   const output = { width: size ? size.w : cw, height: size ? size.h : ch, fps: outFps };

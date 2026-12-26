@@ -169,12 +169,12 @@ export default function MenuBar() {
     if (!store) return null;
     const { defaultExportStemOf } = await import("../timeline/render");
     const { save } = await import("@tauri-apps/plugin-dialog");
-    const { joinPath } = await import("../tools/store");
+    const { dialogPath, joinPath } = await import("../tools/store");
     const name = `${await defaultExportStemOf(store)}.mp4`;
     const dir = lastExportDir() ?? (await store.downloadDir());
     return await save({
       title: "Export video",
-      defaultPath: dir ? joinPath(dir, name) : name,
+      defaultPath: dir ? dialogPath(joinPath(dir, name)) : name,
       filters: [{ name: "MP4 video", extensions: ["mp4"] }],
     });
   };

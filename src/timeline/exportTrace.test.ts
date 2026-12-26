@@ -25,6 +25,7 @@ import {
   STALL_LOG_SECONDS,
   STALL_STOP_SECONDS,
   STANDSTILL_SECONDS,
+  agreedSpanMs,
   type StallKind,
 } from "./exportTrace";
 
@@ -1364,6 +1365,55 @@ describe("SleepWatch: whether the PC slept after the render, while the file was 
     expect(watch.slept()).toBe(false);
     pass(5);
     expect(watch.slept()).toBe(false);
+  });
+});
+
+// The time the estimate learns of a run is the span the monotonic clock measured, and only when the wall clock agrees with it
+// (art-daddy/backlog#366, round 2's review): a wall clock set back two minutes made a three-minute export one minute long.
+describe("agreedSpanMs: the span of a run both clocks agree on", () => {
+  const at = (wall: number, mono: number) => ({ wall, mono });
+  const START = at(1_700_000_000_000, 5_000);
+
+  it("is the monotonic span when the two clocks moved together", () => {
+    expect(agreedSpanMs(START, at(START.wall + 180_000, START.mono + 180_000))).toBe(180_000);
+  });
+
+  it("is nothing for a three-minute run whose wall clock was set back two minutes: the wall clock alone says one", () => {
+    expect(agreedSpanMs(START, at(START.wall + 60_000, START.mono + 180_000))).toBeNull();
+  });
+
+  it("is the run's own time for a wall clock set forward by less than a sleep, not the time plus the jump", () => {
+    expect(agreedSpanMs(START, at(START.wall + 200_000, START.mono + 180_000))).toBe(180_000);
+  });
+
+  it("is nothing past the gap a watch reads as a sleep, either way: a clock set, or a PC suspended while its monotonic clock stood", () => {
+    const gap = SLEEP_GAP_SECONDS * 1000;
+    expect(agreedSpanMs(START, at(START.wall + 180_000 + gap, START.mono + 180_000))).toBe(180_000);
+    expect(agreedSpanMs(START, at(START.wall + 180_001 + gap, START.mono + 180_000))).toBeNull();
+    expect(agreedSpanMs(START, at(START.wall + 179_999 - gap, START.mono + 180_000))).toBeNull();
+    expect(agreedSpanMs(START, at(START.wall + 2 * 3_600_000, START.mono + 180_000))).toBeNull();
+  });
+
+  it("is nothing for a span the monotonic clock cannot give: backwards, or not a number", () => {
+    expect(agreedSpanMs(START, at(START.wall, START.mono - 1))).toBeNull();
+    expect(agreedSpanMs(START, at(START.wall + 1000, Number.NaN))).toBeNull();
+    expect(agreedSpanMs(at(Number.NaN, 0), at(START.wall, 1000))).toBeNull();
+  });
+
+  it("whatever is done to the wall clock, gives the monotonic span or nothing: no setting of a clock moves what is learned", () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 0, max: 2 ** 40 }),
+        fc.integer({ min: 0, max: 2 ** 40 }),
+        fc.integer({ min: 0, max: 24 * 3_600_000 }),
+        fc.integer({ min: -24 * 3_600_000, max: 24 * 3_600_000 }),
+        (wall, mono, span, set) => {
+          const said = agreedSpanMs(at(wall, mono), at(wall + span + set, mono + span));
+          expect(said === null || said === span).toBe(true);
+          expect(said === span).toBe(Math.abs(set) <= SLEEP_GAP_SECONDS * 1000);
+        },
+      ),
+    );
   });
 });
 

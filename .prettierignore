@@ -20,6 +20,9 @@ src/contract/effectRegistry.json
 src/api/schema.d.ts
 src/timeline/fontMetrics.data.ts
 
+# The measured CI part times (written by `node scripts/ci/ciParts.mjs times`; a test holds it to that output).
+scripts/ci/ciPartTimes.json
+
 # Lockfiles + minified assets.
 package-lock.json
 *.min.js

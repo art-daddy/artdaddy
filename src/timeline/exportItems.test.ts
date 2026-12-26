@@ -25,7 +25,7 @@ import {
   ExportRequestError,
 } from "./exportQueue";
 import { describeExpected } from "./exportWords";
-import { totalExpectation, type Expectation } from "./exportOptions";
+import { FEW_EXPORTS, totalExpectation, type Expectation } from "./exportOptions";
 import { ExportStory } from "./exportTrace";
 import { exportTool, MAX_EXPORT_MOVES, runWithMoves } from "./exportItems";
 import { addClipsTool, addTextClipsTool } from "./placement";
@@ -274,8 +274,9 @@ async function project(
  *  `elapsedSeconds` of 0). The fake encode here finishes that fast, so an earlier export is held for this long in real time, which is many times a millisecond. */
 const EARLIER_EXPORT_TAKES_MS = 30;
 
-/** This PC has exported something like `args` once before. What it measured is made a time of one and a half times each export's own length: a time that
- *  asks no heads-up of any door (nothing is slow, nothing is long), and which every export of the same shape is then expected to take in proportion. */
+/** This PC has exported something like `args` before, as often as makes its time sure (exportOptions.ts `FEW_EXPORTS`; once is a rough guess,
+ *  art-daddy/backlog#366). What it measured is made a time of one and a half times each export's own length: a time that asks no heads-up of
+ *  any door (nothing is slow, nothing is long), and which every export of the same shape is then expected to take in proportion. */
 async function exportedBefore(p: Setup, args: Record<string, unknown>): Promise<void> {
   useExportJob.setState({ calibrations: [] });
   const gate = p.hold.gate;
@@ -289,10 +290,12 @@ async function exportedBefore(p: Setup, args: Record<string, unknown>): Promise<
     "the earlier export left a measurement",
   ).toBeGreaterThan(0);
   useExportJob.setState((state) => ({
-    calibrations: state.calibrations.map((c) => ({
-      ...c,
-      elapsedSeconds: c.workload.durationSeconds * 1.5,
-    })),
+    calibrations: state.calibrations.flatMap((c) =>
+      Array.from({ length: FEW_EXPORTS }, () => ({
+        ...c,
+        elapsedSeconds: c.workload.durationSeconds * 1.5,
+      })),
+    ),
   }));
 }
 
