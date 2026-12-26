@@ -412,8 +412,7 @@ export function localDeliveryPort(store: ProjectStoreAccess): ExportDeliveryPort
       const value = entry(id);
       if (value.state !== "verified" && value.state !== "publishing" && value.state !== "published")
         throw new Error("export intent is not verified");
-      const staged =
-        value.state !== "published" && (await store.exists(value.stage_path).catch(() => true));
+      const staged = await store.exists(value.stage_path).catch(() => true);
       const actual = await identity(staged ? value.stage_path : value.dest_path);
       if (
         !value.identity ||
@@ -3687,12 +3686,12 @@ async function finishAdopted(
   } else {
     const port = deliveryPorts.get(v.id);
     const delivery = port ? (await port.list()).find((intent) => intent.id === v.id) : undefined;
-    // Once the file is in place, whatever takes its staging name is not the export's to check.
-    const published =
-      delivery?.state === "published" ||
-      (["verified", "publishing"].includes(delivery?.state ?? "") &&
-        !(await ctx.store.exists(m.stagePath)));
-    if (ended.code === 0 && delivery?.identity && published) {
+    if (
+      ended.code === 0 &&
+      delivery?.identity &&
+      ["verified", "publishing", "published"].includes(delivery.state) &&
+      !(await ctx.store.exists(m.stagePath))
+    ) {
       if (m.scratch) await ctx.store.remove(m.scratch).catch(() => undefined);
     } else {
       const { finishRenderJob } = await import("./render");
