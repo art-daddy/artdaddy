@@ -25,7 +25,7 @@ const QUESTION = "[data-export-question] [role=dialog]";
 /** Export the open edit once and put the dialog away, so the app has learned this kind of export on this PC (its time and
  *  its size): the space check works from what it learned. The exports a PC learns from (one command, on the graphics chip)
  *  measure no temporary space, and until art-daddy/backlog#86 (found by this lane on 26 Nov) that alone kept the question away. */
-async function learn(t, out) {
+export async function learn(t, out) {
   await openExportDialog(t.d);
   await startExport(t.d, t.pid, path.join(out, "learn.mp4"));
   const learnt = await waitForEnd(t.d, { ms: 300_000 });
@@ -39,7 +39,7 @@ async function learn(t, out) {
 }
 
 /** The export went ahead without asking: stop it the way a person would, and put the dialog away. */
-async function stopIt(t) {
+export async function stopIt(t) {
   const s = await dialogState(t.d);
   if (s.buttons?.includes("Cancel render")) {
     await pressInDialog(t.d, "Cancel render");
@@ -65,7 +65,7 @@ function question(d) {
   })()`);
 }
 
-async function waitForQuestion(d, title, ms = 20_000) {
+export async function waitForQuestion(d, title, ms = 20_000) {
   const end = Date.now() + ms;
   for (;;) {
     const q = await question(d);
@@ -75,7 +75,7 @@ async function waitForQuestion(d, title, ms = 20_000) {
   }
 }
 
-async function answer(d, label) {
+export async function answer(d, label) {
   await d.clickText(label, { sel: `${QUESTION} button` });
 }
 

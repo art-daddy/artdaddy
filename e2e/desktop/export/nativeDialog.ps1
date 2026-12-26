@@ -12,6 +12,8 @@
 #                  opened in, then type -Path and press its OK button (Save, or Open), or press Cancel
 #                  (-Button Cancel). -Overwrite answers Yes when Windows asks whether to replace a file that
 #                  is there; without it the answer is No.
+#   -Kind folder   wait for the folder picker titled -Title (the card's "Save somewhere else"), type -Path into
+#                  its Folder box and press Select Folder (or press Cancel: -Button Cancel).
 #   -Kind message  wait for a message box titled -Title, report its text and press -Button (OK, Cancel,
 #                  Yes or No).
 #   -Kind close    ask the main window to close, as its X button does.
@@ -21,7 +23,7 @@
 # Prints one JSON line. Exit code 0 when the action was taken, 1 when it was not.
 param(
   [Parameter(Mandatory = $true)][int]$ProcessId,
-  [Parameter(Mandatory = $true)][ValidateSet('save', 'message', 'close', 'sweep')][string]$Kind,
+  [Parameter(Mandatory = $true)][ValidateSet('save', 'folder', 'message', 'close', 'sweep')][string]$Kind,
   [string]$Title = '',
   [string]$Path = '',
   [string]$Button = '',
@@ -149,6 +151,38 @@ if ($Kind -eq 'message') {
     Out-Result @{ ok = $true; title = $dialog.Current.Name; text = $text; pressed = $Button; via = 'task dialog' } 0
   }
   Out-Result @{ ok = $false; reason = "no button '$Button'"; text = $text } 1
+}
+
+if ($Kind -eq 'folder') {
+  $dialog = Wait-Dialog $Title $TimeoutMs
+  if (-not $dialog) { Out-Result @{ ok = $false; reason = "no folder dialog titled '$Title'" } 1 }
+  if ($Button -ieq 'Cancel') { Press-Id $dialog 2; Out-Result @{ ok = $true; pressed = 'Cancel' } 0 }
+  $edit = $null
+  $deadline = [DateTime]::UtcNow.AddMilliseconds(10000)
+  while (-not $edit -and [DateTime]::UtcNow -lt $deadline) {
+    $edit = $dialog.FindFirst($Scope::Descendants, (Both (Prop $AE::AutomationIdProperty '1152') (Prop $AE::ClassNameProperty 'Edit')))
+    if (-not $edit) { Start-Sleep -Milliseconds 150 }
+  }
+  if (-not $edit) { Press-Id $dialog 2; Out-Result @{ ok = $false; reason = 'no Folder box (the dialog was cancelled)' } 1 }
+  $h = Hwnd $edit
+  [void][QaExport.Win32]::SendMessage($h, $EM_SETSEL, [IntPtr]0, [IntPtr](-1))
+  foreach ($ch in $Path.ToCharArray()) { [void][QaExport.Win32]::SendMessage($h, $WM_CHAR, [IntPtr][int]$ch, [IntPtr]::Zero) }
+  $typed = Text-Of $h
+  if ($typed -ne $Path) { Press-Id $dialog 2; Out-Result @{ ok = $false; reason = "the Folder box reads '$typed' after typing" } 1 }
+  # A typed path may first open the folder; pressing Select Folder again, with the box empty, picks it.
+  $presses = 0
+  while ((Find-Dialog $Title) -and $presses -lt 2) {
+    if ($presses -eq 1) {
+      [void][QaExport.Win32]::SendMessage($h, $EM_SETSEL, [IntPtr]0, [IntPtr](-1))
+      [void][QaExport.Win32]::SendMessage($h, $WM_CHAR, [IntPtr]8, [IntPtr]::Zero)
+    }
+    Press-Id $dialog 1
+    $presses++
+    $deadline = [DateTime]::UtcNow.AddMilliseconds(3000)
+    while ([DateTime]::UtcNow -lt $deadline -and (Find-Dialog $Title)) { Start-Sleep -Milliseconds 150 }
+  }
+  if (Find-Dialog $Title) { Press-Id $dialog 2; Out-Result @{ ok = $false; reason = 'the folder dialog stayed open (it was cancelled)' } 1 }
+  Out-Result @{ ok = $true; picked = $Path; presses = $presses } 0
 }
 
 # -Kind save
