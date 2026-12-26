@@ -1149,6 +1149,8 @@ describe("offline media", () => {
     const off = onMediaDerived((news) => told.push([news.source, news.refs]));
     const toldOnce = (path: string, id: string) =>
       waitFor(() => expect(told).toEqual([[path, [id]]]));
+    // The indexer tells of a file too when its job for it ends (indexCoordinator.test.ts), whenever that is.
+    const sweep = vi.spyOn(IndexCoordinator.prototype, "sweep").mockResolvedValue();
     try {
       setProjectStoreFactory(() => store);
       await useEditor.getState().load("p1");
@@ -1187,6 +1189,7 @@ describe("offline media", () => {
       await toldOnce(made.path, "media_3");
     } finally {
       off();
+      sweep.mockRestore();
     }
   });
 
