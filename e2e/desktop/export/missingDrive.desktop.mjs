@@ -706,6 +706,48 @@ await scenario("S6b", "control: a cut-off export whose folder is gone from a dri
   note(`log: ${journalLines().join(" | ") || "nothing about the journal"}`);
 });
 
+await scenario("S3c", "the stick is pulled while other exports wait behind the one writing to it: they all end", async () => {
+  if (!cutA || !cutB) throw new Error("no cut-off records from S2 and S3");
+  // Two cut-off exports resume on the stick (a fresh export to a `subst` letter would be saved as its C: path), and one to
+  // the PC is queued behind them before the stick is pulled.
+  journalHolds("S3c", [cutA, cutB].map((r) => ({ name: r.name, text: onDrive(r.text, Q, { plain: true }) })));
+  giveScratch(cutA);
+  giveScratch(cutB);
+  mkdirSync(path.join(stick, "out"), { recursive: true });
+  for (const f of ["long.mp4", "longb.mp4"]) rmSync(path.join(stick, "out", f), { force: true });
+  mapStick();
+  await start("S3c with the stick");
+  await openProject(made.short);
+  const rendering = await until(() => encoders().length > 0, 180_000);
+  check("a cut-off export renders again (the stick is there)", !!rendering, journalLines().join(" | "));
+  const third = path.join(pc, "s3c-queued.mp4");
+  const r = await mcpExport(third);
+  check("an export to the PC is accepted behind them", r?.ok === true, JSON.stringify(r).slice(0, 600));
+  const jobs = async () => JSON.parse(await jobsAndCard()).jobs;
+  const open = (list) => list.filter(([, state]) => state !== "exited");
+  const before = await jobs();
+  check("the two on the stick and the queued one are all still open", open(before).length >= 3, JSON.stringify(before));
+  unmapStick();
+  note(`${Q} removed while ${encoders().length} export encode(s) ran`);
+  const t0 = performance.now();
+  const landed = !!r?.ok && !!(await until(() => existsSync(third) && encoders().length === 0, 420_000, 1000));
+  check("the queued export to the PC lands", landed, landed ? `${Math.round(performance.now() - t0)} ms after the pull` : await jobsAndCard());
+  if (landed) {
+    const info = media.probe(third);
+    const want = 3 + media.endCardSeconds(640, 360);
+    check("its file is whole", Math.abs(info.duration - want) < 0.5, `${info.duration} s, expected ${want} s`);
+    const decoded = media.decodesCleanly(third);
+    check("every frame of it decodes", decoded.ok, decoded.errors);
+  } else {
+    await shot("S3c-stuck");
+  }
+  const after = await until(async () => { const l = await jobs(); return open(l).length === 0 ? l : null; }, 60_000, 1000);
+  check("no export is left queued or running", !!after, after ? JSON.stringify(after) : await jobsAndCard());
+  await exportWorks(path.join(pc, "s3c-dialog.mp4"), "S3c-dialog", "a plain export from the dialog after that works", 180_000);
+  await quit();
+  note(`log: ${journalLines().join(" | ") || "nothing about the journal"}`);
+});
+
 // ---- the end -------------------------------------------------------------------------------------------------------
 
 await scenario("cleanup", "remove the test projects and the drive letter", async () => {
