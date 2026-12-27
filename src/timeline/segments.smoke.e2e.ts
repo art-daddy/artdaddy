@@ -31,6 +31,7 @@ import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { useExportJob } from "../store/exportJob";
+import { kindOf } from "../media/formats";
 import { FakeJobs } from "../test/fakeJobs";
 import { PICTURE_RULE } from "../test/pictureRule";
 import type { ClientToolContext } from "../tools/context";
@@ -1434,9 +1435,11 @@ describe("QA: a long export that starts again in one piece by itself, as a perso
         delivered: false,
       });
       expect(
-        app.left_in_scratch.filter(([name]) =>
-          /\.(mp4|mkv|mov|nut|ts|wav|pcm|raw|m4a|aac|flac)$/i.test(name),
-        ),
+        app.left_in_scratch.filter(([name]) => {
+          const kind = kindOf(name);
+          // Plus ffmpeg's intermediate formats, which the app never imports.
+          return kind === "video" || kind === "audio" || /\.(nut|ts|pcm|raw)$/i.test(name);
+        }),
       ).toEqual([]);
       for (const run of got.runs) {
         if (run.spec.cwd) expect(existsSync(run.spec.cwd), "the page's scratch").toBe(false);
