@@ -438,8 +438,10 @@ export function startPreviewRuntime(scope: PreviewScope): () => void {
     timer = setTimeout(loop, 16);
   }
 
-  /** What each video layer shows: its own picture, for a moment the one before it (lastPicture.ts), or else the poster or
-   *  nothing. A picture none of them shows is let go. Answers whether anything else than in the last draw is shown. */
+  /** What each video layer shows: its own picture, for a moment the one before it (lastPicture.ts), or else the poster. A
+   *  picture none of them shows is let go once its poster is loaded. Until then it stays, on the stage too: black, where
+   *  the app showed a picture before, is worse than an old one. Answers whether anything else than in the last draw is
+   *  shown. */
   function choosePictures(films: Film[], now: number): boolean {
     const shown = new Set<string>();
     for (const { layer, clip, place, wanted } of films) {
@@ -450,16 +452,17 @@ export function startPreviewRuntime(scope: PreviewScope): () => void {
       const before = onStage.has(clip)
         ? []
         : [...onStage.keys()].filter((other) => onStage.get(other) === place);
-      if (!picture.mayStay(clip, before, wanted, now, movedAt)) continue;
+      // The texture of the source's own name is its poster.
+      if (!picture.mayStay(clip, before, wanted, now, movedAt) && renderer?.hasTexture(source))
+        continue;
       shown.add(source);
       layer.source = pictureOf(source);
     }
-    const gone = [...uploaded.keys()].filter((source) => !shown.has(source));
-    for (const source of gone) {
+    for (const source of [...uploaded.keys()]) {
+      if (shown.has(source) || !renderer?.hasTexture(source)) continue;
       uploaded.delete(source);
-      renderer?.dropTextures((key) => key === pictureOf(source));
+      renderer.dropTextures((key) => key === pictureOf(source));
     }
-    if (gone.length) standInPosters();
     const stands = films.map(({ layer }) => layer.source).join("\n");
     const other = stands !== lastStands;
     lastStands = stands;

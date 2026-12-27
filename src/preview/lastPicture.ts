@@ -2,7 +2,8 @@
 //
 // Until the decoder has the picture that is wanted, the one shown before it is still there. For a moment that is what a
 // seek is expected to look like. For longer it is a picture that looks right and is not: the export has a different one at
-// this place. So after that the video's poster shows, or nothing.
+// this place. So after that the video's poster shows. Where none is loaded the picture stays all the same (previewRuntime.ts):
+// black, where there was a picture before, is worse.
 
 /** For how long, counted from when it was last the right one, or from when the playhead last moved. */
 export const REST_MS = 1000;

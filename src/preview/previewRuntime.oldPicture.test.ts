@@ -1,8 +1,8 @@
 // What is on the stage while a video's reader has not got to the picture that is wanted (art-daddy/backlog#119). The one
-// before it may stay for a moment, in its own clip and in the one that takes its place on the track; then the poster shows,
-// or nothing. A picture of another moment, or of a file the clip has no more, looks right and is not what the export
-// writes. And whether what nobody sees any more is let go. The renderer is a stand-in that keeps its textures by name, the
-// reader one that takes as long as it is told to get to another place.
+// before it may stay for a moment, in its own clip and in the one that takes its place on the track; then the poster shows.
+// Where no poster is loaded it stays. A picture of another moment, or of a file the clip has no more, looks right and is
+// not what the export writes. And whether what nobody sees any more is let go. The renderer is a stand-in that keeps its
+// textures by name, the reader one that takes as long as it is told to get to another place.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { startPreviewRuntime, type PreviewScope } from "./previewRuntime";
@@ -173,22 +173,37 @@ describe("the picture before the one that is wanted", () => {
   });
 
   // The clips of one recording: every click on another of them would blink.
-  it.each([
-    ["the poster shows", POSTERS, "film.jpg"],
-    ["nothing shows where there is no poster", {}, "nothing"],
-  ])(
-    "stays for a second at most when it jumps to another clip of the same file on its track, then %s",
-    async (_what, posters, instead) => {
-      await start(tracks([clip("one", 0, 10), clip("far", 10, 10, 50)]), 2, posters);
-      state.takes = 300;
-      seek(15);
-      expect(await during(400)).toEqual(["film.mp4 60", "film.mp4 1650"]);
-      state.takes = Infinity;
-      seek(3);
-      expect(await during(900)).toEqual(["film.mp4 1650"]);
-      expect(await during(200)).toEqual(["film.mp4 1650", instead]);
-    },
-  );
+  it("stays for a second at most when it jumps to another clip of the same file on its track, then the poster shows", async () => {
+    await start(tracks([clip("one", 0, 10), clip("far", 10, 10, 50)]), 2);
+    state.takes = 300;
+    seek(15);
+    expect(await during(400)).toEqual(["film.mp4 60", "film.mp4 1650"]);
+    state.takes = Infinity;
+    seek(3);
+    expect(await during(900)).toEqual(["film.mp4 1650"]);
+    expect(await during(200)).toEqual(["film.mp4 1650", "film.jpg"]);
+  });
+
+  // On the real app a far click was black for up to 7 s where the app before showed the picture it had.
+  it("stays while no poster is loaded, however long the next takes, also after another file was there", async () => {
+    const timeline = tracks([
+      clip("one", 0, 10),
+      clip("far", 10, 10, 50),
+      clip("other", 20, 10, 0, "other"),
+    ]);
+    show(timeline, 2, { ...URLS, other: "other.mp4" }, {});
+    await during(50);
+    state.takes = Infinity;
+    seek(15);
+    expect(await during(12_000)).toEqual(["film.mp4 60"]);
+    seek(25);
+    expect(await during(50)).toEqual(["film.mp4 60", "nothing"]);
+    seek(3);
+    expect(await during(2000)).toEqual(["nothing", "film.mp4 60"]);
+    state.takes = 300;
+    seek(7);
+    expect(await during(400)).toEqual(["film.mp4 60", "film.mp4 210"]);
+  });
 
   it("goes at once when it jumps to a clip of the same file on another track", async () => {
     await start(tracks([clip("one", 0, 10)], [clip("inset", 10, 10, 50)]), 2);
