@@ -500,6 +500,10 @@ async function overIpc(jobs: FakeJobs) {
         return delivery.cancel(id);
       case "jobs_fail_export":
         return delivery.fail(id);
+      case "jobs_claim_export_name":
+        return delivery.claim(args.token, args.destPath);
+      case "jobs_release_export_name":
+        return delivery.release(args.token);
       case "jobs_complete_export":
         return delivery.complete(id);
       case "jobs_copy_export":

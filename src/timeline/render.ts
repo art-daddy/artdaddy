@@ -6534,6 +6534,20 @@ function verbatimStem(path: unknown): string | null {
   return stem === "" ? null : stem;
 }
 
+/** The name the person chose with Save As is theirs from the choice on, though the export is admitted later: a finished
+ *  film that waits to be saved goes beside it (jobs.rs `claim_export_name`). `made` ends once it is claimed; a claim the
+ *  app process refuses leaves the export as it was. */
+function claimExportName(path: string): { made: Promise<unknown>; release: () => void } {
+  const made = (async () => {
+    const port = (await jobSupervisor())?.delivery;
+    if (!port) return null;
+    const token = `claim-${crypto.randomUUID()}`;
+    await port.claim(token, path);
+    return () => port.release(token);
+  })().catch(() => null);
+  return { made, release: () => void made.then((release) => release?.()).catch(() => undefined) };
+}
+
 /** Returns as soon as the export is QUEUED. Everything that can refuse it — validation,
  *  unresolved media, offline sources, a busy destination — still happens in this turn; only the
  *  encode is deferred, and the chat is told when it lands. `retrying` is set only by the chat card's
@@ -6558,6 +6572,19 @@ export async function exportTimelineTool(
     noReplace?: true;
   },
   moved?: MovedTo,
+): Promise<Result> {
+  // A Save As's name is claimed until the export is admitted to it, or given up (`claimExportName`).
+  const claims: Array<() => void> = [];
+  try {
+    return await exportTimeline(claims, callArgs, ctx, retrying, moved);
+  } finally {
+    for (const release of claims) release();
+  }
+}
+
+async function exportTimeline(
+  claims: Array<() => void>,
+  ...[callArgs, ctx, retrying, moved]: Parameters<typeof exportTimelineTool>
 ): Promise<Result> {
   if (!ctx) return NOT_READY;
   const args = moved ? movedArgs(callArgs, moved.dir) : callArgs;
@@ -6602,6 +6629,11 @@ export async function exportTimelineTool(
       );
     const free = await freeName(ctx.store, f.dir, stem, ".mp4", new Set(), ctx.signal);
     Object.assign(dest, { path: free.path, filename: free.filename, defaulted: false });
+  }
+  if (folder ? kept !== null : !dest.defaulted) {
+    const claim = claimExportName(dest.path);
+    claims.push(claim.release);
+    await checkForExport(ctx.signal, () => claim.made);
   }
   // Media linked in place can be moved or deleted between import and export. Premiere renders
   // red "Media Offline" frames; shipping a deliverable with holes in it is worse than being told,

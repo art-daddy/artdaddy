@@ -3024,7 +3024,7 @@ describe("what an export reports about how it ended when the app was not running
       t.jobs.exit(id, 0);
       const port = t.jobs.delivery!;
       await port.verify(id);
-      await appRestarts(t, id, 0);
+      const restarted = await appRestarts(t, id, 0);
       // The new page's store starts with no feed of the old one's.
       useExportJob.getState().reset();
       useExportJob.setState({ live: null, finishing: {} });
@@ -3038,7 +3038,7 @@ describe("what an export reports about how it ended when the app was not running
       vi.spyOn(port, "list").mockImplementation(async () =>
         (await list()).map((kept) => (kept.state === "verified" ? { ...kept, state } : kept)),
       );
-      return { ...t, id, ...check };
+      return { ...t, id, ...check, restarted };
     }
 
     it("a quit neither stops nor waits for an export whose video is made and being checked", async () => {
@@ -3317,6 +3317,85 @@ describe("what an export reports about how it ended when the app was not running
       expect(await t.fs.readTextFile(partial)).toBe("video 1");
     });
 
+    it("goes beside the name a Save As chose though its export is not admitted yet, tried again meanwhile", async () => {
+      const t = await setup();
+      const id = await keptFilm(t);
+      const port = t.jobs.delivery!;
+      const prepare = port.prepare.bind(port);
+      let entered!: () => void, admit!: () => void;
+      const admitting = new Promise<void>((resolve) => (entered = resolve));
+      const gate = new Promise<void>((resolve) => (admit = resolve));
+      vi.spyOn(port, "prepare").mockImplementationOnce(async (...args) => {
+        entered();
+        await gate;
+        return prepare(...args);
+      });
+      const exporting = exportAgain(t, { output_path: DEST });
+      try {
+        await admitting;
+        await tryAgain(t, id);
+        expect(await t.fs.exists(DEST)).toBe(false);
+        expect(await t.fs.readTextFile(BESIDE)).toBe("video 1");
+      } finally {
+        admit();
+      }
+      await done(t, (await exporting).job_id);
+      expect(await t.fs.readTextFile(DEST)).toBe("video 2");
+    });
+
+    it("admits a Save As to its name while it is checked again, and goes beside what that export saves", async () => {
+      const t = await setup();
+      const id = await keptFilm(t);
+      vi.mocked(t.jobs.delivery!.verify).mockRestore();
+      const check = slowCheck(t);
+      vi.doMock("../tools/tauri", () => ({ makeTauriContext: () => t.nextPage() }));
+      try {
+        await retryExport(id);
+        await check.checking;
+        const started = await exportAgain(t, { output_path: DEST });
+        check.open();
+        await done(t, started.job_id);
+        expect((await whenExportEnds(id))?.state).toBe("done");
+      } finally {
+        check.open();
+        vi.doUnmock("../tools/tauri");
+      }
+      await whenExportsSettle();
+      expect(await t.fs.readTextFile(DEST)).toBe("video 2");
+      expect(await t.fs.readTextFile(BESIDE)).toBe("video 1");
+    });
+
+    it("left by an earlier launch leaves its name to a Save As made while it is checked", async () => {
+      const t = await filmLeft();
+      const list = vi.mocked(t.jobs.delivery!.list);
+      const asLeft = list.getMockImplementation()!;
+      // As the app process (jobs.rs `set_aside`) says of a finished film an earlier launch left.
+      list.mockImplementation(async () =>
+        (await asLeft()).map((record) =>
+          record.id === t.id ? { ...record, set_aside: true } : record,
+        ),
+      );
+      // The harness's ffprobe reads a film's plan from the first supervisor's submissions.
+      t.restarted.onStart = (spec) => {
+        t.jobs.submitted.push(spec);
+        return t.fs.writeTextFile(spec.args.at(-1)!, "video 2");
+      };
+      await adoptExports({ contextFor: t.nextPage });
+      await t.checking;
+      try {
+        const started = await exportAgain(t, { output_path: DEST });
+        t.open();
+        t.restarted.exit(started.job_id, 0);
+        const ended = await whenExportEnds(started.job_id);
+        expect(ended?.state, ended?.error).toBe("done");
+      } finally {
+        t.open();
+      }
+      await whenExportsSettle();
+      expect(await t.fs.readTextFile(DEST)).toBe("video 2");
+      expect(await t.fs.readTextFile(BESIDE)).toBe("a whole video");
+    });
+
     it("is saved, not failed, when the app process can confirm only later that its move happened", async () => {
       const t = await setup();
       const port = t.jobs.delivery!;
@@ -3412,7 +3491,7 @@ describe("what an export reports about how it ended when the app was not running
       { film: "an earlier launch's", first: "the check" },
       { film: "an earlier launch's", first: "the Stop" },
     ])("a Stop during the check of $film film stops it when $first answers first", async (now) => {
-      let t: Awaited<ReturnType<typeof filmLeft>>;
+      let t: Omit<Awaited<ReturnType<typeof filmLeft>>, "restarted">;
       if (now.film === "this page's") {
         const page = await setup();
         const check = slowCheck(page);

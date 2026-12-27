@@ -420,3 +420,94 @@ fn a_stop_and_the_move_have_one_outcome_in_either_order_even_when_the_save_canno
   assert!(jobs.publish_delivery(&delivery.id).is_err());
   assert!(!Path::new(&delivery.dest_path).exists());
 }
+
+/// A finished render of `bytes` to `name`.
+fn finished(jobs: &Supervisor, dir: &Path, id: &str, name: &str, bytes: &[u8]) -> ExportDelivery {
+  let delivery = jobs.prepare_delivery(id.into(), "original-project".into(), dir.join(format!("{id}.partial")).to_string_lossy().into(),
+    dir.join(name).to_string_lossy().into(), DeliverySource::Render { paths: Vec::new() }).unwrap();
+  render_bytes(jobs, &delivery, bytes);
+  jobs.verify_delivery(id).unwrap()
+}
+
+/// Of the exports of one name, the newest one gets it and an older waiting film goes beside it, whichever is saved first and
+/// after a restart too, which forgets which film was kept (art-daddy/backlog#545). The restart is only the next owner of the
+/// journal: it leaves an mp4 waiting to be played through, and `recover_exports` would save these fixtures, which are none.
+#[test]
+fn the_newest_export_of_a_name_gets_it_whichever_is_saved_first() {
+  for (newer_kept, restart, older_first) in [false, true].into_iter()
+    .flat_map(|kept| [false, true].into_iter().flat_map(move |restart| [false, true].map(move |older| (kept, restart, older)))) {
+    let case = format!("newer kept {newer_kept}, restart {restart}, older first {older_first}");
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("journal");
+    let mut jobs = owner(&root);
+    let older = finished(&jobs, dir.path(), "older", "reel.mp4", b"the older film");
+    assert!(!jobs.fail_checked(&older.id, Some(true)).unwrap(), "{case}: it could not be checked");
+    let newer = finished(&jobs, dir.path(), "newer", "reel.mp4", b"the newer film");
+    if newer_kept { assert!(!jobs.fail_checked(&newer.id, Some(true)).unwrap(), "{case}: nor could this"); }
+    if restart { jobs = owner(&root); }
+    let order = if older_first { [&older, &newer] } else { [&newer, &older] };
+    for delivery in order { jobs.publish_delivery(&delivery.id).unwrap_or_else(|error| panic!("{case}: {error}")); }
+    assert_eq!(std::fs::read(&newer.dest_path).unwrap(), b"the newer film", "{case}");
+    assert_eq!(std::fs::read(dir.path().join("reel 2.mp4")).unwrap(), b"the older film", "{case}");
+  }
+}
+
+/// A finished film an earlier launch could not save waits for its name, so a new export may choose it.
+#[test]
+fn a_finished_film_of_an_earlier_launch_leaves_its_name_to_a_new_export() {
+  let dir = tempfile::tempdir().unwrap();
+  let root = dir.path().join("journal");
+  let mut jobs = owner(&root);
+  let older = finished(&jobs, dir.path(), "older", "reel.mp4", b"the older film");
+  jobs = owner(&root);
+  let newer = finished(&jobs, dir.path(), "newer", "reel.mp4", b"the newer film");
+  jobs.publish_delivery(&older.id).unwrap();
+  assert_eq!(jobs.publish_delivery(&newer.id).unwrap().dest_path, older.dest_path);
+  assert_eq!(std::fs::read(dir.path().join("reel 2.mp4")).unwrap(), b"the older film");
+}
+
+/// A film whose partial is gone does not strand the newer export that was admitted while it waited.
+#[test]
+fn a_film_whose_partial_is_gone_strands_no_newer_export() {
+  let dir = tempfile::tempdir().unwrap();
+  let jobs = owner(&dir.path().join("journal"));
+  let older = verified(&jobs, dir.path(), "reel");
+  assert!(!jobs.fail_checked(&older.id, Some(true)).unwrap());
+  let newer = jobs.prepare_delivery("newer".into(), "original-project".into(),
+    dir.path().join("newer.partial").to_string_lossy().into(), older.dest_path.clone(), DeliverySource::Render { paths: Vec::new() }).unwrap();
+  std::fs::remove_file(&older.stage_path).unwrap();
+  render_bytes(&jobs, &newer, FILM);
+  jobs.verify_delivery(&newer.id).unwrap();
+  assert_eq!(jobs.publish_delivery(&newer.id).unwrap().dest_path, older.dest_path);
+}
+
+#[test]
+fn a_waiting_film_goes_beside_a_name_claimed_with_save_as_and_takes_it_once_released() {
+  let dir = tempfile::tempdir().unwrap();
+  let jobs = owner(&dir.path().join("journal"));
+  let kept = |id: &str, name: &str| {
+    let film = finished(&jobs, dir.path(), id, name, FILM);
+    assert!(!jobs.fail_checked(&film.id, Some(true)).unwrap());
+    film
+  };
+  let first = kept("first", "reel.mp4");
+  jobs.claim_export_name("claim-reel".into(), first.dest_path.clone()).unwrap();
+  jobs.claim_export_name("claim-beside".into(), dir.path().join("reel 2.mp4").to_string_lossy().into()).unwrap();
+  let saved = jobs.publish_delivery(&first.id).unwrap();
+  assert!(saved.dest_path.ends_with("reel 3.mp4"), "{}", saved.dest_path);
+  let second = kept("second", "clip.mp4");
+  jobs.claim_export_name("claim-clip".into(), second.dest_path.clone()).unwrap();
+  jobs.release_export_name("claim-clip");
+  assert_eq!(jobs.publish_delivery(&second.id).unwrap().dest_path, second.dest_path);
+}
+
+/// The page learns from the list which finished films hold their names against no new export.
+#[test]
+fn the_list_says_which_finished_films_hold_their_names() {
+  let dir = tempfile::tempdir().unwrap();
+  let root = dir.path().join("journal");
+  let jobs = owner(&root);
+  finished(&jobs, dir.path(), "older", "reel.mp4", b"the older film");
+  assert_eq!(jobs.delivery_list()[0].set_aside, Some(false), "a new export holds its name");
+  assert_eq!(owner(&root).delivery_list()[0].set_aside, Some(true), "an earlier launch's film holds none");
+}

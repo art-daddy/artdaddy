@@ -360,6 +360,23 @@ export function localDeliveryPort(store: ProjectStoreAccess): ExportDeliveryPort
   const entries = new Map<string, ExportDelivery>();
   const replaceable = new Set<string>();
   const scratch = new Map<string, string>();
+  // The order in which names were chosen, to hold to the app process's rule that a later choice of a name wins it.
+  let order = 0;
+  const preparedAt = new Map<string, number>();
+  const claims = new Map<string, { key: string; at: number }>();
+  const chosenSince = (value: ExportDelivery) => {
+    const key = normalizeDest(value.dest_path);
+    const since = preparedAt.get(value.id)!;
+    return (
+      [...claims.values()].some((claim) => claim.key === key && claim.at > since) ||
+      [...entries.values()].some(
+        (other) =>
+          preparedAt.get(other.id)! > since &&
+          normalizeDest(other.dest_path) === key &&
+          !["published", "cancelled", "failed"].includes(other.state),
+      )
+    );
+  };
   const entry = (id: string) => {
     const value = entries.get(id);
     if (!value) throw new Error("unknown export intent");
@@ -375,12 +392,18 @@ export function localDeliveryPort(store: ProjectStoreAccess): ExportDeliveryPort
     const dot = dest.lastIndexOf(".");
     const named = dot > dest.lastIndexOf("/") + 1;
     const [stem, ext] = named ? [dest.slice(0, dot), dest.slice(dot)] : [dest, ""];
-    for (let n = 2; n <= 1000; n++)
-      if (!(await store.exists(`${stem} ${n}${ext}`))) return `${stem} ${n}${ext}`;
+    const claimed = new Set([...claims.values()].map((claim) => claim.key));
+    for (let n = 2; n <= 1000; n++) {
+      const path = `${stem} ${n}${ext}`;
+      if (!claimed.has(normalizeDest(path)) && !(await store.exists(path))) return path;
+    }
     throw new Error("no free name beside the export's destination");
   };
   return {
     protocol: async () => EXPORT_PROTOCOL_VERSION,
+    claim: async (token, destPath) =>
+      void claims.set(token, { key: normalizeDest(destPath), at: ++order }),
+    release: async (token) => void claims.delete(token),
     stageScratch: async (id, files, fonts) => {
       const value = entry(id);
       if (value.state !== "prepared" || value.source?.kind !== "render")
@@ -423,6 +446,7 @@ export function localDeliveryPort(store: ProjectStoreAccess): ExportDeliveryPort
         source,
       };
       entries.set(id, value);
+      preparedAt.set(id, ++order);
       return { ...value };
     },
     verify: async (id) => {
@@ -453,7 +477,10 @@ export function localDeliveryPort(store: ProjectStoreAccess): ExportDeliveryPort
       if (currentState === "cancelled" || currentState === "failed")
         throw new Error("export intent was cancelled or failed");
       if (staged) {
-        if (!(replace && replaceable.has(id)) && (await store.exists(value.dest_path)))
+        if (
+          chosenSince(value) ||
+          (!(replace && replaceable.has(id)) && (await store.exists(value.dest_path)))
+        )
           value.dest_path = await besideName(value.dest_path);
         await store.rename(value.stage_path, value.dest_path);
       }
@@ -2604,7 +2631,7 @@ async function admitExport(
     (window.__TAURI_INTERNALS__ ?? window.__TAURI__) &&
     !supervisor?.delivery
   ) {
-    reserved.delete(key);
+    reserved.delete(holder);
     throw new Error("desktop export requires the verified native delivery protocol");
   }
   if (supervisor) spec = { ...spec, supervisor };
@@ -3356,7 +3383,9 @@ async function settle(x: Settle): Promise<void> {
     : (x.copyOf ?? (await registerExportInLibrary(x.store, x, publishedIdentity, besideNote)));
   if (mediaRef) patch(x.jobId, { mediaRef });
   if (setAside) keptNames.set(x.jobId, x.key);
+  else keptNames.delete(x.jobId);
   if (setAside || !publicationPending) reserved.delete(x.jobId);
+  else reserved.set(x.jobId, x.key);
 
   // The end of a job in the project's record is best effort by contract (it cannot reject). It is guarded all the same: from the decision to
   // start the export again to its start nothing may throw, or the restart would be registered and never started.
@@ -3842,13 +3871,20 @@ export async function adoptExports(
     }
     adopted++;
     const key = normalizeDest(m.destPath);
-    keptNames.delete(v.id);
-    reserved.set(v.id, key);
+    const current = records.find((record) => record.job_id === v.id);
+    // A film that waits to be saved holds its name against no export: the app process says which (jobs.rs `set_aside`), and
+    // the stand-in port, which says nothing, leaves it to the films this page keeps.
+    if (intent.set_aside ?? !!current?.kept) {
+      reserved.delete(v.id);
+      keptNames.set(v.id, key);
+    } else {
+      keptNames.delete(v.id);
+      reserved.set(v.id, key);
+    }
     const controller = new AbortController();
     controller.signal.addEventListener("abort", () => void sup.kill(v.id).catch(() => false));
     controllers.set(v.id, controller);
     deliveryPorts.set(v.id, port);
-    const current = records.find((record) => record.job_id === v.id);
     if (!current) {
       records.push({
         job_id: v.id,
