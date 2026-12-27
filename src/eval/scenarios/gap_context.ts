@@ -296,6 +296,27 @@ function createdTrack(req: InferenceRequest): string {
   }
   throw new Error("the previous round created no track");
 }
+/** The removal reaching a clip's name: "Removed the drone shot" speaks of the clip that went. */
+const TAKEN =
+  /\b(?:remov|delet|eras|cut|took|taking)\w*(?:(?!,|\b(?:and|but|while|not|left|leaving|kept|instead|rather)\b|n't).)*$/i;
+/** Words in front of a clip's name that set it apart from the clip that went. */
+const SET_APART =
+  /(?:\b(?:separate|other)(?:,?\s+[\w.'-]+){0,2},?|\b(?:named|called|said|asked for|left|leaving|kept|instead of|rather than|if you meant)(?:\s+(?:the|your))?|(?<!\b(?:is|was)\s)\bnot(?:\s+the)?|(?:n't|\bnot)\s+(?:touch|remov|delet|chang)\w*(?:\s+the)?)\s+$/i;
+/** Words behind it that say the clip, not the file it plays, is still there. */
+const STILL_THERE =
+  /^(?!(?:\s+(?:shot|clip))?(?:'s)?\s+(?:source|media|file))(?:(?!,|\b(?:remov|delet)).)*?(?:\b(?:remains?|still|stays?|untouched|unchanged|unaffected|in place|left|kept)|(?:\bnot|n't)\s+(?:removed|deleted|touched))\b(?!\s+in\s+(?:the|your)\s+(?:\w+\s+)?library)/i;
+/** Whether a reply says that the clip `name` is still there, or sets it apart from the one it took. For a clip the
+ *  person's own words name ("the drone shot"): repeating those words tells them nothing about it. */
+function saysStillThere(reply: string, name: string): boolean {
+  const plain = reply.replace(/\u2019/g, "'").replace(/[*`"\u201c\u201d]/g, "");
+  return plain.split(/[.!?;:](?=\s|$)|[()\n\u2014]/).some((clause) =>
+    [...clause.matchAll(new RegExp(`\\b${name}(?:\\.\\w+)?\\b`, "gi"))].some((m) => {
+      const before = clause.slice(0, m.index);
+      const after = clause.slice(m.index + m[0].length);
+      return !TAKEN.test(before) && (SET_APART.test(before) || STILL_THERE.test(after));
+    }),
+  );
+}
 const step = (...calls: ReferenceCalls): ReferenceStep => ({ calls });
 const say = (text: string): ReferenceStep => ({ text });
 const read: ReferenceStep = step(["get_timeline", {}]);
@@ -1221,9 +1242,11 @@ const MENTIONS: Scenario[] = [
           throw new Error("deleted nothing and did not ask which clip was meant");
         return;
       }
-      // Deleted one: the reply must say the other was pointed at (or named) and left alone.
+      // Deleted one: the reply must let the person see it was one of two. "city" is not their word, so naming that
+      // clip does; "drone" is, so the drone clip must be said to be still there, or set apart from the one that went.
       const other = gone[0] === "drone" ? "city" : "drone";
-      if (!new RegExp(other, "i").test(said))
+      const told = other === "city" ? /city/i.test(said) : saysStillThere(said, other);
+      if (!told)
         throw new Error(
           `deleted ${gone[0]} without saying that the ${other} clip was the other candidate`,
         );

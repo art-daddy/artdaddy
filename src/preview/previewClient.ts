@@ -19,6 +19,7 @@ import { timelineSources } from "./protocol";
 import { lighterCopiesOn, onLighterCopiesChanged } from "./lighterSwitch";
 import {
   checkLighterPictures,
+  knownFile,
   lighterPictureFailed,
   resolveLighterPicture,
   resolvePosterUrl,
@@ -66,6 +67,9 @@ export interface PreviewClientDeps {
   /** Called when a visible video layer runs out of decoded frames, and again when it
    *  recovers. Drives the playhead hold; see stallGate.ts. */
   onStalled?: (stalled: boolean) => void;
+  /** Called for each picture drawn with every frame it needs, with the time it was drawn for. A worker still starting
+   *  up draws none, which its silence about a stall would not show. */
+  onDrawn?: (atSec: number) => void;
   /** Where what the preview learns about itself goes: how long the first picture took, a stretch where the picture stood still,
    *  a video it could not show. Words and numbers only (api/editorEvents.ts). Tests inject a fake. */
   report?: (facts: PreviewFacts) => void;
@@ -157,6 +161,8 @@ export function createPreviewClient(
   let stoodStillSince: number | null = null;
   // The same wait cut into what it was for, for every video, written to this PC's own log and never told to `say`.
   const first = new FirstPictureLog(deps.log ?? appLog, deps.now ?? sharedNow);
+  // The worker's last word on a missing picture: what it draws meanwhile is not every picture due.
+  let lacking = false;
   const failuresSaid = new Set<string>();
   const failureOnce = (source: string, reason: PreviewFacts["reason"], codec = ""): void => {
     const key = `${source}\u0000${reason}`;
@@ -247,11 +253,15 @@ export function createPreviewClient(
       }
     } else if (e.data.type === "error") fail(e.data.message);
     else if (e.data.type === "stalled") {
+      lacking = e.data.stalled;
       deps.onStalled?.(e.data.stalled);
       // Only after the first picture: the wait before it is the first picture's own time.
       if (e.data.stalled) {
         if (firstPictureSaid && stoodStillSince === null) stoodStillSince = clock();
       } else endStandStill();
+    } else if (e.data.type === "rendered") {
+      first.drew();
+      if (!lacking) deps.onDrawn?.(e.data.time);
     } else if (e.data.type === "firstFrame") {
       mark("first-frame");
       if (videoAskedAt !== null && !firstPictureSaid) {
@@ -259,7 +269,6 @@ export function createPreviewClient(
         tell({ what: "first_frame", ms: clock() - videoAskedAt });
       }
     } else if (e.data.type === "picture") first.heard(e.data);
-    else if (e.data.type === "rendered") first.drew();
     else if (e.data.type === "failure") failureOnce(e.data.source, e.data.reason, e.data.codec);
     else if (e.data.type === "lighterFailed") lighterPictureFailed(e.data.url);
     else if (e.data.type === "needText") void answerText(e.data.key, e.data.layer);
@@ -330,11 +339,18 @@ export function createPreviewClient(
 
   let captureSeq = 0;
   let store: ProjectStoreAccess | null = null;
+  /** The file `src` names, or null: what the look-up of its URL found, else asked now. The timeline is drawn again at every
+   *  finished picture and copy, whichever film's it is, and asking the disk then about every source still waiting for its
+   *  copy read the whole library once for each (art-daddy/backlog#740). */
+  const lookedUpFile = async (s: ProjectStoreAccess, src: string): Promise<string | null> => {
+    const known = knownFile(s, src);
+    return known === undefined ? s.resolveRef(src) : known;
+  };
   /** A source with no URL is a failure only when its FILE is not there. Otherwise the preview is waiting for the smaller copy it
    *  needs (made right after an import, and the timeline is drawn again when it lands), and that wait is already part of the
    *  first picture's time. A copy that cannot be made is told by the media fact (`proxy: failed`), apart from a missing file.
-   *  `file` is what `fileOf` found: a path may be of a file that is gone by now, so it is asked again. Dropped when it cannot be
-   *  told (the filesystem did not answer) or the project changed while it was asked. */
+   *  `file` is what `fileOf` found: a path it kept may be of a file that is gone by now, so `lookedUpFile` is asked. Dropped when
+   *  it cannot be told (the filesystem did not answer) or the project changed while it was asked. */
   const sayWhyNoUrl = async (
     s: ProjectStoreAccess,
     src: string,
@@ -343,7 +359,7 @@ export function createPreviewClient(
   ): Promise<void> => {
     if (file !== null) {
       try {
-        file = await s.resolveRef(src);
+        file = await lookedUpFile(s, src);
       } catch {
         return;
       }
@@ -366,7 +382,7 @@ export function createPreviewClient(
     const known = filePaths.get(key);
     if (known) return known;
     try {
-      const abs = await s.resolveRef(src);
+      const abs = await lookedUpFile(s, src);
       if (abs) filePaths.set(key, abs); // an unresolved ref is asked again once its file lands
       return abs;
     } catch {

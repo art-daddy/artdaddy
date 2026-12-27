@@ -41,6 +41,7 @@ import {
   READY,
   STATE_NEW,
   STATE_SUBSCRIBED,
+  TOPUP_READY,
   UPGRADE,
   deferred,
   harness,
@@ -915,6 +916,32 @@ describe("a payment in progress", () => {
     expect(screen.queryByText(/Waiting for your payment/)).toBeNull();
   });
 
+  it("goes on looking for a paid top-up, and stops waiting when it stops looking (art-daddy/backlog#1141)", async () => {
+    const { h } = await open(STATE_SUBSCRIBED);
+    h.api.createCheckout.mockResolvedValueOnce(TOPUP_READY);
+    h.api.checkout.mockResolvedValue({ ...TOPUP_READY, payment_status: "succeeded" });
+    await pastTheWait();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Add credits" }));
+      });
+      await act(async () => vi.advanceTimersByTimeAsync(60_000));
+      expect(screen.getByText("Your payment went through.")).toBeInTheDocument();
+      expect(screen.getByText(/Waiting for your credits/)).toBeInTheDocument();
+      h.api.refresh.mockClear();
+      await act(async () => vi.advanceTimersByTimeAsync(60_000));
+      expect(h.api.refresh).toHaveBeenCalled(); // the account never shows the credits: spent, or not booked yet
+
+      await act(async () => vi.advanceTimersByTimeAsync(POLL_GIVE_UP_MS));
+      expect(screen.queryByText(/Waiting for your/)).toBeNull();
+      expect(screen.getByText("Your payment went through.")).toBeInTheDocument();
+      expect(h.api.checkout).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("looks again when the person comes back to the window", async () => {
     const { h } = await open(STATE_SUBSCRIBED);
     h.advance(10_000);
@@ -1044,7 +1071,7 @@ describe("changing plan", () => {
 
   it("says plainly when a downgrade takes effect, and that the current plan is kept until then", async () => {
     // A Change on a plan the screen cannot place (the account's plan is not in the list) previews first; when the
-    // server answers that it is a downgrade, this is what the person reads before anything changes.
+    // server answers that it is a downgrade, it is asked in the same dialog as any move down.
     const { h } = await open({
       ...STATE_SUBSCRIBED,
       subscription: { ...STATE_SUBSCRIBED.subscription!, plan: "legacy" },
@@ -1055,11 +1082,13 @@ describe("changing plan", () => {
       to_plan: "starter",
     });
     fireEvent.click(screen.getByRole("button", { name: "Change to Starter" }));
-    const panel = await screen.findByRole("group", { name: "Confirm plan change" });
-    expect(panel).toHaveTextContent(/Your plan will switch to Starter at your next renewal/);
-    expect(panel).toHaveTextContent(/\$15\/month/);
-    expect(panel).toHaveTextContent(/You keep Legacy and its credits until then/);
-    expect(within(panel).getByRole("button", { name: "Switch plan" })).toBeInTheDocument();
+    const dialog = await screen.findByRole("dialog", { name: "Downgrade to Starter?" });
+    expect(dialog).toHaveTextContent("The switch happens at your next renewal.");
+    expect(dialog).toHaveTextContent("From then on Starter costs $15/month.");
+    expect(dialog).toHaveTextContent("Until then you keep Legacy and its credits.");
+    expect(within(dialog).getByRole("button", { name: "Keep Legacy" })).toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "Confirm plan change" })).toBeNull();
+    expect(screen.queryByRole("alert"), "nothing went wrong").toBeNull();
     expect(h.api.changePlan).not.toHaveBeenCalled();
   });
 
@@ -1226,7 +1255,7 @@ describe("a billing question is answered only on purpose", () => {
       acted: changes,
     },
     {
-      name: "Switch plan, where a move the screen cannot place is confirmed",
+      name: "Downgrade, where a move the screen cannot place is asked about",
       state: onPlan("a-plan-we-never-sold"),
       asker: "Change to Starter",
       replies: (h) => {
@@ -1236,7 +1265,7 @@ describe("a billing question is answered only on purpose", () => {
           to_plan: keyOf("Starter"),
         });
       },
-      answer: inPanel("Switch plan"),
+      answer: inDialog("Starter"),
       acted: changes,
     },
     {

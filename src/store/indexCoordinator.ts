@@ -74,8 +74,10 @@ import { kindOf } from "../media/formats";
 import { isAppleDoubleName } from "../media/appleDouble";
 import { isMarkedUnusable, isPermanentMediaFailure, markUnusable } from "../tools/unusableMedia";
 import { reportAppError } from "../api/appEvents";
+import { scrubPrivateText } from "../api/privateText";
 import { lookedLike } from "../preview/lighterCopy";
 import type { LighterResult } from "../preview/lighterMaker";
+import { announceMediaDerived } from "../preview/mediaDerived";
 import { useSpeechJobs } from "./speechJobs";
 import {
   ENGINE_FAILURE_ID,
@@ -494,6 +496,11 @@ export class IndexCoordinator {
     if (!this.rowByAbs.has(abs)) this.rowByAbs.set(abs, c);
   }
 
+  /** The library ids whose row holds `source`, as the library last told this indexer. */
+  private idsOf(source: string): string[] {
+    return [...this.pathById].filter(([, p]) => p === source).map(([id]) => id);
+  }
+
   /** The row a job's source names, as the library last told this indexer. */
   private rowOf(source: string): LibraryClip | undefined {
     if (!(source ?? "").trim()) return undefined;
@@ -696,7 +703,9 @@ export class IndexCoordinator {
     const never = isPermanentMediaFailure(err);
     if (never) this.markNeverReadable(pass, source);
     else if (tried < MAX_ATTEMPTS) this.seen.delete(key); // a later sweep may try again
-    reportAppError(`index ${pass} failed (attempt ${tried}): ${String(err).slice(-160)}`);
+    reportAppError(
+      `index ${pass} failed (attempt ${tried}): ${scrubPrivateText(String(err)).slice(-160)}`,
+    );
     if (pass === "transcript" && job)
       this.showFailure(key, job, err, tried, !never && tried < MAX_ATTEMPTS);
   }
@@ -938,23 +947,24 @@ export class IndexCoordinator {
       if (this.disposed || this.rows.has(source)) return;
       this.lighter.stop(); // somebody waits for this copy, and nobody for that one
       this.rows.add(source);
-      const refs = [...this.pathById].filter(([, p]) => p === source).map(([id]) => id);
       const name = this.nameByPath.get(source) || source.split(/[\\/]/).pop() || source;
-      useProxyJobs.getState().begin(source, name, refs);
+      useProxyJobs.getState().begin(source, name, this.idsOf(source));
     };
+    let changed = false;
     try {
-      const changed = await mods.processImportedMedia(
+      changed = await mods.processImportedMedia(
         this.store,
         runner,
         source,
         markImporting,
         this.ac.signal,
         {
+          refs: () => this.idsOf(source),
           onCopy: begin,
           // The poster is on disk and the copy is minutes away: show the picture now.
           onArtifacts: () => {
             if (this.disposed) return;
-            mods.clearSourceUrlCache();
+            mods.clearSourceUrlCache(source, this.idsOf(source));
             this.onProxyReady();
           },
           onProgress: (p) => {
@@ -963,10 +973,14 @@ export class IndexCoordinator {
         },
       );
       if (changed && !this.disposed) {
-        mods.clearSourceUrlCache();
+        mods.clearSourceUrlCache(source, this.idsOf(source));
         this.onProxyReady();
       }
     } finally {
+      // A view that looked before this file's picture was there shows nothing until it hears of the file. The picture
+      // can be there although this job announced none: another window of the project made it, or the job failed after
+      // writing it. A view that shows it already does nothing.
+      if (!changed && !this.disposed) announceMediaDerived(source, this.idsOf(source));
       if (this.rows.delete(source)) useProxyJobs.getState().finish(source);
     }
   }
@@ -1586,8 +1600,9 @@ export class IndexCoordinator {
       this.engineDown = true;
       this.droppedByEngine.push(...this.txQ.splice(0));
       this.stopReads();
+      // Names are taken out before the cut: a path cut at its front no longer reads as one.
       reportAppError(
-        `speech engine unavailable, transcription disabled: ${String(err).slice(-160)}`,
+        `speech engine unavailable, transcription disabled: ${scrubPrivateText(String(err)).slice(-160)}`,
       );
     }
     this.showEngineFailure(err);
