@@ -163,8 +163,9 @@ export default function StagePanel({ projectId }: { projectId: string }) {
   // the playhead is moved externally (a scrub) while playing.
   //
   // While the compositor has nothing decoded for a visible clip, the clock HOLDS
-  // (see stallGate): otherwise the playhead and the audio run on through footage
-  // the user never sees, which reads as "stuck on one frame, then it jumps".
+  // (see stallGate, which lets a few late frames pass while playing): otherwise the
+  // playhead and the audio run on through footage the user never sees, which reads as
+  // "stuck on one frame, then it jumps".
   useEffect(() => {
     if (showRendered || !playing || duration <= 0) return;
     const audio = audioRef.current;
@@ -190,7 +191,10 @@ export default function StagePanel({ projectId }: { projectId: string }) {
         }
       }
       if (dt && !hold) {
-        if (Math.abs(cur - expected) > 0.12) audio?.seek(cur); // external scrub while playing
+        if (Math.abs(cur - expected) > 0.12) {
+          audio?.seek(cur); // external scrub while playing
+          gate?.reset(); // and wait for the new picture as after Play
+        }
         const next = cur + dt / 1000;
         if (next >= duration) {
           setPlayhead(duration);

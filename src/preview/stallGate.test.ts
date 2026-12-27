@@ -89,4 +89,42 @@ describe("StallGate", () => {
     expect(g.hold(-1000)).toBe(true);
     expect(g.hold(NaN)).toBe(true);
   });
+
+  // art-daddy/backlog#1152: a hold stops the sound and starts it again, which is heard; a picture a frame or two late
+  // is not seen. Once playing, the gate lets a short lateness pass.
+  const playOn = (g: StallGate): void => {
+    for (let t = 0; t < 200; t += 16) g.hold(16);
+  };
+
+  it("lets a picture a frame or two late pass while playing", () => {
+    const g = new StallGate();
+    playOn(g);
+    for (let i = 0; i < 3; i++) {
+      g.setStarved(true);
+      expect([g.hold(16), g.hold(16)]).toEqual([false, false]);
+      g.setStarved(false);
+      expect(g.hold(16)).toBe(false);
+    }
+  });
+
+  it("still holds, for a bounded time, a picture that stays late while playing", () => {
+    const g = new StallGate(100, 100);
+    playOn(g);
+    g.setStarved(true);
+    let passed = 0;
+    while (!g.hold(16) && passed < 10_000) passed += 16;
+    expect(passed).toBeGreaterThanOrEqual(100 - 16);
+    expect(passed).toBeLessThanOrEqual(100 + 16);
+    let held = 16;
+    while (g.hold(16) && held < 10_000) held += 16;
+    expect(held).toBeLessThanOrEqual(100 + 16);
+  });
+
+  it("holds at once again after Play or a jump, until the picture has kept up", () => {
+    const g = new StallGate();
+    playOn(g);
+    g.reset();
+    g.setStarved(true);
+    expect(g.hold(16)).toBe(true);
+  });
 });

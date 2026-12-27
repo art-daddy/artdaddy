@@ -11,11 +11,21 @@
 // poster/stale-frame behaviour rather than delaying playback.
 export const MAX_STALL_MS = 100;
 
+// Once the picture has kept up this long, a lateness up to this long is let pass: a hold stops
+// the sound and starts it again, which is heard, and a picture a few frames late is hardly seen
+// (art-daddy/backlog#1152). Just after Play or a jump it holds at once.
+export const HICCUP_MS = 100;
+
 export class StallGate {
   private starved = false;
   private waitedMs = 0;
+  private lateMs = 0;
+  private keptUpMs = 0;
 
-  constructor(private readonly ceilingMs: number = MAX_STALL_MS) {}
+  constructor(
+    private readonly ceilingMs: number = MAX_STALL_MS,
+    private readonly hiccupMs: number = HICCUP_MS,
+  ) {}
 
   /** Latest word from the preview worker. Recovery resets the budget, so a later stall
    *  gets its own full wait rather than inheriting an exhausted one. */
@@ -23,23 +33,34 @@ export class StallGate {
     if (v === this.starved) return;
     this.starved = v;
     this.waitedMs = 0;
+    this.lateMs = 0;
   }
 
   /** Whether the clock should HOLD this tick. Call exactly once per frame: it spends the
    *  wait budget. */
   hold(dtMs: number): boolean {
-    if (!this.starved) return false;
+    const dt = dtMs > 0 ? dtMs : 0;
+    if (!this.starved) {
+      this.keptUpMs += dt;
+      return false;
+    }
+    if (this.keptUpMs >= this.hiccupMs && this.lateMs < this.hiccupMs) {
+      this.lateMs += dt;
+      return false;
+    }
     if (this.waitedMs >= this.ceilingMs) return false;
-    this.waitedMs += Math.max(0, dtMs);
+    this.waitedMs += dt;
     return true;
   }
 
-  /** A fresh press of play gets a full wait budget.
+  /** A fresh press of play, or a jump while playing, gets a full wait budget from the first frame.
    *
    *  Deliberately does NOT clear `starved`: the worker owns that and only reports EDGES, so
    *  a gate that assumed "not starved" here would sit through the exact case this exists for
    *  - play pressed while the decoder is still cold, with no further message coming. */
   reset(): void {
     this.waitedMs = 0;
+    this.lateMs = 0;
+    this.keptUpMs = 0;
   }
 }
