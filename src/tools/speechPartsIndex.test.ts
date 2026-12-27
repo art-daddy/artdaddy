@@ -58,7 +58,7 @@ describe("the list of heard stretches", () => {
     ];
     await run(cache, 0, 300_000, late);
     await run(cache, 299_750, null);
-    const key = (window: string): string => voiceFilterCacheKey(`${FULL}|w${window}`);
+    const key = (window: string): string => voiceFilterCacheKey(`${FULL}|w${window}|file`);
     expect(await keptRanges(cache as never, FULL)).toEqual([
       { ...late[0], key: key("0-300000") },
       { ...late[1], key: key("0-300000") },

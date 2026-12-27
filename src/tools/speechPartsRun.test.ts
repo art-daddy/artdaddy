@@ -16,15 +16,21 @@ vi.mock("../api/appEvents", async (orig) => ({
 }));
 vi.mock("@tauri-apps/api/path", () => ({ resolveResource: async (r: string) => `C:/app/${r}` }));
 
-import { __resetExportFlags, __setExportFlag } from "../api/exportFlags";
+import {
+  __resetExportFlags,
+  __setExportFlag,
+  exportFlag,
+  refreshExportFlags,
+} from "../api/exportFlags";
 import { __resetSpeechJobs, cancelSpeechJob, useSpeechJobs } from "../store/speechJobs";
 import { FakeJobs } from "../test/fakeJobs";
-import { DIR } from "../test/speechRig";
+import { DIR, flagValues } from "../test/speechRig";
 import { spokenRig, talk, type Sentence, type SpokenFile } from "../test/spokenRig";
 import { __resetJobSupervisor, __setJobSupervisor } from "./jobSupervisor";
 import { __resetSpeechSession, isSpeechDeferred, noteAudioLength } from "./speechAdmission";
 import { isSpeechCancelled } from "./speechFailure";
 import { SPEECH_PACE_KEY } from "./speechPace";
+import { SPANS_ONLY_FLAG } from "./speechVoiceFilter";
 import {
   __resetVoiceFilter,
   getTranscriptTool,
@@ -437,6 +443,119 @@ describe("words cut by a version whose cuts started on another clock", () => {
     expect(at(await whole(r, 650))).toEqual([289]);
     __setExportFlag("speech_in_parts", false);
     expect(at(await whole(r, 650))).toEqual([289]);
+  });
+});
+
+describe("a clip's own transcript, beside what parts hear", () => {
+  /** Its first 290 s are English, the rest Hindi. The second part of the whole file is CLIP's window, told English. */
+  const BOTH = talk(1000, { language: (atS) => (atS < 290 ? "en" : "hi") });
+  const CLIP = { start: 289.5, end: 589.5 };
+  const peek = (r: Rig): Promise<ParsedTranscript | null> =>
+    peekTranscript(r.ctx(), SRC, "small", undefined, CLIP);
+
+  it("is not replaced when the whole file is heard, and is back when parts are switched off", async () => {
+    const r = spokenRig({ [SRC]: BOTH });
+    __setExportFlag("speech_in_parts", false);
+    const own = await stretch(r, CLIP.start, CLIP.end);
+    expect(own.language).toBe("hi");
+    __setExportFlag("speech_in_parts", true);
+    await whole(r, 1000);
+    expect(await peek(r)).toEqual(own);
+    await refreshExportFlags({
+      force: true,
+      signedIn: async () => true,
+      fetcher: async () => Response.json({ v: 1, flags: { speech_in_parts: false } }),
+    });
+    __resetExportFlags({ keepStorage: true });
+    expect(exportFlag("speech_in_parts")).toBe(false);
+    expect(await peek(r)).toEqual(own);
+  });
+
+  it("is not replaced by a part when the voice filter stops working under it", async () => {
+    const r = spokenRig({ [SRC]: BOTH });
+    __setExportFlag("speech_voice_filter", false);
+    const own = await stretch(r, CLIP.start, CLIP.end);
+    __setExportFlag("speech_voice_filter", true);
+    const { runner } = r.ctx();
+    let decodes = 0;
+    const stops: typeof runner = {
+      ...runner,
+      run: async (program, args, signal) => {
+        const out = await runner.run(program, args, signal);
+        if (program !== "ffmpeg" && !args.includes(SPANS_ONLY_FLAG) && ++decodes === 1)
+          r.engine.filters = false;
+        return out;
+      },
+    };
+    await runWhisper(r.ctx({ runner: stops }), SRC, "small", undefined, { length: 1000 });
+    __setExportFlag("speech_voice_filter", false);
+    expect(await peek(r)).toEqual(own);
+    expect(reportAppError.mock.calls.map((c) => String(c[0]))).toEqual([
+      expect.stringMatching(/^speech_voice_filter_filter_failed/),
+    ]);
+    reportAppError.mockClear();
+  });
+
+  it("is read before the whole file's, also when it was heard while files are heard in parts", async () => {
+    const r = spokenRig({ [SRC]: BOTH });
+    const own = await stretch(r, CLIP.start, CLIP.end);
+    __setExportFlag("speech_in_parts", false);
+    expect((await whole(r, 1000)).language).toBe("en");
+    __setExportFlag("speech_in_parts", true);
+    expect(await peek(r)).toEqual(own);
+  });
+
+  it("heard while files are heard in parts is heard again once they are not", async () => {
+    const r = spokenRig({ [SRC]: LONG });
+    await stretch(r, 60, 240);
+    __setExportFlag("speech_in_parts", false);
+    expect(
+      await peekTranscript(r.ctx(), SRC, "small", undefined, { start: 60, end: 240 }),
+    ).toBeNull();
+    expect(said(await stretch(r, 60, 240), 60, 240)).toEqual(written(LONG, 60, 240));
+    expect(r.decoded()).toHaveLength(2);
+  });
+
+  it("is cut from the whole file's extract while there is one, so a file that will not seek still works", async () => {
+    const src = "/media/seek.mp4";
+    const r = spokenRig({ [src]: talk(120) });
+    const { runner } = r.ctx();
+    let ready!: () => void;
+    let release!: () => void;
+    const extracted = new Promise<void>((done) => (ready = done));
+    const held = new Promise<void>((done) => (release = done));
+    const noSeek: typeof runner = {
+      ...runner,
+      run: async (program, args, signal) => {
+        if (program !== "ffmpeg" && flagValues(args, "-l")[0] === "en") {
+          ready();
+          await held;
+        }
+        if (program !== "ffmpeg" || !args.includes("-ss")) return runner.run(program, args, signal);
+        const reply =
+          flagValues(args, "-i")[0] === src
+            ? { code: 1, stdout: "", stderr: "could not seek in source" }
+            : await runner.run(program, args, signal);
+        release();
+        return reply;
+      },
+    };
+    // A run over the whole file in a named language is still using its extract; it cannot answer an auto request.
+    const all = runWhisper(r.ctx({ runner: noSeek, background: true }), src, "small", "en");
+    try {
+      await Promise.race([
+        extracted,
+        all.then(() => Promise.reject(new Error("never held the whole file's extract"))),
+      ]);
+      const clip = await runWhisper(r.ctx({ runner: noSeek }), src, "small", undefined, {
+        start: 50,
+        end: 80,
+      });
+      expect([clip.words[0]?.word, clip.words[0]?.start_seconds]).toEqual(["s5w0", 50]);
+    } finally {
+      release();
+      await all;
+    }
   });
 });
 

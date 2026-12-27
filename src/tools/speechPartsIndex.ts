@@ -14,7 +14,7 @@ import { voiceFilterCacheKey, type Span } from "./speechVoiceFilter";
 /** A stretch of the list, and the key its transcript is kept under. */
 export type KeptRange = HeardRange & { readonly key: string };
 
-/** A stretch as it is stored: `window` names the run whose transcript holds it. */
+/** A stretch as it is stored: `window` names the run whose transcript holds it, its window and {@link partKey} slot. */
 type StoredRange = HeardRange & { readonly window: string };
 
 const VERSION = 1;
@@ -25,10 +25,26 @@ const listKey = (full: string): string => `${voiceFilterCacheKey(full)}|parts`;
 const windowKey = (full: string, window: string): string =>
   voiceFilterCacheKey(`${full}|w${window}`);
 
-/** The whole-file key and the window (ms) of a transcript's key without the filter's mark, or null for a whole file's. */
-export function windowOfKey(key: string): { full: string; from: number; to: number | null } | null {
-  const m = /^(.*)\|w(\d+)-(\d*)$/s.exec(key);
-  return m && { full: m[1], from: Number(m[2]), to: m[3] === "" ? null : Number(m[3]) };
+/** The key of a window heard while files are heard in parts: its audio cut on the file's own clock, and told the
+ *  language `told`, the planner's, when it was told one. Apart from the window's key, which releases before parts read
+ *  and keep only their own words under. */
+export const partKey = (key: string, told: string | null): string =>
+  `${key}|${told ? `told-${told}` : "file"}`;
+
+/** The whole-file key, the window (ms) and the {@link partKey} slot of a transcript's key without the filter's mark, or
+ *  null for a whole file's. */
+export function windowOfKey(
+  key: string,
+): { full: string; from: number; to: number | null; slot?: string } | null {
+  const m = /^(.*)\|w(\d+)-(\d*)(?:\|(file|told-[^|]*))?$/s.exec(key);
+  return (
+    m && {
+      full: m[1],
+      from: Number(m[2]),
+      to: m[3] === "" ? null : Number(m[3]),
+      ...(m[4] ? { slot: m[4] } : {}),
+    }
+  );
 }
 
 const isTime = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0;
@@ -56,12 +72,14 @@ async function read(cache: Pick<AppCache, "get">, full: string): Promise<StoredR
   return list?.v === VERSION && Array.isArray(list.ranges) ? list.ranges.filter(isStored) : [];
 }
 
-/** The stretches kept of the file, model and language whose whole-file transcript has the key `full`. */
+const wasTold = (r: StoredRange): number => Number(r.window.includes("|told-"));
+
+/** The stretches kept of the file, model and language whose whole-file transcript has the key `full`: the ones told no
+ *  language first, so that the plan takes their words where two hold a request equally well. */
 export async function keptRanges(cache: Pick<AppCache, "get">, full: string): Promise<KeptRange[]> {
-  return (await read(cache, full)).map(({ window, ...range }) => ({
-    ...range,
-    key: windowKey(full, window),
-  }));
+  return (await read(cache, full))
+    .sort((a, b) => wasTold(a) - wasTold(b))
+    .map(({ window, ...range }) => ({ ...range, key: windowKey(full, window) }));
 }
 
 /** Whether `a` makes `b` needless: it holds all of it, in its language, and can be joined to others. */
@@ -74,14 +92,15 @@ const replaces = (a: HeardRange, b: HeardRange): boolean =>
 /** The writes still under way, by list: each reads the list the one before it left. */
 const writing = new Map<string, Promise<void>>();
 
-/** Add what the run over `window` heard to the list of `full`. */
+/** Add what the run over `window` heard to the list of `full`, its transcript kept under that window's `slot`. */
 export function keepRanges(
   cache: Pick<AppCache, "get" | "put">,
   full: string,
   window: { readonly from: number; readonly to: number | null },
   heard: readonly HeardRange[],
+  slot = "file",
 ): Promise<void> {
-  const name = partName(window);
+  const name = `${partName(window)}|${slot}`;
   const write = async (): Promise<void> => {
     const before = (await read(cache, full)).filter(
       (r) => r.window !== name && !heard.some((h) => replaces(h, r)),
