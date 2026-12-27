@@ -21,6 +21,7 @@
 //      Per the repo test standard, the call is not the evidence — the artifact is.
 //   3. Its facts are FIXED and exported, so a grader asserts the model carried
 //      THIS bbox / THIS moment through, not merely that it called something.
+import type { ClientToolContext } from "../tools/context";
 import type { ClientToolRegistry, ToolHandler } from "../tools/registry";
 import { missingClipMessage } from "../contract/params";
 import {
@@ -38,6 +39,7 @@ import { newProjectCanvas } from "../timeline/canvas";
 import type { Timeline } from "../timeline/model";
 import { kindOf } from "../media/formats";
 import { isWebUrl } from "../../scripts/webUrl.mjs";
+import { useDocuments } from "./documents";
 import { registerJourneyStubs, type JourneyState } from "./journey";
 import { clipKind } from "../timeline/helpers";
 import { imageCall, LINE_NOTE, musicCall, videoCall } from "../tools/genCalls";
@@ -669,17 +671,22 @@ export function studioVideoCall(
 
 /** Register the deterministic stand-ins for everything outside the timeline.
  *  Timeline tools stay REAL — this only fills in the surface around them. `timeline` reads the
- *  scenario's live timeline, so a look at it answers from what is actually there. */
+ *  scenario's live timeline, so a look at it answers from what is actually there. `ctx` is the run's
+ *  own: with it read_file also reads the run's project. The harness gives both, and so does the lab's
+ *  Copilot-lane host. */
 export function registerStudioStubs(
   registry: ClientToolRegistry,
   state: StudioState,
   fps = 30,
   timeline?: () => Promise<Timeline>,
+  ctx: ClientToolContext | null = null,
 ): void {
   // The run's library, shared by every stand-in of the run, with the case's own media in it: the timeline as the run
   // starts, read now, before any tool can change it (a clip the agent removes stays in the person's library).
   const run = runLibraryOf(state);
   STATE_OF_REGISTRY.set(registry, state);
+  // read_file finds the page get_page saves; the case's own files are laid beside it (documents.ts).
+  useDocuments(registry, ctx, { [STUDIO_PAGE_ARTIFACT]: () => STUDIO_PAGE_TEXT });
   if (timeline && !run.seeded) {
     run.seeded = true;
     run.ready = caseTimeline(timeline).then((tl) => {
@@ -870,17 +877,6 @@ export function registerStudioStubs(
       viewport: str(a.viewport, "1280x720"),
       media_ref: STUDIO_SCREENSHOT_REF,
       cached: false,
-    };
-  });
-
-  registry.register("read_file", async (args) => {
-    const a = (args ?? {}) as Record<string, unknown>;
-    return {
-      ok: true,
-      path: str(a.path, STUDIO_PAGE_ARTIFACT),
-      content: STUDIO_PAGE_TEXT,
-      truncated: false,
-      total_chars: STUDIO_PAGE_TEXT.length,
     };
   });
 

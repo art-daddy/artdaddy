@@ -26,6 +26,7 @@ vi.mock("../tools/transcribe", () => ({
     refs.map(() => ({ ok: true, existed: false })),
   ),
   runWhisper: vi.fn(async () => ({})),
+  hearNextPart: vi.fn(async () => null),
   isSpeechEngineUnavailable: () => false,
   adoptTranscriptions: vi.fn(async () => 0),
 }));

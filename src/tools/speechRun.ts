@@ -40,6 +40,10 @@ export interface RunInfo {
   liveStop: boolean;
   /** One process over several files: each file's segments restart at 0, so no position is read from it. */
   several: boolean;
+  /** For one part of a longer request (speechParts.ts): the seconds of the request that have words already, and the ones
+   *  still to hear after this part (null: not known). The list and the live check go by the request, not by the part. */
+  heardS?: number;
+  leftS?: number | null;
 }
 
 export interface WatchInput extends RunInfo {
@@ -195,19 +199,26 @@ function watchRun(input: WatchInput): RunWatch {
     threads: input.threads,
     exportsBusy: exportsBusyNow(),
   };
+  const heardS = input.heardS ?? 0;
+  const leftS = input.leftS === undefined ? 0 : input.leftS;
+  /** The time to the end of the request, from the time to the end of this run of the engine. */
+  const toTheEnd = (etaS: number | null, rate: number | null): number | null => {
+    if (etaS === null || leftS === 0) return etaS;
+    return leftS === null || rate === null ? null : etaS + leftS * rate;
+  };
   const job: SpeechJob = {
     id: input.id,
     purpose: input.purpose,
     label: input.label,
     work: input.work,
-    spanS: input.spanS,
+    spanS: input.spanS === null || leftS === null ? null : heardS + input.spanS + leftS,
     phase: "starting",
     stop: null,
     enqueuedAt: launchedAt,
     startedAt: launchedAt,
     firstWordsAt: null,
     endedAt: null,
-    doneS: 0,
+    doneS: heardS,
     rate: null,
     etaS: null,
     facts,
@@ -238,9 +249,9 @@ function watchRun(input: WatchInput): RunWatch {
     patch({
       phase: snap.firstWordsAt === null ? "starting" : "running",
       firstWordsAt: snap.firstWordsAt,
-      doneS: snap.doneS,
+      doneS: heardS + snap.doneS,
       rate: snap.rate,
-      etaS: snap.etaS,
+      etaS: toTheEnd(snap.etaS, snap.rate),
       facts: {
         ...(snap.backend === null ? {} : { backend: snap.backend, noGpu: snap.noGpu }),
       },
@@ -259,7 +270,8 @@ function watchRun(input: WatchInput): RunWatch {
       check.reset();
       return;
     }
-    const live = monitor.live();
+    const run = monitor.live();
+    const live = { ...run, etaS: toTheEnd(run.etaS, run.rate) };
     if (!check.observe(live)) return;
     stopped = true;
     const elapsedS = live.activeS;

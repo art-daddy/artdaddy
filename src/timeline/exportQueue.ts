@@ -155,14 +155,17 @@ import {
   longRunNoteForAssistant,
   quietNoteForAssistant,
   quietSeconds,
+  restartSavedBesideNote,
   savedBesideNote,
   shownTimeLeftSeconds,
   timeLeftNow,
   waitingNoteForAssistant,
 } from "./exportWords";
 import {
+  diskFullReached,
   limitThatFired,
   mibBand,
+  outputCapReached,
   parseNativeDiagnostics,
   type NativeRunFacts,
 } from "./nativeDiagnostics";
@@ -170,6 +173,7 @@ import { causeAt, causeOf } from "../api/exportReason";
 import { CHIP_CAN_CAUSE } from "./chipRestart";
 import { attempts, type Restarted, type RestartLink } from "./exportAttempts";
 import { checkForExport } from "./exportReads";
+import { RESTART_SOURCES_CHANGED, SEGMENTS_RESTART_REASON } from "./segmentsRestart";
 import {
   RESTARTED_AS,
   SEND_RESTART_FACTS,
@@ -317,8 +321,9 @@ export function endExportLane(lane: Lane, outcome: LaneOutcome | null, error?: s
 
 const RESTART_LOG_LIMIT = 50;
 /** What each decision to start an export again came to, newest last: a local record for a bug report. Nothing is sent.
- *  The decision's own entry carries the failure it was made on (its code, the guard that fired, and the kind and length
- *  of the app's own stop for standing still), so a reason's row can be checked against what it was shown. */
+ *  The decision's own entry carries the failure it was made on (its code, the guard that fired, the kind and length
+ *  of the app's own stop for standing still, and whether its output reached its cap), so a reason's row can be checked
+ *  against what it was shown. */
 const restartLog: Array<{
   id: string;
   at: number;
@@ -351,6 +356,11 @@ function noteRestartDecision(
     restartLog.splice(0, restartLog.length - RESTART_LOG_LIMIT);
 }
 
+/** What each render export's files were when its delivery was prepared: what {@link localDeliveryPort} holds a restart
+ *  to, as the app process's record does (src-tauri jobs.rs `restart_sources`). */
+const deliverySources = new Map<string, Promise<ReadonlyMap<string, string | null>>>();
+const DELIVERY_SOURCES_LIMIT = 50;
+
 export function localDeliveryPort(store: ProjectStoreAccess): ExportDeliveryPort {
   const entries = new Map<string, ExportDelivery>();
   const scratch = new Map<string, string>();
@@ -363,6 +373,37 @@ export function localDeliveryPort(store: ProjectStoreAccess): ExportDeliveryPort
     const probe = await store.probeMedia(file, 0);
     if (!probe || probe.size <= 0) throw new Error("streaming artifact identity is unavailable");
     return { sha256: probe.sha256, size: probe.size };
+  };
+  // What each file a render reads is, as far as this stand-in can tell. One that cannot be read counts as unchanged
+  // while it stays so: the render fails on it by itself.
+  const readSources = async (paths: readonly string[]) => {
+    const read = new Map<string, string | null>();
+    for (const path of paths)
+      read.set(
+        path,
+        await identity(path).then(
+          (file) => `${file.size}:${file.sha256}`,
+          () => null,
+        ),
+      );
+    return read;
+  };
+  /** Keeps what export `id` reads; for the restart of `restartOf`, the promise that it reads what that one read. */
+  const holdSources = (id: string, paths: readonly string[], restartOf?: string) => {
+    const reading = readSources(paths);
+    const first = restartOf === undefined ? undefined : deliverySources.get(restartOf);
+    deliverySources.set(id, reading);
+    for (const key of deliverySources.keys()) {
+      if (deliverySources.size <= DELIVERY_SOURCES_LIMIT) break;
+      deliverySources.delete(key);
+    }
+    if (restartOf === undefined) return undefined;
+    return Promise.all([first, reading]).then(([then, now]) => {
+      if (!then || [...now].some(([path, file]) => then.get(path) !== file))
+        throw new Error(
+          `${RESTART_SOURCES_CHANGED}: a file this export reads is not what its first attempt read`,
+        );
+    });
   };
   return {
     protocol: async () => EXPORT_PROTOCOL_VERSION,
@@ -391,9 +432,14 @@ export function localDeliveryPort(store: ProjectStoreAccess): ExportDeliveryPort
       }
       return cwd;
     },
-    prepare: async (id, projectDir, stagePath, destPath, source) => {
+    prepare: async (id, projectDir, stagePath, destPath, source, restartOf) => {
       if (!store.canRename || stagePath === destPath)
         throw new Error("export needs a distinct atomic staging path");
+      // Only a restart waits for the reading: a first attempt is prepared as fast as it was.
+      if (source.kind === "render") {
+        const held = holdSources(id, source.paths, restartOf);
+        if (held) await held;
+      }
       const value: ExportDelivery = {
         version: 1,
         id,
@@ -405,6 +451,7 @@ export function localDeliveryPort(store: ProjectStoreAccess): ExportDeliveryPort
         created_at: Date.now(),
         followups_done: false,
         source,
+        ...(restartOf ? { restart_of: restartOf } : {}),
       };
       entries.set(id, value);
       return { ...value };
@@ -436,7 +483,24 @@ export function localDeliveryPort(store: ProjectStoreAccess): ExportDeliveryPort
       const currentState = entry(id).state;
       if (currentState === "cancelled" || currentState === "failed")
         throw new Error("export intent was cancelled or failed");
-      if (staged) await store.rename(value.stage_path, value.dest_path);
+      if (staged) {
+        // The app's own restart replaces no file, as the app process does (jobs.rs `publish_delivery`).
+        if (value.restart_of && (await store.exists(value.dest_path))) {
+          const at = Math.max(value.dest_path.lastIndexOf("/"), value.dest_path.lastIndexOf("\\"));
+          const [, stem, ext] = /^(.*?)(\.[^.]*)?$/.exec(value.dest_path.slice(at + 1))!;
+          const { freeName } = await import("./render");
+          const beside = await freeName(
+            store,
+            value.dest_path.slice(0, at),
+            stem,
+            ext ?? "",
+            new Set(),
+            undefined,
+          );
+          value.dest_path = beside.path;
+        }
+        await store.rename(value.stage_path, value.dest_path);
+      }
       value.state = "published";
       return { ...value };
     },
@@ -2573,6 +2637,10 @@ async function admitExport(
           spec.copyOf
             ? { kind: "copy", path: copyPath!, media_ref: spec.copyOf }
             : { kind: "render", paths: [...spec.dependencies] },
+          // The restart of an export drawn in segments replaces no file, and reads only what its first attempt read.
+          spec.restart?.kind === "auto" && spec.restart.meta.reason === SEGMENTS_RESTART_REASON
+            ? spec.restart.from
+            : undefined,
         );
         lease?.assertCanCommit();
         if (!spec.store.sessionLive() || spec.submissionSignal?.aborted)
@@ -3057,7 +3125,10 @@ async function settle(x: Settle): Promise<void> {
       const cut = Math.max(x.destPath.lastIndexOf("/"), x.destPath.lastIndexOf("\\"));
       const asked = x.destPath.slice(cut + 1);
       if (savedAs && asked && savedAs !== asked) {
-        besideNote = savedBesideNote(asked, savedAs);
+        besideNote = (published.restart_of ? restartSavedBesideNote : savedBesideNote)(
+          asked,
+          savedAs,
+        );
         x = { ...x, filename: savedAs, destPath: `${x.destPath.slice(0, cut + 1)}${savedAs}` };
         warnings = [...warnings, besideNote];
         patch(x.jobId, { filename: x.filename, destPath: x.destPath, note: besideNote });
@@ -3163,7 +3234,10 @@ async function settle(x: Settle): Promise<void> {
   if (refused) {
     // The restart ran nothing: the row shows the failure it was started for, as it would have with the restart's switches off, and the person's
     // Try again is this attempt's own (retryExport reads the row as that failure left it). Nothing else is started by itself.
-    noteRestartDecision(x.jobId, "flag_off");
+    noteRestartDecision(
+      x.jobId,
+      x.run.error?.includes(RESTART_SOURCES_CHANGED) ? "refused_at_door" : "flag_off",
+    );
     const at = records.findIndex((r) => r.job_id === x.jobId);
     if (at >= 0) {
       records[at] = {
@@ -3344,6 +3418,7 @@ const RESTARTED_PHRASE: Readonly<Record<Restarted, string>> = {
   gentler_setting: "on a gentler setting",
   memory_light_route: "on the memory-light route",
   processor: "on the processor",
+  in_one_piece: "in one piece",
   quick: "on the quick setting",
 };
 
@@ -3359,6 +3434,18 @@ export function restartWords(
 ): { after: string; failedAgain: string } | null {
   const words = reason ? restartRow(reason)?.words : undefined;
   return words ? { after: words.after, failedAgain: words.failedAgain } : null;
+}
+
+/** What the card says of an attempt the app started again that failed: its reason's own `failedAgain` words when the reason's row
+ *  says this failure is the one they are about (exportRestart.ts `failedAgainOn`, read from the record's error and the end of its
+ *  log), else null, and the failure's own plain sentence stands (review of #257 round 1, F4). */
+export function failedAgainWords(
+  reason: string | undefined,
+  error: string | undefined,
+  stderr: string | undefined,
+): string | null {
+  const row = reason ? restartRow(reason) : null;
+  return row && row.failedAgainOn(error ?? "", stderr ?? "") ? row.words.failedAgain : null;
 }
 
 /** The decision to start a failed export again by itself (exportRestart.ts). One synchronous run, nothing awaited: it
@@ -3387,6 +3474,8 @@ function startRestart(
       // The app's own stop for standing still, told apart by its length: an idle limit is under the busy ceilings.
       ...stopFactsOf(x.story?.stalledOut, BUSY_RUN_CEILING_SECONDS),
       chipCaused,
+      outputCap: outputCapReached(`${error}\n${run.stderr}`),
+      diskFull: diskFullReached(`${error}\n${run.stderr}`),
     },
     attempt: {
       number: attempts.attemptNumber(x.jobId),
@@ -3400,6 +3489,7 @@ function startRestart(
       chipMaker: choice && isChipEncoder(choice.encoder) ? choice.encoder : null,
       stickyRoute: RESTARTED_AS.find((kind) => kind === sticky) ?? null,
       extraMemory: x.extraMemory === true,
+      segmented: record?.segmented === true,
     },
     progress: {
       producedFraction: live ? producedFraction(live) : Number.NaN,
@@ -3423,6 +3513,7 @@ function startRestart(
         restart_streamed: exportFlag("restart_streamed"),
         plan_rung: exportFlag("plan_rung"),
         chip_restart: exportFlag("chip_restart"),
+        segments: exportFlag("segments"),
       },
       autoRestartsUsed: attempts.autoRestartsUsed(x.jobId),
     },
@@ -3505,7 +3596,9 @@ async function continueRestart(
               }
             : {}),
           // Drawn in segments: the restart is not, whatever its row (the frugal and the processor's builds never are), and neither is any Try again after it.
-          ...(startsUnsegmented(records.find((r) => r.job_id === x.jobId))
+          // The segments' own row (segmentsRestart.ts) asks for that one change.
+          ...(decision.override.unsegmented ||
+          startsUnsegmented(records.find((r) => r.job_id === x.jobId))
             ? { unsegmented: true as const }
             : {}),
           restart: {

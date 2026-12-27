@@ -17,6 +17,7 @@ import { timelineSources } from "./protocol";
 import { lighterCopiesOn, onLighterCopiesChanged } from "./lighterSwitch";
 import {
   checkLighterPictures,
+  knownFile,
   lighterPictureFailed,
   resolveLighterPicture,
   resolvePosterUrl,
@@ -59,6 +60,9 @@ export interface PreviewClientDeps {
   /** Called when a visible video layer runs out of decoded frames, and again when it
    *  recovers. Drives the playhead hold; see stallGate.ts. */
   onStalled?: (stalled: boolean) => void;
+  /** Called for each picture drawn with every frame it needs, with the time it was drawn for. A worker still starting
+   *  up draws none, which its silence about a stall would not show. */
+  onDrawn?: (atSec: number) => void;
   /** Where what the preview learns about itself goes: how long the first picture took, a stretch where the picture stood still,
    *  a video it could not show. Words and numbers only (api/editorEvents.ts). Tests inject a fake. */
   report?: (facts: PreviewFacts) => void;
@@ -141,6 +145,8 @@ export function createPreviewClient(
   let firstPictureSaid = false;
   // A stretch where a visible video layer had no picture to show, after the first one had come. The playhead holds meanwhile.
   let stoodStillSince: number | null = null;
+  // The worker's last word on a missing picture: what it draws meanwhile is not every picture due.
+  let lacking = false;
   const failuresSaid = new Set<string>();
   const failureOnce = (source: string, reason: PreviewFacts["reason"], codec = ""): void => {
     const key = `${source}\u0000${reason}`;
@@ -219,11 +225,14 @@ export function createPreviewClient(
       }
     } else if (e.data.type === "error") fail(e.data.message);
     else if (e.data.type === "stalled") {
+      lacking = e.data.stalled;
       deps.onStalled?.(e.data.stalled);
       // Only after the first picture: the wait before it is the first picture's own time.
       if (e.data.stalled) {
         if (firstPictureSaid && stoodStillSince === null) stoodStillSince = clock();
       } else endStandStill();
+    } else if (e.data.type === "rendered") {
+      if (!lacking) deps.onDrawn?.(e.data.time);
     } else if (e.data.type === "firstFrame") {
       mark("first-frame");
       if (videoAskedAt !== null && !firstPictureSaid) {
@@ -300,6 +309,13 @@ export function createPreviewClient(
 
   let captureSeq = 0;
   let store: ProjectStoreAccess | null = null;
+  /** The file `src` names, or null: what the look-up of its URL found, else asked now. The timeline is drawn again at every
+   *  finished picture and copy, whichever film's it is, and asking the disk then about every source still waiting for its
+   *  copy read the whole library once for each (art-daddy/backlog#740). */
+  const fileOf = async (s: ProjectStoreAccess, src: string): Promise<string | null> => {
+    const known = knownFile(s, src);
+    return known === undefined ? s.resolveRef(src) : known;
+  };
   /** A source with no URL is a failure only when its FILE is not there. Otherwise the preview is waiting for the smaller copy it
    *  needs (made right after an import, and the timeline is drawn again when it lands), and that wait is already part of the
    *  first picture's time. A copy that cannot be made is told by the media fact (`proxy: failed`), apart from a missing file.
@@ -308,7 +324,7 @@ export function createPreviewClient(
     if (failuresSaid.has(`${src}\u0000unresolved`)) return;
     let gone = false;
     try {
-      gone = (await s.resolveRef(src)) === null;
+      gone = (await fileOf(s, src)) === null;
     } catch {
       gone = false;
     }
@@ -326,7 +342,7 @@ export function createPreviewClient(
     if (fileKinds.has(key)) return fileKinds.get(key)!;
     let abs: string | null = null;
     try {
-      abs = await s.resolveRef(src);
+      abs = await fileOf(s, src);
     } catch {
       abs = null; // best-effort: the stored kind stands
     }
