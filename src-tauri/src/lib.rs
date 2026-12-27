@@ -848,6 +848,7 @@ pub fn run() {
       jobs::jobs_release_export_name,
       jobs::jobs_fail_export,
       jobs::jobs_complete_export,
+      jobs::jobs_export_told,
       jobs::jobs_copy_export,
       runtime_health::runtime_health_begin,
       runtime_health::runtime_health_status,

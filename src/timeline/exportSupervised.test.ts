@@ -18,7 +18,8 @@ import type { ClientToolContext } from "../tools/context";
 import { __resetProjectJobs, openProjectJobs } from "../tools/genJobs";
 import { registerLibraryClip, stageByPath } from "../tools/import";
 import { __resetJobSupervisor, __setJobSupervisor, supervisedRunner } from "../tools/jobSupervisor";
-import { joinPath, ProjectStoreAccess } from "../tools/store";
+import { joinPath, markProjectDirDead, ProjectStoreAccess, reviveProjectDir } from "../tools/store";
+import { subscribeJobSettled, type SettledJob } from "../store/jobNotes";
 import { endProjectSession } from "../tools/coordinator";
 import { ensureTimeline } from "./engine";
 import { formatActivityMark } from "./exportActivity";
@@ -26,6 +27,7 @@ import {
   __resetExportQueue,
   adoptExports,
   cancelExport,
+  dismissExport,
   exportsInFlight,
   finishedFilms,
   isDestinationReserved,
@@ -42,7 +44,7 @@ import {
   whenExportTelemetrySettles,
   whenExportsSettle,
 } from "./exportQueue";
-import { besideRetryNote, describeLiveStatus, savedBesideNote } from "./exportWords";
+import { besideRetryNote, describeLiveStatus, savedBesideNote, UNSURE_SAVED } from "./exportWords";
 import { addClipsTool } from "./placement";
 import { exportTimelineTool, RENDER_CONTRACT_VERSION } from "./render";
 import { findChip, markChipSuspect, type ChipVerdict } from "./chipTest";
@@ -84,6 +86,11 @@ beforeEach(() => {
 });
 
 class Fs extends MemFs {
+  /** A folder is there while a file lies under it, as on a disk. */
+  async existsSure(p: string): Promise<boolean> {
+    const at = joinPath(p);
+    return [...this.files.keys()].some((file) => file === at || file.startsWith(`${at}/`));
+  }
   async rename(from: string, to: string): Promise<void> {
     const v = this.files.get(joinPath(from));
     if (v === undefined) throw new Error(`ENOENT ${from}`);
@@ -115,8 +122,9 @@ class Fs extends MemFs {
   }
 }
 
-const DIR = "C:/proj";
 const DEST = "C:/Users/test/Downloads/proj.mp4";
+/** Beside the folder the exports go to: a project folder that is gone there was deleted. */
+const DIR = `${DEST.split("/Downloads/")[0]}/proj`;
 const DEST_B = "C:/Users/test/Downloads/b.mp4";
 const settle = () => new Promise((r) => setTimeout(r, 0));
 async function flush(n = 20) {
@@ -130,10 +138,10 @@ class StreamingFs extends Fs {
   }
 }
 
-async function setup(streaming = false) {
+async function setup(streaming = false, dir = DIR) {
   const fs = streaming ? new StreamingFs() : new Fs();
-  const store = new ProjectStoreAccess(DIR, fs);
-  registerTestDocument(DIR);
+  const store = new ProjectStoreAccess(dir, fs);
+  registerTestDocument(dir);
   await ensureTimeline(store);
   // Everything but ffmpeg runs under the page as before (the probes, the checks); an ffmpeg that
   // lands here ran under the page, which is what these tests forbid.
@@ -200,7 +208,7 @@ async function setup(streaming = false) {
       ...extra,
     })) as Any;
   // A new page: its own store over the same disk, and no memory of the last page.
-  const nextPage = () => ({ store: new ProjectStoreAccess(DIR, fs), runner });
+  const nextPage = () => ({ store: new ProjectStoreAccess(dir, fs), runner });
   return { fs, store, ran, jobs, exportNow, nextPage };
 }
 
@@ -1875,6 +1883,11 @@ describe("an export outlives a crash of the page", () => {
       expect(listExportRecords().find((record) => record.job_id === submitted.job_id)?.state).toBe(
         "failed",
       );
+      // A card whose save nobody can answer for does not say that it failed.
+      if (failure === "receipt-unavailable")
+        expect(
+          listExportRecords().find((record) => record.job_id === submitted.job_id)?.error,
+        ).toBe(UNSURE_SAVED);
       expect(
         listExportRecords().find((record) => record.job_id === submitted.job_id)?.mediaRef,
       ).toBeUndefined();
@@ -3291,6 +3304,29 @@ describe("what an export reports about how it ended when the app was not running
       );
     });
 
+    it("holds its name again when tried again and its move is under way", async () => {
+      const t = await setup();
+      const id = await keptFilm(t);
+      const port = t.jobs.delivery!;
+      const list = vi.mocked(port.list).getMockImplementation()!;
+      vi.mocked(port.list).mockImplementation(async () =>
+        (await list()).map((record) => ({ ...record, state: "publishing" as const })),
+      );
+      vi.spyOn(port, "publish").mockRejectedValue(new Error("the destination could not be read"));
+      vi.spyOn(port, "fail").mockResolvedValue(false);
+      expect(isDestinationReserved(DEST)).toBe(false);
+
+      vi.doMock("../tools/tauri", () => ({ makeTauriContext: () => t.nextPage() }));
+      try {
+        await retryExport(id);
+        expect((await whenExportEnds(id))?.state).toBe("failed");
+        await whenExportsSettle();
+      } finally {
+        vi.doUnmock("../tools/tauri");
+      }
+      expect(isDestinationReserved(DEST)).toBe(true);
+    });
+
     it("leaves its name to a Save As once its drive is back, when the drive was away as it was kept", async () => {
       const t = await setup();
       let encodes = 0;
@@ -3468,13 +3504,13 @@ describe("what an export reports about how it ended when the app was not running
         contextFor: () => {
           const page = t.nextPage();
           // As the app's own filesystem answers then: `exists` says no, `existsSure` refuses.
-          const { exists } = page.store;
+          const { exists, existsSure } = page.store;
           vi.spyOn(page.store, "exists").mockImplementation(async (path) =>
             path.endsWith(".partial") ? false : exists.call(page.store, path),
           );
           vi.spyOn(page.store, "existsSure").mockImplementation(async (path) => {
             if (path.endsWith(".partial")) throw new Error("the drive did not answer");
-            return exists.call(page.store, path);
+            return existsSure.call(page.store, path);
           });
           return page;
         },
@@ -3541,6 +3577,455 @@ describe("what an export reports about how it ended when the app was not running
         abort: stop,
       });
     });
+  });
+});
+
+// The app process keeps a record of every export until the page has finished with it, and hands each one still open to the page at every start and at every
+// project opened. Whatever kept a record open (the library refused the file, the project was deleted, the file was moved, a write failed), its end is told
+// once, it stops nobody from exporting there again, and only a run the app watched teaches the estimate (art-daddy/backlog#87, #365, #101).
+describe("the record of an export is finished once, whatever happened in between", () => {
+  type Setup = Awaited<ReturnType<typeof setup>>;
+  const OLDER = DEST.replace("proj.mp4", "first.mp4");
+  const LIBRARY = `${DIR}/internals/library.json`;
+  const QUIET = { reported: [], told: [], learned: 0 };
+  const told: SettledJob[] = [];
+  let stopListening = () => {};
+  beforeEach(() => {
+    told.length = 0;
+    stopListening = subscribeJobSettled((_dir, job) => void told.push(job));
+    useExportJob.setState({ calibrations: [] });
+  });
+  /** What a test holds up. Let go after it as well: an export left waiting by a test that failed would hold up every test after it. */
+  const held: Array<() => void> = [];
+  afterEach(() => {
+    for (const letGo of held.splice(0)) letGo();
+    stopListening();
+    reviveProjectDir(DIR);
+  });
+
+  /** The app is closed and opened again: a new page and a new run of the app process, which reads back the exports whose record is still open. The port is
+   *  that record, so it is the same one. */
+  async function nextLaunch(from: FakeJobs, launch: string): Promise<FakeJobs> {
+    const port = from.delivery!;
+    const open = (await port.list())
+      .filter((d) => !d.followups_done)
+      .flatMap((d) => from.view(d.id) ?? []);
+    pageCrashes(from);
+    const next = new FakeJobs(launch);
+    next.delivery = port;
+    next.onStart = from.onStart;
+    for (const view of open)
+      next.restoreJob({
+        ...view,
+        state: "exited",
+        code: view.code ?? 0,
+        committed: false,
+        started_at: null,
+        ended_at: Date.now(),
+      });
+    __setJobSupervisor(next);
+    return next;
+  }
+
+  /** What the app does at its start and at every project opened: it takes up the records still open. Answers with everything it said or learned meanwhile. */
+  async function look(t: Setup) {
+    const learned = useExportJob.getState().calibrations.length;
+    const said = told.length;
+    const sent = reported.length;
+    const adopted = await adoptExports({ contextFor: t.nextPage });
+    await whenExportsSettle();
+    await whenExportTelemetrySettles();
+    return {
+      adopted,
+      rows: listExportRecords().map((r) => r.state),
+      reported: reported.slice(sent),
+      told: told.slice(said).map((job) => job.status),
+      learned: useExportJob.getState().calibrations.length - learned,
+    };
+  }
+
+  const openRecords = async (jobs: FakeJobs) =>
+    (await jobs.delivery!.list()).filter((d) => !d.followups_done).map((d) => d.id);
+  const projectFiles = (t: Setup, dir = DIR) =>
+    [...t.fs.files.keys()].filter((file) => file.startsWith(`${dir}/`));
+
+  async function exportToItsEnd(t: Setup, code = 0): Promise<string> {
+    const a = await t.exportNow();
+    await flush();
+    t.jobs.exit(a.job_id, code, code ? "ffmpeg died" : "");
+    await whenExportsSettle();
+    await whenExportTelemetrySettles();
+    return a.job_id;
+  }
+
+  /** The library already holds this very video, and its file is not there any more or is another video now: it refuses the same video again at every try. */
+  async function videoAlreadyInLibrary(t: Setup, since: "moved away" | "written over") {
+    await t.fs.writeTextFile(OLDER, "a whole video");
+    await registerLibraryClip(
+      t.store,
+      await t.store.readBytes(OLDER),
+      "first.mp4",
+      "video",
+      { kind: "import" },
+      OLDER,
+    );
+    if (since === "moved away") await t.fs.remove(OLDER);
+    else await t.fs.writeTextFile(OLDER, "another video");
+  }
+
+  /** An export the app process saved while no page was there to finish its record. */
+  async function savedWithNoPage(t: Setup): Promise<string> {
+    const a = await t.exportNow();
+    await flush();
+    pageCrashes(t.jobs);
+    t.jobs.exit(a.job_id, 0);
+    await t.jobs.delivery!.verify(a.job_id);
+    await t.jobs.delivery!.publish(a.job_id);
+    return a.job_id;
+  }
+
+  /** A new export to the same place, whose render ends when it is let. */
+  async function exportThereAgain(t: Setup, supervisor: FakeJobs) {
+    let finish!: () => void;
+    const rendered = new Promise<void>((resolve) => (finish = resolve));
+    held.push(finish);
+    const stagePath = `${DEST}.again.partial`;
+    const { job_id } = await submitExport({
+      store: t.store,
+      supervisor,
+      dependencies: [],
+      destPath: DEST,
+      stagePath,
+      filename: "proj.mp4",
+      run: async () => {
+        await rendered;
+        await t.fs.writeTextFile(stagePath, "a newer video");
+        return {};
+      },
+    });
+    return { job_id, finish };
+  }
+
+  it.each(["moved away", "written over"] as const)(
+    "an export told of once does not come back when the library cannot take its file (the same video, whose first file was %s)",
+    async (since) => {
+      const t = await setup();
+      await videoAlreadyInLibrary(t, since);
+      const id = await exportToItsEnd(t);
+      expect(listExportRecords()[0]).toMatchObject({ job_id: id, state: "done" });
+      expect(told).toHaveLength(1);
+      expect(await openRecords(t.jobs)).toEqual([id]);
+      const row = { ...listExportRecords()[0] };
+      const library = await t.fs.readTextFile(LIBRARY);
+
+      // The same run of the app opens a project: the row stays as it ended, and one the person dismissed stays away.
+      expect(await look(t)).toMatchObject({ ...QUIET, rows: ["done"] });
+      expect(listExportRecords()[0]).toEqual(row);
+      expect(isDestinationReserved(DEST)).toBe(false);
+      dismissExport(id);
+      expect(await look(t)).toMatchObject({ ...QUIET, rows: [] });
+
+      const second = await nextLaunch(t.jobs, "second launch");
+      expect(await look(t)).toEqual({ ...QUIET, adopted: 1, rows: [] });
+      expect(await openRecords(second)).toEqual([]);
+      expect(second.forgotten).toEqual([id]);
+      expect(isDestinationReserved(DEST)).toBe(false);
+      expect(await ledgerStatus(t.fs, id)).toBe("done");
+      expect(await t.fs.readTextFile(LIBRARY)).toBe(library);
+      expect(await t.fs.readTextFile(DEST)).toBe("a whole video");
+
+      await nextLaunch(second, "third launch");
+      expect(await look(t)).toEqual({ ...QUIET, adopted: 0, rows: [] });
+    },
+  );
+
+  it("the library takes, at the next launch and without a word, the file it could not read when the export ended", async () => {
+    const t = await setup();
+    const read = t.store.readBytes.bind(t.store);
+    vi.spyOn(t.store, "readBytes").mockImplementation(async (file) => {
+      if (file === DEST) throw new Error("the file is in use");
+      return read(file);
+    });
+    const id = await exportToItsEnd(t);
+    expect(await openRecords(t.jobs)).toEqual([id]);
+
+    const second = await nextLaunch(t.jobs, "second launch");
+    expect(await look(t)).toEqual({ ...QUIET, adopted: 1, rows: [] });
+    expect(await openRecords(second)).toEqual([]);
+    const clips = await t.nextPage().store.listClips();
+    expect(clips.filter((clip) => clip.path === DEST)).toHaveLength(1);
+  });
+
+  it("an export whose project was deleted while it ran is told of once, and the project's folder is not made again", async () => {
+    const t = await setup();
+    const a = await t.exportNow();
+    await flush();
+    markProjectDirDead(DIR);
+    for (const file of projectFiles(t)) t.fs.files.delete(file);
+    t.jobs.exit(a.job_id, 0);
+    await whenExportsSettle();
+    expect(listExportRecords()[0]).toMatchObject({ state: "done" });
+    expect(told).toHaveLength(1);
+    expect(await openRecords(t.jobs)).toEqual([a.job_id]);
+
+    reviveProjectDir(DIR); // a new run of the app remembers no deletion
+    const second = await nextLaunch(t.jobs, "second launch");
+    expect(await look(t)).toEqual({ ...QUIET, adopted: 1, rows: [] });
+    expect(await openRecords(second)).toEqual([]);
+    expect(isDestinationReserved(DEST)).toBe(false);
+    expect(projectFiles(t)).toEqual([]);
+    expect(await t.fs.readTextFile(DEST)).toBe("a whole video");
+  });
+
+  it.each([
+    { render: "ended well", code: 0, end: ["done"] },
+    { render: "failed", code: 1, end: [] },
+  ])(
+    "an export the last launch left unfinished, whose project was deleted since, is finished once and teaches nothing (its render $render)",
+    async ({ code, end }) => {
+      const t = await setup();
+      const a = await t.exportNow();
+      await flush();
+      pageCrashes(t.jobs);
+      t.jobs.exit(a.job_id, code);
+      for (const file of projectFiles(t)) t.fs.files.delete(file);
+
+      const second = await nextLaunch(t.jobs, "second launch");
+      const first = await look(t);
+      expect(first).toMatchObject({ adopted: 1, rows: end, told: end, learned: 0 });
+      expect(first.reported).toEqual(
+        end.map((status) => expect.objectContaining({ status, recovered: true })),
+      );
+      expect(listExportOutcomes().filter((outcome) => "duration_s" in outcome)).toEqual([]);
+      expect(t.fs.files.has(DEST)).toBe(code === 0);
+      expect(await openRecords(second)).toEqual([]);
+      expect(isDestinationReserved(DEST)).toBe(false);
+
+      await nextLaunch(second, "third launch");
+      expect(await look(t)).toEqual({ ...QUIET, adopted: 0, rows: [] });
+    },
+  );
+
+  it("an export is told of when its project is there and the project's record cannot be read right now", async () => {
+    const t = await setup();
+    await savedWithNoPage(t);
+    const read = t.fs.readTextFile.bind(t.fs);
+    vi.spyOn(t.fs, "readTextFile").mockImplementation(async (file) => {
+      if (file.endsWith("jobs.json")) throw new Error("the file is in use");
+      return read(file);
+    });
+
+    const second = await nextLaunch(t.jobs, "second launch");
+    const first = await look(t);
+    expect(first).toMatchObject({ adopted: 1, rows: ["done"], told: ["done"], learned: 0 });
+    expect(first.reported).toEqual([expect.objectContaining({ status: "done", recovered: true })]);
+    expect(await openRecords(second)).toEqual([]);
+  });
+
+  it.each([
+    { then: "is still there", inLibrary: 1 },
+    { then: "was moved away", inLibrary: 0 },
+    { then: "was written over", inLibrary: 0 },
+    { then: "was made by an older version of the app", inLibrary: 1 },
+  ])(
+    "an export saved as the app closed is told of once by the next launch, and its place is free for the next one (its file $then)",
+    async ({ then, inLibrary }) => {
+      const t = await setup();
+      const id = await savedWithNoPage(t);
+      if (then === "was moved away") await t.fs.remove(DEST);
+      if (then === "was written over") await t.fs.writeTextFile(DEST, "the person's own video");
+      if (then === "was made by an older version of the app")
+        (t.jobs.submitted[0].meta.plan as Any).contractVersion = RENDER_CONTRACT_VERSION - 1;
+      const there = t.fs.files.get(DEST);
+
+      const second = await nextLaunch(t.jobs, "second launch");
+      const first = await look(t);
+      expect(first).toMatchObject({ adopted: 1, rows: ["done"], told: ["done"], learned: 0 });
+      expect(first.reported).toEqual([
+        expect.objectContaining({ status: "done", recovered: true }),
+      ]);
+      // It ended while the app was closed, so nobody knows how long it took, and nobody is told a number.
+      expect(listExportOutcomes()[0]).toMatchObject({ job_id: id, state: "done" });
+      expect(listExportOutcomes()[0]).not.toHaveProperty("duration_s");
+      expect(listExportOutcomes()[0]).not.toHaveProperty("error");
+      // The project's record stays as that launch left it (as for a film a later launch checks and saves).
+      expect(await ledgerStatus(t.fs, id)).toBe("interrupted");
+      expect(await openRecords(second)).toEqual([]);
+      expect(t.fs.files.get(DEST)).toBe(there);
+      const clips = await t.nextPage().store.listClips();
+      expect(clips.filter((clip) => clip.path === DEST)).toHaveLength(inLibrary);
+      expect(await look(t)).toEqual({ ...QUIET, adopted: 0, rows: ["done"] });
+
+      expect(isDestinationReserved(DEST)).toBe(false);
+      const again = await exportThereAgain(t, second);
+      again.finish();
+      const ended = await whenExportEnds(again.job_id);
+      expect(ended?.state, ended?.error).toBe("done");
+      // Beside the file the person has there, when there is one (nothing is replaced unasked).
+      expect(await t.fs.readTextFile(ended!.destPath)).toBe("a newer video");
+      expect(ended!.destPath === DEST).toBe(there === undefined);
+      expect(t.fs.files.get(DEST)).toBe(there ?? "a newer video");
+    },
+  );
+
+  it.each(["project opened", "launch"] as const)(
+    "a failure told of once is not told again by the next %s",
+    async (next) => {
+      const t = await setup();
+      vi.spyOn(t.jobs.delivery!, "complete").mockResolvedValueOnce(false);
+      const id = await exportToItsEnd(t, 1);
+      expect(listExportRecords()[0]).toMatchObject({ job_id: id, state: "failed" });
+      expect(told).toHaveLength(1);
+      expect(await openRecords(t.jobs)).toEqual([id]);
+      const row = { ...listExportRecords()[0] };
+
+      const same = next === "project opened";
+      const jobs = same ? t.jobs : await nextLaunch(t.jobs, "second launch");
+      expect(await look(t)).toEqual({ ...QUIET, adopted: 1, rows: same ? ["failed"] : [] });
+      if (same) expect(listExportRecords()[0]).toEqual(row);
+      expect(await openRecords(jobs)).toEqual([]);
+      expect(isDestinationReserved(DEST)).toBe(false);
+      expect(await ledgerStatus(t.fs, id)).toBe("failed");
+    },
+  );
+
+  it("finishing an old record does not free the place an export running now is to be saved in", async () => {
+    const t = await setup();
+    await videoAlreadyInLibrary(t, "moved away");
+    const id = await exportToItsEnd(t);
+    expect(await openRecords(t.jobs)).toEqual([id]);
+    const again = await exportThereAgain(t, t.jobs);
+    expect(isDestinationReserved(DEST)).toBe(true);
+
+    await adoptExports({ contextFor: t.nextPage });
+    await flush();
+    expect(isDestinationReserved(DEST)).toBe(true);
+    again.finish();
+    const ended = await whenExportEnds(again.job_id);
+    await whenExportsSettle();
+    expect(await t.fs.readTextFile(ended!.destPath)).toBe("a newer video");
+    expect(isDestinationReserved(DEST)).toBe(false);
+  });
+
+  it("an export the last launch saved leaves its place free while its record is being finished, and does not free it for the next one", async () => {
+    const t = await setup();
+    const id = await savedWithNoPage(t);
+    const second = await nextLaunch(t.jobs, "second launch");
+    const page = t.nextPage();
+    const read = page.store.readBytes.bind(page.store);
+    let entered!: () => void;
+    let release!: () => void;
+    const reading = new Promise<void>((resolve) => (entered = resolve));
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    held.push(release);
+    vi.spyOn(page.store, "readBytes").mockImplementation(async (file) => {
+      entered();
+      await gate;
+      return read(file);
+    });
+    await adoptExports({ contextFor: () => page });
+    await reading;
+    // That it was told is on record before the library reads the whole file: a close now tells nobody again.
+    expect((await second.delivery!.list()).find((d) => d.id === id)?.told).toBe(true);
+    const again = await exportThereAgain(t, second);
+    release();
+    await vi.waitFor(async () => expect(await openRecords(second)).toEqual([again.job_id]));
+    expect(listExportRecords().find((r) => r.job_id === id)?.state).toBe("done");
+    expect(isDestinationReserved(DEST)).toBe(true);
+    again.finish();
+    const ended = await whenExportEnds(again.job_id);
+    await whenExportsSettle();
+    expect(await t.fs.readTextFile(ended!.destPath)).toBe("a newer video");
+    expect(isDestinationReserved(DEST)).toBe(false);
+  });
+
+  /** An earlier launch of the app ended with a finished film that nobody saved and a record that does not say anybody was told of it. */
+  async function filmUnsaved(t: Setup, state: "verified" | "publishing" | "prepared") {
+    const id: string = (await t.exportNow()).job_id;
+    await flush();
+    pageCrashes(t.jobs);
+    t.jobs.exit(id, 0);
+    const port = t.jobs.delivery!;
+    if (state !== "prepared") await port.verify(id);
+    const list = port.list.bind(port);
+    vi.spyOn(port, "list").mockImplementation(async () =>
+      (await list()).map((record) => ({
+        ...record,
+        producer_complete: true,
+        ...(state === "publishing" && record.state === "verified" ? { state } : {}),
+      })),
+    );
+    return { id, port };
+  }
+
+  // A version before "told" was on record kept a film it could not save and wrote `failed` in its project's record. Nothing was saved and nothing was said of
+  // its end, so a later version saves it. Only an export the person cancelled is let go of (art-daddy/backlog#87).
+  it.each([
+    ["verified", "failed"],
+    ["publishing", "failed"],
+    ["prepared", "failed"],
+    ["verified", "cancelled"],
+  ] as const)(
+    "a film an older version kept (%s; its project says %s) is closed unsaved only when the person cancelled it",
+    async (state, written) => {
+      const t = await setup();
+      const { id, port } = await filmUnsaved(t, state);
+      const list = vi.mocked(port.list).getMockImplementation()!;
+      vi.mocked(port.list).mockImplementation(async () =>
+        (await list()).map(({ told: _told, ...record }) => record),
+      );
+      await (await JobLedger.open(t.store)).settle(id, { status: written });
+      const next = await nextLaunch(t.jobs, "second launch");
+      const saved = written === "failed";
+      expect(await look(t)).toMatchObject({ rows: saved ? ["done"] : [] });
+      expect(t.fs.files.get(DEST)).toBe(saved ? "a whole video" : undefined);
+      expect(await openRecords(next)).toEqual([]);
+    },
+  );
+
+  // A project on a drive that is out, its video saved somewhere that is not: the video is saved all the same, and the project hears of it when its drive is
+  // back (art-daddy/backlog#87).
+  it.each(["verified", "prepared"] as const)(
+    "a %s film reaches its destination while the drive of its project is out, and its project takes it in later",
+    async (state) => {
+      const dir = "E:/projects/proj";
+      const t = await setup(false, dir);
+      const { id } = await filmUnsaved(t, state);
+      let out = true;
+      const reach = (file: string) => {
+        if (out && file.startsWith("E:")) throw new Error("the drive is not there");
+      };
+      const exists = t.fs.existsSure.bind(t.fs);
+      vi.spyOn(t.fs, "existsSure").mockImplementation(async (file) => (reach(file), exists(file)));
+      const read = t.fs.readTextFile.bind(t.fs);
+      vi.spyOn(t.fs, "readTextFile").mockImplementation(async (file) => (reach(file), read(file)));
+      const next = await nextLaunch(t.jobs, "second launch");
+
+      expect(await look(t)).toMatchObject({ rows: ["done"], told: ["done"] });
+      expect(t.fs.files.get(DEST)).toBe("a whole video");
+      expect(await openRecords(next)).toEqual([id]);
+
+      out = false;
+      expect(await look(t)).toMatchObject({ told: [] });
+      const clips = await t.nextPage().store.listClips();
+      expect(clips.filter((clip) => clip.path === DEST)).toHaveLength(1);
+      expect(await openRecords(next)).toEqual([]);
+    },
+  );
+
+  // One whose end was told does wait for its project: there is nothing left to save, and nothing is said of it twice.
+  it("a film already saved waits for the drive of its project", async () => {
+    const t = await setup(false, "E:/projects/proj");
+    const { id, port } = await filmUnsaved(t, "verified");
+    await port.publish(id);
+    const exists = t.fs.existsSure.bind(t.fs);
+    vi.spyOn(t.fs, "existsSure").mockImplementation(async (file) => {
+      if (file.startsWith("E:")) throw new Error("the drive is not there");
+      return exists(file);
+    });
+    const next = await nextLaunch(t.jobs, "second launch");
+    expect(await look(t)).toMatchObject({ rows: [], told: [] });
+    expect(await openRecords(next)).toEqual([id]);
   });
 });
 

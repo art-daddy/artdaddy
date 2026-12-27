@@ -141,10 +141,10 @@ page served (`build.pageHasFix`). When another program holds port 19787 (an eval
 nothing is sent to it: the row that needs no MCP (`calibrate`) still runs, on an app that comes up without its door,
 and the others are reported "waiting for the port". The lane refuses to
 start when one of its own ports (page 5739, debugging 9739 to 9741, stand-in 8739; `ARTDADDY_QA_CONFIRM_*_PORT`) is
-taken. Before every removal of its project the lane lets every export end (a minute at most): an export still being
-delivered when its project goes never ends its follow-ups, and the app takes it over at every later launch and teaches
-its estimate the whole time since the export was asked for, so this edit then reads as slow and the rows that expect no
-question get one. A run that finds such a leftover of an earlier run of this lane (under
-`%LOCALAPPDATA%\com.artdaddy.qa.mcpconfirm\exports\intents-v1`) moves it into its own folder before the app starts and
-reports it (`leftoverExportsSetAside`). Output:
+taken. Before every removal of its project the lane lets every export end (a minute at most): on a build before the fix
+of art-daddy/backlog#365, an export still being delivered when its project goes never ends its follow-ups, and the app
+takes it over at every later launch and teaches its estimate the whole time since the export was asked for, so this edit
+then reads as slow and the rows that expect no question get one. A run that finds such a leftover of an earlier run of
+this lane (under `%LOCALAPPDATA%\com.artdaddy.qa.mcpconfirm\exports\intents-v1`) moves it into its own folder before the
+app starts and reports it (`leftoverExportsSetAside`). Output:
 `reports/qa/mcp/confirm-<label>-<stamp>/report.json`; waits go to the shared timing file as `mcp: … [real app]`.

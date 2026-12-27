@@ -668,10 +668,15 @@ export function plainFailure(code: ExportReasonCode): string {
   return PLAIN[code];
 }
 
+/** Said of an export whose save was refused and of which the app process cannot say either whether its file is in its place: neither
+ *  "saved" nor "not saved" would be true. Its error and its sentence are the same words. */
+export const UNSURE_SAVED =
+  "ArtDaddy couldn't tell whether the video was saved. Look in the folder you chose before you export again.";
+
 /** Why a failed export stopped: the reason its text points at, and the sentence for the person. */
 export function failureOf(error: string | undefined): { code: ExportReasonCode; plain: string } {
   const code = reasonOfError(error ?? "");
-  return { code, plain: plainFailure(code) };
+  return { code, plain: error === UNSURE_SAVED ? UNSURE_SAVED : plainFailure(code) };
 }
 
 /** The one sentence a place with no Try again button says about a failed export (the Export dialog and its queue list): the card's
@@ -695,15 +700,18 @@ export function describeTook(ms: number): string {
   return `${rest} s`;
 }
 
-/** The line a finished export leaves on the card. */
+/** The line a finished export leaves on the card. No time is said of one that ended while the app was closed (`elapsedMs` null). */
 export function describeResult(r: {
   state: "done" | "failed" | "cancelled";
   filename: string;
-  elapsedMs: number;
+  elapsedMs: number | null;
   error?: string;
 }): { title: string; detail: string } {
   if (r.state === "done")
-    return { title: `Exported “${r.filename}”`, detail: `Took ${describeTook(r.elapsedMs)}` };
+    return {
+      title: `Exported “${r.filename}”`,
+      detail: r.elapsedMs === null ? "" : `Took ${describeTook(r.elapsedMs)}`,
+    };
   if (r.state === "cancelled") return { title: "Export cancelled", detail: "" };
   return { title: "Export stopped", detail: failureOf(r.error).plain };
 }

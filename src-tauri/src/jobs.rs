@@ -992,6 +992,10 @@ pub struct ExportDelivery {
   pub source: DeliverySource,
   #[serde(default)]
   pub followups_done: bool,
+  /// Whether everybody who is to hear how the export ended has (`told_delivery`, the page's word). Its file can be in place before that,
+  /// and its record stay open long after. Absent in a journal an older version wrote, which does not know.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub told: Option<bool>,
   #[serde(default)]
   pub command_sha256: Option<String>,
   #[serde(default)]
@@ -2675,7 +2679,7 @@ impl Supervisor {
     };
     let execution_queued_at_ms = Some(now_ms());
     let delivery = ExportDelivery { version: 3, id: id.clone(), project_dir, stage_path, dest_path,
-      state: "failed".into(), identity: None, created_at: admitted_at, render_job: None, sources, recovery_attempts: 0, source, followups_done: false,
+      state: "failed".into(), identity: None, created_at: admitted_at, render_job: None, sources, recovery_attempts: 0, source, followups_done: false, told: Some(false),
       command_sha256: None, worker_identity: None, producer_complete: false, execution_queued_at_ms, execution_queued_ms: 0,
       render_scratch: None, copy_scratch: None, stage_ownership: Some(InitialEntryOwnership::Planned),
       admitted_launch: Some(self.launch_id.to_string()), replace, restart_of, restart_sources, supersedes, set_aside: None, decoded: None };
@@ -3237,7 +3241,10 @@ impl Supervisor {
     let recoverable = self.delivery_list();
     for delivery in recoverable {
       if delivery.followups_done { continue; }
-      if delivery.state == "cancelled" {
+      // The page watched both of these end; only its last step (`complete_delivery`) is missing. A failed one kept its sources
+      // leased, launch after launch. One that nobody has heard of yet is the page's to tell first.
+      if delivery.state == "cancelled" ||
+          (delivery.state == "failed" && delivery.told != Some(false) && !delivery.has_unconfirmed_initial_entry()) {
         if !self.lock().jobs.get(&delivery.id).is_some_and(|job| job.state != JobState::Exited) &&
             !self.copying.lock().unwrap_or_else(|error| error.into_inner()).contains(&delivery.id) {
           if let Err(error) = self.complete_delivery(&delivery.id) { failures.push((delivery.id, error)); }
@@ -3246,6 +3253,11 @@ impl Supervisor {
       }
       if delivery.has_unconfirmed_initial_entry() {
         failures.push((delivery.id, "export was interrupted before initial entry ownership was confirmed; existing entries are retained without adoption or deletion".into()));
+        continue;
+      }
+      // Nothing is blocked: the page only has to say it.
+      if delivery.state == "failed" {
+        self.restore_recovery_failure(&delivery.id, "export was interrupted before anybody was told that it failed; export again");
         continue;
       }
       if delivery.state == "verified" || delivery.state == "publishing" {
@@ -3461,6 +3473,17 @@ impl Supervisor {
       remove_delivery_receipt(root, &old_id)?;
       entries.remove(&old_id);
     }
+    Ok(true)
+  }
+
+  /// Notes that how the export ended was told (`ExportDelivery::told`). It is a fact of its own: the state says what became of the file, and
+  /// `followups_done` waits for the project's library as well.
+  pub fn told_delivery(&self, id: &str) -> Result<bool, String> {
+    let root = self.journal()?;
+    let mut entries = self.deliveries.lock().map_err(|error| error.to_string())?;
+    let Some(entry) = entries.get_mut(id) else { return Ok(false) };
+    let mut next = entry.clone(); next.told = Some(true);
+    persist_delivery(root, &next)?; *entry = next;
     Ok(true)
   }
 
@@ -4360,6 +4383,11 @@ pub async fn jobs_fail_export(jobs: tauri::State<'_, Supervisor>, id: String, un
 #[tauri::command]
 pub async fn jobs_complete_export(jobs: tauri::State<'_, Supervisor>, id: String) -> Result<bool, String> {
   supervisor_work(jobs.inner().clone(), move |supervisor| supervisor.complete_delivery(&id)).await
+}
+
+#[tauri::command]
+pub async fn jobs_export_told(jobs: tauri::State<'_, Supervisor>, id: String) -> Result<bool, String> {
+  supervisor_work(jobs.inner().clone(), move |supervisor| supervisor.told_delivery(&id)).await
 }
 
 #[tauri::command]
@@ -7285,6 +7313,139 @@ mod export_delivery_tests {
     std::fs::remove_dir_all(&delivery.dest_path).unwrap();
     reopened.publish_delivery(&delivery.id).unwrap();
     assert_eq!(std::fs::read(&delivery.dest_path).unwrap(), std::fs::read(&source).unwrap());
+  }
+  /// An export whose file the app was moving into place when it stopped: verified, and its record says `publishing`.
+  fn stopped_while_publishing(dir: &Path, root: &Path, id: &str) -> ExportDelivery {
+    let jobs = owner(root);
+    let delivery = intent(&jobs, dir, id);
+    render_bytes(&jobs, &delivery, b"a whole video");
+    let mut record = jobs.verify_delivery(id).unwrap();
+    record.state = "publishing".into();
+    persist_delivery(jobs.journal().unwrap(), &record).unwrap();
+    delivery
+  }
+  fn export_there_again(jobs: &Supervisor, delivery: &ExportDelivery) -> Result<ExportDelivery, String> {
+    jobs.prepare_delivery("again".into(), "original-project".into(), format!("{}.again.partial", delivery.dest_path),
+      delivery.dest_path.clone(), DeliverySource::Render { paths: Vec::new() })
+  }
+  // art-daddy/backlog#101: the partial is gone and the file it held is not at the destination, which is empty or holds another file. A record that says
+  // "publishing" does not say that the file landed: the export is not called saved, it holds its destination no longer, and nothing the person put
+  // there is touched.
+  #[test]
+  fn an_export_whose_file_is_not_where_it_was_to_be_saved_is_not_called_saved_and_lets_its_place_go() {
+    for there in [None, Some(b"the person's own video".as_slice())] {
+      let dir = tempfile::tempdir().unwrap();
+      let root = dir.path().join("journal");
+      let delivery = stopped_while_publishing(dir.path(), &root, "nowhere");
+      std::fs::remove_file(&delivery.stage_path).unwrap();
+      if let Some(bytes) = there { std::fs::write(&delivery.dest_path, bytes).unwrap(); }
+      let reopened = owner(&root);
+      reopened.recover_exports();
+      assert!(reopened.publish_delivery(&delivery.id).is_err(), "{there:?}");
+      assert!(reopened.fail_delivery(&delivery.id).unwrap(), "{there:?}");
+      assert_eq!(owner(&root).delivery_list()[0].state, "failed", "what was found is on disk");
+      assert_eq!(std::fs::read(&delivery.dest_path).ok().as_deref(), there);
+      export_there_again(&reopened, &delivery).unwrap();
+      assert!(reopened.complete_delivery(&delivery.id).unwrap());
+      assert_eq!(std::fs::read(&delivery.dest_path).ok().as_deref(), there);
+      assert_eq!(owner(&root).recover_exports().iter().filter(|(id, _)| *id == delivery.id).count(), 0);
+    }
+  }
+  // The app stopped after the export had failed and before anybody was told: the page is handed it at the next launch, and that is the end of it.
+  #[test]
+  fn a_failure_that_nobody_was_told_of_is_handed_to_the_page_until_it_was() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("journal");
+    let jobs = owner(&root);
+    let delivery = intent(&jobs, dir.path(), "untold-failure");
+    assert!(jobs.fail_delivery(&delivery.id).unwrap());
+    let reopened = owner(&root);
+    assert!(reopened.recover_exports().is_empty());
+    let handed = reopened.list().remove(0);
+    assert_eq!(handed.id, delivery.id);
+    assert!(format!("{}{}", handed.stderr_head, handed.stderr_tail).contains("export again"));
+    assert!(!reopened.delivery_list()[0].followups_done);
+    assert!(reopened.told_delivery(&delivery.id).unwrap());
+    let last = owner(&root);
+    assert!(last.recover_exports().is_empty());
+    assert!(last.list().is_empty());
+    assert!(last.delivery_list()[0].followups_done);
+  }
+  // What was told is kept over a restart, and a record that an older version wrote does not claim either.
+  #[test]
+  fn whether_an_export_was_told_is_kept_until_its_record_is_finished() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("journal");
+    let jobs = owner(&root);
+    let delivery = intent(&jobs, dir.path(), "told-once");
+    render_bytes(&jobs, &delivery, b"a whole video");
+    jobs.verify_delivery(&delivery.id).unwrap();
+    let saved = jobs.publish_delivery(&delivery.id).unwrap();
+    assert_eq!(owner(&root).delivery_list()[0].told, Some(false), "saved, and nobody has heard it yet");
+    assert!(jobs.told_delivery(&delivery.id).unwrap());
+    let reopened = owner(&root);
+    let kept = reopened.delivery_list().remove(0);
+    assert_eq!((kept.told, kept.state.as_str(), kept.followups_done), (Some(true), "published", false));
+    assert_eq!(serde_json::to_value(&kept).unwrap()["told"], serde_json::json!(true), "the page reads it from the record");
+    assert!(!reopened.told_delivery("no-such-export").unwrap());
+    let older = ExportDelivery { told: None, ..saved };
+    persist_delivery(reopened.journal().unwrap(), &older).unwrap();
+    assert_eq!(owner(&root).delivery_list()[0].told, None);
+  }
+  #[test]
+  fn an_export_that_never_reached_its_place_is_told_and_can_be_finished() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("journal");
+    let delivery = stopped_while_publishing(dir.path(), &root, "never-arrived");
+    std::fs::write(&delivery.stage_path, b"half of it").unwrap();
+    let reopened = owner(&root);
+    let failures = reopened.recover_exports();
+    assert_eq!(failures.len(), 1);
+    assert!(failures[0].1.contains("identity differs"), "{failures:?}");
+    assert!(!Path::new(&delivery.dest_path).exists(), "a file that is not the export is never published");
+    assert!(reopened.fail_delivery(&delivery.id).unwrap());
+    assert!(reopened.complete_delivery(&delivery.id).unwrap());
+    assert!(!Path::new(&delivery.stage_path).exists());
+    export_there_again(&reopened, &delivery).unwrap();
+  }
+  #[test]
+  fn an_export_whose_folder_cannot_be_seen_is_not_called_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("journal");
+    let drive = dir.path().join("drive");
+    std::fs::create_dir(&drive).unwrap();
+    let delivery = stopped_while_publishing(&drive, &root, "drive-away");
+    std::fs::rename(&drive, dir.path().join("unplugged")).unwrap();
+    let reopened = owner(&root);
+    assert_eq!(reopened.recover_exports().len(), 1);
+    assert!(!reopened.fail_delivery(&delivery.id).unwrap(), "a film nobody can look at is kept for the next try");
+    assert_eq!(reopened.delivery_list()[0].state, "publishing");
+    drop(reopened);
+    std::fs::rename(dir.path().join("unplugged"), &drive).unwrap();
+    let back = owner(&root);
+    assert!(back.recover_exports().is_empty());
+    assert_eq!(back.delivery_list()[0].state, "published");
+    assert_eq!(std::fs::read(&delivery.dest_path).unwrap(), b"a whole video");
+  }
+  #[test]
+  fn a_failure_whose_last_step_was_lost_gives_its_sources_back_at_the_next_launch_without_a_word() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("journal");
+    let source = dir.path().join("source.mp4");
+    std::fs::write(&source, b"the person's footage").unwrap();
+    let jobs = owner(&root);
+    let delivery = jobs.prepare_delivery("told-failure".into(), "original-project".into(), dir.path().join("render.partial").to_string_lossy().into(),
+      dir.path().join("render.mp4").to_string_lossy().into(), DeliverySource::Render { paths: vec![source.to_string_lossy().into()] }).unwrap();
+    assert!(jobs.fail_delivery(&delivery.id).unwrap());
+    assert!(jobs.told_delivery(&delivery.id).unwrap());
+    let reopened = owner(&root);
+    let remove = || std::fs::remove_file(&source).map_err(|error| error.to_string());
+    assert!(reopened.with_unleased_path(&source, remove).is_err());
+    assert!(reopened.recover_exports().is_empty());
+    assert!(reopened.list().is_empty());
+    assert!(reopened.delivery_list()[0].followups_done);
+    assert!(!Path::new(&delivery.stage_path).exists());
+    reopened.with_unleased_path(&source, remove).unwrap();
   }
   #[test]
   fn completed_render_cannot_be_readmitted_as_a_new_producer() {

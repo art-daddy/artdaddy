@@ -41,7 +41,7 @@ const sample: ExportCalibration = {
   revision: EXPORT_SPEED_REVISION,
   elapsedSeconds: 16,
   finalBytes: 2_400_000,
-  memoryBytes: null,
+  memoryBytes: 9e8,
   temporaryBytes: null,
 };
 
@@ -52,7 +52,9 @@ beforeEach(() => {
 describe("local export calibration records", () => {
   it("bounds successful measurements without discarding unknown resource values", () => {
     for (let index = 0; index < 40; index++)
-      useExportJob.getState().rememberCalibration({ ...sample, elapsedSeconds: index + 1 });
+      useExportJob
+        .getState()
+        .rememberCalibration({ ...sample, memoryBytes: null, elapsedSeconds: index + 1 });
     expect(useExportJob.getState().calibrations).toHaveLength(24);
     expect(useExportJob.getState().calibrations[23]).toMatchObject({
       elapsedSeconds: 40,
@@ -129,7 +131,7 @@ describe("local export calibration records", () => {
         const kept = useExportJob.getState().calibrations.at(-1)!;
         expect(kept.elapsedSeconds).toBe(16);
         expect(JSON.stringify(kept)).not.toContain(secret);
-        expect(kept.memoryBytes).toBeNull();
+        expect(kept.memoryBytes).toBe(9e8);
       }),
       { numRuns: 40 },
     );
@@ -567,6 +569,35 @@ describe("a measurement a later one shows many times too slow", () => {
     vi.resetModules();
     const alone = (await import("./exportJob")).useExportJob;
     expect(alone.getState().calibrations).toEqual([measured, stalled]);
+  });
+
+  // An older build learned, for an export it finished after the app had been closed, the time from when it was asked for to that later start
+  // (art-daddy/backlog#365: 1 h 2 min for an export of 9 s). Every export the app watched measured its memory, so a time saved with neither a
+  // memory peak nor a watch's word is one nobody watched. What the file weighed is true all the same.
+  it("does not believe a saved time nobody watched, and still knows what its file weighed (art-daddy/backlog#365)", async () => {
+    localStorage.clear();
+    const seen = { ...sample, encoder: "x264-crf" as const };
+    const unseen = { ...seen, memoryBytes: null, elapsedSeconds: 3735.9 };
+    const estimate = async (saved: ExportCalibration[]) => {
+      localStorage.setItem("artdaddy-export-calibration-v4", JSON.stringify(saved));
+      vi.resetModules();
+      const { calibrations } = (await import("./exportJob")).useExportJob.getState();
+      return estimateExportFromHistory(
+        sample.workload,
+        sample.output,
+        sample.quality,
+        sample.engine,
+        calibrations,
+        "x264-crf",
+      );
+    };
+    const size = (await estimate([seen])).finalBytes;
+    expect(await estimate([seen])).toMatchObject({ seconds: 16 });
+    expect(await estimate([unseen])).toMatchObject({ seconds: null, finalBytes: size });
+    expect(await estimate([seen, unseen])).toMatchObject({ seconds: 16, finalBytes: size });
+    // One the app did watch keeps its time, whatever it could not measure.
+    const watched = { ...unseen, elapsedSeconds: 40, timing: "watched" as const };
+    expect(await estimate([watched])).toMatchObject({ seconds: 40 });
   });
 
   // QA's row N (art-daddy/backlog#366): a learned time that its run's standstill explains is disproved by a faster run of its kind,

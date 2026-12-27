@@ -279,8 +279,9 @@ export interface ExportCalibration {
   /** What its TIME is worth to the estimate (art-daddy/backlog#366); everything else it measured (the memory peak and the rung the plan
    *  reads, the temporary space, the file's size) is worth the same whatever this says. `watched`: the run's watch saw it working from its
    *  start to its end, so its time is this PC's pace (every measurement learned since that rule). `disproved`: a later export of its kind
-   *  took less than an {@link OUTRUN_FACTOR}th of the time it says, and nothing it measured explains that (see {@link disproves}), so the
-   *  estimate does not read its time. Absent: saved before that rule, and nothing has disproved it. */
+   *  took less than an {@link OUTRUN_FACTOR}th of the time it says, and nothing it measured explains that (see {@link disproves}), or an
+   *  older build saved it for a run nobody watched (store/exportJob.ts), so the estimate does not read its time. Absent: saved before that
+   *  rule, and nothing has disproved it. */
   readonly timing?: CalibrationTiming;
   /** For a measurement learned under that rule: its run's longest standstill, in seconds, when it stood still that long at all
    *  (exportTrace.ts `STANDSTILL_SECONDS`; the time before its first picture counts), its processes busy or unread. A standstill can
