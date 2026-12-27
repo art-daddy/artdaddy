@@ -591,8 +591,11 @@ async function phaseB(q, capMs) {
   let lastProgress = Date.now();
   let best = 0;
   const done = new Set();
+  // Each step runs once enough thumbnails are in, or after this long, whichever comes first.
+  const DUE = { place: 25_000, scroll: 45_000, listView: 75_000, hideShow: 100_000, folder: 125_000, awayAndBack: 150_000 };
   const at = async (name, fraction, drawn, fn) => {
-    if (done.has(name) || drawn < fraction * 200) return;
+    const due = drawn >= fraction * 200 || Date.now() - t0 >= DUE[name];
+    if (done.has(name) || !due || drawn < (name === "place" ? 2 : 1)) return;
     done.add(name);
     const t = Date.now();
     try {
@@ -759,23 +762,25 @@ async function withApp(label, pageRoot, fn) {
   }
 }
 const min = (m) => m * 60_000;
-const cap = (reserve) => Math.min(min(10), Math.max(min(3), left() - min(reserve)));
+// One window for every big import, so head and base are watched for as long as each other.
+const watch = Math.round(Math.min(min(7), Math.max(min(3), left() * 0.18)));
+results.watchMs = watch;
 
 await withApp("head", appLane.root, async (q, b) => {
-  b.big = await phaseB(q, cap(24));
+  b.big = await phaseB(q, watch);
   save();
   await phaseA(q, b.scenarios);
 });
 if (left() > min(5))
   await withApp("base", BASE, async (q, b) => {
-    b.big = await phaseB(q, cap(8));
+    b.big = await phaseB(q, watch);
     save();
     await phaseA(q, b.scenarios);
   });
 for (const [label, root] of [["base2", BASE], ["head2", appLane.root]]) {
-  if (left() > min(9))
+  if (left() > watch + min(2))
     await withApp(label, root, async (q, b) => {
-      b.big = await phaseB(q, cap(1));
+      b.big = await phaseB(q, watch);
     });
 }
 results.endedAt = new Date().toISOString();
