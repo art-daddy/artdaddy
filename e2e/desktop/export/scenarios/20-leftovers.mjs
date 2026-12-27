@@ -125,6 +125,18 @@ async function latestRow(t, name) {
   return rows.at(-1) ?? null;
 }
 
+/** Wait for `look` while `name`'s export runs: once it has ended there is nothing left to see. */
+async function whileRunning(t, name, what, look) {
+  return waitFor(what, async () => {
+    await answerQuestion(t);
+    const v = await look();
+    if (v) return v;
+    const state = (await latestRow(t, name))?.state;
+    if (ENDED.includes(state)) throw new Error(`${name} ended (${state}) before ${what} was seen`);
+    return null;
+  }, 900_000, 300);
+}
+
 /** The scratch folders made since `arena` began watching that are still there, with their sizes. */
 function left(arena) {
   arena.look();
@@ -143,7 +155,8 @@ function filesUnder(dir) {
     const full = path.join(dir, e.name);
     if (e.isDirectory()) return filesUnder(full);
     try {
-      return [{ file: full, bytes: statSync(full).size }];
+      const s = statSync(full);
+      return [{ file: full, bytes: s.size, mtime: s.mtimeMs }];
     } catch {
       return [];
     }
@@ -154,7 +167,7 @@ function filesUnder(dir) {
 function leftFiles(arena, skip = new Set()) {
   return left(arena)
     .filter((f) => !skip.has(f.name))
-    .flatMap((f) => filesUnder(path.join(arena.dir, f.name)).map((x) => ({ file: path.relative(arena.dir, x.file), mb: mb(x.bytes), bytes: x.bytes })));
+    .flatMap((f) => filesUnder(path.join(arena.dir, f.name)).map((x) => ({ file: path.relative(arena.dir, x.file), mb: mb(x.bytes), bytes: x.bytes, mtime: x.mtime })));
 }
 
 /** Rendered parts (segments, sound, producers) among `files`. */
@@ -179,7 +192,8 @@ async function watch(t, names, { feed, arena, ms = 20 * 60_000, onLook = null, r
       if (r && ENDED.includes(r.state) && record.ends[name] === undefined) record.ends[name] = performance.now();
     }
     if (onLook && (await onLook()) === "stop") break;
-    if (names.every((n) => record.ends[n] !== undefined)) break;
+    // The latest row of each: an export the app starts again is not ended yet.
+    if (names.every((n) => record.ends[n] !== undefined && ENDED.includes(record.rows[n]?.state))) break;
     if (performance.now() - t0 > ms) {
       t.note(`gave up after ${ms} ms: ${JSON.stringify(record.rows)}`);
       break;
@@ -191,6 +205,17 @@ async function watch(t, names, { feed, arena, ms = 20 * 60_000, onLook = null, r
 }
 
 const newRecord = () => ({ rows: {}, ends: {}, procs: {}, scratchPeakMB: {}, jobs: null });
+
+/** Delete checked exports (gigabytes of them). The app may still hold one open for its library: it stays until the app is closed. */
+function discard(t, files) {
+  for (const f of files) {
+    try {
+      rmSync(f, { force: true });
+    } catch (e) {
+      t.note(`left ${path.basename(f)} on disk (${e.code}); the app still has it open`);
+    }
+  }
+}
 
 function save(t, record, extra = {}) {
   writeFileSync(path.join(t.dir, "q331.json"), JSON.stringify({ ...record, ...extra }, null, 2));
@@ -271,7 +296,7 @@ async function budget(t) {
     save(t, record);
     await t.shot("budget").catch(() => {});
     await closeDialog(t);
-    for (const f of [first, second]) rmSync(f, { force: true });
+    discard(t, [first, second]);
   }
 }
 
@@ -298,7 +323,8 @@ async function endsBadly(t, how) {
     t.check("the project was replaced by a 3 s red clip for the second export", removed?.ok !== false && added?.ok !== false && !added?.error, JSON.stringify(added).slice(0, 200));
     await queueByMcp(t, client, second);
     // Act once two of the four segments are done, so the first export has parts in its scratch.
-    const late = await waitFor("the first export's third segment", async () => (await answerQuestion(t), feed.of(t.pid).find((x) => x.role === "segment" && x.index >= (how === "refused-join" ? 3 : 2))), 900_000, 300);
+    const late = await whileRunning(t, a, "the first export's third segment", () =>
+      feed.of(t.pid).find((x) => x.role === "segment" && x.index >= (how === "refused-join" ? 3 : 2)));
     const scratchNow = left(arena);
     t.note(`${how}: with segment ${late.index} running, the scratch holds ${JSON.stringify(scratchNow)}`);
     if (how === "cancel") {
@@ -367,7 +393,7 @@ async function endsBadly(t, how) {
     feed.stop();
     save(t, record, { sourceBytes: bytes });
     await closeDialog(t);
-    for (const f of [first, second]) rmSync(f, { force: true });
+    discard(t, [first, second]);
   }
 }
 
@@ -381,10 +407,10 @@ async function restart(t) {
   const [a, b] = [path.basename(first), path.basename(again)];
   const record = newRecord();
   const arena = arenaWatch(arenaDir(), isRender);
-  let feed = processFeed(500);
+  const feed = processFeed(500);
   try {
     await exportByDialog(t, first);
-    await waitFor("the third segment", async () => (await answerQuestion(t), feed.of(t.pid).some((x) => x.role === "segment" && x.index >= 2)), 900_000, 300);
+    await whileRunning(t, a, "the third segment", () => feed.of(t.pid).some((x) => x.role === "segment" && x.index >= 2));
     const before = left(arena);
     const beforeFiles = leftFiles(arena);
     const oldPid = t.pid;
@@ -395,6 +421,8 @@ async function restart(t) {
     await sleep(2000);
     while (feed.of(oldPid).length && performance.now() - t0 < 30_000) await sleep(500);
     t.note(`ffmpeg of the ended app ${Math.round(performance.now() - t0)} ms after it ended: ${feed.of(oldPid).length}`);
+    const killed = new Set(before.map((f) => f.name));
+    const relaunchedAt = Date.now();
     const relaunch = await t.app.launch("after crash");
     t.time("q331.restart.relaunch-to-menu", relaunch.ms);
     await sleep(10_000);
@@ -402,8 +430,10 @@ async function restart(t) {
     const afterFiles = leftFiles(arena);
     const freed = before.reduce((s, f) => s + f.mb, 0) - afterStart.reduce((s, f) => s + f.mb, 0);
     t.note(`before the crash ${JSON.stringify(before)}; 10 s after the next start ${JSON.stringify(afterStart)}; freed ${freed} MB`);
-    t.check("after the next start, before any new export, the killed export's rendered parts are gone from the scratch", parts(afterFiles).length === 0, JSON.stringify(parts(afterFiles)));
-    const killed = new Set(before.map((f) => f.name));
+    // The app may already be rendering the killed export again, into the same folder: only parts written before this start count.
+    const old = parts(afterFiles).filter((f) => killed.has(f.file.split(path.sep)[0]) && f.mtime < relaunchedAt);
+    t.check("after the next start, no rendered part written before it is left in the scratch", old.length === 0,
+      JSON.stringify(old.map((f) => `${f.file} ${f.bytes} B`)));
     await t.d.key("Escape");
     await t.d.clickText(`sweep_qa-export ${label}`, { sel: "button", ms: 30_000 });
     await t.d.waitFor("!!document.querySelector('[data-track-id]')", 60_000);
@@ -415,16 +445,19 @@ async function restart(t) {
     record.afterStart = afterStart;
     record.card = card;
     record.rowsAfterStart = rows;
-    feed.stop();
-    feed = processFeed(500);
-    // Whatever the app does with the killed export (recovers it or says it failed), a new export must work.
+    // Whatever the app does with the killed export (recovers it or says it failed), it ends; then a new export must work.
+    const recovering = (Array.isArray(rows) && rows.some((r) => !ENDED.includes(r.state))) || feed.of(t.pid).length > 0;
+    if (recovering) {
+      await watch(t, [a], { feed, arena, record });
+      t.check("the export the app took over ended", ENDED.includes(record.rows[a]?.state), about(record.rows[a]));
+      await closeDialog(t);
+    }
     await exportByDialog(t, again);
-    const names = Array.isArray(rows) && rows.some((r) => !ENDED.includes(r.state)) ? [a, b] : [b];
-    await watch(t, names, { feed, arena, record });
+    await watch(t, [b], { feed, arena, record });
     t.check("a new export after the restart finished", record.rows[b]?.state === "done", about(record.rows[b]));
-    if (names.includes(a)) t.check("the export the app took over ended", ENDED.includes(record.rows[a]?.state), about(record.rows[a]));
     if (record.rows[b]?.state === "done") delivered(t, "the new export", again, 144);
-    await nothingLeft(t, "after the restart", arena, out, feed, killed);
+    const recovered = record.rows[a]?.state === "done";
+    await nothingLeft(t, "after the restart", arena, out, feed, recovered ? new Set() : killed);
     record.killedLeft = leftFiles(arena).filter((f) => killed.has(f.file.split(path.sep)[0]));
     t.note(`of the killed export's folder, after the new export: ${JSON.stringify(record.killedLeft.map((f) => `${f.file} ${f.bytes} B`))}`);
     t.check("the killed export left no broken file at its destination", !existsSync(first) || decodesCleanly(first).ok, existsSync(first) ? "a file that decodes" : "no file");
@@ -432,7 +465,7 @@ async function restart(t) {
     feed.stop();
     save(t, record);
     await closeDialog(t);
-    for (const f of [first, again]) rmSync(f, { force: true });
+    discard(t, [first, again]);
   }
 }
 
@@ -478,7 +511,7 @@ async function healthy(t) {
     feed.stop();
     save(t, record, { staged: [...staged].sort() });
     await closeDialog(t);
-    rmSync(dest, { force: true });
+    discard(t, [dest]);
   }
 }
 
@@ -516,11 +549,10 @@ async function held(t) {
     await client.call("add_clips", { entries: [{ media_ref: red, timeline_in: 0, with_audio: true }] });
     await queueByMcp(t, client, second);
     // Hold the first segment once it is finished.
-    const seg0 = await waitFor("segment 0 to finish", async () => {
-      await answerQuestion(t);
+    const seg0 = await whileRunning(t, a, "segment 0 finished", () => {
       if (feed.of(t.pid).some((x) => x.role === "segment" && x.index === 0)) return null;
       return leftFiles(arena).filter((f) => path.basename(f.file) === "seg0.nut" && f.bytes > 0).map((f) => path.join(arena.dir, f.file))[0] ?? null;
-    }, 900_000, 300);
+    });
     hold = await holdOpen(seg0);
     t.note(`held ${seg0} open (${mb(statSync(seg0).size)} MB)`);
     await watch(t, [a, b], { feed, arena, record });
@@ -546,7 +578,7 @@ async function held(t) {
     feed.stop();
     save(t, record);
     await closeDialog(t);
-    for (const f of [first, second]) rmSync(f, { force: true });
+    discard(t, [first, second]);
   }
 }
 
