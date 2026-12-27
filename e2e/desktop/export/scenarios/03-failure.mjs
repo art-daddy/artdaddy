@@ -12,7 +12,9 @@ import {
   openExportDialog,
   place,
   pressInDialog,
+  saveAsAsync,
   startExport,
+  underWay,
   waitForEnd,
 } from "../journey.mjs";
 import { decodesCleanly, endCardSeconds, partialsIn, probe, sha256 } from "../media.mjs";
@@ -57,11 +59,17 @@ export const scenarios = [
       const oldHash = await sha256(file);
 
       await openExportDialog(t.d);
-      const { savedAt } = await startExport(t.d, t.pid, file, { overwrite: true });
+      await pressInDialog(t.d, "Export");
+      const saving = saveAsAsync(t.pid, file, { overwrite: true });
       // While it renders, another program opens the old video and will not share it (a player, a sync client).
+      // Watched while the Save As script finishes, so the hold starts once it renders, not before it.
+      await underWay(t.d);
       const lock = await lockFile(file);
       let end;
       try {
+        const asked = await saving;
+        if (!asked.ok) throw new Error(`Save As: ${asked.reason ?? JSON.stringify(asked)}`);
+        const savedAt = performance.now();
         end = await waitForEnd(t.d, { ms: 180_000 });
         t.time("export.failure.save-to-failed", performance.now() - savedAt, {
           timelineSeconds: seconds,

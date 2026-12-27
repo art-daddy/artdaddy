@@ -27,6 +27,7 @@ import {
   pressInDialog,
   saveAsAsync,
   startExport,
+  underWay,
   waitForEnd,
 } from "../journey.mjs";
 import { decodesCleanly, endCardSeconds, partialsIn, probe, sha256 } from "../media.mjs";
@@ -197,18 +198,6 @@ function readOnly(file) {
   return async () => {
     if (existsSync(file)) run("attrib.exe", ["-R", file]);
   };
-}
-
-/** Wait until the render is under way (or already over). */
-async function underWay(d, ms = 90_000) {
-  const end = Date.now() + ms;
-  for (;;) {
-    const s = await dialogState(d);
-    if (["Done", "Failed", "Cancelled"].includes(s.status)) return s;
-    if (typeof s.bar === "number" && s.bar >= 3) return s;
-    if (Date.now() > end) return s;
-    await sleep(150);
-  }
 }
 
 /** One export to `file` from the dialog. `during` puts a cause on while it renders and returns how to take it off.
