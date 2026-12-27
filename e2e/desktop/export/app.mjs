@@ -167,13 +167,22 @@ export class App {
     const d = await connectPage(CDP_PORT, 90_000, () => !this.running());
     // Kept before the menu shows, so a clean-up after a start that never finished can still reach the page.
     this.d = d;
-    await d.waitFor(
-      `[...document.querySelectorAll('button')].some(b => (b.innerText ?? '').trim() === 'File')`,
-      menuMs,
-    );
+    const menu = `[...document.querySelectorAll('button')].some(b => (b.innerText ?? '').trim() === 'File')`;
+    const until = Date.now() + menuMs;
+    for (;;) {
+      try {
+        await this.d.waitFor(menu, Math.min(45_000, Math.max(1000, until - Date.now())));
+        break;
+      } catch (e) {
+        if (Date.now() >= until || !this.running()) throw e;
+        // One call over 30 s closes the CDP connection (a busy PC compiling the page): connect again and keep waiting.
+        this.d.close();
+        this.d = await connectPage(CDP_PORT, 60_000, () => !this.running());
+      }
+    }
     const ms = Math.round(performance.now() - t0);
     this.launches.push({ label, pid: child.pid, ms, at: new Date().toISOString() });
-    return { d, ms };
+    return { d: this.d, ms };
   }
 
   /** The page driver, connected again when the CDP transport has closed itself: scripts/cdp.mjs closes the connection
