@@ -3,27 +3,28 @@
 // an export whose graph also reads a clip that has already ended stopped there for good. So an export gives a clip that meets a change a graph of its
 // own for the work up to its box (render.ts, the clip loop's `own`), and ffmpeg builds only that one again. This module finds those clips: it reads
 // their files when a deliverable is loaded (render.ts `loadForRender`), beside the sources' decoded frames (decodedFrames.ts), and keeps what it found
-// on the render's copy of each clip. It never refuses an export: a clip whose file did not answer in time is taken to meet a change.
+// on the render's copy of each clip. It never refuses an export, and a clip whose file did not answer in time, or whose file's end it could not
+// tell, keeps the one graph.
 //
 // A picture changes only at a key frame, so only key frames are read, and only round the seconds the clips use. Where the codec writes the picture's
 // shape in a header of its own the headers are compared, and only round a header that changed are key frames decoded: ten minutes of 4K HEVC that
 // never changes take about two seconds, and took 44 with its key frames decoded. A header can change and the picture not (a new level): that is no
-// change. Where the read cannot tell (a failed or timed-out read, a changed header whose picture was not decoded), the clips there are taken to meet
-// a change of size. Not followed: a file made of key frames alone (ProRes, a camera's intra modes: every frame would have to be read), a VP9 stream
-// that changes its size between two key frames, and an AV1 one that does without a new sequence header.
+// change. Where the key frames' read cannot tell (a failed read, a changed header whose picture was not decoded) and the pictures are still listed,
+// the clips there are taken to meet a change of size. Not followed: a file made of key frames alone (ProRes, a camera's intra modes: every frame
+// would have to be read), a VP9 stream that changes its size between two key frames, and an AV1 one that does without a new sequence header.
 import type { ClientToolContext } from "../tools/context";
 import type { CommandResult, CommandRunner } from "../tools/command";
-import { forEachVideoSource, stampOf, videoSources } from "./decodedFrames";
+import { forEachVideoSource, stampOf } from "./decodedFrames";
 import { STOPPED_COMMAND, readForExport, type ReadStop } from "./exportReads";
-import type { Clip, Timeline } from "./model";
+import type { Timeline } from "./model";
 
-/** The field of a render's clip copy that says its file changes its picture where the clip reads it, or did not say (absent: it does not, or its
- *  changes are not followed). Never written to the project. */
+/** The field of a render's clip copy that says its file changes its picture where the clip reads it, or that the read could not tell (absent: it
+ *  does not, its changes are not followed, or its file did not answer). Never written to the project. */
 export const PICTURE_CHANGE_FIELD = "picture_change";
 
 export interface PictureChange {
   /** The second of the file its pictures are taken up to, just before the last one's end, when the clip reads on past that; null when the file goes
-   *  on, or nobody could tell. */
+   *  on past the clip. Where that is not known, the clip gets no mark. */
   ends: number | null;
   /** False when the clip sees its picture at one size: its format or colour changes there, or the size changes only just before or after. */
   resizes: boolean;
@@ -420,15 +421,15 @@ async function readKeyFrames(
   return { ...found, latest: Math.max(...found.seen), unsure: [] };
 }
 
-/** For each of the clips that play `spans` of a file, the change it meets or null, and whether the read could tell them all; null when the file's
- *  pictures were not listed. */
+/** For each of the clips that play `spans` of a file, the change it meets or null (undefined: where the file's pictures end for it is not known), and
+ *  whether the read could tell them all; null when the file's pictures were not listed. */
 async function changesIn(
   runner: CommandRunner,
   path: string,
   facts: FileFacts,
   spans: readonly Span[],
   stop: ReadStop,
-): Promise<{ changes: (PictureChange | null)[]; sure: boolean } | null> {
+): Promise<{ changes: (PictureChange | null | undefined)[]; sure: boolean } | null> {
   const keys = await readKeyFrames(runner, path, facts, stretchesToRead(spans), stop);
   const sure = keys.unsure.length === 0;
   const untold = ({ from, to }: Span): boolean =>
@@ -463,34 +464,40 @@ async function changesIn(
   if (!listed) return null;
   const times = listed.map(({ from }) => from);
   let last = latest(listed);
-  if (last && last.to < end) {
+  if (!last || last.to < end) {
     // The file's last picture, or the last before a pause longer than the list went on for (a call, a still screen): read from it to the file's end.
-    // A count of pictures ran out first where key frames are far apart: the read starts at the key frame before it.
-    const rest = await pictures([`${at(last.from)}%`]);
-    if (!rest) return null;
-    last = latest(rest);
+    // A count of pictures ran out first where key frames are far apart: the read starts at the key frame before it. A file that lists nothing from
+    // past its last picture (FLV): from the last key frame found. The end is far past any file's, never left out: the app's ffprobe takes a missing
+    // one from memory it never set, so it can list nothing, or stop partway, and still say it worked.
+    const from = last?.from ?? Math.max(0, keys.latest);
+    const rest = await pictures([`${at(from)}%+100000000`]);
+    last = rest && latest(rest);
+    // A read from a picture that lists neither it nor a later one failed.
+    if (!last || last.from < from - 0.002) return null;
   }
+  const final = last;
   // A file joined byte by byte (transport streams, MPEG) starts its clock again at the join. ffmpeg plays on from there and ffprobe's list does not, so
-  // its last picture comes before a key frame ffmpeg found: the file goes on, nobody knows for how long.
-  if (last && keys.latest > last.from + facts.frame / 2) last = null;
-  const changes = spans.map((span) =>
-    meets(span) && (shows(keys.seen, span) || shows(times, span))
-      ? {
-          ends: last && last.to < span.to ? justBeforeEnd(last) : null,
-          // A size change the clip does not play across (its own end lands on it) leaves it one size. Where the read could not tell, it has one.
-          resizes:
-            untold(span) ||
-            keys.resizes.some((at) => at > span.from + 0.001 && at < span.to - 0.000002),
-          sameShape: !untold(span) && oneShape(keys.sizes),
-        }
-      : null,
-  );
+  // its last picture comes before a key frame ffmpeg found: the file goes on, nobody knows for how long. Only a clip that ends by that key frame is
+  // known to have pictures to its end.
+  const further = keys.latest > final.from + facts.frame / 2;
+  const changes = spans.map((span) => {
+    if (!meets(span) || !(shows(keys.seen, span) || shows(times, span))) return null;
+    if (further && span.to > keys.latest + facts.frame) return undefined;
+    return {
+      ends: !further && final.to < span.to ? justBeforeEnd(final) : null,
+      // A size change the clip does not play across (its own end lands on it) leaves it one size. Where the read could not tell, it has one.
+      resizes:
+        untold(span) ||
+        keys.resizes.some((at) => at > span.from + 0.001 && at < span.to - 0.000002),
+      sameShape: !untold(span) && oneShape(keys.sizes),
+    };
+  });
   return { changes, sure };
 }
 
 /** For each of the clips that play `spans` of the file at `path`, the change of its picture it meets; null: the file does not change there, or its
- *  changes are not followed (above); undefined: the file did not answer. Answered from the cache while the file keeps its size; only a read that
- *  could tell is kept, so one that failed or ran out of time is made again next time. */
+ *  changes are not followed (above); undefined: the file did not answer, or where its pictures end is not known. Answered from the cache while the
+ *  file keeps its size; only a read that could tell is kept, so one that failed or ran out of time is made again next time. */
 export async function readPictureChanges(
   ctx: Pick<ClientToolContext, "store" | "runner">,
   path: string,
@@ -515,6 +522,7 @@ export async function readPictureChanges(
   const answers = new Map<string, PictureChange | null>();
   const read = fresh.length > 0 ? await changesIn(ctx.runner, path, facts, fresh, stop) : null;
   read?.changes.forEach((change, i) => {
+    if (change === undefined) return;
     answers.set(keyOf(fresh[i]), change);
     if (read.sure) clips.set(keyOf(fresh[i]), change);
   });
@@ -525,15 +533,13 @@ export async function readPictureChanges(
 }
 
 /** Keeps on the render's copy of each video clip the change of its file's picture that it meets (`picture_change`), after the sources are resolved to
- *  paths. Every read ends at `stop` (the load's deadline or the export's Cancel; both required). A clip whose file did not answer by then is taken to
- *  meet one: its own graph gives the same pictures where the file does not change, and without it an export of one that does could say Done with
- *  wrong ones. */
+ *  paths. Every read ends at `stop` (the load's deadline or the export's Cancel; both required). A clip whose file did not answer by then keeps the
+ *  one graph: nobody knows where its file's pictures end, so a graph of its own would hold the last one past them, where the export shows black. */
 export async function notePictureChanges(
   ctx: Pick<ClientToolContext, "store" | "runner">,
   timeline: Timeline,
   stop: ReadStop,
 ): Promise<void> {
-  const answered = new Set<Clip>();
   await forEachVideoSource(timeline, stop, async (path, clips) => {
     const spans = clips.map((clip) => ({
       from: Number(clip.source_in) || 0,
@@ -542,15 +548,7 @@ export async function notePictureChanges(
     const read = () => readPictureChanges(ctx, path, spans, stop);
     const changes = await readForExport(stop, read, null);
     changes?.forEach((change, i) => {
-      if (change === undefined) return;
-      answered.add(clips[i]);
       if (change) clips[i][PICTURE_CHANGE_FIELD] = change;
     });
   });
-  // A cancelled export is refused by whoever cancelled it.
-  if (stop.cancel?.aborted) return;
-  for (const clips of videoSources(timeline).values())
-    for (const clip of clips)
-      if (!answered.has(clip))
-        clip[PICTURE_CHANGE_FIELD] = { ends: null, resizes: true, sameShape: false };
 }

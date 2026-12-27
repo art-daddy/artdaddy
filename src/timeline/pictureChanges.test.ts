@@ -68,7 +68,18 @@ function pc(file: {
   bytes: number;
   broken?: boolean;
   late?: boolean;
-  fails?: "probe" | "header list" | "decode" | "garbled line" | "new picture";
+  fails?:
+    | "probe"
+    | "header list"
+    | "decode"
+    | "garbled line"
+    | "new picture"
+    | "picture list"
+    | "list to the end";
+  /** ffprobe lists nothing from past the last picture, as for an FLV. */
+  nothingPastEnd?: boolean;
+  /** Seconds of each piece of a file joined byte by byte: ffprobe's clock starts again with each, ffmpeg's runs on. */
+  pieces?: number;
 }) {
   const asked: string[] = [];
   /** The stretches its decoders hold at this moment, and the most at once. */
@@ -78,13 +89,13 @@ function pc(file: {
       asked.push(program);
       if (file.broken) return { code: 1, stdout: "", stderr: "Permission denied" };
       const { start, rate, pictures } = file.film;
-      const from = (second: number, late = false) => {
-        const keys = pictures.filter((p) => p.key);
+      const from = (second: number, late = false, of = pictures) => {
+        const keys = of.filter((p) => p.key);
         const key =
           late && second > 0
             ? keys.find((p) => p.at > second)
-            : (keys.filter((p) => p.at <= second + 1e-6).pop() ?? pictures[0]);
-        return key ? pictures.slice(pictures.indexOf(key)) : [];
+            : (keys.filter((p) => p.at <= second + 1e-6).pop() ?? of[0]);
+        return key ? of.slice(of.indexOf(key)) : [];
       };
       const option = (name: string) =>
         args.flatMap((arg, k) => (arg === name ? [args[k + 1]] : []));
@@ -137,15 +148,30 @@ function pc(file: {
         return { code: 0, stdout: "", stderr: lines.join("\n") };
       }
       if (file.fails === "probe") return { code: 0, stdout: "", stderr: "" };
+      if (file.fails === "picture list" && args.some((arg) => arg.startsWith("packet=pts_time")))
+        return { code: 1, stdout: "", stderr: "Invalid data" };
+      const { pieces } = file;
+      const probed = pieces
+        ? pictures.map((p) => ({
+            ...p,
+            at: p.at % pieces,
+            until: (p.at % pieces) + p.until - p.at,
+          }))
+        : pictures;
       const packets = option("-read_intervals")[0]
         .split(",")
         .flatMap((interval) => {
           const [first, last] = interval.split("%");
-          const rest = from(first === "" ? 0 : Number(first) - start);
-          if (last === "") return rest;
-          return last.startsWith("+#")
-            ? rest.slice(0, Number(last.slice(2)))
-            : rest.filter((p) => p.at + start < Number(last));
+          // The app's ffprobe takes a missing end from memory it never set, so such a list can come out empty.
+          if (last === "") return [];
+          const toEnd = last.startsWith("+") && !last.startsWith("+#");
+          if (toEnd && file.fails === "list to the end") return [];
+          const second = first === "" ? 0 : Number(first) - start;
+          if (file.nothingPastEnd && second > probed[probed.length - 1].at) return [];
+          const rest = from(second, false, probed);
+          if (last.startsWith("+#")) return rest.slice(0, Number(last.slice(2)));
+          const end = toEnd ? rest[0].at + Number(last) : Number(last) - start;
+          return rest.filter((p) => p.at < end);
         })
         .map(({ at, until, key }) => ({
           ...{ pts_time: (at + start).toFixed(6), duration_time: (until - at).toFixed(6) },
@@ -251,12 +277,24 @@ describe("the clips an export gives a graph of their own", () => {
     }
   });
 
-  it.each(["probe", "decode", "garbled line", "new picture"] as const)(
+  it.each(["decode", "garbled line", "new picture"] as const)(
     "are taken to meet a change of shape when a read cannot tell, and read again next time: %s",
     async (fails) => {
       const file: Parameters<typeof pc>[0] = { film: changingTo("d4"), bytes: 1, fails };
       const { ctx } = pc(file);
       expect(await marks(ctx, [{ from: 0, to: 2 }])).toEqual([twoShapes]);
+      file.fails = undefined;
+      expect(await marks(ctx, [{ from: 0, to: 2 }])).toEqual([oneShape]);
+    },
+  );
+
+  // Nobody knows where such a file's pictures end, so a graph of the clip's own would hold the last one past them (art-daddy/artdaddy#351).
+  it.each(["probe", "picture list"] as const)(
+    "keep the one graph where the read did not answer, and are read again next time: %s",
+    async (fails) => {
+      const file: Parameters<typeof pc>[0] = { film: changingTo("d4"), bytes: 1, fails };
+      const { ctx } = pc(file);
+      expect(await marks(ctx, [{ from: 0, to: 2 }])).toEqual([undefined]);
       file.fails = undefined;
       expect(await marks(ctx, [{ from: 0, to: 2 }])).toEqual([oneShape]);
     },
@@ -277,23 +315,23 @@ describe("the clips an export gives a graph of their own", () => {
     expect(await marks(ctx, [{ from: 39, to: 42 }])).toEqual([oneShape]);
   });
 
-  it("are read once for a file, again when it was replaced, and again when it did not answer: until then its clips get the graph", async () => {
-    const oneSize = filmOf([{ frames: 120, size: "a1" }]);
-    const file = { film: oneSize, bytes: 1, broken: true };
-    const { ctx, asked } = pc(file);
-    const whole = [{ from: 0, to: 2 }];
-    expect(await marks(ctx, whole)).toEqual([twoShapes]);
-    file.broken = false;
-    expect(await marks(ctx, whole)).toEqual([undefined]);
-    const reads = asked.length;
-    expect(await marks(ctx, whole)).toEqual([undefined]);
-    expect(asked).toHaveLength(reads);
+  it("are read once for a file, again when it was replaced, and again when it did not answer: until then its clips keep the one graph", async () => {
     const changing = filmOf([
       { frames: 30, size: "a1" },
       { frames: 90, size: "b2" },
     ]);
-    Object.assign(file, { film: changing, bytes: 2 });
+    const file = { film: changing, bytes: 1, broken: true };
+    const { ctx, asked } = pc(file);
+    const whole = [{ from: 0, to: 2 }];
+    expect(await marks(ctx, whole)).toEqual([undefined]);
+    file.broken = false;
     expect(await marks(ctx, whole)).toEqual([twoShapes]);
+    const reads = asked.length;
+    expect(await marks(ctx, whole)).toEqual([twoShapes]);
+    expect(asked).toHaveLength(reads);
+    Object.assign(file, { film: filmOf([{ frames: 120, size: "a1" }]), bytes: 2 });
+    expect(await marks(ctx, whole)).toEqual([undefined]);
+    expect(asked.length).toBeGreaterThan(reads);
   });
 
   it("see one size where the clip stops at the change or starts there, two where it plays across it", async () => {
@@ -359,15 +397,43 @@ describe("the clips an export gives a graph of their own", () => {
     expect(mark?.ends).toBeCloseTo(31, 2);
   });
 
-  it("are every video clip whose file the load had no time left to read, and none of a cancelled export", async () => {
-    const film = filmOf([{ frames: 60, size: "a1" }]);
+  it("know where their file ends where it lists nothing from past its last picture", async () => {
+    const film = filmOf([
+      { frames: 30, size: "a1" },
+      { frames: 60, size: "b2" },
+    ]);
+    const { ctx } = pc({ film, bytes: 1, nothingPastEnd: true });
+    const [mark] = await marks(ctx, [{ from: 0, to: 8 }]);
+    expect(mark?.ends).toBeCloseTo(3, 2);
+  });
+
+  it("are none past what is known of where the pictures end: a list to the end that lists nothing, or pieces joined byte by byte", async () => {
+    const film = filmOf([
+      { frames: 30, size: "a1" },
+      { frames: 30, size: "b2" },
+      { frames: 30, size: "a1" },
+    ]);
+    const failed = pc({ film, bytes: 1, fails: "list to the end" });
+    expect(await marks(failed.ctx, [{ from: 0, to: 8 }])).toEqual([undefined]);
+    __resetPictureChanges();
+    const joined = pc({ film, bytes: 1, pieces: 1 });
+    const spans = [
+      { from: 0, to: 1.5 },
+      { from: 0, to: 2.5 },
+    ];
+    // Only the clip that ends by the last key frame found, at 2 s, is known to have pictures to its end.
+    expect(await marks(joined.ctx, spans)).toEqual([twoShapes, undefined]);
+  });
+
+  it("are none where the load had no time left to read them, or the export was cancelled", async () => {
+    const film = changingTo("b2");
     const [over, open] = [AbortSignal.abort(), new AbortController().signal];
-    for (const [stop, mark] of [
-      [{ deadline: over, cancel: undefined }, twoShapes],
-      [{ deadline: open, cancel: over }, undefined],
-    ] as const) {
+    for (const stop of [
+      { deadline: over, cancel: undefined },
+      { deadline: open, cancel: over },
+    ]) {
       const { ctx, asked } = pc({ film, bytes: 1 });
-      expect(await marks(ctx, [{ from: 0, to: 1 }], stop)).toEqual([mark]);
+      expect(await marks(ctx, [{ from: 0, to: 2 }], stop)).toEqual([undefined]);
       expect(asked).toEqual([]);
     }
   });

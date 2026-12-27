@@ -15,6 +15,7 @@ import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { useExportJob } from "../store/exportJob";
+import type { CommandRunner } from "../tools/command";
 import { EXPORT_TOLERANCE, describe as told, difference, pool, within } from "../test/frameParity";
 import {
   ff,
@@ -69,6 +70,8 @@ interface Kind {
   sound?: number;
   /** Its pieces are joined byte by byte, so its clock starts again with each: only a clip from its first frame on knows where it is. */
   bytes?: true;
+  /** Its pictures begin after its sound's zero, so the frame at its first change still shows the size before. */
+  late?: true;
 }
 const x264 = (pixels = "yuv420p") => ["-c:v", "libx264", "-g", "15", "-pix_fmt", pixels];
 const KINDS: Record<string, Kind> = {
@@ -86,6 +89,13 @@ const KINDS: Record<string, Kind> = {
   "a transport stream": { ext: "ts", encode: () => x264() },
   "a transport stream joined byte by byte": { ext: "ts", encode: () => x264(), bytes: true },
   "sound that outlasts its picture": { ext: "mp4", encode: () => x264(), sound: 5 },
+  // Its list from past the last picture is empty, unlike MP4's. It has no edit list, so its pictures begin after zero and its change shows late.
+  "an FLV whose sound outlasts its picture": {
+    ext: "flv",
+    encode: () => x264(),
+    sound: 5,
+    late: true,
+  },
   hevc: {
     ext: "mp4",
     // Its headers beside every key frame, as a recorder writes them: a joined file keeps only the first piece's in its own header.
@@ -235,10 +245,11 @@ async function picturesOf(
   timeline: Timeline,
   engine: (typeof ENGINES)[number] = ENGINES[0],
   graphsInFiles = false,
+  runner: CommandRunner = nodeRunner,
 ): Promise<Buffer[]> {
   const dir = joinPath(ROOT, `run-${runs++}`);
   await fsp.mkdir(dir);
-  const ctx = mkCtx(dir);
+  const ctx = { ...mkCtx(dir), runner };
   await overwriteTimeline(ctx.store, timeline);
   const loaded = await loadForRender(ctx, "deliverable");
   if (!loaded.ok) throw new Error(JSON.stringify(loaded.result));
@@ -684,10 +695,37 @@ describe("art-daddy/backlog#1100: an export of a video whose picture changes siz
     expect(await blackFrom("changes")).toEqual(plain);
   });
 
+  it("is black past its pictures where a read of its file fails, as without the read", async () => {
+    // Three seconds of picture and five of sound. A graph of the clip's own would hold the last picture up to the clip's end, as nobody knows where
+    // the file's pictures end: the read's first question hangs until its deadline (a busy PC), or its list to the file's end comes out empty.
+    const failing: Record<string, CommandRunner["run"]> = {
+      "no answer": (program, args, ...rest) =>
+        args.includes("%+#16") ? new Promise(() => {}) : nodeRunner.run(program, args, ...rest),
+      "an empty list": async (program, args, ...rest) => {
+        const interval = args[args.indexOf("-read_intervals") + 1] ?? "";
+        return /^[^,]*%(\+\d+)?$/.test(interval)
+          ? { code: 0, stdout: '{"packets": []}', stderr: "" }
+          : nodeRunner.run(program, args, ...rest);
+      },
+    };
+    const shot = { plays: "sound that outlasts its picture", at: 0, frames: 150 };
+    for (const [how, run] of Object.entries(failing)) {
+      for (const version of ["changes", "wide"] as const) {
+        const timeline = timelineOf({ tracks: [[shot]] }, version);
+        const shown = await picturesOf(timeline, ENGINES[0], false, { run });
+        const black = shown.map((picture) => picture.every((value) => value < 8));
+        expect([how, version, black.length, black.indexOf(true), black.lastIndexOf(false)]).toEqual(
+          [how, version, 150, 90, 89],
+        );
+      }
+    }
+  });
+
   it("is followed in each kind of file", async () => {
     const shots = Object.keys(KINDS).map((plays, k): Shot => ({
       ...{ plays, from: KINDS[plays].bytes ? 0 : 15, at: 30 + 110 * k },
       frames: KINDS[plays].sound ? 110 : 60,
+      skip: KINDS[plays].late ? [15, 16] : undefined,
     }));
     await expectTwins({ tracks: [[{ plays: null, at: 0, frames: 30 }, ...shots]] });
   });

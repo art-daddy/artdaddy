@@ -224,7 +224,7 @@ export async function readFramesNow(
 }
 
 /** The video clips of `timeline` by the source each plays, after the sources are resolved to paths. */
-export function videoSources(timeline: Timeline): Map<string, Clip[]> {
+function videoSources(timeline: Timeline): Map<string, Clip[]> {
   const byPath = new Map<string, Clip[]>();
   for (const track of timeline.tracks ?? [])
     for (const clip of track.clips ?? []) {
