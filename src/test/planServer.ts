@@ -115,6 +115,8 @@ export class FakePlanServer {
   /** Every request the app sent it, in order, a lost one too, with the status the app was answered with: null when no
    *  whole answer of the service's came back. */
   readonly requests: { call: string; body?: Sample; got: number | null }[] = [];
+  /** The plan in each account it answered a read with, in order; null once the plan has ended. */
+  readonly answered: (string | null)[] = [];
   private readonly changes = new Map<string, Sample>();
   /** The requests whose payment page was taken back, unpaid, when a later change was made. */
   private readonly retired = new Set<string>();
@@ -302,6 +304,7 @@ export class FakePlanServer {
 
   private state(account: PlanAccount): Sample {
     const { plan, unpaid, scheduled, ending, renewsAt, credits } = account;
+    this.answered.push(plan);
     if (plan === null) return samples.state_returning;
     const paid = samples.state_subscribed;
     const waiting = this.listed(account);

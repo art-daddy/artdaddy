@@ -35,6 +35,7 @@ vi.mock("./renderer", () => ({
   PreviewRenderer: class {
     render = vi.fn();
     setTexture = vi.fn();
+    dropTextures = vi.fn();
     dispose = vi.fn();
     captureJpeg = vi.fn();
     hasTexture = vi.fn(() => false);

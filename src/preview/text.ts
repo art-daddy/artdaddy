@@ -3,6 +3,7 @@
 // thread and inside the preview worker). Browser-only (OffscreenCanvas is absent
 // in the unit-test DOM) so it's excluded from coverage; textKey is pure.
 import type { TextLayer } from "./scene";
+import { straightBitmap } from "./straightBitmap";
 
 /** Stable cache key for a rasterized text layer (text + style + box size). */
 export function textKey(t: TextLayer): string {
@@ -30,7 +31,7 @@ export function lineDirection(text: string): "ltr" | "rtl" {
   return "ltr";
 }
 
-export function rasterizeText(t: TextLayer): ImageBitmap | null {
+export async function rasterizeText(t: TextLayer): Promise<ImageBitmap | null> {
   const w = Math.max(1, Math.round(t.box.w));
   const h = Math.max(1, Math.round(t.box.h));
   const cv = new OffscreenCanvas(w, h);
@@ -134,7 +135,7 @@ export function rasterizeText(t: TextLayer): ImageBitmap | null {
     }
     y += lineH;
   }
-  return cv.transferToImageBitmap();
+  return straightBitmap(cv);
 }
 
 /** Where one wrapped line's karaoke sweep stands: the part of the line the sweep has reached (its characters that sit

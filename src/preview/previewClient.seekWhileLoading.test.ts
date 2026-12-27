@@ -23,6 +23,7 @@ vi.mock("./renderer", () => ({
     render = vi.fn((scene: unknown) => drawn.scenes.push(scene));
     setTexture = vi.fn();
     hasTexture = vi.fn(() => false);
+    dropTextures = vi.fn();
     captureJpeg = vi.fn(async () => new ArrayBuffer(0));
     dispose = vi.fn();
   },
