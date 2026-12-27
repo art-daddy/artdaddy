@@ -4200,7 +4200,7 @@ pub async fn jobs_copy_export(jobs: tauri::State<'_, Supervisor>, id: String) ->
 
 #[cfg(test)]
 mod export_delivery_tests {
-  mod finished_file;
+  pub(super) mod finished_file;
   mod landed;
   mod recovered_film;
   #[cfg(windows)]
@@ -10083,10 +10083,20 @@ mod tests {
   // art-daddy/backlog#604: what all exports hold together is limited, and an export's final file gets its share once, when it
   // starts. Each test runs two exports on the real filesystem, the second waiting in the line, and reads the second's share.
 
+  use super::export_delivery_tests::finished_file::{bundled, made};
+
   /// How long a test waits for what must come: only a hang reaches it.
   const HANG: std::time::Duration = std::time::Duration::from_secs(120);
   const PART: usize = 1_000_000;
-  const FILM: &[u8] = b"the whole film";
+
+  /// A real film of one picture: an export's last check reads its boxes, and after another launch it is played through.
+  fn film() -> &'static [u8] {
+    static FILM: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
+      let dir = tempfile::tempdir().unwrap();
+      made(dir.path(), &[&["-f", "lavfi", "-i", "color=s=16x16", "-frames:v", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p", "film.mp4"]])
+    });
+    &FILM
+  }
 
   /// What was logged while the tests ran: a test looks for a name only it uses.
   struct Log(Mutex<Vec<String>>);
@@ -10114,6 +10124,7 @@ mod tests {
 
   impl Spawner for Worker {
     fn identity(&self, program: &str) -> Result<ArtifactIdentity, String> { super::export_delivery_tests::NoSpawn.identity(program) }
+    fn worker_file(&self, _: &str) -> Option<PathBuf> { Some(bundled()) }
     fn spawn(&self, spec: &JobSpec, on_event: Arc<dyn Fn(ProcEvent) + Send + Sync>, space: Arc<Workspace>) -> Result<u32, String> {
       let id = spec.id.clone();
       if let Some((part, _)) = ScratchOutput::capture(spec, space.clone())? {
@@ -10147,9 +10158,9 @@ mod tests {
     /// A film that ends badly leaves nothing, as the app's writer does.
     fn end_film(&self, id: &str, well: bool) {
       let Film { stage, key, limit, charge, space } = self.films.lock().unwrap().remove(id).expect("a running final step");
-      if well { std::fs::write(&stage, FILM).unwrap(); } else { std::fs::remove_file(&stage).unwrap(); }
+      if well { std::fs::write(&stage, film()).unwrap(); } else { std::fs::remove_file(&stage).unwrap(); }
       charge.retain();
-      space.release(&key, limit - if well { FILM.len() as u64 } else { 0 }, u64::from(!well));
+      space.release(&key, limit - if well { film().len() as u64 } else { 0 }, u64::from(!well));
       space.settle_output_writer(&key);
       self.exit(id, if well { 0 } else { 1 });
     }
@@ -10204,7 +10215,7 @@ mod tests {
       if end == "well" {
         line.jobs.verify_delivery("first").unwrap();
         line.jobs.publish_delivery("first").unwrap();
-        assert_eq!(std::fs::read(line.dir.path().join("first.mp4")).unwrap(), FILM);
+        assert_eq!(std::fs::read(line.dir.path().join("first.mp4")).unwrap(), film());
       }
     }
   }
@@ -10252,7 +10263,7 @@ mod tests {
       worker.end_part("second");
       jobs.verify_delivery("first").unwrap();
       jobs.publish_delivery("first").unwrap();
-      assert_eq!(std::fs::read(line.dir.path().join("first.mp4")).unwrap(), FILM);
+      assert_eq!(std::fs::read(line.dir.path().join("first.mp4")).unwrap(), film());
       worker.limit("second")
     };
     for put_back in [false, true] {
