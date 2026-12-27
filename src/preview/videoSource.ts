@@ -19,6 +19,15 @@ import MP4Box, { type MP4ArrayBuffer, type MP4Info } from "mp4box";
 import type { PreviewFailure } from "../api/editorEvents";
 import { codecFamily, PreviewFailureError } from "./previewFailure";
 import { provenToReader } from "./decodeKinds";
+import type { WorkerWait } from "./firstPicture";
+import {
+  feedUntil,
+  HeldBack,
+  LOOKAHEAD,
+  MOST_KEPT,
+  REORDER_WINDOW,
+  shownLater,
+} from "./heldFrames";
 import { type Orientation, UPRIGHT, displaySize, mp4Orientation } from "./orientation";
 import { readRange } from "./rangeRead";
 
@@ -113,13 +122,16 @@ interface Pending {
   timer: ReturnType<typeof setTimeout> | undefined;
 }
 
-const BUFFER_CAP = 8; // max decoded frames held open at once — MUST stay under the
-// WebCodecs decoder's output-frame pool, else it stalls (preview freezes mid-clip)
 const PUMP_MARGIN = 12; // samples fed past the target to flush the reorder buffer
-const LOOKAHEAD = 4; // frames kept decoded ahead of the on-screen frame during playback
 export const INDEX_CHUNK = 1 << 20; // bytes per read while hunting the moov (Tauri caps a range at ~1 MB)
 export const INDEX_BUDGET = 64 << 20; // give up looking for an index after this much; a file whose
 // moov never appears is not decodable here anyway, and an unbounded hunt is the bug we are fixing
+/** A part of the file that could not be read is asked for again after this long, then after twice as long each time. The
+ *  draw loop asks 60 times a second: without a pause a drive that is gone would be asked as often. */
+const READ_AGAIN_MS = 250;
+const READ_AGAIN_MOST_MS = 8000;
+/** So many reads in a row that failed are a failure to report: one is a hiccup that the next makes good. */
+const READS_FAILED = 3;
 
 /** The clock a file's pictures are shown by: its ticks a second, the tick of its first picture, and the one its last
  *  picture ends at. */
@@ -175,22 +187,31 @@ export class VideoSource {
 
   // Persistent decode state: one running decoder + a bounded frame buffer.
   private decoder: VideoDecoder | null = null;
-  private buffer = new Map<number, VideoFrame>(); // timestamp(micros) -> frame
+  private buffer = new Map<number, VideoFrame>(); // timestamp(micros) -> frame, at most MOST_KEPT
   private fedIndex = -1; // last sample actually handed to the decoder
   private requestedIndex = -1; // last sample QUEUED for feeding; reads are async, so a pump
   // that scheduled from fedIndex would re-request the same span every frame
+  private wantedEnd = -1; // last sample the playhead needs NOW: what is queued past it is not handed over
   private feeding: Promise<void> = Promise.resolve();
-  private feedEpoch = 0; // bumped on restart/seek so in-flight reads drop their output
+  private feedEpoch = 0; // bumped when a run ends, so in-flight reads drop their output
+  /** Where the file could not be read last (a sample), when it is asked for again, and how many reads in a row that were.
+   *  A read that works ends it. */
+  private unread: { at: number; again: number; times: number } | null = null;
   private drainedRun = -1; // the feedEpoch whose run pump already drained at the stream's end
   private runStart = -1; // keyframe index the current run began at
   private pending: Pending | null = null;
   private maxOutputTs = -1; // highest presentation timestamp output in this run
-  private keepTs = -1; // ts currently wanted on screen; protected from lookahead eviction
+  private keepTs = -1; // ts currently wanted on screen; everything before it is closed
+  private askedAt = NaN; // the moment (seconds) last asked for, and the one keepTs is of
+  private keptAt = NaN;
+  private readonly held = new HeldBack(); // the pictures this file's decoder keeps back
+  private readonly over = new AbortController(); // aborted by close(): what is still being read is for nobody
 
-  /** `onFailure` hears a decoder that stopped with an error (the decoder reports it on its own, long after any call that
-   *  could have been given it). A failure to read the file is the rejection of `whenReady()`, with a typed reason.
+  /** `onFailure` hears what goes wrong later, long after any call that could have been given it: a decoder that stopped
+   *  with an error, a part of the film that cannot be read. A file that cannot be opened, or was closed before it was, is
+   *  the rejection of `whenReady()`, with a typed reason.
    *  `onUnreadable` hears a read of the frames that failed or came back short after that, for a caller with another file
-   *  to go on with (a lighter copy, whose original is there). Without it such a frame is not shown, and nothing said.
+   *  to go on with (a lighter copy, whose original is there).
    *  `clock` is the original's, for a lighter copy: its pictures are then shown at the original's own ticks, whatever the
    *  copy counts in, and end where the original's do. */
   constructor(
@@ -200,10 +221,32 @@ export class VideoSource {
     private readonly clock?: PictureClock,
   ) {
     this.ready = this.load();
+    this.ready.catch(() => undefined); // no error by itself: whoever waits for it hears it
   }
 
   whenReady(): Promise<void> {
     return this.ready;
+  }
+
+  /** What a picture that is not there yet waits for (firstPicture.ts). Safari's decoder counts what it
+   *  has been handed as begun, so there `decoder` is never the answer. */
+  get waitsFor(): WorkerWait {
+    if (!this.config) return "index";
+    const given = this.fedIndex - this.runStart + 1;
+    if (!this.decoder || given <= 0) return "read";
+    if (this.maxOutputTs >= 0) return "this_frame";
+    return this.decoder.decodeQueueSize >= given ? "decoder" : "first_frame";
+  }
+
+  /** How many pictures this file's decoder keeps back, as far as was learned. */
+  get keptBack(): number {
+    return this.held.count;
+  }
+
+  /** The picture the playhead is on, decoded or not: the timestamp it has. A closed decoder (a lighter copy that was
+   *  refused, until the original takes over) knows only the moment it was closed at: after a move none is right. */
+  get wants(): number {
+    return this.over.signal.aborted && this.askedAt !== this.keptAt ? NaN : this.keepTs;
   }
 
   private load(): Promise<void> {
@@ -287,6 +330,7 @@ export class VideoSource {
             );
             return;
           }
+          this.over.signal.throwIfAborted(); // closed meanwhile: it does not come back to life
           this.config = config;
           const own = clockOf(samples, this.timescale);
           const clock = this.clock ?? own;
@@ -311,7 +355,7 @@ export class VideoSource {
     start: number,
     end: number,
   ): Promise<{ bytes: Uint8Array; start: number; total: number }> {
-    return readRange(this.url, start, end);
+    return readRange(this.url, start, end, this.over.signal);
   }
 
   /** The stream's decoder description: its avcC, hvcC, vpcC or av1C payload, byte for byte as the file has it, taken
@@ -366,6 +410,7 @@ export class VideoSource {
       const req: Pending = { ts: targetTs, resolve, timer: undefined };
       this.pending = req;
       const end = Math.min(ti + PUMP_MARGIN, this.samples.length - 1);
+      this.wantedEnd = end;
       this.feedRange(this.fedIndex + 1, end);
       // Near the stream end the target may still be held in the reorder buffer — drain it
       // once the reads land. (flush requires a keyframe next, so the run is marked to restart.)
@@ -391,11 +436,14 @@ export class VideoSource {
    *  Restarts only on a backward seek or a jump into a different GOP. Pair with
    *  nearestFrame() + a render loop instead of awaiting frameAt() during playback. */
   pump(tSec: number): void {
+    this.askedAt = tSec;
     if (!this.config || this.samples.length === 0) return;
     const ti = this.targetIndex(tSec);
     this.keepTs = this.toMicros(this.samples[ti].cts);
+    this.keptAt = tSec;
     this.trimPast(); // free already-shown frames every tick so the decoder pool never fills
-    const end = Math.min(ti + LOOKAHEAD, this.samples.length - 1);
+    const end = feedUntil(this.samples, ti, this.heldBack() + LOOKAHEAD);
+    this.wantedEnd = end;
     if (this.buffer.has(this.keepTs) && this.fedIndex >= end) return; // target + lookahead ready
     const ki = this.keyframeBefore(ti);
     if (this.needsRestart(ti, this.keepTs, ki)) {
@@ -403,6 +451,26 @@ export class VideoSource {
     }
     this.feedRange(this.fedIndex + 1, end);
     if (end === this.samples.length - 1) this.drainAtEnd();
+  }
+
+  /** How many pictures this file's decoder keeps back, after one more look at it: what went in and has not come out,
+   *  once the decoder has taken everything it was handed. */
+  private heldBack(): number {
+    const { samples, decoder, fedIndex, runStart, held } = this;
+    const busy = !decoder || decoder.decodeQueueSize > 0 || this.requestedIndex > fedIndex;
+    if (busy || runStart < 0 || this.drainedRun === this.feedEpoch) return held.count;
+    let inside = 0;
+    let keyInside = false;
+    for (let i = fedIndex; i >= runStart; i--) {
+      const { cts, isSync } = samples[i];
+      if (i > runStart && cts < samples[runStart].cts) continue; // leads the run's keyframe: never went in (feedRange)
+      if (this.toMicros(cts) > this.maxOutputTs) {
+        inside++;
+        keyInside ||= isSync;
+      } else if (fedIndex - i > REORDER_WINDOW) break;
+    }
+    held.look(this.feedEpoch, inside, keyInside);
+    return held.count;
   }
 
   /** Once the stream's LAST sample is fed, drain the decoder. It holds the last frames back to put
@@ -416,6 +484,10 @@ export class VideoSource {
     this.drainedRun = run;
     void this.feeding.then(() => {
       if (run !== this.feedEpoch || !this.decoder) return; // superseded: a seek restarted the run
+      if (this.fedIndex < this.samples.length - 1) {
+        this.drainedRun = -1; // the playhead went back before the end was handed over: the run goes on
+        return;
+      }
       return this.decoder.flush().then(
         () => {
           if (run === this.feedEpoch) this.runStart = -1;
@@ -484,15 +556,18 @@ export class VideoSource {
 
   private ensureDecoder(): void {
     if (this.decoder) return;
-    this.decoder = new VideoDecoder({
-      output: (frame) => this.onOutput(frame),
+    // What a decoder says after it was let go is not this run's: its picture is closed, or nobody would close it.
+    const decoder: VideoDecoder = new VideoDecoder({
+      output: (frame) => (this.decoder === decoder ? this.onOutput(frame) : frame.close()),
       error: () => {
+        if (this.decoder !== decoder) return;
         this.onFailure?.("decoder_error");
         if (this.pending) this.settle(this.pending, null, false);
         this.disposeDecoder();
       },
     });
-    this.decoder.configure(this.config as VideoDecoderConfig);
+    this.decoder = decoder;
+    decoder.configure(this.config as VideoDecoderConfig);
     this.decoderStarts += 1;
     this.runStart = -1;
     this.fedIndex = -1;
@@ -500,13 +575,17 @@ export class VideoSource {
     this.maxOutputTs = -1;
   }
 
+  /** Whether the run there is cannot show sample `index`: it started after it, has given it out and let it go, or is
+   *  in another group. Or it was handed so much past it that its pictures would pile up behind this one: the playhead
+   *  came back before the decoder got to them. A new run decodes a few pictures instead, and those are never decoded. */
   private needsRestart(index: number, timestamp: number, keyframe: number): boolean {
     return (
       !this.decoder ||
       this.runStart < 0 ||
       index < this.runStart ||
       (!this.buffer.has(timestamp) && timestamp <= this.maxOutputTs) ||
-      keyframe > this.requestedIndex + 1
+      keyframe > this.requestedIndex + 1 ||
+      shownLater(this.samples, index, this.fedIndex) >= MOST_KEPT
     );
   }
 
@@ -516,7 +595,6 @@ export class VideoSource {
     this.runStart = ki;
     this.fedIndex = ki - 1;
     this.requestedIndex = ki - 1;
-    this.feedEpoch += 1; // strand any read still in flight for the previous run
     this.maxOutputTs = -1;
   }
 
@@ -525,7 +603,7 @@ export class VideoSource {
    *  are released as soon as they are queued — EncodedVideoChunk copies them. */
   private feedRange(from: number, to: number): void {
     from = Math.max(from, this.requestedIndex + 1);
-    if (from > to) return;
+    if (from > to || (from === this.unread?.at && performance.now() < this.unread.again)) return;
     this.requestedIndex = to;
     const run = this.feedEpoch; // NOT bumped here: sequential feeds append to the same run
     // The pictures that lead the keyframe this run started from (shown before it, decoded after it: HEVC's RASL after
@@ -534,16 +612,20 @@ export class VideoSource {
     // Mac (art-daddy/backlog#294). They are not needed: they are shown before anything this run was started to show.
     const key = this.runStart;
     const keyCts = key >= 0 ? this.samples[key].cts : -Infinity;
+    // The playhead can go back while a read is under way. What it does not need any more is not handed over: a decoder
+    // gives out all it was handed, and in a long group that is every picture up to where the playhead was.
+    const last = (): number => Math.min(to, this.wantedEnd);
     this.feeding = this.feeding
       .then(async () => {
-        if (run !== this.feedEpoch) return; // a restart/seek superseded this batch
-        for (let i = from; i <= to;) {
+        // Superseded: a seek restarted the run, or the batch before this one was cut short.
+        if (run !== this.feedEpoch || from !== this.fedIndex + 1) return;
+        for (let i = from; i <= last();) {
           // Samples are contiguous in the file, so one read covers a span of them; readRange
           // already loops over the server's ~1 MB cap.
           let j = i;
           let bytes = this.samples[i].size;
           while (
-            j + 1 <= to &&
+            j + 1 <= last() &&
             this.samples[j + 1].offset === this.samples[j].offset + this.samples[j].size &&
             bytes + this.samples[j + 1].size <= INDEX_CHUNK
           ) {
@@ -551,17 +633,17 @@ export class VideoSource {
             bytes += this.samples[j].size;
           }
           const start = this.samples[i].offset;
-          const { bytes: buf } = await this.readRange(start, start + bytes - 1);
+          const read = await this.readRange(start, start + bytes - 1).catch(() => null);
           if (run !== this.feedEpoch || !this.decoder) return;
-          for (let k = i; k <= j; k++) {
-            const s = this.samples[k];
+          if (!read) return this.readFailed(i);
+          const buf = read.bytes;
+          for (; i <= Math.min(j, last()); i++) {
+            const s = this.samples[i];
             const at = s.offset - start;
-            if (at + s.size > buf.length) {
-              this.onUnreadable?.();
-              return; // short read: stop rather than decode garbage
-            }
-            if (k > key && s.cts < keyCts) {
-              this.fedIndex = k;
+            if (at + s.size > buf.length) return this.readFailed(i); // a short read: not half a picture
+            this.unread = null;
+            if (i > key && s.cts < keyCts) {
+              this.fedIndex = i;
               continue;
             }
             this.decoder.decode(
@@ -572,14 +654,27 @@ export class VideoSource {
                 data: buf.subarray(at, at + s.size),
               }),
             );
-            this.fedIndex = k;
+            this.fedIndex = i;
           }
-          i = j + 1;
         }
       })
       .catch(() => {
         if (run === this.feedEpoch && this.decoder) this.onUnreadable?.();
+      })
+      .then(() => {
+        // Whatever cut it short, the rest is not on its way: it is asked for again when it is needed.
+        if (run === this.feedEpoch && from <= this.fedIndex + 1 && this.fedIndex < to)
+          this.requestedIndex = this.fedIndex;
       });
+  }
+
+  /** The file could not be read at sample `i`. It is read again there after a pause, and anywhere else at once. */
+  private readFailed(i: number): void {
+    const times = (this.unread?.times ?? 0) + 1;
+    const pause = Math.min(READ_AGAIN_MS * 2 ** (times - 1), READ_AGAIN_MOST_MS);
+    this.unread = { at: i, again: performance.now() + pause, times };
+    if (times === 1) this.onUnreadable?.();
+    if (times === READS_FAILED) this.onFailure?.("read_failed");
   }
 
   private onOutput(frame: VideoFrame): void {
@@ -590,35 +685,18 @@ export class VideoSource {
     }
     this.buffer.get(frame.timestamp)?.close();
     this.buffer.set(frame.timestamp, frame);
-    this.evict();
+    if (this.buffer.size > MOST_KEPT) this.dropLast();
     if (this.pending && frame.timestamp === this.pending.ts)
       this.settle(this.pending, frame, false);
   }
 
-  // Bound the buffer. Prefer dropping PAST frames (ts < keepTs, already scrolled
-  // past) so a forward look-ahead never evicts the frame that's on screen; never
-  // drop the awaited pending frame. Falls back to oldest-first.
-  private evict(): void {
-    while (this.buffer.size > BUFFER_CAP) {
-      let victim = -1;
-      for (const ts of this.buffer.keys()) {
-        if (ts !== this.pending?.ts && ts < this.keepTs) {
-          victim = ts;
-          break;
-        }
-      }
-      if (victim < 0) {
-        for (const ts of this.buffer.keys()) {
-          if (ts !== this.pending?.ts) {
-            victim = ts;
-            break;
-          }
-        }
-      }
-      if (victim < 0) break;
-      this.buffer.get(victim)?.close();
-      this.buffer.delete(victim);
-    }
+  /** Close the open picture that is shown last. The one on screen is the first of them, so it stays; one that the playhead
+   *  comes to after all is decoded again (needsRestart). What is fed keeps their number down before this has to. */
+  private dropLast(): void {
+    let last = -Infinity;
+    for (const ts of this.buffer.keys()) if (ts > last && ts !== this.pending?.ts) last = ts;
+    this.buffer.get(last)?.close();
+    this.buffer.delete(last);
   }
 
   // Close every buffered frame strictly before the on-screen target (keepTs).
@@ -647,9 +725,12 @@ export class VideoSource {
     this.buffer.clear();
     this.runStart = -1;
     this.fedIndex = -1;
+    this.feedEpoch += 1; // strand any read still in flight for it
   }
 
+  /** For good: nothing more is read or decoded, and every picture is closed. */
   close(): void {
+    this.over.abort();
     if (this.pending) this.settle(this.pending, null, false);
     this.disposeDecoder();
     this.samples = [];

@@ -138,20 +138,26 @@ async function open(plan: string, knows: Knows = "the account") {
   };
   /** Everything the person was told of a change, or had opened to be paid, that was not so. */
   const untrue: unknown[] = [];
-  /** The plan the payment page that was opened last is for. */
+  /** The plan the payment page that was opened last is for, and how many reads had been answered by then. */
   let openedFor = "";
+  let readsBefore = 0;
   store.subscribe((now, before) => {
     if (now.notice === null || now.notice === before.notice) return;
-    // The words that end a wait for a payment page are held to the plan that page was for.
+    // The words that end a wait for a payment page are held to the plan that page was for, as the account on screen and a
+    // read answered since that page opened both show it. The plan can move on before the words show, as the plan list
+    // read beside that account is answered, which no app can know.
     const waitIsOver = before.waiting !== null && now.waiting === null;
-    if (waitIsOver ? server.known.plan !== openedFor : !isSo(now.notice))
-      untrue.push([now.notice, server.known]);
+    const shownPaid = () =>
+      now.state?.subscription?.plan === openedFor &&
+      server.answered.slice(readsBefore).includes(openedFor);
+    if (waitIsOver ? !shownPaid() : !isSo(now.notice)) untrue.push([now.notice, server.known]);
   });
   openLink.mockImplementation(async (url) => {
     const { waiting, plan } = server.known;
     const theirs = url === waiting?.link || url === madeNow()?.link;
     if (!theirs || plan !== agreed.from) untrue.push([url, server.known]);
     openedFor = agreed.to;
+    readsBefore = server.answered.length;
     return true;
   });
 
@@ -446,6 +452,27 @@ describe("a question left open", () => {
     expect(server.made).toHaveLength(1);
     expect(s().notice).toBe("Your account has been updated.");
     expect(openLink).not.toHaveBeenCalled();
+  });
+
+  it("is told that an upgrade landed by the read that shows it, though the plan moves on before the list beside it is read", async () => {
+    // The run that failed in art-daddy/artdaddy#336's checks (seed 433260086): the account is read as Max, and moves to
+    // Starter before the plan list asked for beside it is answered.
+    const { server, s, yes, untrue } = await open("starter", "the change");
+    server.dated = false; // the upgrade that waits is never listed with the account
+    await s().previewChange("max");
+    await yes(); // its payment page is opened
+    HAPPENINGS["the plan became Max"](server); // and paid
+    server.before(PLAN_LIST, () => HAPPENINGS["the plan became Starter"](server));
+    await s().previewChange("starter");
+    expect(s().notice).toBe("Your account has been updated.");
+    expect(s().state?.subscription?.plan).toBe("max");
+    expect(untrue).toEqual([]);
+
+    // The question asked beside it is about a plan the account has left: a yes to it changes nothing.
+    await yes();
+    await quiet();
+    expect(server.made).toHaveLength(1);
+    expect(s().state?.subscription?.plan).toBe("starter");
   });
 });
 

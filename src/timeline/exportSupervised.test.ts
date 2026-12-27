@@ -150,6 +150,8 @@ async function setup(streaming = false, dir = DIR) {
   const runner: CommandRunner = {
     run: async (program, args): Promise<CommandResult> => {
       ran.push(program);
+      // The read of a source's picture changes (pictureChanges.ts): no video stream here, so none is followed.
+      if (args.includes("%+#16")) return { code: 0, stdout: '{"streams":[]}', stderr: "" };
       if (program === "ffprobe") {
         const spec = jobs?.submitted.find((submitted) => submitted.meta.stagePath === args.at(-1));
         const plan = spec?.meta.plan as
