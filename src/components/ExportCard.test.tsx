@@ -23,6 +23,7 @@ import { __resetExportFlags, __setExportFlag } from "../api/exportFlags";
 import {
   __resetExportQueue,
   clearFinishedExports,
+  adoptExports,
   listExportRecords,
   localDeliveryPort,
   offerExportRetry,
@@ -46,11 +47,16 @@ import { ExportMemFs } from "../test/timelineKit";
 import { FakeJobs } from "../test/fakeJobs";
 import { playSteady } from "../test/steadyFeed";
 import { ProjectStoreAccess } from "../tools/store";
+import { __resetJobSupervisor, __setJobSupervisor } from "../tools/jobSupervisor";
 
+// The project's record of its exports, for an export that ended while no page was there (the app process kept it, a later launch takes it up).
+const recorded = vi.hoisted(() => ({ jobs: [] as Array<{ id: string; status: string }> }));
 vi.mock("../tools/genJobs", () => ({
   openProjectJobs: async () => ({
     begin: async () => `job-${Math.random().toString(36).slice(2, 8)}`,
     settle: async () => undefined,
+    list: () => recorded.jobs,
+    readable: true,
   }),
 }));
 vi.mock("../store/jobNotes", () => ({ notifyJobSettled: () => undefined }));
@@ -646,6 +652,62 @@ describe("ExportCard", () => {
         vi.advanceTimersByTime(10_000);
       });
       expect(screen.queryByText("Exported “one.mp4”")).toBeNull();
+    });
+
+    it("says no time for an export the app saved as it was closed, because nobody knows how long it took", async () => {
+      const last = new FakeJobs("the last launch");
+      const jobs = new FakeJobs("this launch");
+      last.delivery = jobs.delivery = localDeliveryPort(store);
+      const paths = { stagePath: "/out/one.mp4.partial", destPath: "/out/one.mp4" };
+      // The project's folder is there: this filesystem keeps files only.
+      vi.spyOn(store, "existsSure").mockImplementation(
+        async (path) => path === "/proj" || (await store.exists(path)),
+      );
+      try {
+        __setJobSupervisor(last);
+        await fs.writeTextFile(paths.stagePath, "encoded one.mp4");
+        await jobs.delivery.prepare("left", "/proj", paths.stagePath, paths.destPath, {
+          kind: "copy",
+          path: "/media/one.mp4",
+          media_ref: "media_one",
+        });
+        await jobs.delivery.verify("left");
+        await jobs.delivery.publish("left");
+        recorded.jobs = [{ id: "left", status: "interrupted" }];
+        __setJobSupervisor(jobs);
+        jobs.restoreJob({
+          id: "left",
+          lane: "export",
+          state: "exited",
+          code: 0,
+          killed: false,
+          committed: false,
+          meta: {
+            kind: "export_copy",
+            projectDir: "/proj",
+            ...paths,
+            filename: "one.mp4",
+            copyOf: "media_one",
+            startedBy: "elsewhere",
+            submittedAt: Date.now() - 5 * 3_600_000,
+          },
+          stdout_tail: "",
+          stderr_head: "",
+          stderr_elided: 0,
+          stderr_tail: "",
+          queued_at: Date.now() - 5 * 3_600_000,
+          started_at: null,
+          ended_at: Date.now(),
+        });
+        await adoptExports({ contextFor: () => ({ store, runner: { run: vi.fn() } }) });
+        await whenExportsSettle();
+        render(<ExportCard />);
+        expect(screen.getByText("Exported “one.mp4”")).toBeVisible();
+        expect(screen.queryByText(/^Took/)).toBeNull();
+      } finally {
+        recorded.jobs = [];
+        __resetJobSupervisor();
+      }
     });
 
     it("keeps a failed export on the card, with the reason in plain words, until it is dismissed", async () => {

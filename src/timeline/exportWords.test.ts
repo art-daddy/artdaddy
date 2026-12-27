@@ -869,6 +869,13 @@ describe("the result line", () => {
     });
   });
 
+  it("says no time for one that ended while the app was closed, because nobody knows it", () => {
+    expect(describeResult({ state: "done", filename: "movie.mp4", elapsedMs: null })).toEqual({
+      title: "Exported “movie.mp4”",
+      detail: "",
+    });
+  });
+
   it("says plainly why an export stopped", () => {
     expect(
       describeResult({

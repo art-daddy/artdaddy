@@ -215,10 +215,10 @@ const intentsDir = () =>
   path.join(process.env.LOCALAPPDATA ?? os.homedir(), IDENTIFIER, "exports", "intents-v1");
 
 /** Exports of an earlier run of this lane whose project went before their follow-ups ended (a run that removed its
- *  project while an export was still being delivered, as a RED run did). The app takes such an export over again at
- *  every launch and teaches its estimate the whole time since the export was asked for, so every later export of this
- *  edit reads as slow or long and an assistant's export asks first: a premise the rows here rely on. They are moved
- *  into this run's folder before the app starts, and reported. */
+ *  project while an export was still being delivered, as a RED run did). A build before the fix of
+ *  art-daddy/backlog#365 takes such an export over again at every launch and teaches its estimate the whole time since
+ *  the export was asked for, so every later export of this edit reads as slow or long and an assistant's export asks
+ *  first: a premise the rows here rely on. They are moved into this run's folder before the app starts, and reported. */
 function setAsideLeftoverExports() {
   const dir = intentsDir();
   if (!existsSync(dir)) return [];
@@ -1062,8 +1062,8 @@ async function main() {
         if (await questionOpen(app.d).catch(() => null))
           await answer(app.d, "Cancel").catch(() => {});
         await app.d.key("Escape");
-        // An export still being delivered when its project is removed never ends its follow-ups, and the app takes it
-        // over at every later launch (setAsideLeftoverExports): let every export end first, a minute at most.
+        // On an older build an export still being delivered when its project is removed never ends its follow-ups
+        // (setAsideLeftoverExports): let every export end first, a minute at most.
         for (let i = 0; i < 3; i += 1)
           await app.d
             .eval(

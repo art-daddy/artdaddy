@@ -225,6 +225,7 @@ const MEANS: Readonly<Partial<Record<ExportReasonCode, readonly string[]>>> = {
   interrupted: [
     "export was interrupted before initial entry ownership was confirmed; existing entries are retained without adoption or deletion",
     "export was interrupted before its render plan was retained; export again",
+    "export was interrupted before anybody was told that it failed; export again",
   ],
 };
 

@@ -302,7 +302,7 @@ export default function ExportCard({
         const result = describeResult({
           state: r.state as "done" | "failed" | "cancelled",
           filename: r.filename,
-          elapsedMs: (r.endedAt ?? now) - (r.ranAt ?? r.startedAt),
+          elapsedMs: r.timeUnknown ? null : (r.endedAt ?? now) - (r.ranAt ?? r.startedAt),
           error: r.error,
         });
         // A film that was made and is kept: nothing makes it anew. Try again looks for it, and Save somewhere else copies it.
