@@ -90,6 +90,24 @@ function sided(gap: Gap, track: Track, kept: Set<string>): SidedGap {
   return { ...gap, left: left ? String(left.id) : null, right: right ? String(right.id) : null };
 }
 
+/** The pictures that play on the video tracks that draw: what is on screen. */
+const onScreen = (timeline: Timeline): Clip[] =>
+  visibleTracks(timeline)
+    .filter((t) => t.kind === "video")
+    .flatMap((t) => picturesOn(t).filter(clipPlays));
+
+/** Whether a picture that was on screen somewhere in `gap` is no longer there. */
+function lostAPicture(gap: Gap, before: Timeline, after: Timeline): boolean {
+  const stay = onScreen(after);
+  return onScreen(before).some((was) => {
+    const from = Math.max(gap.start, Number(was.timeline_in));
+    const to = Math.min(gap.end, Number(was.timeline_out));
+    const still = (c: Clip) =>
+      c.id === was.id && Number(c.timeline_in) <= from && Number(c.timeline_out) >= to;
+    return from < to && !stay.some(still);
+  });
+}
+
 /** How many frames of `gap` no picture on another visible track is over, and the tracks whose pictures are. */
 function coverOf(gap: Gap, timeline: Timeline, main: string): { bare: number; over: string[] } {
   const over: string[] = [];
@@ -115,22 +133,27 @@ function coverOf(gap: Gap, timeline: Timeline, main: string): { bare: number; ov
   return { bare, over };
 }
 
-const sameLeft = (a: SidedGap, b: SidedGap): boolean =>
-  (a.start === 0 && b.start === 0) || (a.left !== null && a.left === b.left);
-const sameRight = (a: SidedGap, b: SidedGap): boolean => a.right !== null && a.right === b.right;
+/** One gap, wherever it is now: the same kept clip after it, and before it the same one, or none in both. One side
+ *  is not enough: a reorder keeps one side and opens black where the other clip was. */
+const sameSides = (a: SidedGap, b: SidedGap): boolean =>
+  a.left === b.left && a.right !== null && a.right === b.right;
 
 const frames = (n: number): string => `${n} frame${n === 1 ? "" : "s"}`;
 const MOST_GAPS_SAID = 5;
 
-/** One line for each gap on the main track that an edit made or made longer. A gap that was already there and
- *  stayed, slid along with its clips or got shorter is not said; neither is a gap on any other track, nor the empty
- *  time after the last clip. */
+/** One line for each stretch of the main track that an edit made black. A gap is left out only when its frames were
+ *  black before, or when it is an old gap moved: the same sides, and no longer. A gap on any other track is not said,
+ *  nor the empty time after the last clip. */
 export function newMainTrackGaps(before: Timeline, after: Timeline): string[] {
   if ([before, after].some((t) => (t?.units ?? "frames") !== "frames")) return [];
-  const id = mainVideoTrack(before) ?? mainVideoTrack(after);
+  const wasMain = mainVideoTrack(before);
+  const id = mainVideoTrack(after);
   const now = tracksOf(after).find((t) => String(t.id) === id);
   if (!now) return [];
-  const was = tracksOf(before).find((t) => String(t.id) === id);
+  // An edit can make another track the main one. The old track's gaps say nothing about it: an overlay may have been
+  // over them, and a background put under the video has holes of its own. Black there is where a picture left.
+  const switched = wasMain !== null && wasMain !== id;
+  const was = switched ? undefined : tracksOf(before).find((t) => String(t.id) === id);
 
   const fps = Number(after.canvas?.fps) || 30;
   const rescaled = fps / (Number(before.canvas?.fps) || 30);
@@ -148,25 +171,20 @@ export function newMainTrackGaps(before: Timeline, after: Timeline): string[] {
     return { ...g, start, end, unused: end - start };
   });
 
-  // First the gaps still in frames that were a gap, then the ones that slid with a neighbour.
+  // First the gaps still in frames that were a gap, then the old ones that moved.
   let fresh = pictureGaps(now)
     .map((g) => sided(g, now, kept))
     .filter((g) => {
       const there = old.find((o) => g.start >= o.start && g.end <= o.end);
       if (there) there.unused -= g.end - g.start;
       return !there;
-    });
-  const slid = [
-    (o: SidedGap, g: SidedGap) => sameLeft(o, g) && sameRight(o, g),
-    (o: SidedGap, g: SidedGap) => sameLeft(o, g) || sameRight(o, g),
-  ];
-  for (const matches of slid) {
-    fresh = fresh.filter((g) => {
-      const from = old.find((o) => o.unused >= g.end - g.start && matches(o, g));
+    })
+    .filter((g) => {
+      const from = old.find((o) => o.unused >= g.end - g.start && sameSides(o, g));
       if (from) from.unused -= g.end - g.start;
       return !from;
     });
-  }
+  if (switched) fresh = fresh.filter((g) => lostAPicture(g, before, after));
 
   const lines = fresh.slice(0, MOST_GAPS_SAID).map((g) => {
     const length = g.end - g.start;
@@ -174,7 +192,7 @@ export function newMainTrackGaps(before: Timeline, after: Timeline): string[] {
       (o) =>
         o.unused > 0 &&
         length > o.end - o.start &&
-        ((g.start < o.end && o.start < g.end) || sameLeft(o, g) || sameRight(o, g)),
+        ((g.start < o.end && o.start < g.end) || sameSides(o, g)),
     );
     if (grew) grew.unused = 0;
     const left = picturesOn(now).find((c) => Number(c.timeline_out) === g.start);

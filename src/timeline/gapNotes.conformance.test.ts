@@ -50,6 +50,15 @@ const linked = (): Any[] => [
   video("v1", 0, [clip("A", 0, 150, { link_group: "g" }), clip("B", 150, 300)]),
   sound("a1", [clip("S", 0, 150, { media_ref: "A.mp4", link_group: "g" })]),
 ];
+/** A one second gap before a picture with its own linked sound, and another picture after the pair. */
+const pairAfterGap = (): Any[] => [
+  video("v1", 0, [clip("A", 0, 30), clip("B", 60, 90, { link_group: "g" }), clip("C", 90, 120)]),
+  sound("a1", [clip("S", 60, 90, { media_ref: "B.mp4", link_group: "g" })]),
+];
+const PAIR_GAPS = [
+  "longer gap on main track v1: frames 30-90 (60 frames of black, 2 s; it was 30 frames), between clip 'A' and clip 'C'",
+  "new gap on main track v1: frames 120-150 (30 frames of black, 1 s), between clip 'C' and clip 'B'",
+];
 
 type Call = [tool: string, args: Any];
 
@@ -96,6 +105,102 @@ const CASES: Case[] = [
     ],
     call: ["move_clips", { moves: [{ clip_id: "M", to_timeline_in: 400 }] }],
     says: [],
+  },
+  {
+    title: "reordering around a gap says the new black, though one side of it is the old one's",
+    tracks: withGap,
+    call: [
+      "move_clips",
+      {
+        moves: [
+          { clip_id: "G", to_timeline_in: 0 },
+          { clip_id: "O", to_timeline_in: 150 },
+        ],
+      },
+    ],
+    says: [
+      "new gap on main track v1: frames 300-450 (150 frames of black, 5 s), between clip 'O' and clip 'E'",
+    ],
+  },
+  {
+    title: "moving the next clip past the end names both stretches of black",
+    tracks: withGap,
+    call: ["move_clips", { moves: [{ clip_id: "G", to_timeline_in: 630 }] }],
+    says: [
+      "longer gap on main track v1: frames 150-450 (300 frames of black, 10 s; it was 150 frames), between clip 'O' and clip 'E'",
+      "new gap on main track v1: frames 540-630 (90 frames of black, 3 s), between clip 'E' and clip 'G'",
+    ],
+  },
+  {
+    title: "moving a linked pair past the next clip says the longer gap and the new one",
+    tracks: pairAfterGap,
+    call: ["move_clips", { moves: [{ clip_id: "S", to_timeline_in: 150 }] }],
+    says: PAIR_GAPS,
+  },
+  {
+    title: "moving every picture to an empty lower track says the black there",
+    tracks: () => [video("v1", 0, []), video("v2", 1, [clip("P", 0, 30), clip("Q", 30, 60)])],
+    call: [
+      "move_clips",
+      {
+        moves: [
+          { clip_id: "P", to_track: "v1" },
+          { clip_id: "Q", to_track: "v1", to_timeline_in: 60 },
+        ],
+      },
+    ],
+    says: [
+      "new gap on main track v1: frames 30-60 (30 frames of black, 1 s), between clip 'P' and clip 'Q'",
+    ],
+  },
+  {
+    title: "moving some pictures to an empty lower track says only the black where a picture left",
+    tracks: () => [
+      video("v1", 0, []),
+      video("v2", 1, [clip("P", 0, 30), clip("Q", 30, 60), clip("R", 60, 90)]),
+    ],
+    call: [
+      "move_clips",
+      {
+        moves: [
+          { clip_id: "Q", to_track: "v1" },
+          { clip_id: "R", to_track: "v1", to_timeline_in: 90 },
+        ],
+      },
+    ],
+    // v1 is empty before Q too, but P still shows there.
+    says: [
+      "new gap on main track v1: frames 60-90 (30 frames of black, 1 s), between clip 'Q' and clip 'R'",
+    ],
+  },
+  {
+    title:
+      "a new main track's gap is black though the old one had a gap there, under a picture that left",
+    tracks: () => [
+      video("v1", 0, [clip("A", 0, 30), clip("B", 60, 90)]),
+      video("v2", 1, [clip("R", 30, 60)]),
+    ],
+    call: [
+      "move_clips",
+      {
+        moves: [
+          { clip_id: "A", to_track: "v2" },
+          { clip_id: "B", to_track: "v2", to_timeline_in: 90 },
+          { clip_id: "R", to_timeline_in: 60 },
+        ],
+      },
+    ],
+    says: [
+      "new gap on main track v2: frames 30-60 (30 frames of black, 1 s), between clip 'A' and clip 'R'",
+    ],
+  },
+  {
+    title: "removing the main track says the black on the track that is main now",
+    tracks: () => [video("v1", 0, [clip("A", 0, 300)]), video("v2", 1, [clip("R", 100, 200)])],
+    call: ["remove_tracks", { track_ids: ["v1"] }],
+    says: [
+      "new gap on main track v2: frames 0-100 (100 frames of black, 3.33 s), between the start of the timeline and clip 'R'",
+    ],
   },
   {
     title: "a move that fills the gap again says nothing",
@@ -239,6 +344,16 @@ const CASES: Case[] = [
     ],
   },
   {
+    title: "redo of a linked move names both stretches again",
+    tracks: pairAfterGap,
+    first: [
+      ["move_clips", { moves: [{ clip_id: "S", to_timeline_in: 150 }] }],
+      ["undo", {}],
+    ],
+    call: ["redo", {}],
+    says: PAIR_GAPS,
+  },
+  {
     title: "redo of a removal says the gap again",
     tracks: touching,
     first: [
@@ -266,7 +381,6 @@ const NEVER_MAKES_A_GAP: Record<string, string> = {
   update_text: "text only",
   add_captions: "text only",
   add_track: "adds an empty track",
-  remove_tracks: "takes whole tracks; it leaves no hole inside the ones that stay",
   set_track: "track flags only",
   set_tracks: "track flags only",
 };
