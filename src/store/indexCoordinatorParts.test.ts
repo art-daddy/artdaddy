@@ -94,10 +94,16 @@ function project(files: Record<string, SpokenFile>) {
   /** What happens while the n-th decode is at work, from 1. The decode fails when that says so. */
   const during = new Map<number, () => unknown>();
   let decodes = 0;
+  /** While set, ffmpeg cannot seek to a stretch, and this happens first. */
+  const cuts: { fails?: () => void } = {};
   const { store, runner: engine } = rig.ctx();
   const runner: CommandRunner = {
     ...engine,
     run: async (program, args, signal) => {
+      if (program === "ffmpeg" && args.includes("-ss") && cuts.fails) {
+        cuts.fails();
+        return { code: 1, stdout: "", stderr: "could not seek" };
+      }
       if (program === "whisper-cli" && !args.includes(SPANS_ONLY_FLAG))
         if ((await during.get(++decodes)?.()) === "fails")
           return { code: 3, stdout: "", stderr: "error: failed to read audio data" };
@@ -121,6 +127,7 @@ function project(files: Record<string, SpokenFile>) {
     queue,
     header,
     during,
+    cuts,
     state,
     written,
     index: (file: string) => queue.indexSource(at(file)),
@@ -438,6 +445,14 @@ describe("a long file whose part does not end", () => {
     p.ask("lecture");
     await aMoment();
     expect(sourceDurationSeconds).toHaveBeenCalled();
+    expect(p.rig.launches).toEqual([]);
+  });
+
+  it("starts no run over the whole file for a project that closed while its part could not be cut", async () => {
+    const p = project({ lecture: LECTURE });
+    p.cuts.fails = () => p.queue.dispose();
+    await p.queue.sweep(plays(["lecture", 700, 760]));
+    await aMoment();
     expect(p.rig.launches).toEqual([]);
   });
 });

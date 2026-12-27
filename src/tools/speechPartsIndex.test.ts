@@ -34,6 +34,7 @@ const range = (from: number, to: number | null, more: Partial<HeardRange> = {}):
   language: "en",
   joins: true,
   pauses: [[from, from + 300]],
+  voice: [[from + 300, from + 1000]],
   ...more,
 });
 /** What a run over [from, to) heard: one stretch, by default all of it. */
@@ -136,6 +137,8 @@ describe("a list that is not as it should be", () => {
       { ...good, joins: "yes" },
       { ...good, pauses: [[1]] },
       { ...good, pauses: [[5, 1]] },
+      { ...good, voice: undefined },
+      { ...good, voice: [[5, 1]] },
       { ...good, window: undefined },
     ]) {
       cache.kept.set(listKey, { v: 1, ranges: [bad, good] });

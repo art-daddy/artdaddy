@@ -1589,7 +1589,12 @@ export class IndexCoordinator {
     const letIn = job.letIn === seconds;
     const left =
       rest || first.length > 0
-        ? await mods.hearNextPart(ctx, job.source, language, { first, rest, letIn })
+        ? await mods.hearNextPart(ctx, job.source, language, {
+            first,
+            rest,
+            letIn,
+            closed: () => this.disposed,
+          })
         : null;
     if (this.disposed) return;
     if (rest) job.letIn = seconds;

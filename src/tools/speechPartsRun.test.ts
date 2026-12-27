@@ -210,6 +210,23 @@ describe("a long file, heard in parts", () => {
       [0, 1000, "auto"],
     ]);
   });
+
+  it("keeps a word said in the last moment, after a stretch that ended in a pause just short of it", async () => {
+    const says = (text: string, from: number, to: number): Sentence => ({
+      language: "en",
+      words: [{ text, from, to }],
+    });
+    const file: SpokenFile = {
+      lengthMs: 300_400,
+      sentences: [says("first", 1000, 1550), says("yes", 300_030, 300_365)],
+    };
+    const r = spokenRig({ [SRC]: file });
+    await stretch(r, 0, 300);
+    const look =
+      (await peekTranscript(r.ctx(), SRC, "small", undefined, { length: 300.4 })) ??
+      (await whole(r, 300.4));
+    expect(said(look)).toEqual(written(file));
+  });
 });
 
 describe("a stretch of a file of an hour", () => {
@@ -253,13 +270,14 @@ describe("a stretch of a file of an hour", () => {
     ]);
   });
 
-  it("heard by a version that had no parts is not heard again when it is one", async () => {
+  it("heard by a version that had no parts still answers that stretch, but is not stitched to new ones", async () => {
     const r = spokenRig({ [SRC]: LONG });
     __setExportFlag("speech_in_parts", false);
-    await stretch(r, 0, 300);
+    const before = await stretch(r, 0, 300);
     __setExportFlag("speech_in_parts", true);
+    expect(await stretch(r, 0, 300)).toEqual(before);
     expect(await whole(r, 1000)).toEqual(await inOneRun(LONG));
-    expect(r.decoded()).toEqual(PARTS);
+    expect(r.decoded().slice(1)).toEqual(PARTS);
   });
 
   it("in another language than the file's start is not part of the whole", async () => {
@@ -381,6 +399,141 @@ describe("get_transcript", () => {
     expect(await wordsOf(r)).toEqual(heardIn(file, 1800, 1980));
     expect(r.decoded()).toEqual([[1799, 1981, "auto"]]);
   });
+
+  it("finds out what a clip says from its own speech, not from the speech heard before it", async () => {
+    const both = talk(180, { language: (atS) => (atS < 60 ? "en" : "hi") });
+    const file = {
+      ...both,
+      sentences: both.sentences.filter(
+        ({ words }) => words[0].from < 60_000 || words[0].from >= 110_000,
+      ),
+    };
+    const r = spokenRig({ [SRC]: file });
+    await stretch(r, 0, 100);
+    play(r, 90, 160);
+    expect(await wordsOf(r)).toEqual(heardIn(file, 90, 160));
+  });
+});
+
+describe("words cut by a version whose cuts started on another clock", () => {
+  it("are not stitched to new ones, and switching parts off switches back", async () => {
+    const { sentences } = talk(650);
+    /** A file whose audio starts 2 s late: a cut of it made without parts is 2 s short and has no silence before it. */
+    const late: SpokenFile = {
+      lengthMs: 650_000,
+      sentences: sentences.map((s) => ({
+        ...s,
+        words: s.words.map((w) => ({ ...w, from: w.from + 2000, to: w.to + 2000 })),
+      })),
+    };
+    __setExportFlag("speech_in_parts", false);
+    const released = spokenRig({ [SRC]: { lengthMs: 298_000, sentences } });
+    await stretch(released, 0, 300);
+    __setExportFlag("speech_in_parts", true);
+    const r = spokenRig({ [SRC]: late });
+    for (const [key, value] of released.kept) r.kept.set(key, value);
+    const at = (t: ParsedTranscript): number[] =>
+      t.words.filter((w) => w.word === "s28w7").map((w) => w.start_seconds);
+    expect(at(await whole(r, 650))).toEqual([289]);
+    __setExportFlag("speech_in_parts", false);
+    expect(at(await whole(r, 650))).toEqual([289]);
+  });
+});
+
+describe("a linked file that is replaced while it is heard", () => {
+  const older = talk(1000);
+  const newer = talk(1000, { language: () => "hi" });
+  /** SRC plays `older` until `replace` puts `newer` there. `on` hears of every key the cache is asked for or given. */
+  const linked = () => {
+    const files: Record<string, SpokenFile> = { [SRC]: older };
+    const r = spokenRig(files);
+    let revision = 1;
+    r.store.fileIdentity = async () => `linked:revision${revision}`;
+    const replace = (): void => {
+      files[SRC] = newer;
+      revision = 2;
+    };
+    const on = { get: (_key: string): void => {}, put: (_key: string): void => {} };
+    const appCache = r.store.appCache;
+    r.store.appCache = async () => {
+      const cache = await appCache();
+      return {
+        get: (ns: string, key: string) => (on.get(key), cache.get(ns, key)),
+        put: async (ns: string, key: string, value: unknown) => {
+          const kept = await cache.put(ns, key, value);
+          on.put(key);
+          return kept;
+        },
+      };
+    };
+    return { r, replace, on };
+  };
+
+  it("keeps none of the old file's language for the new one", async () => {
+    const { r, replace, on } = linked();
+    const stop = new AbortController();
+    on.put = (key) => {
+      if (key.includes("revision1") && key.includes("|w0-300000")) replace();
+      if (key.includes("revision2") && key.includes("|w289500-589500")) stop.abort();
+    };
+    await expect(
+      runWhisper(r.ctx({ signal: stop.signal }), SRC, "small", undefined, { length: 1000 }),
+    ).rejects.toThrow("transcription cancelled");
+    on.put = () => {};
+    const look = await stretch(r, 320, 350);
+    expect([look.language, ...said(look, 320, 350)]).toEqual(["hi", ...written(newer, 320, 350)]);
+  });
+
+  it("is heard from its start again when replaced between two turns of the background", async () => {
+    const { r, replace, on } = linked();
+    noteAudioLength(SRC, 1000);
+    const turn = () => hearNextPart(r.ctx({ background: true }), SRC, undefined, ALL);
+    await turn();
+    on.get = (key) => {
+      if (key.endsWith("|parts")) replace();
+    };
+    await turn();
+    on.get = () => {};
+    // The new file from its start, told nothing: its own language, which a second decode may be for.
+    expect(r.decoded().length).toBeGreaterThan(1);
+    for (const run of r.decoded().slice(1)) expect(run).toEqual([0, 300, "auto"]);
+    while (await turn());
+    expect(said(await whole(r, 1000))).toEqual(written(newer));
+  });
+
+  it("gives a look that waited for the old file's part the words of the new one", async () => {
+    const { r, replace } = linked();
+    const { runner } = r.ctx();
+    let release!: () => void;
+    const gate = new Promise<void>((done) => (release = done));
+    let cutting = false;
+    const held: typeof runner = {
+      ...runner,
+      run: async (program, args, signal) => {
+        if (program === "ffmpeg" && !cutting) {
+          cutting = true;
+          await gate;
+        }
+        return runner.run(program, args, signal);
+      },
+    };
+    const wanted: PartsWanted = { first: [{ start: 100, end: 200 }], rest: false, letIn: false };
+    noteAudioLength(SRC, 1000);
+    const background = hearNextPart(
+      r.ctx({ background: true, runner: held }),
+      SRC,
+      undefined,
+      wanted,
+    );
+    await until(() => cutting);
+    const look = stretch(r, 100, 200);
+    await aMoment();
+    replace();
+    release();
+    const t = await look;
+    expect([t.language, ...said(t)]).toEqual(["hi", ...written(newer, 100, 200)]);
+    await background;
+  });
 });
 
 describe("a run that does not end", () => {
@@ -500,45 +653,33 @@ describe("the background, one part a turn", () => {
     ]);
   });
 
+  // Words an earlier version made are on no clock that others share, and words made without the voice filter do not say
+  // where it pauses: they answer for their stretch, and join nothing.
   it.each([
-    { what: "its first part", at: [0, 300], played: false, off: "speech_in_parts", runs: PARTS },
-    {
-      what: "what a clip plays of it",
-      at: [700, 800],
-      played: true,
-      off: "speech_in_parts",
-      runs: [
-        [700, 800, "auto"],
-        [0, 300, "auto"],
-        [289.5, 709.5, "en"],
-        [789.5, 1000, "en"],
-      ],
-    },
-    // Words made without the voice filter do not say where it pauses: they answer for their stretch, and join nothing.
+    { what: "its first part", at: [0, 300], played: false, off: "speech_in_parts" },
+    { what: "what a clip plays of it", at: [700, 800], played: true, off: "speech_in_parts" },
     {
       what: "its first part without the voice filter",
       at: [0, 300],
       played: false,
       off: "speech_voice_filter",
-      runs: [[0, 300, "auto"], ...PARTS],
     },
     {
       what: "what a clip plays of it without the voice filter",
       at: [700, 800],
       played: true,
       off: "speech_voice_filter",
-      runs: [[700, 800, "auto"], ...PARTS],
     },
   ] as const)(
     "hears all of a file of which an earlier version heard $what",
-    async ({ at: [start, end], played, off, runs }) => {
+    async ({ at: [start, end], played, off }) => {
       const { r, turn } = rigOf(LONG);
       __setExportFlag(off, false);
       await stretch(r, start, end);
       __setExportFlag(off, true);
       await toTheEnd(() => turn({ first: played ? [{ start, end }] : [] }));
       expect(await peekTranscript(r.ctx(), SRC)).toEqual(await inOneRun(LONG));
-      expect(r.decoded()).toEqual(runs);
+      expect(r.decoded()).toEqual([[start, end, "auto"], ...PARTS]);
     },
   );
 
@@ -699,7 +840,7 @@ describe("any file, any requests", () => {
   }
 
   /** The words of `list` that are whole between `from` and `to`. A word over an edge comes with the time the edge left it,
-   *  as in any run over a window; and what is said in the last half second, after silence, starts no engine. */
+   *  as in any run over a window. */
   function between(
     list: readonly unknown[],
     file: SpokenFile,
@@ -707,7 +848,7 @@ describe("any file, any requests", () => {
     to: number,
   ): unknown[] {
     const over = (written(file) as Array<[string, number, number]>)
-      .filter(([, a, b]) => (a < from && b > from) || b > to - 0.5)
+      .filter(([, a, b]) => (a < from && b > from) || b > to)
       .map(([word]) => word);
     return list.filter((w) => !over.includes((w as [string])[0]));
   }

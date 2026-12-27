@@ -32,6 +32,9 @@ export interface HeardRange {
   readonly joins: boolean;
   /** Where another stretch may take over from it, or it from another, in order ({@link cleanPauses}). */
   readonly pauses: readonly Span[];
+  /** Where the filter heard voice in it, in order: its language says something only about a request that takes voice
+   *  from it. */
+  readonly voice: readonly Span[];
 }
 
 /** What a request asks of the planner. */
@@ -61,7 +64,8 @@ export interface Link<R extends HeardRange> {
 export interface Part {
   readonly from: number;
   readonly to: number | null;
-  /** The language the stretch before it is in; null when nothing with voice comes before it, so its own audio decides. */
+  /** The language the stretches before it are in; null when they hold too little voice of the request to tell by, so its
+   *  own audio decides. */
   readonly told: string | null;
   /** The part is the request itself: it is heard as any request was before there were parts. */
   readonly asAsked: boolean;
@@ -99,16 +103,19 @@ const WORTH_STOPPING = 1 / 5;
 const TIMES_AGAIN = 4;
 /** The shortest part that is told its language. */
 const SHORTEST_MS = 1000;
-/** After silence, less than this left of a request says nothing: no engine is started for it. */
-const NOTHING_LEFT_MS = 500;
 /** The audio a guess of the language must rest on before a stretch may join others, so also the shortest part that is told
- *  none: the engine listens to 30 s to guess one, and a guess from a look at 5 s must not decide for the file. */
+ *  none, and the least voice of a request a part is told its language from: the engine listens to 30 s to guess one, and
+ *  a guess from a look at 5 s must not decide for the file. */
 const GUESS_MS = 30_000;
 
 /** Milliseconds of `voice` between `lo` and `hi`. */
 function spoken(voice: readonly Span[], lo: number, hi: number): number {
   return voice.reduce((n, [a, b]) => n + Math.max(0, Math.min(b, hi) - Math.max(a, lo)), 0);
 }
+
+/** The language a stretch gives to a request that takes it from `lo` to `hi`: none when it has no voice there. */
+const languageIn = (r: HeardRange, lo: number, hi: number): string | null =>
+  spoken(r.voice, lo, hi) > 0 ? r.language : null;
 
 /** The pauses of a stretch heard from `from` to `to` that another stretch may be joined at: where the filter heard no
  *  voice, for long enough to hold a seam, and no sentence has its voice on both sides. A sentence that reaches over a
@@ -166,16 +173,17 @@ export function rangesHeard(run: {
   readonly sentences: readonly Span[];
 }): HeardRange[] {
   const { from, to, told, decodedFromMs } = run;
-  const language = normalizeSpans(run.voice).length ? run.language : null;
+  const voice = normalizeSpans(run.voice).map(([a, b]): Span => [Math.floor(a), Math.ceil(b)]);
+  const language = voice.length ? run.language : null;
   const pauses = cleanPauses(run.voice, run.sentences, from, to).map(([a, b]): Span => [
     Math.ceil(a),
     Math.floor(b),
   ]);
   const joins = language === null || told || to === null || to - from - decodedFromMs >= GUESS_MS;
-  const heard: HeardRange = { from, to, language, joins, pauses };
+  const heard: HeardRange = { from, to, language, joins, pauses, voice };
   const quiet = pauses[0];
   if (joins || decodedFromMs <= 0 || !quiet || quiet[0] > from) return [heard];
-  return [{ from, to: quiet[1], language: null, joins: true, pauses: [quiet] }, heard];
+  return [{ from, to: quiet[1], language: null, joins: true, pauses: [quiet], voice: [] }, heard];
 }
 
 /** How long a part is, from what this PC takes to start the engine and to hear a second of audio. */
@@ -229,13 +237,23 @@ interface Step<R extends HeardRange> {
   readonly before: Step<R> | null;
 }
 
-/** Every stretch that can be reached from `from` through clean joints in one language, each entered as early as it can be:
- *  one entered earlier can be left at more places. */
-function reached<R extends HeardRange>(kept: readonly R[], from: number): Step<R>[] {
+/** Every stretch that can be reached from `from` through clean joints in one language of the request, each entered as
+ *  early as it can be: one entered earlier can be left at more places. */
+function reached<R extends HeardRange>(
+  kept: readonly R[],
+  from: number,
+  to: number | null,
+): Step<R>[] {
+  const until = to ?? Infinity;
   const joining = kept.filter((r) => r.joins);
   const open: Step<R>[] = joining
     .filter((r) => r.from <= from && (r.to === null || r.to > from))
-    .map((range) => ({ range, at: from, language: range.language, before: null }));
+    .map((range) => ({
+      range,
+      at: from,
+      language: languageIn(range, from, until),
+      before: null,
+    }));
   const done: Step<R>[] = [];
   const known = (range: R, language: string | null): boolean =>
     done.some((s) => s.range === range && s.language === language);
@@ -245,14 +263,31 @@ function reached<R extends HeardRange>(kept: readonly R[], from: number): Step<R
     if (known(step.range, step.language)) continue;
     done.push(step);
     for (const range of joining) {
-      if (range === step.range || !sameLanguage(range.language, step.language)) continue;
-      const language = step.language ?? range.language;
-      if (known(range, language)) continue;
+      if (range === step.range) continue;
       const at = jointOf(step.range, range, step.at);
-      if (at !== null) open.push({ range, at, language, before: step });
+      if (at === null) continue;
+      const here = languageIn(range, at, until);
+      if (!sameLanguage(here, step.language)) continue;
+      const language = step.language ?? here;
+      if (!known(range, language)) open.push({ range, at, language, before: step });
     }
   }
   return done;
+}
+
+/** The language a part that follows `step` is told: the one heard on the way there, when it was heard in
+ *  {@link GUESS_MS} of the request's own voice; null otherwise, and the part's own audio decides. */
+function toldBy<R extends HeardRange>(step: Step<R>, until: number): string | null {
+  let to = Math.min(step.range.to ?? until, until);
+  let language: string | null = null;
+  let voiceMs = 0;
+  for (let s: Step<R> | null = step; s; s = s.before) {
+    const ms = spoken(s.range.voice, s.at, to);
+    if (ms > 0) language ??= s.range.language;
+    voiceMs += ms;
+    to = s.at;
+  }
+  return voiceMs >= GUESS_MS ? language : null;
 }
 
 /** The pieces of an answer whose last stretch is `last`. */
@@ -269,10 +304,11 @@ function linksOf<R extends HeardRange>(last: Step<R>): Link<R>[] {
 /** What answers a request, or the part to hear next for it.
  *
  *  An answer is one stretch that holds all of the request, or a chain of them, each taking over from the one before in a
- *  clean pause, all in one language. Otherwise the next part starts at the last clean pause of what the request can be led
- *  to, told the language decided there, and goes on to the first clean pause of a stretch kept further on that is worth
- *  stopping for, to the end of the request when that is near, or one part. A request with only silence kept and too little
- *  after it to guess a language from is heard as it was asked: its silence costs nothing to hear again. */
+ *  clean pause, all in one language of the voice they give it. Otherwise the next part starts at the last clean pause of
+ *  what the request can be led to, told the language heard on the way when that is enough to tell by ({@link toldBy}), and
+ *  goes on to the first clean pause of a stretch kept further on that is worth stopping for, to the end of the request when
+ *  that is near, or one part. A request that no language is told and that has too little left to guess one from is heard as
+ *  it was asked: what is heard again of it costs no more than the guess. */
 export function nextPart<R extends HeardRange>(asked: PartsAsked<R>): PartsPlan<R> {
   const { kept, from, to, length, partMs, tried } = asked;
 
@@ -284,27 +320,26 @@ export function nextPart<R extends HeardRange>(asked: PartsAsked<R>): PartsPlan<
   }
   if (alone) return { links: [{ range: alone, from: null, to: null }], hear: null };
 
+  const until = to ?? Infinity;
   const last = to ?? length;
-  /** Nothing of the request is left to hear after this stretch. */
-  const ends = (r: R): boolean =>
-    r.to === null ||
-    (to !== null && r.to >= to) ||
-    (last !== null && last - r.to < NOTHING_LEFT_MS && r.pauses.at(-1)?.[1] === r.to);
-  const steps = reached(kept, from);
+  /** Nothing of the request is left to hear after this stretch: a pause before its end says nothing about what follows. */
+  const ends = (r: R): boolean => r.to === null || (to !== null && r.to >= to);
+  const steps = reached(kept, from, to);
   const whole = steps.find((s) => ends(s.range));
   if (whole) return { links: linksOf(whole), hear: null };
 
   let start = from;
-  let told: string | null = null;
+  let lead: Step<R> | null = null;
   let again = 0;
-  for (const { range, at, language } of steps)
-    for (const pause of range.pauses) {
+  for (const step of steps)
+    for (const pause of step.range.pauses) {
       const seam = seamStart(pause);
-      if (seam <= at || seam <= start) continue;
+      if (seam <= step.at || seam <= start) continue;
       start = seam;
-      told = language;
-      again = (range.to ?? seam) - seam;
+      lead = step;
+      again = (step.range.to ?? seam) - seam;
     }
+  const told = lead && toldBy(lead, until);
 
   const hear = (a: number, b: number | null): PartsPlan<R> => ({
     links: null,
@@ -319,7 +354,7 @@ export function nextPart<R extends HeardRange>(asked: PartsAsked<R>): PartsPlan<
   let meets: number | null = null;
   for (const r of kept) {
     // One the request is led into already is no stretch further on: a part that only meets it again brings nothing.
-    if (!r.joins || ledInto.has(r) || !sameLanguage(r.language, told)) continue;
+    if (!r.joins || ledInto.has(r) || !sameLanguage(languageIn(r, start, until), told)) continue;
     const pause = r.pauses.find((p) => seamEnd(p) >= start + shortest);
     if (!pause) continue;
     const seam = seamEnd(pause);
@@ -342,13 +377,18 @@ export interface HeardPiece {
 }
 
 /** The transcripts of `pieces` as the one transcript of the stretch they cover, on the file's clock: of each its voice and
- *  its sentences between its own ends, in the language of the first one with voice there. A sentence is where its voice is:
- *  one stamped over a seam stops at it, and its words are put back inside its voice when the transcript is read. */
-export function joinHeard(pieces: readonly HeardPiece[]): WhisperCppJson {
+ *  its sentences between its own ends, in the language of the first one with voice in what was asked for, else with any.
+ *  A sentence is where its voice is: one stamped over a seam stops at it, and its words are put back inside its voice when
+ *  the transcript is read. */
+export function joinHeard(
+  pieces: readonly HeardPiece[],
+  asked?: { readonly from: number; readonly to: number | null },
+): WhisperCppJson {
   if (pieces.length === 1) return pieces[0].json;
   const spans: Span[] = [];
   const transcription: NonNullable<WhisperCppJson["transcription"]> = [];
-  let language: string | null = null;
+  let anywhere: string | null = null;
+  let inAsked: string | null = null;
   for (const { json, from, to } of pieces) {
     const lo = from ?? -Infinity;
     const hi = to ?? Infinity;
@@ -362,7 +402,9 @@ export function joinHeard(pieces: readonly HeardPiece[]): WhisperCppJson {
     const here = voice.flatMap(([a, b]): Span[] =>
       Math.min(b, hi) > Math.max(a, lo) ? [[Math.max(a, lo), Math.min(b, hi)]] : [],
     );
-    if (here.length) language ??= json.result?.language ?? null;
+    if (here.length) anywhere ??= json.result?.language ?? null;
+    if (asked && spoken(here, asked.from, asked.to ?? Infinity) > 0)
+      inAsked ??= json.result?.language ?? null;
     spans.push(...here);
     for (const sentence of json.transcription ?? []) {
       const a = sentence.offsets?.from ?? 0;
@@ -380,7 +422,7 @@ export function joinHeard(pieces: readonly HeardPiece[]): WhisperCppJson {
   }
   const filter = pieces[0].json.speech?.filter;
   return {
-    result: { language },
+    result: { language: inAsked ?? anywhere },
     speech: { filter, found: spans.length > 0, spans },
     transcription,
   };

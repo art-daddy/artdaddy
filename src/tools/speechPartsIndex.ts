@@ -45,6 +45,8 @@ function isStored(v: unknown): v is StoredRange {
     typeof r.joins === "boolean" &&
     Array.isArray(r.pauses) &&
     r.pauses.every(isSpan) &&
+    Array.isArray(r.voice) &&
+    r.voice.every(isSpan) &&
     typeof r.window === "string"
   );
 }

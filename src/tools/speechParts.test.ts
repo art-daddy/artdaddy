@@ -19,7 +19,7 @@ import {
   type HeardRange,
   type Part,
 } from "./speechParts";
-import { normalizeSpans, type Span } from "./speechVoiceFilter";
+import { complementSpans, normalizeSpans, type Span } from "./speechVoiceFilter";
 import type { WhisperCppJson } from "./transcribe";
 
 interface Sentence {
@@ -259,7 +259,15 @@ describe("which part is heard next", () => {
     to: number | null,
     language: string | null,
     ...pauses: Span[]
-  ): HeardRange => ({ from, to, language, joins: true, pauses });
+  ): HeardRange => ({
+    from,
+    to,
+    language,
+    joins: true,
+    pauses,
+    // Voice wherever it does not pause.
+    voice: language === null ? [] : complementSpans(pauses, [from, to ?? from + 3_600_000]),
+  });
 
   it("hears a request as it was asked when it is short or nothing is known of the file", () => {
     const asAsked = { told: null, asAsked: true };
@@ -398,12 +406,33 @@ describe("which part is heard next", () => {
     expect(plan(near, 0, 100_000).hear).toMatchObject({ from: 0, to: 100_000 });
   });
 
-  it("starts no engine for the last moment of a request after silence", () => {
+  it("hears the last moment of a request, after silence too: the silence before it says nothing about it", () => {
     const kept = hear(talk(0, 40_000, "en", minutes(60)), 0, 45_000);
-    expect(plan(kept, 0, 45_400).links).toHaveLength(1);
+    expect(plan(kept, 0, 45_400).hear).toEqual({
+      from: 44_750,
+      to: 45_400,
+      told: "en",
+      asAsked: false,
+    });
     expect(plan(kept, 0, 46_000).links).toBeNull();
-    // Not so after speech: what is said in that moment would be lost.
     expect(plan(hear(talk(0, minutes(60)), 0, 45_000), 0, 45_400).links).toBeNull();
+  });
+
+  it("tells a part no language but one that 30 s of the request's own voice was heard in", () => {
+    const early = [stretch(0, 100_000, "en", [60_000, 100_000])];
+    expect(plan(early, 70_000, 200_000).hear).toEqual({
+      from: 99_750,
+      to: 200_000,
+      told: null,
+      asAsked: false,
+    });
+    const little = [stretch(0, 60_000, "en", [0, 58_000], [59_000, 60_000])];
+    expect(plan(little, 58_000, 120_000).hear).toEqual({
+      from: 59_750,
+      to: 120_000,
+      told: null,
+      asAsked: false,
+    });
   });
 
   it("counts what is still to hear once, and only inside what is asked for", () => {
@@ -413,6 +442,7 @@ describe("which part is heard next", () => {
       language: "en",
       joins: true,
       pauses: [],
+      voice: [],
     });
     const kept = [at(10, 20), at(15, 30), at(90, null), at(200, null), at(0, 5)];
     expect(unheardMs(kept, 3, 100)).toBe(5 + 60);
@@ -574,6 +604,14 @@ describe("the transcripts of the pieces as one", () => {
       { json: heard("hi", [6500, 9000]), from: 6000, to: null },
     ]);
     expect(joined.result?.language).toBe("hi");
+    // Of the voice inside what was asked for, when there is some.
+    const pieces = [
+      { json: heard("en", [1000, 2000]), from: null, to: 6000 },
+      { json: heard("hi", [7000, 8000]), from: 6000, to: null },
+    ];
+    expect(joinHeard(pieces).result?.language).toBe("en");
+    expect(joinHeard(pieces, { from: 5000, to: null }).result?.language).toBe("hi");
+    expect(joinHeard(pieces, { from: 3000, to: 4000 }).result?.language).toBe("en");
   });
 
   it("has no voice and no language when none of its pieces has", () => {
