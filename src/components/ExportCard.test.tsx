@@ -36,6 +36,7 @@ import {
   describeExpected,
   describeExpectedForAssistant,
   KEPT_FILM_LINE,
+  SAVE_KEPT_ELSEWHERE_LINE,
   plainFailure,
 } from "../timeline/exportWords";
 import { EXPORT_SPEED_REVISION, estimateForDialog } from "../timeline/exportOptions";
@@ -1087,15 +1088,15 @@ describe("ExportCard", () => {
         },
         ...over,
       });
-    /** A film that is made and kept: its check is refused and the app process does not give it up. */
+    /** A film that is made, checked and kept: saving it is refused and the app process does not give it up. */
     async function keptFilm(refusal: string) {
       const { jobs, port } = delivery();
       const list = port.list.bind(port);
       vi.spyOn(port, "list").mockImplementation(async () =>
         (await list()).map((record) => ({ ...record, producer_complete: true })),
       );
-      vi.spyOn(port, "verify").mockRejectedValue(refusal);
-      vi.spyOn(port, "fail").mockResolvedValue(false);
+      vi.spyOn(port, "publish").mockRejectedValueOnce(refusal);
+      vi.spyOn(port, "fail").mockResolvedValueOnce(false);
       const sub = await exportOne(jobs);
       await whenExportsSettle();
       return { port, id: sub.job_id };
@@ -1143,30 +1144,35 @@ describe("ExportCard", () => {
       );
       expect(screen.getByRole("button", TRY)).toBeVisible();
       expect(screen.getByRole("button", SAVE)).toBeVisible();
+      expect(screen.getByText(SAVE_KEPT_ELSEWHERE_LINE)).toBeVisible();
       card.unmount();
       render(<ExportQueuePane />);
       expect(screen.getByText(KEPT_FILM_LINE)).toBeVisible();
     });
 
-    it("puts a kept film away while it is saved to another folder, and gives it up only once that one is saved", async () => {
+    it("puts a kept film away while it is copied to another folder, and gives it up only once that copy is saved", async () => {
       const { port, id } = await keptFilm(HELD);
+      offerExportRetry(id, async () => ({ ok: true }));
       const runs: Array<{ fails: boolean; finish: () => void }> = [];
-      offerExportRetry(id, async (_rung, _failed, options) => {
-        expect(options.saveTo).toBe("E:\\Elsewhere");
+      vi.spyOn(port, "copy").mockImplementation(async (next) => {
         const gate = gated();
         const run = { fails: false, finish: gate.open };
-        const next = await start(`two${runs.push(run)}.mp4`, async () => {
-          await gate.wait();
-          if (run.fails) throw new Error("Cannot allocate memory");
-        });
-        return { ok: true, job_id: next.job_id };
+        runs.push(run);
+        await gate.wait();
+        if (run.fails) throw new Error("Cannot allocate memory");
+        // This test filesystem has no copy of its own.
+        const { stage_path, source } = (await port.list()).find((i) => i.id === next)!;
+        await fs.writeTextFile(
+          stage_path,
+          await fs.readTextFile((source as { path: string }).path),
+        );
       });
-      picker.pickFolder.mockResolvedValue("E:\\Elsewhere");
+      picker.pickFolder.mockResolvedValue("/elsewhere");
       render(<ExportCard />);
       fireEvent.click(screen.getByRole("button", SAVE));
       await waitFor(() => expect(screen.queryByText(KEPT_FILM_LINE)).toBeNull());
       await waitFor(() => expect(runs).toHaveLength(1));
-      // "Clear finished" does not drop the row out of sight: it comes back when the other folder fails.
+      // "Clear finished" does not drop the row out of sight: it comes back when the copy fails.
       act(() => clearFinishedExports());
       runs[0].fails = true;
       runs[0].finish();
@@ -1175,10 +1181,11 @@ describe("ExportCard", () => {
       fireEvent.click(screen.getByRole("button", SAVE));
       await waitFor(() => expect(screen.queryByText(KEPT_FILM_LINE)).toBeNull());
       await waitFor(() => expect(runs).toHaveLength(2));
-      expect((await port.list()).find((intent) => intent.id === id)?.state).toBe("prepared");
+      expect((await port.list()).find((intent) => intent.id === id)?.state).toBe("verified");
       runs[1].finish();
       await waitFor(() => expect(listExportRecords().map((r) => r.job_id)).not.toContain(id));
       expect((await port.list()).find((intent) => intent.id === id)?.state).toBe("cancelled");
+      expect(await fs.readTextFile("/elsewhere/one.mp4")).toBe("encoded one.mp4");
       expect(await fs.exists("/out/one.mp4.partial")).toBe(false);
       await expect(start("one.mp4", async () => {})).resolves.toBeTruthy();
     });

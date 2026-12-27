@@ -194,6 +194,65 @@ async function world(canvas: Canvas, options: { chip?: boolean; engine?: ExportE
   return { ...t, base, call, handedOver, nth, failWith };
 }
 
+it("saving a kept export elsewhere saves that cut, not the edited project, and gives it up only then", async () => {
+  const t = await world(HD30);
+  const dest = "C:/Users/test/Downloads/locked.mp4";
+  await t.fs.writeTextFile(dest, "the older file");
+  t.jobs.onStart = async (spec) => {
+    await t.fs.writeTextFile(
+      String(spec.meta.stagePath),
+      `movie: ${(spec.meta.plan as { duration: number }).duration}s`,
+    );
+    // A second render (what saving elsewhere must not start) ends by itself: it then shows as a wrong file, not a hang.
+    if (t.jobs.submitted.length > 1) t.jobs.exit(spec.id, 0);
+  };
+  const port = t.jobs.delivery!;
+  // The app process plays a copy as one of its jobs.
+  const prepare = port.prepare.bind(port);
+  port.prepare = async (...args) => {
+    const prepared = await prepare(...args);
+    if (prepared.source?.kind === "copy") t.jobs.queueCopy(prepared);
+    return prepared;
+  };
+  const run = port.copy.bind(port);
+  port.copy = (id) => t.jobs.runCopy(id, () => run(id));
+  const publish = port.publish.bind(port);
+  const fail = port.fail.bind(port);
+  const list = port.list.bind(port);
+  const first = await t.call({ output_path: dest }, STANDARD);
+  const original = first.job_id as string;
+  const originalStage = String((await t.handedOver(original)).meta.stagePath);
+  vi.spyOn(port, "publish").mockImplementation(async (id, replace) => {
+    if (id === original) throw new Error("the destination file could not be opened [windows 32]");
+    return publish(id, replace);
+  });
+  vi.spyOn(port, "fail").mockImplementation(async (id, options) =>
+    id === original ? false : fail(id, options),
+  );
+  vi.spyOn(port, "list").mockImplementation(async () =>
+    (await list()).map((r) => (r.id === original ? { ...r, producer_complete: true } : r)),
+  );
+  t.jobs.exit(original, 0);
+  await whenExportsSettle();
+  expect(listExportRecords().find((r) => r.job_id === original)?.kept).toBe(true);
+  expect(await t.fs.readTextFile(originalStage)).toBe("movie: 2s");
+
+  const edit = await addClipsTool(
+    { entries: [{ media_ref: "a.mp4", timeline_in: 60, timeline_out: 120 }] },
+    t.base,
+  );
+  expect(edit.ok).not.toBe(false);
+  await retryExport(original, t.store, { saveTo: "C:/Users/test/Elsewhere" });
+  await whenExportsSettle();
+
+  expect(await t.fs.readTextFile("C:/Users/test/Elsewhere/locked.mp4")).toBe("movie: 2s");
+  expect(t.jobs.submitted).toHaveLength(1);
+  expect(await t.fs.readTextFile(dest)).toBe("the older file");
+  expect(await t.fs.exists(originalStage)).toBe(false);
+  expect((await list()).find((r) => r.id === original)?.state).toBe("cancelled");
+  expect(listExportRecords().map((r) => [r.filename, r.state])).toEqual([["locked.mp4", "done"]]);
+});
+
 type Cmd = { args: string[]; steps: string[][] };
 /** The same text for two exports of one project: only the staging file's random name and the job's id differ between them. */
 function scrub<T>(value: T, ids: readonly string[] = []): T {

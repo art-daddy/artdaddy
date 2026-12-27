@@ -657,6 +657,10 @@ export function canSaveElsewhere(reason: ExportReasonCode): boolean {
 export const SAVE_ELSEWHERE_LINE =
   "Or save it somewhere else: choose a folder and the export starts again there.";
 
+/** The same on a kept film (below): the film itself is saved there. */
+export const SAVE_KEPT_ELSEWHERE_LINE =
+  "Or save it somewhere else: choose a folder and the kept video is saved there.";
+
 /** What the card says of a film that was made and is kept, but could not be checked or saved (exportQueue.ts `kept`): said on
  *  its card, on its row of the queue and in the Export dialog, whatever stopped the check or the save. */
 export const KEPT_FILM_LINE =
@@ -669,6 +673,10 @@ export const KEPT_COPY_LINE =
 /** What a Try again or Save somewhere else says when the folder it was to save in does not take the export's file either. */
 export const FOLDER_REFUSED_AGAIN_LINE =
   "Couldn't start again: that folder doesn't accept new files. Choose another one.";
+
+/** What Save somewhere else says of a kept film that could not be read to be copied. */
+export const KEPT_UNREADABLE_LINE =
+  "Couldn't save it there: the kept video couldn't be read. If another program has the file open, close it. If a drive was disconnected, connect it.";
 
 const PLAIN: Record<ExportReasonCode, string> = {
   none: "The export finished.",

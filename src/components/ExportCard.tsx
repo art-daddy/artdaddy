@@ -59,6 +59,7 @@ import {
   KEPT_FILM_LINE,
   nextWordsChangeAt,
   SAVE_ELSEWHERE_LINE,
+  SAVE_KEPT_ELSEWHERE_LINE,
   STATUS_REFRESH_MS,
 } from "../timeline/exportWords";
 import ExportProgressBar from "./ExportProgressBar";
@@ -303,7 +304,7 @@ export default function ExportCard({
           elapsedMs: (r.endedAt ?? now) - (r.ranAt ?? r.startedAt),
           error: r.error,
         });
-        // A film that was made and is kept: Try again makes nothing anew; only Save somewhere else does.
+        // A film that was made and is kept: nothing makes it anew. Try again looks for it, and Save somewhere else copies it.
         const kept = r.state === "failed" && r.kept === true;
         // A restart the app made that failed the same way says so in the reason's own words.
         const failedAgain =
@@ -339,7 +340,7 @@ export default function ExportCard({
               ? describeChipFailure("again")
               : "";
         const elsewhere =
-          retriable && canSaveElsewhere(failureOf(r.error).code) && (!kept || r.canRemake === true);
+          retriable && canSaveElsewhere(failureOf(r.error).code) && (!kept || r.canMove === true);
         // What to lower, after the plain sentence and Try again's line, where there is something true to say.
         const lower =
           !kept && r.state === "failed"
@@ -377,7 +378,11 @@ export default function ExportCard({
                   {lower}
                 </div>
               )}
-              {elsewhere && <div className="for-person mt-1">{SAVE_ELSEWHERE_LINE}</div>}
+              {elsewhere && (
+                <div className="for-person mt-1">
+                  {kept ? SAVE_KEPT_ELSEWHERE_LINE : SAVE_ELSEWHERE_LINE}
+                </div>
+              )}
               {r.note && (
                 <div className="for-person mt-1 border-l-2 border-amber-400 pl-2">{r.note}</div>
               )}

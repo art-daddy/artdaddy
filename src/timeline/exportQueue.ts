@@ -151,6 +151,7 @@ import {
 } from "./exportTrace";
 import {
   FOLDER_REFUSED_AGAIN_LINE,
+  KEPT_UNREADABLE_LINE,
   QUIET_SECONDS,
   canSaveElsewhere,
   describeChipFailure,
@@ -564,10 +565,10 @@ export interface ExportRecord {
   kept?: true;
   /** A {@link kept} file is a copy of a library file. */
   copy?: true;
-  /** A {@link kept} film can also be made again, in a folder the person chooses (Save somewhere else). */
-  canRemake?: true;
-  /** A {@link kept} film waiting out of sight for the export made in another folder (Save somewhere else), the job here: it goes
-   *  once that one is saved, and shows again if it is not. */
+  /** A {@link kept} film that was checked can also be saved in a folder the person chooses (Save somewhere else): that film, copied there. */
+  canMove?: true;
+  /** A {@link kept} film waiting out of sight for the copy of it made in another folder (Save somewhere else), the job here: it goes
+   *  once that copy is saved and is the same film, and shows again if not. */
   replacedBy?: string;
   /** Try again was pressed and the new export is being started. */
   retrying?: true;
@@ -599,13 +600,15 @@ const listeners = new Set<() => void>();
 let snapshot: readonly ExportRecord[] = [];
 
 function changed(): void {
-  // A way to start an export again goes with its row, however the row went, and so does the way to retire its kept film.
+  // A way to start an export again goes with its row, however the row went, and so does what is held of its kept film.
   for (const id of retries.keys()) if (!records.some((r) => r.job_id === id)) retries.delete(id);
-  for (const id of keptRetirers.keys())
-    if (!records.some((r) => r.job_id === id)) keptRetirers.delete(id);
+  for (const id of keptFilms.keys())
+    if (!records.some((r) => r.job_id === id)) keptFilms.delete(id);
   snapshot = records.map((r) => ({
     ...r,
-    ...(r.kept && retries.has(r.job_id) ? { canRemake: true as const } : {}),
+    ...(r.kept && retries.has(r.job_id) && keptFilms.has(r.job_id)
+      ? { canMove: true as const }
+      : {}),
   }));
   // The indexer starts nothing while an export is queued or running (workGate.ts).
   setExportsBusy(records.some((r) => r.state === "running" || r.state === "queued"));
@@ -706,8 +709,23 @@ export type ExportRetry = (
   },
 ) => Promise<{ ok: boolean; error?: string; declined?: boolean; job_id?: string }>;
 const retries = new Map<string, ExportRetry>();
-/** How to drop the film the app process keeps for a kept row, once it was made again in another folder. */
-const keptRetirers = new Map<string, () => Promise<void>>();
+
+/** A kept film that passed the app process's check, by its row: what Save somewhere else copies, and the one way to give it up. */
+interface KeptFilm {
+  stagePath: string;
+  destPath: string;
+  filename: string;
+  store: ProjectStoreAccess;
+  supervisor?: JobSupervisor;
+  identity: NonNullable<ExportDelivery["identity"]>;
+  /** Drop the app process's record of it and its file: only once a copy of this very film is saved. */
+  retire: () => Promise<void>;
+}
+const keptFilms = new Map<string, KeptFilm>();
+/** The `copyOf` of a kept film's copy (the app process keeps it with the job, over a reload too): the film's job id after this. */
+const KEPT_COPY_OF = "kept:";
+const keptJobOf = (copyOf: string | undefined): string | null =>
+  copyOf?.startsWith(KEPT_COPY_OF) ? copyOf.slice(KEPT_COPY_OF.length) : null;
 
 /** Offer a way to start this export again if it fails (the card's Try again). The page that started an export has one from its first
  *  moment; a page that takes one over has the one kept with its job ({@link finishAdopted}), which a job of an older version lacks. */
@@ -791,8 +809,11 @@ export async function retryExport(
   const failedId = attempts.current(jobId);
   const record = records.find((r) => r.job_id === failedId);
   if (!record || record.state !== "failed" || record.retrying || record.replacedBy) return;
-  // A kept film is not made again, unless the person chose another folder for it.
-  if (record.kept && !options.saveTo) return lookAgain(failedId);
+  // A kept film is never made again: it is checked and saved where it is, or copied to the folder the person chose.
+  if (record.kept)
+    return options.saveTo
+      ? saveKeptElsewhere(failedId, options.saveTo, rungOf(record.rung), store)
+      : lookAgain(failedId);
   const retry = retries.get(failedId);
   if (!retry) return;
   patch(failedId, { retrying: true, note: undefined });
@@ -822,15 +843,7 @@ export async function retryExport(
     result = { ok: false, error: error instanceof Error ? error.message : String(error) };
   }
   if (result.ok) {
-    const retire = record.kept ? keptRetirers.get(failedId) : undefined;
-    const next = result.job_id;
-    if (retire && next) {
-      // The kept film is the only one until the export in the other folder is saved.
-      patch(failedId, { retrying: undefined, replacedBy: next });
-      void whenExportEnds(next).then((done) =>
-        done?.state === "done" ? retire() : patch(failedId, { replacedBy: undefined }),
-      );
-    } else dismissExport(failedId);
+    dismissExport(failedId);
     return;
   }
   // A question the person turned down is their own choice, not something that went wrong.
@@ -862,6 +875,73 @@ async function lookAgain(jobId: string): Promise<void> {
     why = error instanceof Error ? error.message : String(error);
   }
   patch(jobId, { retrying: undefined, note: `Could not check it again: ${why}` });
+}
+
+/** Save somewhere else on a kept film: that film, copied to the folder the person chose and checked there, whatever the project says
+ *  by now. It is given up only once its copy is saved and is the same film ({@link settle}). */
+async function saveKeptElsewhere(
+  jobId: string,
+  saveTo: string,
+  rung: Rung,
+  store: ProjectStoreAccess | undefined,
+): Promise<void> {
+  const film = keptFilms.get(jobId);
+  if (!film) return;
+  // Its own folder again: looked for there, as Try again does.
+  if (normalizeDest(saveTo) === normalizeDest(film.destPath.replace(/[\\/][^\\/]+$/, "")))
+    return lookAgain(jobId);
+  patch(jobId, { retrying: true, note: undefined });
+  const started = Date.now();
+  const owner = exportOwnerNow();
+  try {
+    const { stagingPathFor } = await import("./render");
+    const destPath = joinPath(saveTo, film.filename);
+    const { job_id: next } = await submitExport({
+      store: store?.projectDir === film.store.projectDir ? store : film.store,
+      ...(film.supervisor ? { supervisor: film.supervisor } : {}),
+      dependencies: [film.stagePath],
+      destPath,
+      stagePath: stagingPathFor(destPath),
+      outputDirectory: saveTo,
+      filename: film.filename,
+      copyOf: `${KEPT_COPY_OF}${jobId}`,
+      retry: { from: rung, to: rung, moved: true },
+      run: async () => ({ warnings: [] }),
+    });
+    patch(jobId, { retrying: undefined, replacedBy: next });
+    void whenExportEnds(next).then((done) => {
+      if (done?.state !== "done") patch(jobId, { replacedBy: undefined });
+    });
+  } catch (e) {
+    const error = e instanceof Error ? e.message : String(e);
+    const refused = e instanceof ExportRequestError ? e : undefined;
+    // A refused Save somewhere else is reported, as a refused Try again is.
+    void Promise.all([import("../api/agentEvents"), import("../api/exportEvents")])
+      .then(([{ refusalReport }, { reportExport }]) =>
+        reportExport(
+          refusalReport(
+            { status: refused?.status ?? "blocked", trace: refused?.story?.trace.snapshot() },
+            {
+              elapsed_ms: Date.now() - started,
+              operation: "copy",
+              error,
+              work: workOfAccount(apiBase(), owner),
+            },
+          ),
+        ),
+      )
+      .catch(() => undefined);
+    patch(jobId, {
+      retrying: undefined,
+      // A question the person turned down is their own choice, not something that went wrong.
+      note:
+        refused?.status === "declined"
+          ? undefined
+          : failureOf(error).code === "source_unavailable"
+            ? KEPT_UNREADABLE_LINE
+            : startAgainNote(error, saveTo),
+    });
+  }
 }
 
 /** The app stopped this export at the ceiling of its no-progress rule: it had been busy and made no picture for 15 to 30
@@ -1984,6 +2064,7 @@ export function __resetExportQueue(): void {
   longRuns.clear();
   onThePc.clear();
   retries.clear();
+  keptFilms.clear();
   reserved.clear();
   inflight.clear();
   beacons.clear();
@@ -2704,10 +2785,17 @@ async function admitExport(
           throw new Error("the export could not be admitted under the job id its caller was given");
         // The file a library export copies is resolved again here, after its record was begun: a check of the export's start, which the
         // request's Cancel ends with no deadline (exportReads.ts `checkForExport`), so a Cancel reaches the rollback below at once.
+        // A kept film's copy reads the film's own file.
         const copyOf = spec.copyOf;
-        const copyPath = copyOf
-          ? await checkForExport(spec.submissionSignal, () => spec.store.resolveMediaRef(copyOf))
-          : null;
+        const keptJob = keptJobOf(copyOf);
+        const copyPath =
+          keptJob !== null
+            ? (keptFilms.get(keptJob)?.stagePath ?? null)
+            : copyOf
+              ? await checkForExport(spec.submissionSignal, () =>
+                  spec.store.resolveMediaRef(copyOf),
+                )
+              : null;
         if (copyOf && !copyPath) throw new Error("copy export source is unavailable");
         lease?.assertCanCommit();
         await port.prepare(
@@ -3177,6 +3265,10 @@ async function settle(x: Settle): Promise<void> {
   let publicationPending = false;
   // The film was made and is whole, but could not be checked or saved: the app process keeps it, and Try again looks for it again.
   let kept = false;
+  /** What the app process's check found in a kept film, when it was checked. */
+  let keptIdentity = null as ExportDelivery["identity"];
+  // This export is a kept film's copy (Save somewhere else): the row of that film.
+  const copiedFrom = keptJobOf(x.copyOf);
   let { cancelled, stderrTail } = x.run;
   let warnings = x.run.warnings;
   let besideNote: string | undefined;
@@ -3256,6 +3348,7 @@ async function settle(x: Settle): Promise<void> {
         !cancelled &&
         !!receipt?.producer_complete &&
         ["prepared", "verified", "publishing"].includes(receipt.state);
+      keptIdentity = kept ? (receipt?.identity ?? null) : null;
       publicationPending =
         kept ||
         (publicationPending &&
@@ -3379,16 +3472,25 @@ async function settle(x: Settle): Promise<void> {
               ? {
                   kept: true as const,
                   canRetry: true as const,
-                  ...(x.copyOf ? { copy: true as const } : {}),
+                  ...(x.copyOf && !copiedFrom ? { copy: true as const } : {}),
                 }
               : {}),
           },
     );
-  if (kept) {
+  keptFilms.delete(x.jobId);
+  if (keptIdentity) {
     const film = x;
-    keptRetirers.set(film.jobId, async () => {
-      // Made again in another folder, and saved: the kept film goes, as after a Stop.
-      if (await delivery?.cancel(film.jobId).catch(() => false)) {
+    keptFilms.set(film.jobId, {
+      stagePath: film.stagePath,
+      destPath: film.destPath,
+      filename: film.filename,
+      store: film.store,
+      ...(film.supervisor ? { supervisor: film.supervisor } : {}),
+      identity: keptIdentity,
+      retire: async () => {
+        // A copy of it is saved in another folder: the kept film goes, as after a Stop. One the app process will not give up shows again.
+        if (!(await delivery?.cancel(film.jobId).catch(() => false)))
+          return patch(film.jobId, { replacedBy: undefined });
         await film.supervisor?.commit(film.jobId).catch(() => false);
         await film.store.remove(film.stagePath).then(
           () => releaseStaging(film.stagePath),
@@ -3397,9 +3499,10 @@ async function settle(x: Settle): Promise<void> {
         if (await delivery?.complete(film.jobId).catch(() => false))
           await film.supervisor?.forget(film.jobId).catch(() => false);
         reserved.delete(film.key);
-      }
-      dismissExport(film.jobId);
+        dismissExport(film.jobId);
+      },
     });
+    changed();
   }
 
   // The delivered file enters the library like any other asset, so the ONE thing an agent could
@@ -3408,11 +3511,23 @@ async function settle(x: Settle): Promise<void> {
   // Linked, never copied — the destination is often outside the project and can be hundreds of MB.
   // A cancelled run sets `error`, so nothing half-written is ever catalogued. A copy of a library
   // file is that file's bytes, so it is that file's ref.
+  const libraryCopy = copiedFrom ? undefined : x.copyOf;
   const mediaRef = error
     ? null
-    : (x.copyOf ?? (await registerExportInLibrary(x.store, x, publishedIdentity, besideNote)));
+    : (libraryCopy ?? (await registerExportInLibrary(x.store, x, publishedIdentity, besideNote)));
   if (mediaRef) patch(x.jobId, { mediaRef });
   if (!publicationPending) reserved.delete(x.key);
+  // A kept film's copy was saved: the kept one is given up, but only for that very film.
+  if (copiedFrom && !error) {
+    const film = keptFilms.get(copiedFrom);
+    const row = records.find((r) => r.job_id === copiedFrom);
+    const same =
+      film &&
+      publishedIdentity?.sha256 === film.identity.sha256 &&
+      publishedIdentity.size === film.identity.size;
+    if (same && row?.kept) await film.retire();
+    else patch(copiedFrom, { replacedBy: undefined });
+  }
 
   // The end of a job in the project's record is best effort by contract (it cannot reject). It is guarded all the same: from the decision to
   // start the export again to its start nothing may throw, or the restart would be registered and never started.
@@ -3455,7 +3570,7 @@ async function settle(x: Settle): Promise<void> {
     beacons.add(beacon);
     void beacon.finally(() => beacons.delete(beacon));
   }
-  if (!publicationPending && (error || mediaRef || x.copyOf)) {
+  if (!publicationPending && (error || mediaRef || libraryCopy)) {
     if (await delivery?.complete(x.jobId).catch(() => false))
       await x.supervisor?.forget(x.jobId).catch(() => false);
   }
