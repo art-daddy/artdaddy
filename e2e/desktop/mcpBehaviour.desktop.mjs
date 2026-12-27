@@ -3,15 +3,44 @@
 // These three can only be seen from outside: whether an external edit is undoable at all, whether
 // a client's Stop actually stops work, and whether an external agent is handed the same
 // instructions the in-app agent runs under.
+//
+// What it made it puts back, and nothing else (mcpLaneHelpers.mjs): the project the app's reply named, through the app,
+// and its own export folder; then it checks that all of it is gone, in every mode, and fails when something is not. The
+// active project before and after is in its output and report.
+//
+// Every tool call goes through the run's door (mcpLaneHelpers.mjs): after the run's own creation, a call is made only
+// while the app says its current project is the one that creation made for this run; otherwise the lane stops there,
+// cleans up and fails. And every request of the lane goes through the run's one link to its app (McpLink): the lane
+// starts the app as its own child, and a request is sent only while that child runs and alone holds the MCP port, checked
+// before each request.
 import { execFileSync } from "node:child_process";
-import { readFileSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 
-import { appBinary, newSession, projectsRoot, sleep, startDriver, waitFor } from "./webdriver.mjs";
+import {
+  LaneRun,
+  instructionsChecks,
+  probeSession,
+  removeThroughApp,
+  startOwnApp,
+} from "./mcpLaneHelpers.mjs";
+import {
+  appBinary,
+  mcpPortTaken,
+  projectsRoot,
+  sleep,
+  startDriver,
+  waitFor,
+} from "./webdriver.mjs";
 
-const URL = "http://127.0.0.1:19787/mcp";
 const PROJECTS = projectsRoot();
-const NAME = `mcpbeh${Date.now().toString().slice(-6)}`;
+// The run's own id is in every name it gives (qa skill, rule 6: `sweep_` names); the clean-up goes by the ids the app
+// answers, never by a name.
+const run = await LaneRun.start({ lane: "mcpbeh", projectsRoot: PROJECTS });
+const NAME = run.name;
+// Exports go to the lane's own folder, new to this run, never the person's Downloads.
+const EXPORT_DIR = path.join(process.cwd(), "..", `_artdaddy-mcpbeh-${run.runId}`);
+const EXPORT_FILE = path.join(EXPORT_DIR, "cancelled.mp4");
 
 const failures = [];
 function check(label, cond, detail) {
@@ -28,22 +57,28 @@ async function rpc(method, params, { notify = false } = {}) {
   const body = notify
     ? { jsonrpc: "2.0", method, params }
     : { jsonrpc: "2.0", id: ++rpcId, method, params };
-  const headers = { "content-type": "application/json" };
+  const headers = {};
   if (sessionId) headers["mcp-session-id"] = sessionId;
-  const res = await fetch(URL, { method: "POST", headers, body: JSON.stringify(body) });
+  const res = await link.post(body, headers);
   const assigned = res.headers.get("mcp-session-id");
   if (assigned) sessionId = assigned;
   const text = await res.text();
   return { status: res.status, id: body.id, json: text ? JSON.parse(text) : null };
 }
 
+// The only way this lane calls a tool: the run's door checks, before each call, that the app's current project is the
+// run's own, and stops the run when it is not. It answers the JSON-RPC body.
+const door = run.door(
+  async (name, args) => (await rpc("tools/call", { name, arguments: args })).json,
+);
+
 const tool = async (name, args = {}) => {
-  const out = await rpc("tools/call", { name, arguments: args });
-  const t = out.json?.result?.content?.[0]?.text;
+  const out = await door(name, args);
+  const t = out?.result?.content?.[0]?.text;
   try {
-    return { isError: !!out.json?.result?.isError, payload: JSON.parse(t) };
+    return { isError: !!out?.result?.isError, payload: JSON.parse(t) };
   } catch {
-    return { isError: !!out.json?.result?.isError, payload: t };
+    return { isError: !!out?.result?.isError, payload: t };
   }
 };
 
@@ -53,16 +88,32 @@ const clipsOf = (dir) => {
 };
 
 // ATTACH mode: drive an app that is ALREADY running. The driver stack (tauri-driver + msedge-
-// driver) is Windows-only, but the protocol below is plain HTTP on loopback.
+// driver) is Windows-only, and so is reading who holds the MCP port, which every request needs:
+// off Windows the link stops before the first request, so nothing is sent. Such an app has no
+// page this lane can drive, so the lane cannot remove what it made there: the clean-up check then
+// fails the run and names what to remove.
 const ATTACH = process.env.ARTDADDY_MCP_ATTACH === "1" || process.platform !== "win32";
+// The run's one link to its app: bound to the build this lane starts (attached, to the one app on the port), every
+// request is sent only while that app still holds the port, and the run stops at the first that it does not.
+const link = run.mcpLink({ mode: ATTACH ? "attach" : "started" });
 
 const driver = ATTACH ? null : await startDriver();
 let s;
 let projectDir = null;
+// The build this lane starts (webdriver.mjs appBinary: ARTDADDY_APP_BINARY, else the newest verified test build).
+let binary = null;
 try {
   let booted = async () => true;
   if (!ATTACH) {
-    s = await newSession(appBinary());
+    // The lane speaks MCP only to the app it starts (the qa skill, rule 7): with another program on the port (the
+    // installed app), the run's project would be made in that app's folder, which the clean-up check never reads.
+    if (await mcpPortTaken())
+      throw new Error(
+        "port 19787 is already held by another program: this lane starts its own app, so nothing runs",
+      );
+    binary = appBinary();
+    // The lane starts the app itself, as its own child: the MCP link binds to that process's lifetime.
+    s = await startOwnApp(binary);
     booted = () =>
       s.exec(
         "return [...document.querySelectorAll('button')].some((b) => b.textContent.trim() === 'File');",
@@ -75,12 +126,15 @@ try {
     await s.exec("localStorage.removeItem('artdaddy.api_base'); location.reload(); return true;");
     await sleep(2500);
     await waitFor(booted, { label: "the app to reboot against its configured server" });
+    // Only the build this lane started, running under this lane, gets a request; nothing is sent before.
+    await link.bind({ build: binary, app: s.app });
   } else {
-    // Attached to an app we did not start, so its server base is whatever the user left it on.
-    // The instructions check below is therefore weaker here than in the driver lane.
+    // Attached to an app we did not start, so its server base is whatever the user left it on,
+    // and there is no page to ask whether it holds a session: the shared prompt is required.
     console.log("  note attached to a running app — its configured server base is used as-is");
+    await link.bind();
   }
-  await waitFor(async () => (await rpc("ping", {})).status === 200, { label: "the MCP port" });
+  await link.ready();
   // The bridge pushes instructions to Rust after fetching them; initialize is answered there.
   await sleep(2500);
 
@@ -92,16 +146,29 @@ try {
   });
   const instructions = String(init.json?.result?.instructions ?? "");
   check("a session id is issued", !!sessionId, String(sessionId));
-  // The in-app agent's prompt opens with its role section; a short hand-written blurb would not
-  // contain it, which is exactly the drift this is guarding against.
-  check(
-    "instructions carry the shared system prompt, not a local summary",
-    instructions.includes("You are ArtDaddy") && instructions.length > 2000,
-    `${instructions.length} chars`,
-  );
-  check("they add the MCP-only project section", instructions.includes("manage_project"), "");
+  // src/mcp/instructions.ts puts the shared system prompt (the in-app agent's) first only when the app holds a
+  // signed-in session, because it fetches it from the server with that session. The test sign-in this lane runs under
+  // has none, so such an app sends its MCP-only sections alone. The page is asked which: only its answer picks the
+  // checks, and a question it did not answer is a failure, never the session-less branch (mcpLaneHelpers.mjs).
+  const shared = instructionsChecks({
+    webdriver: !!s,
+    probe: s ? await probeSession(s) : null,
+    instructions,
+  });
+  if (shared.note) console.log(`  ${shared.note}`);
+  for (const c of shared.checks) check(c.label, c.pass, c.detail);
   // Collapse whitespace: the policy text wraps in the source, so phrases straddle newlines.
   const flat = instructions.replace(/\s+/g, " ");
+  check(
+    "they add the MCP-only project section",
+    flat.includes("# Projects") && flat.includes("manage_project"),
+    flat.slice(0, 120),
+  );
+  check(
+    "they say a generation or export finishes after the turn ends",
+    /finish AFTER your turn ends/.test(flat),
+    flat.slice(0, 200),
+  );
   check(
     "they state the cost policy the UI would otherwise enforce",
     /SPEND THE USER'S CREDITS/i.test(flat) && /WAIT for the user to confirm/i.test(flat),
@@ -109,8 +176,17 @@ try {
   );
 
   // --- undo ---
+  // The project the app says it made is recorded from its reply: that one, and only that one, is removed at the end. The
+  // door takes it as the run's project when it is this run's, and every later call is made only while the app says it is
+  // the current one.
   const created = await tool("manage_project", { action: "create", name: NAME });
-  projectDir = path.join(PROJECTS, created.payload.created);
+  const id = run.project;
+  // Every later call edits the open project: one that is not this run's is never edited.
+  if (!id)
+    throw new Error(
+      `manage_project create answered ${JSON.stringify(created.payload).slice(0, 160)}: no project of this run to edit`,
+    );
+  projectDir = path.join(PROJECTS, id);
   await tool("add_track", { kind: "video" });
   await sleep(1500);
   const before = clipsOf(projectDir).length;
@@ -153,16 +229,14 @@ try {
     `${clipsOf(projectDir).length} clips`,
   );
 
+  if (existsSync(EXPORT_DIR))
+    throw new Error(`${EXPORT_DIR} is already there: it is not this run's, so nothing is exported`);
+  mkdirSync(EXPORT_DIR, { recursive: true });
+  run.noteFile(EXPORT_DIR, "the lane's export folder", false);
   const started = Date.now();
-  // USERPROFILE is Windows-only; undefined elsewhere made the join throw mid-suite.
-  const downloads = path.join(process.env.USERPROFILE || process.env.HOME || "", "Downloads");
-  const beforeFiles = new Set(readdirSync(downloads).filter((n) => n.endsWith(".mp4")));
-  const settled = await rpc("tools/call", {
-    name: "export",
-    arguments: { format: "mp4", resolution: "1080p" },
-  });
+  const settled = await door("export", { output_path: EXPORT_FILE, resolution: "1080p" });
   const elapsed = Date.now() - started;
-  const result = settled.json?.result;
+  const result = settled?.result;
   const text = String(result?.content?.[0]?.text ?? "");
   console.log(`  info export call -> ${elapsed}ms ${text.slice(0, 140)}`);
 
@@ -196,7 +270,7 @@ try {
   // ffmpeg creates its output file the instant it starts, so the file EXISTING proves nothing —
   // what distinguishes "aborted" from "ran to completion" is whether it holds the whole timeline.
   await sleep(12_000);
-  const appeared = readdirSync(downloads).filter((n) => n.endsWith(".mp4") && !beforeFiles.has(n));
+  const appeared = readdirSync(EXPORT_DIR).filter((n) => n.endsWith(".mp4"));
   let rendered = 0;
   for (const f of appeared) {
     try {
@@ -209,18 +283,13 @@ try {
           "format=duration",
           "-of",
           "csv=p=0",
-          path.join(downloads, f),
+          path.join(EXPORT_DIR, f),
         ],
         { encoding: "utf8" },
       );
       rendered = Math.max(rendered, parseFloat(out.trim()) || 0);
     } catch {
       rendered = Math.max(rendered, 0); // unreadable = truncated, which is the cancelled case
-    }
-    try {
-      rmSync(path.join(downloads, f), { force: true });
-    } catch {
-      /* best effort */
     }
   }
   console.log(
@@ -239,11 +308,7 @@ try {
   );
 
   // --- a second client must not share the first one's session ---
-  const other = await fetch(URL, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
-  });
+  const other = await link.post({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
   const otherSession = other.headers.get("mcp-session-id");
   check(
     "a second client gets its own session id",
@@ -254,16 +319,23 @@ try {
   console.error("ERROR:", e.message);
   failures.push(e.message);
 } finally {
+  // Put back what this run made, and nothing else: its project through the app while it runs (the folder and the
+  // project-list entry together), then, once the app has quit, its export folder, and in every mode a check that all of
+  // it is gone. Something left fails the run.
+  if (s) await run.removeProjects((ids) => removeThroughApp(s, ids));
   await s?.quit();
   driver?.kill();
   await sleep(600);
-  for (const d of readdirSync(PROJECTS).filter((n) => n.startsWith("mcpbeh"))) {
-    try {
-      rmSync(path.join(PROJECTS, d), { recursive: true, force: true });
-    } catch {
-      /* best effort */
-    }
-  }
+  const { ok: putBack, report } = await run.finish({
+    mode: ATTACH ? "attach" : "webdriver",
+    extra: { failures: [...failures] },
+  });
+  if (!putBack)
+    failures.push(
+      report.cleanupOk
+        ? "the run stopped at its door: a tool call could have reached a project that is not this run's"
+        : "the clean-up left something this run made, or could not tell",
+    );
 }
 
 if (failures.length) {

@@ -47,9 +47,10 @@ const BOUNDED = new Map<string, string>([
       "reads the source whole, refused over MAX_PREVIEW_MEDIA_BYTES from a stat",
   ],
   [
-    "preview/loader.ts",
+    "preview/straightBitmap.ts",
     "an image must be whole to decode; import bounds dimensions (imageDims) and TIFF/HEIC " +
-      "go through a generated PNG stand-in",
+      "go through a generated PNG stand-in. Its other callers hand it one frame of an animated " +
+      "still's own pack (preview/stillAnimation.ts, below) or a title's own canvas",
   ],
   ["preview/renderer.ts", "reads back a canvas blob the renderer itself just produced"],
   [

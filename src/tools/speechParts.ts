@@ -35,6 +35,8 @@ export interface HeardRange {
   /** Where the filter heard voice in it, in order: its language says something only about a request that takes voice
    *  from it. */
   readonly voice: readonly Span[];
+  /** Its language was the planner's, not decided from its own audio. */
+  readonly told?: boolean;
 }
 
 /** What a request asks of the planner. */
@@ -51,6 +53,8 @@ export interface PartsAsked<R extends HeardRange> {
   /** The parts this request has heard already, by {@link partName}: a part that did not bring it further is not heard
    *  again, so the plan always ends. */
   readonly tried: ReadonlySet<string>;
+  /** The request names no language: its words must be in the one its own speech decides. */
+  readonly detect: boolean;
 }
 
 /** A piece of an answer: what `range` says from `from` to `to`, each null where no other piece takes over. */
@@ -238,16 +242,20 @@ interface Step<R extends HeardRange> {
 }
 
 /** Every stretch that can be reached from `from` through clean joints in one language of the request, each entered as
- *  early as it can be: one entered earlier can be left at more places. */
+ *  early as it can be: one entered earlier can be left at more places. The first stretch with voice of the request must
+ *  be able to choose its language alone (`decides`), and until 30 s of that voice have been heard on the way, only a
+ *  stretch that found its language for the request adds to it (`own`). */
 function reached<R extends HeardRange>(
   kept: readonly R[],
   from: number,
   to: number | null,
+  decides: (range: R) => boolean,
+  own: (range: R) => boolean,
 ): Step<R>[] {
   const until = to ?? Infinity;
   const joining = kept.filter((r) => r.joins);
   const open: Step<R>[] = joining
-    .filter((r) => r.from <= from && (r.to === null || r.to > from))
+    .filter((r) => r.from <= from && (r.to === null || r.to > from) && decides(r))
     .map((range) => ({
       range,
       at: from,
@@ -268,6 +276,10 @@ function reached<R extends HeardRange>(
       if (at === null) continue;
       const here = languageIn(range, at, until);
       if (!sameLanguage(here, step.language)) continue;
+      if (here !== null && toldBy(step, until) === null) {
+        const may = step.language === null ? decides : own;
+        if (!may(range)) continue;
+      }
       const language = step.language ?? here;
       if (!known(range, language)) open.push({ range, at, language, before: step });
     }
@@ -304,27 +316,39 @@ function linksOf<R extends HeardRange>(last: Step<R>): Link<R>[] {
 /** What answers a request, or the part to hear next for it.
  *
  *  An answer is one stretch that holds all of the request, or a chain of them, each taking over from the one before in a
- *  clean pause, all in one language of the voice they give it. Otherwise the next part starts at the last clean pause of
- *  what the request can be led to, told the language heard on the way when that is enough to tell by ({@link toldBy}), and
- *  goes on to the first clean pause of a stretch kept further on that is worth stopping for, to the end of the request when
- *  that is near, or one part. A request that no language is told and that has too little left to guess one from is heard as
- *  it was asked: what is heard again of it costs no more than the guess. */
+ *  clean pause, all in one language of the voice they give it. A request that names no language takes words only in the
+ *  language its own speech decides: from a stretch that was told none and heard speech of the request before anything
+ *  else, with 30 s of it or all of it, and, once 30 s have been heard so, from any in that language. Otherwise the next
+ *  part starts at the last clean pause of what the request can be led to, told the language heard on the way when that is
+ *  enough to tell by ({@link toldBy}), and goes on to the first clean pause of a stretch kept further on that is worth
+ *  stopping for, to the end of the request when that is near, or one part. A request that no language is told and that has
+ *  too little left to guess one from is heard as it was asked: what is heard again of it costs no more than the guess. */
 export function nextPart<R extends HeardRange>(asked: PartsAsked<R>): PartsPlan<R> {
-  const { kept, from, to, length, partMs, tried } = asked;
+  const { kept, from, to, length, partMs, tried, detect } = asked;
+  const until = to ?? Infinity;
+  /** Whether a stretch found its language for this request: from its own audio, with no voice before the request. A span
+   *  of its record holds the padding around a voice too, but where an edge of the audio cut the padding it may be voice
+   *  throughout, so no length of one is taken for silence. */
+  const own = (r: R): boolean => !detect || (!r.told && spoken(r.voice, r.from, from) === 0);
+  /** Whether it may also choose the request's language alone: what decided it is what the request says. */
+  const decides = (r: R): boolean =>
+    !detect ||
+    languageIn(r, from, until) === null ||
+    (own(r) &&
+      (spoken(r.voice, from, until) >= GUESS_MS || spoken(r.voice, until, Infinity) === 0));
 
   let alone: R | null = null;
   const width = (r: R): number => (r.to ?? Infinity) - r.from;
   for (const r of kept) {
-    if (r.from > from || (r.to !== null && (to === null || r.to < to))) continue;
+    if (r.from > from || (r.to !== null && (to === null || r.to < to)) || !decides(r)) continue;
     if (!alone || (r.joins === alone.joins ? width(r) > width(alone) : r.joins)) alone = r;
   }
   if (alone) return { links: [{ range: alone, from: null, to: null }], hear: null };
 
-  const until = to ?? Infinity;
   const last = to ?? length;
   /** Nothing of the request is left to hear after this stretch: a pause before its end says nothing about what follows. */
   const ends = (r: R): boolean => r.to === null || (to !== null && r.to >= to);
-  const steps = reached(kept, from, to);
+  const steps = reached(kept, from, to, decides, own);
   const whole = steps.find((s) => ends(s.range));
   if (whole) return { links: linksOf(whole), hear: null };
 
@@ -353,8 +377,10 @@ export function nextPart<R extends HeardRange>(asked: PartsAsked<R>): PartsPlan<
   const ledInto = new Set(steps.map((s) => s.range));
   let meets: number | null = null;
   for (const r of kept) {
-    // One the request is led into already is no stretch further on: a part that only meets it again brings nothing.
-    if (!r.joins || ledInto.has(r) || !sameLanguage(languageIn(r, start, until), told)) continue;
+    // One the request is led into already is no stretch further on: a part that only meets it again brings nothing. Nor
+    // is one that holds the request's start and may not answer it.
+    if (!r.joins || ledInto.has(r) || (r.from <= from && !decides(r))) continue;
+    if (!sameLanguage(languageIn(r, start, until), told)) continue;
     const pause = r.pauses.find((p) => seamEnd(p) >= start + shortest);
     if (!pause) continue;
     const seam = seamEnd(pause);

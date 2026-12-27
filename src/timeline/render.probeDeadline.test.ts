@@ -51,6 +51,7 @@ import { __startedByAnExportRead, READ_DEADLINE_MS } from "./exportReads";
 import { LEAN_FLAG_NAMES } from "./leanOptions";
 import { PROBE_DEADLINE_MS } from "./leanProbe";
 import type { LeanRecord } from "./leanRecord";
+import { __resetPictureChanges } from "./pictureChanges";
 import { addClipsTool } from "./placement";
 import { opaqueSources, undecodableStill } from "./render";
 
@@ -138,6 +139,7 @@ afterEach(async () => {
   __resetJobNotes();
   __resetExportFlags();
   __resetDecodedFrames();
+  __resetPictureChanges();
   useExportJob.setState({ calibrations: [] });
 });
 

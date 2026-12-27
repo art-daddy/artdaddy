@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import fc from "fast-check";
+import { scrubPrivateText } from "../api/privateText";
 import { tokenFor } from "../test/signInKit";
 
 // Stable mock fns (the `mock` prefix lets the hoisted factory reference them and
@@ -91,8 +92,10 @@ describe("beforeSend", () => {
     sentry.initSentry();
     sentry.identifyUser("account_a");
     const beforeSend = (mockInit.mock.calls[0][0] as Any).beforeSend;
+    // Text the scrubber itself rewrites (a path like `A:\`) is not legitimate metadata.
+    const kept = fc.string().filter((value) => scrubPrivateText(value) === value);
     fc.assert(
-      fc.property(fc.string(), fc.string(), fc.string(), (cookie, authorization, metadata) => {
+      fc.property(fc.string(), fc.string(), kept, (cookie, authorization, metadata) => {
         const output = beforeSend({
           message: "scrubbing witness",
           request: {
