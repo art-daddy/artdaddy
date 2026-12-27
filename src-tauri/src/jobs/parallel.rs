@@ -176,14 +176,14 @@ impl Supervisor {
       job.parallel.as_ref().is_none_or(|run| run.failure.is_some() || !run.running.contains_key(&step)));
     if stopped { return self.member_ended(id, step, None, None); }
     let mut output_claim = None;
-    if let Err(error) = self.admit_step(&mut spec, &dependency_spec, step, &mut output_claim) {
-      return self.member_ended(id, step, Some(-1), Some(error));
-    }
+    let admitted = self.admit_step(&mut spec, &dependency_spec, step, &mut output_claim);
+    // As in `start_step`: the job holds it from here, and `finish` lets it go.
+    if let Some(output_claim) = output_claim { self.retain_output_claim(id, output_claim); }
+    if let Err(error) = admitted { return self.member_ended(id, step, Some(-1), Some(error)); }
     let group = self.lock().jobs.get(id).and_then(|job| job.parallel.as_ref()).and_then(|run| run.group.clone());
     let me = self.clone();
     let owner = id.to_string();
     let on_event: Arc<dyn Fn(ProcEvent) + Send + Sync> = Arc::new(move |event| me.on_member_event(&owner, step, event));
-    if let Some(output_claim) = output_claim { output_claim.retain(); }
     match self.spawner.spawn_member(&spec, step, on_event, self.workspace.clone(), group.as_ref()) {
       Ok(pid) => {
         let kill_now = {
