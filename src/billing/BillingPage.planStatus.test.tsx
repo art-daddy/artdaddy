@@ -340,8 +340,9 @@ describe("what the screen said when the person moved down a plan stays only whil
       ownLine();
       expect(pageText()).not.toMatch(TOLD);
       expect(screen.getByRole("alert")).toHaveTextContent(NOT_SHOWN);
-      const asked = screen.getByRole("group", { name: "Confirm plan change" });
-      expect(asked).toHaveTextContent(`Your plan will switch to ${LOWEST.label}`);
+      const asked = screen.getByRole("dialog", { name: `Downgrade to ${LOWEST.label}?` });
+      const kept = PLANS.plans.find((p) => p.key === from)!.label;
+      expect(asked).toHaveTextContent(`Until then you keep ${kept} and its credits.`);
     },
   );
 
