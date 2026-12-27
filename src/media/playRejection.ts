@@ -3,6 +3,7 @@
 // became an unhandledrejection, reported to Sentry as a crash. One user generated 24 in a
 // single session simply by clicking play on footage the webview could not decode.
 import { reportAppError } from "../api/appEvents";
+import { scrubPrivateText } from "../api/privateText";
 
 /** Play was superseded by a pause/seek/source change. Routine, and not worth a word. */
 function isInterrupted(err: unknown): boolean {
@@ -21,7 +22,7 @@ export function ignorePlayRejection(err: unknown): void {
   if (isInterrupted(err)) return;
   if (reportedUnsupported) return;
   reportedUnsupported = true;
-  reportAppError(`media playback refused: ${String(err).slice(-160)}`);
+  reportAppError(`media playback refused: ${scrubPrivateText(String(err)).slice(-160)}`);
 }
 
 /** Test hook: forget that we already reported an unsupported source. */

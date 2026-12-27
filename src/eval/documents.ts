@@ -1,84 +1,143 @@
-// Documents a case's person keeps on their computer, outside the project (a PDF, a Word file,
-// subtitles): read_file reads them by the absolute path the case's prompt names. The real tool
-// answers, over a disk that holds these files beside the run's own project, so a reply has the real
-// tool's shape and words. Nothing is written anywhere: the files live only in this run's memory.
+// What read_file finds in a case. The app's own tool answers (tools/read/readFile.ts) over a disk held in memory: the
+// page get_page saved, the files of the case's footage, the documents its person keeps on their computer (a PDF, a Word
+// file, subtitles). So a folder is listed, a document is read, media is sent to the media tools, and a path with
+// nothing at it is not found, each in the app's own shape and words.
+//
+// This computer's own disk answers in two places only: inside the run's project (a long reply kept in its cache, its
+// chat), and for a long reply Copilot saved to a file, whose path its agent then asks for. Anywhere else a path holds
+// what the case says, whatever this computer has there.
 import { agentToolContext } from "../tools/agentStore";
+import type { CommandRunner } from "../tools/command";
 import type { ClientToolContext } from "../tools/context";
 import { readFileTool } from "../tools/read/readFile";
 import type { ClientToolRegistry } from "../tools/registry";
-import { ProjectStoreAccess, type DirEntry, type FsLike } from "../tools/store";
+import {
+  isAbsolutePath,
+  joinPath,
+  ProjectStoreAccess,
+  type DirEntry,
+  type FsLike,
+} from "../tools/store";
 
+/** The documents a case's person keeps on their computer, by absolute path. */
 export type CaseDocuments = Readonly<Record<string, () => Uint8Array | string>>;
 
-const key = (p: string): string => p.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+/** Files by path, absolute or in the project: what each holds, or only its size for media, which read_file never opens. */
+export type CaseFiles = Readonly<Record<string, (() => Uint8Array | string) | number>>;
 
-/** The project's own disk, with the case's documents laid over it. */
-class DocumentsDisk implements FsLike {
-  private readonly files = new Map<string, Uint8Array>();
+interface CaseFile {
+  path: string;
+  size: number;
+  bytes?: Uint8Array;
+}
+
+const slashes = (p: string): string => p.replace(/\\/g, "/").replace(/\/+$/, "");
+const key = (p: string): string => slashes(p).toLowerCase();
+const absent = (p: string): Error => new Error(`ENOENT ${p}`);
+
+/** Copilot names such a file <ms>-copilot-tool-output-<32 hex>.txt or <ms>-copilot-tool-output-<pid>-<uuid>.txt. */
+const COPILOT_SAVED = /\/\d+-copilot-tool-output-[0-9a-f-]+\.txt$/;
+
+class CaseDisk implements FsLike {
+  private readonly files = new Map<string, CaseFile>();
   constructor(
-    private readonly base: FsLike,
-    documents: CaseDocuments,
+    private readonly base: FsLike | null,
+    private readonly projectDir: string,
+    files: CaseFiles,
   ) {
-    for (const [path, make] of Object.entries(documents)) {
-      const made = make();
-      this.files.set(key(path), typeof made === "string" ? new TextEncoder().encode(made) : made);
+    for (const [name, held] of Object.entries(files)) {
+      const path = slashes(isAbsolutePath(name) ? name : joinPath(projectDir, name));
+      if (typeof held === "number") {
+        this.files.set(key(path), { path, size: held });
+        continue;
+      }
+      const made = held();
+      const bytes = typeof made === "string" ? new TextEncoder().encode(made) : made;
+      this.files.set(key(path), { path, size: bytes.length, bytes });
     }
   }
-  private file(p: string): Uint8Array | undefined {
-    return this.files.get(key(p));
+  /** This computer's disk, where it may answer for `p`. */
+  private real(p: string): FsLike | null {
+    const k = key(p);
+    const dir = key(this.projectDir);
+    return k === dir || k.startsWith(`${dir}/`) || COPILOT_SAVED.test(k) ? this.base : null;
   }
-  private isFolder(p: string): boolean {
-    const k = `${key(p)}/`;
-    return [...this.files.keys()].some((f) => f.startsWith(k));
+  /** What the case keeps directly in the folder `p`, spelled as the case spells it. */
+  private entries(p: string): DirEntry[] {
+    const inside = `${key(p)}/`;
+    const depth = inside.split("/").length - 1;
+    const found = new Map<string, DirEntry>();
+    for (const [k, file] of this.files) {
+      if (!k.startsWith(inside)) continue;
+      const parts = file.path.split("/");
+      const name = parts[depth];
+      found.set(name.toLowerCase(), { name, isDirectory: parts.length > depth + 1 });
+    }
+    return [...found.values()];
   }
   async exists(p: string): Promise<boolean> {
-    return this.file(p) !== undefined || this.isFolder(p) || this.base.exists(p);
+    if (this.files.has(key(p)) || this.entries(p).length) return true;
+    return (await this.real(p)?.exists(p)) ?? false;
   }
   async readTextFile(p: string): Promise<string> {
-    const f = this.file(p);
-    return f ? new TextDecoder().decode(f) : this.base.readTextFile(p);
+    const bytes = this.files.get(key(p))?.bytes;
+    if (bytes) return new TextDecoder().decode(bytes);
+    const disk = this.real(p);
+    if (!disk) throw absent(p);
+    return disk.readTextFile(p);
   }
   async readBytes(p: string): Promise<Uint8Array> {
-    const f = this.file(p);
-    if (f) return f;
-    if (!this.base.readBytes) throw new Error(`ENOENT ${p}`);
-    return this.base.readBytes(p);
+    const bytes = this.files.get(key(p))?.bytes ?? (await this.real(p)?.readBytes?.(p));
+    if (!bytes) throw absent(p);
+    return bytes;
   }
   async stat(p: string): Promise<{ isDirectory: boolean; size: number }> {
-    const f = this.file(p);
-    if (f) return { isDirectory: false, size: f.length };
-    if (this.isFolder(p)) return { isDirectory: true, size: 0 };
-    if (!this.base.stat) throw new Error(`ENOENT ${p}`);
-    return this.base.stat(p);
+    const file = this.files.get(key(p));
+    if (file) return { isDirectory: false, size: file.size };
+    if (this.entries(p).length) return { isDirectory: true, size: 0 };
+    const found = await this.real(p)?.stat?.(p);
+    if (!found) throw absent(p);
+    return found;
   }
   async readDir(p: string): Promise<DirEntry[]> {
-    if (!this.isFolder(p)) return this.base.readDir ? this.base.readDir(p) : [];
-    const k = `${key(p)}/`;
-    const names = new Map<string, boolean>();
-    for (const f of this.files.keys()) {
-      if (!f.startsWith(k)) continue;
-      const rest = f.slice(k.length).split("/");
-      names.set(rest[0], rest.length > 1 || names.get(rest[0]) === true);
-    }
-    return [...names].map(([name, isDirectory]) => ({ name, isDirectory }));
+    const own = this.entries(p);
+    return own.length ? own : ((await this.real(p)?.readDir?.(p)) ?? []);
   }
-  writeTextFile(p: string, c: string): Promise<void> {
-    return this.base.writeTextFile(p, c);
+  async writeTextFile(p: string, contents: string): Promise<void> {
+    await this.real(p)?.writeTextFile(p, contents);
   }
-  mkdir(p: string): Promise<void> {
-    return this.base.mkdir(p);
+  async mkdir(p: string): Promise<void> {
+    await this.real(p)?.mkdir(p);
   }
 }
 
-/** Answer read_file with the real tool, over the project's disk and the case's documents. */
+/** Where a stand-in that was given no project keeps its files. */
+const NO_PROJECT = "/eval/project";
+const NO_RUNNER: CommandRunner = {
+  run: () => Promise.reject(new Error("read_file runs no command")),
+};
+
+/** The files each run's read_file was given so far, by its registry. */
+const GIVEN = new WeakMap<object, CaseFiles>();
+
+/** Answer read_file with the app's own tool over `files`, beside the ones this run was given before. `ctx` is the run's,
+ *  for its project on disk; null from a stand-in that has none. */
 export function useDocuments(
   registry: ClientToolRegistry,
-  ctx: ClientToolContext,
-  documents: CaseDocuments,
+  ctx: ClientToolContext | null,
+  files: CaseFiles,
 ): void {
-  const disk = new DocumentsDisk(ctx.store.fsForProjectRegistry(), documents);
-  const store = new ProjectStoreAccess(ctx.store.projectDir, disk);
+  const all = { ...GIVEN.get(registry), ...files };
+  GIVEN.set(registry, all);
+  const dir = ctx?.store.projectDir ?? NO_PROJECT;
+  const store = new ProjectStoreAccess(
+    dir,
+    new CaseDisk(ctx?.store.fsForProjectRegistry() ?? null, dir, all),
+  );
   registry.register("read_file", (args) =>
-    readFileTool(args, agentToolContext({ ...ctx, store, surface: "app" })),
+    readFileTool(
+      args,
+      agentToolContext({ runner: NO_RUNNER, ...ctx, store, surface: ctx?.surface ?? "app" }),
+    ),
   );
 }

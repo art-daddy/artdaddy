@@ -19,6 +19,8 @@ import { fetchWithRetry, SessionExpiredError, SessionRenewalUnavailableError } f
 import { identityChanged } from "./identity";
 import {
   __testing,
+  buildCheckFetch,
+  checkingSession,
   holdUntilVerified,
   owned,
   resumedWork,
@@ -90,6 +92,41 @@ afterEach(() => {
   useCompatibility.setState({ status: "checking", error: null });
   vi.unstubAllGlobals();
   vi.useRealTimers();
+});
+
+describe("the build question beside a sign-in, the one that may go before the server's yes", () => {
+  it("goes only while the check of its own sign-in is out, to that path of the app's server, with a token", async () => {
+    const { server } = signedInAs(A);
+    holdUntilVerified();
+    const build = `${apiBase()}/client/compatibility`;
+    const headers = { Authorization: `Bearer ${tokenFor(A)}` };
+    const mine = () => owned(workNow(), { method: "POST", headers });
+    const held = SessionRenewalUnavailableError;
+    let answer!: (res: Response) => void;
+    const verdict = new Promise<Response>((resolve) => (answer = resolve));
+    server.mockImplementation(async (url) => (url.endsWith("/auth/verify") ? verdict : yes()));
+    await expect(buildCheckFetch(build, mine())).rejects.toThrow(held); // nothing is being checked
+    const check = verifyAccess();
+    await vi.waitFor(() => expect(received(server)).toEqual(["/auth/verify user_a"]));
+    await expect(buildCheckFetch(INFERENCE, mine())).rejects.toThrow(held);
+    await expect(
+      buildCheckFetch("https://elsewhere.test/client/compatibility", mine()),
+    ).rejects.toThrow(SessionExpiredError);
+    await expect(buildCheckFetch(build, owned(workNow(), { method: "POST" }))).rejects.toThrow(
+      SessionExpiredError,
+    );
+    await buildCheckFetch(build, mine());
+    answer(new Response("{}", { status: 503 }));
+    await expect(check).rejects.toThrow("verify 503");
+    await expect(buildCheckFetch(build, mine())).rejects.toThrow(held); // it ended without a yes
+    const done = checkingSession(workNow()!);
+    const older = mine();
+    identityChanged(); // someone else signs in: the check out is not theirs, and the older question is nobody's
+    await expect(buildCheckFetch(build, mine())).rejects.toThrow(held);
+    await expect(buildCheckFetch(build, older)).rejects.toThrow(SessionExpiredError);
+    done();
+    expect(received(server)).toEqual(["/auth/verify user_a", "/client/compatibility user_a"]);
+  });
 });
 
 describe("while the saved session is being checked", () => {

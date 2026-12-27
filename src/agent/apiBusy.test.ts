@@ -159,3 +159,78 @@ describe("what the streaming route still does at once", () => {
     expect(fn).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("whether a round's request has gone to the model, as the chat is told", () => {
+  const watch = () => {
+    const said: boolean[] = [];
+    return { said, observer: { reached: (reached: boolean) => void said.push(reached) } };
+  };
+
+  it("has not while the sign-in is read, has once it is sent", async () => {
+    let answer: (token: string) => void = () => undefined;
+    setClerkTokenProvider(() => new Promise<string>((resolve) => (answer = resolve)));
+    const fn = script(served());
+    const { said, observer } = watch();
+    const pending = inferRoundStreaming(body, () => undefined, undefined, observer);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(fn).not.toHaveBeenCalled();
+    expect(said.at(-1)).toBe(false);
+    answer("tok");
+    await vi.advanceTimersByTimeAsync(10);
+    await pending;
+    expect(said.at(-1)).toBe(true);
+  });
+
+  it("has not during a busy wait, has again once the request goes out", async () => {
+    const fn = script(busy("account_busy", "30"));
+    const { said, observer } = watch();
+    const stop = new AbortController();
+    const caught = inferRoundStreaming(body, () => undefined, stop.signal, observer).catch(
+      (e: unknown) => e,
+    );
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(said.at(-1)).toBe(false);
+    fn.mockImplementation(() => new Promise<Response>(() => undefined));
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(fn).toHaveBeenCalledTimes(2);
+    expect(said.at(-1)).toBe(true);
+    stop.abort();
+    void caught;
+  });
+
+  it("has not after a refusal", async () => {
+    script(
+      new Response(JSON.stringify({ detail: { error: "credit_limit_reached" } }), { status: 402 }),
+    );
+    const { said, observer } = watch();
+    await expect(
+      inferRoundStreaming(body, () => undefined, undefined, observer),
+    ).rejects.toBeInstanceOf(CreditLimitError);
+    expect(said.at(-1)).toBe(false);
+  });
+
+  it("has not while the session is renewed after a 401", async () => {
+    script(new Response("expired", { status: 401 }), served());
+    let renewed: (ok: boolean) => void = () => undefined;
+    setSessionRenewer(() => new Promise<boolean>((resolve) => (renewed = resolve)));
+    const { said, observer } = watch();
+    const pending = inferRoundStreaming(body, () => undefined, undefined, observer);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(said.at(-1)).toBe(false);
+    renewed(true);
+    await vi.advanceTimersByTimeAsync(10);
+    await pending;
+    expect(said.at(-1)).toBe(true);
+  });
+
+  it("has when an older server, without the streaming route, is asked the other way", async () => {
+    setApiBase("https://older.example");
+    script(
+      new Response("not found", { status: 404 }),
+      new Response(JSON.stringify(DTO), { status: 200 }),
+    );
+    const { said, observer } = watch();
+    await inferRoundStreaming(body, () => undefined, undefined, observer);
+    expect(said.at(-1)).toBe(true);
+  });
+});
