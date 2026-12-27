@@ -122,4 +122,35 @@ describe("whisper as the app runs it", () => {
     expect(launches[0]?.args).toContain(VOICE_FILTER_FLAG);
     expect(launches[0].soundFrom).toBeCloseTo(2, 1);
   }, 300_000);
+
+  // ffmpeg gets no audio of such a window, as of one it cannot seek to. The whole file's extract has no gap before the
+  // sound, so a window cut from that would be heard with the later sound in it.
+  it.skipIf(!whisper || !existsSync(model))(
+    "hears silence for a window that ends before the file's audio begins",
+    async () => {
+      const file = path.join(proj, "src", "later.mp4");
+      await ff([
+        ...["-y", "-f", "lavfi", "-i", "testsrc=duration=16:size=160x120:rate=25"],
+        ...["-itsoffset", "10", "-f", "lavfi", "-i", "sine=frequency=440:duration=6"],
+        ...["-c:a", "aac", file],
+      ]);
+      const peaks: number[] = [];
+      const runner: CommandRunner = {
+        async run(program, args, signal, cwd, onStdout) {
+          if (program === "whisper-cli") {
+            const wav = await fsp.readFile(args[args.indexOf("-f") + 1]);
+            let peak = 0;
+            for (let at = wav.indexOf("data") + 8; at + 1 < wav.length; at += 2)
+              peak = Math.max(peak, Math.abs(wav.readInt16LE(at)));
+            peaks.push(peak);
+          }
+          return nodeRunner.run(program, args, signal, cwd, onStdout);
+        },
+      };
+      await runWhisper({ ...mkCtx(proj), runner }, file, "small", undefined, { start: 2, end: 9 });
+      expect(peaks.length).toBeGreaterThan(0);
+      expect(Math.max(...peaks)).toBeLessThan(1000);
+    },
+    300_000,
+  );
 });

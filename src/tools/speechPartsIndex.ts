@@ -79,7 +79,10 @@ const wasTold = (r: StoredRange): number => Number(r.window.includes("|told-"));
 export async function keptRanges(cache: Pick<AppCache, "get">, full: string): Promise<KeptRange[]> {
   return (await read(cache, full))
     .sort((a, b) => wasTold(a) - wasTold(b))
-    .map(({ window, ...range }) => ({ ...range, key: windowKey(full, window) }));
+    .map((stored) => {
+      const { window, ...range } = stored;
+      return { ...range, ...(wasTold(stored) ? { told: true } : {}), key: windowKey(full, window) };
+    });
 }
 
 /** Whether `a` makes `b` needless: it holds all of it, in its language, and can be joined to others. */

@@ -233,7 +233,7 @@ function appFfmpeg(appPid) {
 /** Every artdaddy-ffmpeg on this PC every `everyMs`, from one long-lived PowerShell, so that watching an export never blocks this process:
  *  the page the app shows is served from it (app.mjs `startPage`), and a look made with spawnSync held both the lane's own looks and the
  *  page for seconds on a busy PC. `latest` is the newest look: when it was taken and each process with its parent and command line. */
-function processFeed(everyMs = 600) {
+export function processFeed(everyMs = 600) {
   const script = `while ($true) { $t = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds(); $p = @(Get-CimInstance Win32_Process -Filter "Name='artdaddy-ffmpeg.exe'" | ForEach-Object { [pscustomobject]@{ pid = [int]$_.ProcessId; parent = [int]$_.ParentProcessId; ws = [int64]$_.WorkingSetSize; cmd = $_.CommandLine } }); '#' + $t + ' ' + (ConvertTo-Json -Compress -Depth 3 -InputObject $p); [Console]::Out.Flush(); Start-Sleep -Milliseconds ${everyMs} }`;
   const child = spawn("powershell", ["-NoProfile", "-Command", script], { windowsHide: true, stdio: ["ignore", "pipe", "ignore"] });
   let latest = { t: 0, list: [] };
@@ -283,7 +283,7 @@ function stillRunning(pids) {
 /** Hold one of the app's ffmpeg processes still (`still`: Windows' own NtSuspendProcess) or let it go on (NtResumeProcess): a step held
  *  still is a very slow step, to the app and to its page alike. Never blocks this process (the page is served from it). Resolves with
  *  what the call printed: "0" is done. */
-function holdProcess(pid, still) {
+export function holdProcess(pid, still) {
   const fn = still ? "NtSuspendProcess" : "NtResumeProcess";
   const script = `Add-Type -Namespace QaSegments -Name Nt -MemberDefinition '[DllImport("ntdll.dll")] public static extern int ${fn}(System.IntPtr process);'; $p = [System.Diagnostics.Process]::GetProcessById(${Number(pid)}); [QaSegments.Nt]::${fn}($p.Handle)`;
   return new Promise((resolve) => {
@@ -312,7 +312,7 @@ function planJoins(run) {
 
 /** The app process's export jobs as the page can list them: what was planned (the steps' roles, the segments switch's trace), how far it is,
  *  and how its encoder was chosen (the export's own record: the encoder, why, and how many chip lookups it was told of). */
-function exportJobs(d) {
+export function exportJobs(d) {
   return d
     .eval(
       `window.__TAURI_INTERNALS__.invoke('jobs_list').then((v) => v.filter((j) => j.lane === 'export').map((j) => ({ id: j.id, state: j.state, code: j.code ?? null,
@@ -328,7 +328,7 @@ function exportJobs(d) {
 }
 
 /** The page's own rows of the export list for one file name. */
-function exportRows(d, filename) {
+export function exportRows(d, filename) {
   return d
     .eval(
       `import('/src/timeline/exportQueue.ts').then((m) => m.listExportRecords().filter((r) => r.filename === ${JSON.stringify(filename)}).map((r) => ({
