@@ -181,7 +181,9 @@ export function spokenRig(files: Readonly<Record<string, SpokenFile>>) {
     const skip = ms("-ss") ?? 0;
     const end = ms("-to");
     const from = Math.min(of.to, of.from + skip);
-    const unread = skip > 0 && files[input]?.onlyFromStart === true;
+    // A seek before -i looks the audio up in the file; after it, the file is read from its start and cut.
+    const sought = args.indexOf("-ss") < args.indexOf("-i");
+    const unread = skip > 0 && sought && files[input]?.onlyFromStart === true;
     const to = end === null ? of.to : Math.min(of.to, of.from + end);
     const out = args[args.length - 1];
     rig.files.add(out);

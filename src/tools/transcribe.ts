@@ -1456,12 +1456,14 @@ async function wavOnDisk(ctx: ClientToolContext, wav: string): Promise<boolean> 
  *
  *  `onFileClock`: audio that begins later in the file than the window does is preceded by silence, as the export hears
  *  it. Without it every word of the window would be early by the gap, and two parts of one file would say some words
- *  twice where they meet. */
+ *  twice where they meet.
+ *
+ *  `fromStart`: `src` is read from its start and the window is taken from what is decoded, without a seek. */
 async function extractWav(
   ctx: ClientToolContext,
   src: string,
   wav: string,
-  span?: { start: number; end: number | null; onFileClock?: boolean },
+  span?: { start: number; end: number | null; onFileClock?: boolean; fromStart?: boolean },
 ): Promise<string> {
   if (await wavOnDisk(ctx, wav)) return wav;
   return once(`wav\u0000${wav}`, async () => {
@@ -1469,6 +1471,7 @@ async function extractWav(
     const seek: string[] = [];
     if (span && span.start > 0) seek.push("-ss", span.start.toFixed(3));
     if (span && span.end !== null) seek.push("-to", span.end.toFixed(3));
+    const input = span?.fromStart ? ["-i", src, ...seek] : [...seek, "-i", src];
     const conv = await ctx.runner.run(
       "ffmpeg",
       [
@@ -1476,9 +1479,7 @@ async function extractWav(
         "-hide_banner",
         "-loglevel",
         "error",
-        ...seek,
-        "-i",
-        src,
+        ...input,
         ...(span?.onFileClock ? ["-af", "aresample=first_pts=0"] : []),
         "-ar",
         "16000",
@@ -2451,9 +2452,10 @@ async function runWhisperOnce(
     }
     const { start, end } = win;
     // A window cut from the source holds no audio where the file can only be read from its start (a broken index: ffmpeg
-    // seeks past what there is and ends as if all were well). The whole file's extract is read from its start, so such a
-    // window is cut from that, as it is when that is on disk: into a file of its own, so no run that shares the window's
-    // path sees it change.
+    // seeks past what there is and ends as if all were well), or where its audio begins after the window ends. Read from
+    // its start on the file's own clock, the source gives the words of the one and silence for the other: the whole
+    // file's extract lacks that clock, and would put later words there. It is cut into a file of its own, so no run that
+    // shares the window's path sees it change.
     const readWav = winWav && !part && start > 0 ? winWav.replace(/\.wav$/i, ".read.wav") : null;
     // What the launch reads and removes; that second file joins it only when it is used.
     const wavs = [fullWav, winWav].filter((w): w is string => w !== null);
@@ -2471,8 +2473,9 @@ async function runWhisperOnce(
       if (part && (await ctx.store.fileIdentity(src, ctx.libraryRow?.(src))) !== part.identity)
         throw new FileReplaced();
       if (readWav !== null && (await holdsNothing(ctx, wav))) {
-        wav = await extractWav(ctx, await extractWav(ctx, src, fullWav), readWav, { start, end });
-        onFileClock = false;
+        const span = { start, end, onFileClock: true, fromStart: true };
+        wav = await extractWav(ctx, src, readWav, span);
+        onFileClock = false; // its words are filed as those of any window that is not a part
         wavs.push(readWav);
       }
       if (part && win.key !== "" && (await holdsNothing(ctx, wav))) {
