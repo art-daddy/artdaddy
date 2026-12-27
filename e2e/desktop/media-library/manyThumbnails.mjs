@@ -594,7 +594,7 @@ async function phaseB(q, capMs) {
   let best = 0;
   const done = new Set();
   // Each step runs once enough thumbnails are in, or after this long, whichever comes first.
-  const DUE = { place: 25_000, scroll: 45_000, listView: 75_000, hideShow: 100_000, folder: 125_000, awayAndBack: 150_000 };
+  const DUE = { place: 20_000, scroll: 35_000, listView: 55_000, hideShow: 75_000, folder: 95_000, awayAndBack: 115_000 };
   const at = async (name, fraction, drawn, fn) => {
     const due = drawn >= fraction * 200 || Date.now() - t0 >= DUE[name];
     if (done.has(name) || !due || drawn < (name === "place" ? 2 : 1)) return;
@@ -765,7 +765,7 @@ async function withApp(label, pageRoot, fn) {
 }
 const min = (m) => m * 60_000;
 // One window for every big import, so head and base are watched for as long as each other.
-const watch = Math.round(Math.min(min(7), Math.max(min(3), left() * 0.18)));
+const watch = Math.round(Math.min(min(5), Math.max(min(2.5), left() * 0.12)));
 results.watchMs = watch;
 
 await withApp("head", appLane.root, async (q, b) => {
