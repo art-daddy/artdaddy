@@ -6,7 +6,7 @@
 // git), QA_BOOST=1 (hold the app's ffmpeg at normal priority on a loaded PC). The server is the export lane's stand-in,
 // so nothing reaches a model. A generation is a test double that hands back a local picture.
 import { execFileSync, spawn } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 import { DUP_A, DUP_B, makeFilms } from "./films.mjs";
@@ -73,9 +73,10 @@ else results.baseCheckout = { root: BASE, head: BASE_SHA, status: "git archive" 
 const films = path.join(scratch, "films");
 const t0films = Date.now();
 const manifest = await makeFilms(ffmpeg, films, { big: 200, more: 0 });
-const refs = {};
+const refsFile = path.join(films, "refs.json");
+const refs = existsSync(refsFile) ? JSON.parse(readFileSync(refsFile, "utf8")) : {};
 {
-  const entries = Object.entries(manifest);
+  const entries = Object.entries(manifest).filter(([key]) => !refs[key]);
   let at = 0;
   await Promise.all(
     Array.from({ length: 4 }, async () => {
@@ -85,6 +86,7 @@ const refs = {};
       }
     }),
   );
+  writeFileSync(refsFile, JSON.stringify(refs));
 }
 say(`films ready in ${Math.round((Date.now() - t0films) / 1000)} s: ${Object.keys(manifest).length}; unreadable ${Object.entries(refs).filter(([k, c]) => !c && manifest[k].colour).map(([k]) => k)}`);
 const realMouse = process.env.QA_REAL_MOUSE === "1" || Number(kit.psFile("window.ps1", ["-Do", "idle"])) > 600;
