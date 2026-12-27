@@ -86,6 +86,8 @@ export interface ExportDelivery {
   created_at: number;
   followups_done: boolean;
   source?: ExportDeliverySource;
+  /** The failed export this one is the app's own restart of: it replaces no file and reads only what that one read. */
+  restart_of?: string;
 }
 
 export type ExportDeliverySource =
@@ -100,6 +102,7 @@ export interface ExportDeliveryPort {
     stagePath: string,
     destPath: string,
     source: ExportDeliverySource,
+    restartOf?: string,
   ): Promise<ExportDelivery>;
   verify(id: string): Promise<ExportDelivery>;
   publish(id: string): Promise<ExportDelivery>;
@@ -134,7 +137,7 @@ class TauriJobSupervisor implements JobSupervisor {
       refuseCopyPaths([...files.flatMap((f) => listedFiles(f.content)), ...fonts]);
       return this.invoke<string>("jobs_stage_render_scratch", { id, files, fonts });
     },
-    prepare: async (id, projectDir, stagePath, destPath, source) => {
+    prepare: async (id, projectDir, stagePath, destPath, source, restartOf) => {
       refuseCopyPaths(source.kind === "copy" ? [source.path] : source.paths);
       return this.invoke<ExportDelivery>("jobs_prepare_export", {
         id,
@@ -142,6 +145,7 @@ class TauriJobSupervisor implements JobSupervisor {
         stagePath,
         destPath,
         source,
+        ...(restartOf ? { restartOf } : {}),
       });
     },
     verify: (id) => this.invoke<ExportDelivery>("jobs_verify_export", { id }),
