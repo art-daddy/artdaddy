@@ -23,6 +23,13 @@ export function proxyKey(source: string): string {
   return shortHash(canonicalSource(source));
 }
 
+/** One spelling for the file a source names, only to tell whether two sources may name one file: a Windows path reaches
+ *  the app with either slash and in either letter case. Never a path to open, nor part of an artifact's name
+ *  ({@link proxyKey} keeps the case). */
+export function sourceFile(source: string): string {
+  return canonicalSource(source).toLowerCase();
+}
+
 /** The decode answers a marker was written under, as they appear in its name: `h264-1`. */
 function answersTag(answers: DecodeAnswers): string {
   return Object.entries(answers)

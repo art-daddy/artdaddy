@@ -183,7 +183,7 @@ describe("every file that starts speech work", () => {
     const root = path.join(__dirname, "..");
     const rel = (file: string): string => path.relative(root, file).replace(/\\/g, "/");
     const starters = sources(root).filter((file) =>
-      /\b(?:runWhisper|transcribeSpan|ensureTranscripts?)\(/.test(code(file)),
+      /\b(?:runWhisper|transcribeSpan|ensureTranscripts?|hearNextPart)\(/.test(code(file)),
     );
     // The walk found the places known today (it would pass for nothing if it looked in the wrong folder).
     expect(starters.map(rel)).toEqual(

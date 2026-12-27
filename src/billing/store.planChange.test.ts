@@ -138,16 +138,20 @@ async function open(plan: string, knows: Knows = "the account") {
   };
   /** Everything the person was told of a change, or had opened to be paid, that was not so. */
   const untrue: unknown[] = [];
+  /** The plan the payment page that was opened last is for. */
+  let openedFor = "";
   store.subscribe((now, before) => {
     if (now.notice === null || now.notice === before.notice) return;
-    // The wait for a payment page ends with words of its own once the account has moved.
+    // The words that end a wait for a payment page are held to the plan that page was for.
     const waitIsOver = before.waiting !== null && now.waiting === null;
-    if (!waitIsOver && !isSo(now.notice)) untrue.push([now.notice, server.known]);
+    if (waitIsOver ? server.known.plan !== openedFor : !isSo(now.notice))
+      untrue.push([now.notice, server.known]);
   });
   openLink.mockImplementation(async (url) => {
     const { waiting, plan } = server.known;
     const theirs = url === waiting?.link || url === madeNow()?.link;
     if (!theirs || plan !== agreed.from) untrue.push([url, server.known]);
+    openedFor = agreed.to;
     return true;
   });
 
