@@ -10537,8 +10537,9 @@ mod tests {
         let folder = jobs.stage_render_scratch(id, vec![RenderScratchFile { name: "filter.ffgraph".into(), content: "null".into() }], vec![]).unwrap();
         // Not staged, but there at admission, which fingerprints it like the rest: the export's last check reads it again.
         std::fs::write(Path::new(&folder).join("beside.txt"), "beside").unwrap();
-        let mut commands = vec![vec!["-f".to_string(), "mp4".into(), delivery.stage_path]];
-        if part { commands.insert(0, vec!["-f".into(), "nut".into(), "part-0.nut".into()]); }
+        // No "-f mp4" here: FILM is not an MP4, and a finished MP4 is checked before it is saved (finished.rs).
+        let mut commands = vec![vec![delivery.stage_path]];
+        if part { commands.insert(0, vec!["-f".to_string(), "nut".into(), "part-0.nut".into()]); }
         JobSpec { id: id.into(), lane: EXPORT_LANE.into(), program: "ffmpeg".into(), args: commands.remove(0), steps: commands,
           cwd: Some(folder), meta: serde_json::json!({ "kind": "export" }) }
       });
