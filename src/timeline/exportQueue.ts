@@ -4077,13 +4077,28 @@ async function closeTold(
 }
 
 /** Whether the end of an export was told, for a record that an older version kept and that does not say: by its project's records, which that version
- *  wrote as it told it. They keep the last ones only, so one they have no word of was told long ago. */
+ *  wrote as it told it. They keep the last ones only, so one they have no word of was told long ago. Their "failed" for a record that is not over is a
+ *  film that version kept, which nobody was given. */
 function toldBefore(x: Adoption, ledger: Ledger | null, landed: boolean, over: boolean): boolean {
   if (!ledger?.readable) return false;
   const written = ledger.list().find((record) => record.id === x.v.id)?.status;
   if (written === undefined) return x.earlier && (landed || over);
   if (written === "done") return true;
-  return !landed && (over || x.earlier) && (written === "failed" || written === "cancelled");
+  return !landed && (written === "failed" ? over : written === "cancelled" && (over || x.earlier));
+}
+
+/** Whether a finished film is still where it was made and nobody was told of its end. */
+async function filmUnsaved(
+  { v, m, port, intent }: Adoption,
+  store: ProjectStoreAccess,
+): Promise<boolean> {
+  const receipt =
+    (await port.list().catch(() => [])).find((listed) => listed.id === v.id) ?? intent;
+  const made =
+    receipt.state === "verified" ||
+    receipt.state === "publishing" ||
+    (receipt.state === "prepared" && !!receipt.producer_complete);
+  return !receipt.told && made && (await store.existsSure(m.stagePath).catch(() => false));
 }
 
 /** Takes an adopted export to its end. `looked` is given for one that has ended already: called once it is known whether its end is still to be told. */
@@ -4130,10 +4145,11 @@ async function finishAdopted(x: Adoption, looked?: () => void): Promise<void> {
   if (
     looked &&
     project === "away" &&
-    !records.some((record) => record.job_id === v.id && record.kept)
+    !records.some((record) => record.job_id === v.id && record.kept) &&
+    !(await filmUnsaved(x, ctx.store))
   ) {
     // Its drive is not here now: what was told cannot be read, and the library cannot take the file. It waits, unsaid, for a look that finds the project.
-    // A kept film's card asked for another look, which goes on.
+    // Two go on: a kept film whose card asked for another look, and a finished film that has yet to reach the person, whose destination can be here.
     letGo(x);
     looked();
     return;

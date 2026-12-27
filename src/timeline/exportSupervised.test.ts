@@ -3691,6 +3691,95 @@ describe("the record of an export is finished once, whatever happened in between
     expect(await t.fs.readTextFile(ended!.destPath)).toBe("a newer video");
     expect(isDestinationReserved(DEST)).toBe(false);
   });
+
+  /** An earlier launch of the app ended with a finished film that nobody saved and a record that does not say anybody was told of it. */
+  async function filmUnsaved(t: Setup, state: "verified" | "publishing" | "prepared") {
+    const id: string = (await t.exportNow()).job_id;
+    await flush();
+    pageCrashes(t.jobs);
+    t.jobs.exit(id, 0);
+    const port = t.jobs.delivery!;
+    if (state !== "prepared") await port.verify(id);
+    const list = port.list.bind(port);
+    vi.spyOn(port, "list").mockImplementation(async () =>
+      (await list()).map((record) => ({
+        ...record,
+        producer_complete: true,
+        ...(state === "publishing" && record.state === "verified" ? { state } : {}),
+      })),
+    );
+    return { id, port };
+  }
+
+  // A version before "told" was on record kept a film it could not save and wrote `failed` in its project's record. Nothing was saved and nothing was said of
+  // its end, so a later version saves it. Only an export the person cancelled is let go of (art-daddy/backlog#87).
+  it.each([
+    ["verified", "failed"],
+    ["publishing", "failed"],
+    ["prepared", "failed"],
+    ["verified", "cancelled"],
+  ] as const)(
+    "a film an older version kept (%s; its project says %s) is closed unsaved only when the person cancelled it",
+    async (state, written) => {
+      const t = await setup();
+      const { id, port } = await filmUnsaved(t, state);
+      const list = vi.mocked(port.list).getMockImplementation()!;
+      vi.mocked(port.list).mockImplementation(async () =>
+        (await list()).map(({ told: _told, ...record }) => record),
+      );
+      await (await JobLedger.open(t.store)).settle(id, { status: written });
+      const next = await nextLaunch(t.jobs, "second launch");
+      const saved = written === "failed";
+      expect(await look(t)).toMatchObject({ rows: saved ? ["done"] : [] });
+      expect(t.fs.files.get(DEST)).toBe(saved ? "a whole video" : undefined);
+      expect(await openRecords(next)).toEqual([]);
+    },
+  );
+
+  // A project on a drive that is out, its video saved somewhere that is not: the video is saved all the same, and the project hears of it when its drive is
+  // back (art-daddy/backlog#87).
+  it.each(["verified", "prepared"] as const)(
+    "a %s film reaches its destination while the drive of its project is out, and its project takes it in later",
+    async (state) => {
+      const dir = "E:/projects/proj";
+      const t = await setup(false, dir);
+      const { id } = await filmUnsaved(t, state);
+      let out = true;
+      const reach = (file: string) => {
+        if (out && file.startsWith("E:")) throw new Error("the drive is not there");
+      };
+      const exists = t.fs.existsSure.bind(t.fs);
+      vi.spyOn(t.fs, "existsSure").mockImplementation(async (file) => (reach(file), exists(file)));
+      const read = t.fs.readTextFile.bind(t.fs);
+      vi.spyOn(t.fs, "readTextFile").mockImplementation(async (file) => (reach(file), read(file)));
+      const next = await nextLaunch(t.jobs, "second launch");
+
+      expect(await look(t)).toMatchObject({ rows: ["done"], told: ["done"] });
+      expect(t.fs.files.get(DEST)).toBe("a whole video");
+      expect(await openRecords(next)).toEqual([id]);
+
+      out = false;
+      expect(await look(t)).toMatchObject({ told: [] });
+      const clips = await t.nextPage().store.listClips();
+      expect(clips.filter((clip) => clip.path === DEST)).toHaveLength(1);
+      expect(await openRecords(next)).toEqual([]);
+    },
+  );
+
+  // One whose end was told does wait for its project: there is nothing left to save, and nothing is said of it twice.
+  it("a film already saved waits for the drive of its project", async () => {
+    const t = await setup(false, "E:/projects/proj");
+    const { id, port } = await filmUnsaved(t, "verified");
+    await port.publish(id);
+    const exists = t.fs.existsSure.bind(t.fs);
+    vi.spyOn(t.fs, "existsSure").mockImplementation(async (file) => {
+      if (file.startsWith("E:")) throw new Error("the drive is not there");
+      return exists(file);
+    });
+    const next = await nextLaunch(t.jobs, "second launch");
+    expect(await look(t)).toMatchObject({ rows: [], told: [] });
+    expect(await openRecords(next)).toEqual([id]);
+  });
 });
 
 describe("the runner that hands ffmpeg to the app process", () => {
