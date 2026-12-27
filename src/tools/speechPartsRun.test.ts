@@ -37,6 +37,7 @@ import {
   hearNextPart,
   peekTranscript,
   runWhisper,
+  transcribeSpan,
   transcriptRunning,
   type ParsedTranscript,
   type PartsWanted,
@@ -557,6 +558,92 @@ describe("a clip's own transcript, beside what parts hear", () => {
       await all;
     }
   });
+
+  it.each([
+    { parts: false, silent: false },
+    { parts: true, silent: false },
+    { parts: false, silent: true },
+    { parts: true, silent: true },
+  ])(
+    "is cut from the whole file's extract published while the clip's own path is prepared (parts=$parts, silent seek=$silent)",
+    async ({ parts, silent }) => {
+      __setExportFlag("speech_in_parts", parts);
+      const src = "/media/seek-publish.mp4";
+      // A file that will not seek: the seek fails, or (silent) ends well with nothing in it.
+      const r = spokenRig({ [src]: { ...talk(120), onlyFromStart: silent } });
+      const { runner, store } = r.ctx();
+      const gate = () => {
+        let open!: () => void;
+        const ready = new Promise<void>((done) => (open = done));
+        return { open, ready };
+      };
+      const converting = gate();
+      const publish = gate();
+      const published = gate();
+      const finish = gate();
+      let pending = "";
+      const rename = store.rename.bind(store);
+      store.rename = async (from, to) => {
+        await rename(from, to);
+        if (from === pending) published.open();
+      };
+      const noSeek: typeof runner = {
+        ...runner,
+        run: async (program, args, signal) => {
+          if (program === "ffmpeg" && flagValues(args, "-i")[0] === src) {
+            if (args.includes("-ss")) {
+              if (silent) return runner.run(program, args, signal);
+              return { code: 1, stdout: "", stderr: "could not seek in source" };
+            }
+            pending = args[args.length - 1]!;
+            converting.open();
+            await publish.ready;
+          }
+          if (
+            program === "whisper-cli" &&
+            !args.includes(SPANS_ONLY_FLAG) &&
+            flagValues(args, "-l")[0] === "en"
+          )
+            await finish.ready;
+          return runner.run(program, args, signal);
+        },
+      };
+      let wavPaths = 0;
+      const clipStore: typeof store = {
+        ...store,
+        prepareWork: async (rel) => {
+          // The second WAV path the clip asks for is its own: the whole file's extract lands before it is answered.
+          if (rel.endsWith(".wav") && ++wavPaths === 2) {
+            publish.open();
+            await published.ready;
+          }
+          return store.prepareWork(rel);
+        },
+      };
+      const all = runWhisper(r.ctx({ runner: noSeek, background: true }), src, "small", "en");
+      try {
+        await Promise.race([
+          converting.ready,
+          all.then(() => Promise.reject(new Error("never extracted the whole file"))),
+        ]);
+        const window = { start: 50, end: 80 };
+        const clip = await transcribeSpan(
+          r.ctx({ runner: noSeek, store: clipStore }),
+          src,
+          window,
+        );
+        finish.open();
+        await all;
+        const kept = await peekTranscript(r.ctx(), src, "small", undefined, window);
+        for (const t of [clip.parsed, kept])
+          expect([t?.words[0]?.word, t?.words[0]?.start_seconds]).toEqual(["s5w0", 50]);
+      } finally {
+        publish.open();
+        finish.open();
+        await all;
+      }
+    },
+  );
 });
 
 describe("a linked file that is replaced while it is heard", () => {

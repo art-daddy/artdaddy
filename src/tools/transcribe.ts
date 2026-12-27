@@ -2428,14 +2428,20 @@ async function runWhisperOnce(
     // window of a file with no extract while files are heard in parts.
     const audioOf = identity ?? src;
     const fullWav = await wavPathFor(ctx, audioOf);
-    const onFileClock =
+    let onFileClock =
       win.key !== "" &&
       (part !== undefined ||
         (filterOn && exportFlag("speech_in_parts") && !(await wavOnDisk(ctx, fullWav))));
-    const winWav =
+    let winWav =
       win.key === ""
         ? null
         : await wavPathFor(ctx, audioOf, onFileClock ? `${win.key}|file` : win.key);
+    // The whole file's extract may have been published while the window's own path was prepared: a window that is not a
+    // part is then cut from it after all.
+    if (onFileClock && part === undefined && (await wavOnDisk(ctx, fullWav))) {
+      onFileClock = false;
+      winWav = await wavPathFor(ctx, audioOf, win.key);
+    }
     const { start, end } = win;
     const wavs = winWav ? [fullWav, winWav] : [fullWav];
     return holdingWavs(ctx.store, wavs, async () => {
