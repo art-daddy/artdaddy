@@ -144,7 +144,8 @@ async function run(canvas: HTMLCanvasElement | OffscreenCanvas, when: When): Pro
   const gl = (canvas as HTMLCanvasElement).getContext("webgl2", {
     alpha: false,
     premultipliedAlpha: false,
-  })!;
+  });
+  if (!gl) throw new Error("no WebGL2 context");
   const context = gl.getExtension("WEBGL_lose_context")!;
   const gone = new Promise((heard) => canvas.addEventListener("webglcontextlost", heard));
   const said: LostRun["said"] = { before: [], away: [], after: [] };
