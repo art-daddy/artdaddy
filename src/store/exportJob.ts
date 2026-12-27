@@ -120,7 +120,7 @@ function calibration(value: unknown): ExportCalibration | null {
   const rung = raw.rung === 1 || raw.rung === 2 ? raw.rung : null;
   // A summary that is damaged is dropped and the measurement stays: it is worth more without it than not at all.
   const cost = Object.prototype.hasOwnProperty.call(raw, "cost") ? costOf(raw.cost) : null;
-  // What its time is worth (exportOptions.ts): anything but the two words is a measurement saved before them, judged afresh as it is read.
+  // What its time is worth (exportOptions.ts): anything but the two words is a measurement saved before them (savedCalibrations says what that means).
   const timing = raw.timing === "watched" || raw.timing === "disproved" ? raw.timing : null;
   // Its run's longest standstill, kept only as a time: a damaged one is none, and none never makes a time easier to disprove.
   const standstill =
@@ -167,7 +167,15 @@ function savedCalibrations(): ExportCalibration[] {
           raw
             .slice(-CALIBRATIONS_KEPT)
             .map(calibration)
-            .filter((sample): sample is ExportCalibration => sample !== null),
+            .filter((sample): sample is ExportCalibration => sample !== null)
+            // Every export the app watched measured its memory. One saved with neither that nor a watch's word was finished by a later launch of an
+            // older build, which timed it from when it was asked for (art-daddy/backlog#365): its time says nothing. One that did measure its
+            // memory is read as before, until a later export of its kind disproves it (art-daddy/backlog#366).
+            .map((sample) =>
+              sample.timing === undefined && sample.memoryBytes === null && !sample.stopped
+                ? { ...sample, timing: "disproved" as const }
+                : sample,
+            ),
           CALIBRATIONS_KEPT,
         )
       : [];

@@ -85,6 +85,11 @@ export interface ExportDelivery {
   identity: { sha256: string; size: number } | null;
   created_at: number;
   followups_done: boolean;
+  /** The launch of the app that admitted it ({@link JobSupervisor.launchId}). Absent in a record an older version kept. */
+  admitted_launch?: string | null;
+  /** Whether everybody who is to hear how it ended has: its record can be open long after (a library that would not take the file), and its file in
+   *  place before. Absent in a record an older version kept, which does not know. */
+  told?: boolean | null;
   source?: ExportDeliverySource;
   /** The encoder ended well: the finished film is whole on the disk, saved or not. */
   producer_complete?: boolean;
@@ -113,6 +118,8 @@ export interface ExportDeliveryPort {
   /** `unchecked`: how the page's own check of the film ended, when it made one and failed (exportQueue.ts `RunOutcome`). */
   fail(id: string, options?: { unchecked?: boolean }): Promise<boolean>;
   complete(id: string): Promise<boolean>;
+  /** Note that the export's end was told ({@link ExportDelivery.told}). */
+  told(id: string): Promise<boolean>;
   copy(id: string): Promise<void>;
   list(): Promise<ExportDelivery[]>;
 }
@@ -165,6 +172,7 @@ class TauriJobSupervisor implements JobSupervisor {
         ...(options?.unchecked === undefined ? {} : { unchecked: options.unchecked }),
       }),
     complete: (id) => this.invoke<boolean>("jobs_complete_export", { id }),
+    told: (id) => this.invoke<boolean>("jobs_export_told", { id }),
     copy: (id) => this.invoke<void>("jobs_copy_export", { id }),
     list: () => this.invoke<ExportDelivery[]>("jobs_export_intents"),
   };
