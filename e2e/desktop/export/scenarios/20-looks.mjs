@@ -226,6 +226,20 @@ export const scenarios = [
       const c0 = performance.now();
       const reply = await call(t, mcp, "export", { output_path: viaMcp });
       t.note(`MCP export replied ${JSON.stringify(reply).slice(0, 300)}`);
+      // On a slow PC an export asked for over MCP waits for the person's answer in the window first.
+      if (reply?.status === "awaiting_confirmation") {
+        const sel = `[role=dialog][aria-label=${JSON.stringify(reply.question)}] button`;
+        for (let i = 0; ; i++) {
+          try {
+            await t.d.clickText("Continue", { sel });
+            break;
+          } catch (error) {
+            if (i >= 20) throw error;
+            await sleep(500);
+          }
+        }
+        t.note(`answered "${reply.question}" with Continue`);
+      }
       const give = Date.now() + 420_000;
       while (!existsSync(viaMcp) || exportProcesses().length) {
         if (Date.now() > give) throw new Error("the MCP export did not finish within 420 s");
