@@ -62,8 +62,10 @@ const ROUND_S = 1;
 /** How far past a clip's end its file's last picture is looked for, in seconds: a packet listing stops at the first picture past its end, and pictures
  *  shown before that one can be stored after it. */
 const PAST_END_S = 3;
-/** The most stretches of one file a command opens; with more, the nearest are read as one. */
+/** The most stretches of one file read; with more, the nearest are read as one. */
 const MOST_STRETCHES = 16;
+/** How many of a file's stretches are decoded at a time. */
+const DECODES_AT_ONCE = 2;
 
 /** Per codec, the bitstream filters that leave of each key frame only the header with the picture's size, format and colour. */
 const SHAPE_HEADER: ReadonlyMap<string, string> = new Map([
@@ -173,23 +175,21 @@ export function parseHeaderList(stdout: string, stretches: readonly Span[]): Key
   return found;
 }
 
-/** The key frames of `stretches` whose picture ffmpeg built its graph for: a graph counts its pictures from 0, and only its first is listed, so each
- *  after a stretch's first is a change, and one whose `s:` (width x height) differs is a resize. The filter of stretch `k` is named `showinfo@r<k>`. */
-export function parseGraphStarts(stderr: string, stretches: readonly Span[]): KeyPictures {
-  const sizes = new Map<number, string>();
+/** The key frames, of a stretch that starts at `from`, at which ffmpeg built its graph, from a decode's log: a graph counts its pictures from 0 and
+ *  only its first is listed, so each after the stretch's first is a change, and one whose `s:` (width x height) differs is a resize. A line is not
+ *  asked to begin with its filter's name: another thread's half-written line can come before it. */
+export function parseGraphStarts(stderr: string, from: number): KeyPictures {
   const found: KeyPictures = { changes: [], resizes: [], seen: [] };
+  let size: string | undefined;
   for (const line of stderr.split(/\r?\n/)) {
-    const start =
-      /^\[showinfo@r(\d+) @ [^\]]+\] n:\s*0 pts:\s*\S+\s+pts_time:(\S+).*?\ss:(\d+x\d+)/.exec(line);
+    const start = /n:\s*0 pts:\s*\S+\s+pts_time:(\S+).*?\ss:(\d+x\d+)/.exec(line);
     if (!start) continue;
-    const stretch = Number(start[1]);
-    const at = stretches[stretch]?.from + Number(start[2]);
+    const at = from + Number(start[1]);
     if (!Number.isFinite(at)) continue;
     found.seen.push(at);
-    const size = sizes.get(stretch);
     if (size !== undefined) found.changes.push(at);
-    if (size !== undefined && size !== start[3]) found.resizes.push(at);
-    sizes.set(stretch, start[3]);
+    if (size !== undefined && size !== start[2]) found.resizes.push(at);
+    size = start[2];
   }
   return found;
 }
@@ -286,7 +286,10 @@ async function readKeyFrames(
   return decodeKeyFrames(runner, path, stretches, stop);
 }
 
-/** The key frames of `stretches` at which ffmpeg builds its graph again, decoded; null when the file did not answer. */
+/** The key frames of `stretches` at which ffmpeg builds its graph again, decoded; null when the file did not answer. Each stretch is a command of its
+ *  own, a few at a time, its decoder on two threads: the graphs of one command write their lines at once and showinfo writes a picture's line in
+ *  pieces, so changes of one stretch were lost in another's lines, and with a decoder's own count of threads sixteen stretches of a 4K file held
+ *  6 GB. */
 async function decodeKeyFrames(
   runner: CommandRunner,
   path: string,
@@ -294,21 +297,31 @@ async function decodeKeyFrames(
   stop: ReadStop,
 ): Promise<KeyPictures | null> {
   const quick = ["-skip_frame", "nokey", "-skip_loop_filter", "all", "-skip_idct", "all"];
-  const run = await ask(
-    runner,
-    "ffmpeg",
-    [
-      ...["-hide_banner", "-nostdin", "-v", "info", "-nostats"],
-      ...keyFramesOf(path, stretches, quick),
-      ...stretches.flatMap((_, k) => [
-        ...["-map", `${k}:v:0`, "-vf", `select='eq(n,0)',showinfo@r${k}=checksum=0`],
-        ...["-f", "null", "-"],
-      ]),
-    ],
-    stop,
-  );
-  const found = run && parseGraphStarts(run.stderr, stretches);
-  return found && found.seen.length > 0 ? found : null;
+  const found: KeyPictures = { changes: [], resizes: [], seen: [] };
+  let next = 0;
+  let answered = true;
+  const worker = async (): Promise<void> => {
+    while (answered && next < stretches.length) {
+      const stretch = stretches[next++];
+      const run = await ask(
+        runner,
+        "ffmpeg",
+        [
+          ...["-hide_banner", "-nostdin", "-v", "info", "-nostats"],
+          ...keyFramesOf(path, [stretch], [...quick, "-threads:v", "2"]),
+          ...["-map", "0:v:0", "-vf", "select='eq(n,0)',showinfo=checksum=0"],
+          ...["-f", "null", "-"],
+        ],
+        stop,
+      );
+      const part = run && parseGraphStarts(run.stderr, stretch.from);
+      if (part && (run?.code === 0 || part.seen.length > 0))
+        for (const key of ["changes", "resizes", "seen"] as const) found[key].push(...part[key]);
+      else answered = false;
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(DECODES_AT_ONCE, stretches.length) }, worker));
+  return answered && found.seen.length > 0 ? found : null;
 }
 
 /** For each of the clips that play `spans` of a file, the change it meets or null; null for them all when the file did not answer. */

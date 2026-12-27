@@ -340,6 +340,17 @@ const CUT: Edit = {
   ],
 };
 
+/** What each clip of `timeline` carries of its file's change of picture once an export has loaded it, in a project of its own, `name`. */
+async function marksOf(name: string, timeline: Timeline): Promise<unknown[]> {
+  const dir = joinPath(ROOT, name);
+  await fsp.mkdir(dir);
+  const ctx = mkCtx(dir);
+  await overwriteTimeline(ctx.store, timeline);
+  const loaded = await loadForRender(ctx, "deliverable");
+  if (!loaded.ok) throw new Error(JSON.stringify(loaded.result));
+  return loaded.seconds.tracks[0]!.clips!.map((clip) => (clip as unknown as Rec).picture_change);
+}
+
 describe("art-daddy/backlog#1100: an export of a video whose picture changes size partway", () => {
   it("its twins move in every frame and differ from each other, so a frame that is lost, repeated or of the other size shows", async () => {
     const wide = await twin(CUT, "wide");
@@ -517,18 +528,35 @@ describe("art-daddy/backlog#1100: an export of a video whose picture changes siz
       pieces.push([piece, 1]);
     }
     await join(file, pieces);
-    const dir = joinPath(ROOT, "levels");
-    await fsp.mkdir(dir);
-    const ctx = mkCtx(dir);
     const timeline = timelineOf(CUT, "wide");
     timeline.tracks[0]!.clips![1]!.media_ref = file;
-    await overwriteTimeline(ctx.store, timeline);
-    const loaded = await loadForRender(ctx, "deliverable");
-    if (!loaded.ok) throw new Error(JSON.stringify(loaded.result));
-    const marks = loaded.seconds.tracks[0]!.clips!.map(
-      (clip) => (clip as unknown as Rec).picture_change,
+    expect(await marksOf("levels", timeline)).toEqual([undefined, undefined]);
+  });
+
+  it("is followed at every one of many changes", async () => {
+    // Four seconds of each size in turn, a clip across each of the sixteen changes and one that meets none.
+    const file = joinPath(ROOT, "many.mp4");
+    const pieces: [string, number][] = [];
+    for (const size of ["wide", "square"] as const) {
+      const piece = joinPath(ROOT, `many-${size}.mkv`);
+      await ff(["-y", ...source(size, FPS, 4), ...x264(), piece]);
+      pieces.push([piece, 4]);
+    }
+    await join(
+      file,
+      Array.from({ length: 17 }, (_, k) => pieces[k % 2]!),
     );
-    expect(marks).toEqual([undefined, undefined]);
+    const across = Array.from({ length: 16 }, (_, k): Shot => ({
+      ...{ plays: null, at: 16 * k, frames: 16 },
+      from: 4 * FPS * (k + 1) - 8,
+    }));
+    const timeline = timelineOf(
+      { tracks: [[...across, { plays: null, at: 256, frames: 30, from: 30 }]] },
+      "wide",
+    );
+    for (const clip of timeline.tracks[0]!.clips!) clip.media_ref = file;
+    const met = across.map(() => ({ ends: null, resizes: true }));
+    expect(await marksOf("many", timeline)).toEqual([...met, undefined]);
   });
 
   it("ends where its file's pictures end, however far past its last key frame that is", async () => {

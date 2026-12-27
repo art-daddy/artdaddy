@@ -59,6 +59,8 @@ function filmOf(
 /** A PC with one file, whose tools read it as ffprobe and ffmpeg do: from the key frame before the second they are sent to. */
 function pc(file: { film: Film; bytes: number; broken?: boolean }) {
   const asked: string[] = [];
+  /** The stretches its decoders hold at this moment, and the most at once. */
+  const held = { now: 0, most: 0 };
   const runner: CommandRunner = {
     run: async (program, args) => {
       asked.push(program);
@@ -93,16 +95,20 @@ function pc(file: { film: Film; bytes: number; broken?: boolean }) {
           return { code: 0, stdout: lines.join("\n"), stderr: "" };
         }
         // Decoded: a graph is built at the first key frame and at each one of a new size, and lists its first picture.
-        const lines = stretches.flatMap(({ second, keys }, k) =>
+        held.most = Math.max(held.most, (held.now += stretches.length));
+        await new Promise((done) => setTimeout(done));
+        held.now -= stretches.length;
+        const lines = stretches.flatMap(({ second, keys }) =>
           keys
             .filter((p, n) => n === 0 || p.size !== keys[n - 1].size)
             .map((p) => {
               const wide = parseInt(p.size, 16);
               const at = (p.at - second).toFixed(6);
-              return `[showinfo@r${k} @ 0] n:   0 pts: 0 pts_time:${at} fmt:yuv420p s:${wide}x${wide} i:P`;
+              return `[Parsed_showinfo_1 @ 0] n:   0 pts: 0 pts_time:${at} fmt:yuv420p s:${wide}x${wide} i:P`;
             }),
         );
-        return { code: 0, stdout: "", stderr: lines.join("\n") };
+        // The graphs of one command write at once, and here as badly as they can: every line runs into the next.
+        return { code: 0, stdout: "", stderr: lines.join(stretches.length > 1 ? "" : "\n") };
       }
       const packets = option("-read_intervals")[0]
         .split(",")
@@ -123,7 +129,7 @@ function pc(file: { film: Film; bytes: number; broken?: boolean }) {
       return { code: 0, stdout: JSON.stringify({ packets, streams, format }), stderr: "" };
     },
   };
-  return { ctx: { runner, store: { byteSize: async () => file.bytes } as Any }, asked };
+  return { ctx: { runner, store: { byteSize: async () => file.bytes } as Any }, asked, held };
 }
 
 /** What an export's clips of the file carry after its load. */
@@ -244,6 +250,20 @@ describe("the clips an export gives a graph of their own", () => {
     expect(await marks(ctx, [{ from: 0, to: 3 }])).toEqual([undefined]);
     // The changed header is looked at: its key frames are decoded.
     expect(asked.filter((program) => program === "ffmpeg")).toHaveLength(2);
+  });
+
+  it("are found at every one of many changes, with a few stretches decoded at once", async () => {
+    // Four seconds of each size in turn, a clip across each of the sixteen changes and one that meets none.
+    const film = filmOf(
+      Array.from({ length: 17 }, (_, k) => ({ frames: 120, size: k % 2 ? "b2" : "a1" })),
+    );
+    const across = Array.from({ length: 16 }, (_, k) => ({ from: 4 * k + 3.75, to: 4 * k + 4.25 }));
+    const { ctx, held } = pc({ film, bytes: 1 });
+    expect(await marks(ctx, [...across, { from: 1, to: 2 }])).toEqual([
+      ...across.map(() => ({ ends: null, resizes: true })),
+      undefined,
+    ]);
+    expect(held.most).toBeLessThanOrEqual(3);
   });
 
   it("know where their file ends however far before it its last key frame is", async () => {
