@@ -179,6 +179,23 @@ function ownSizeRefusal(
 const shapeRefusal = (m: GenModel): string =>
   `${m.id} aspect_ratio must be one of ${JSON.stringify(m.aspect_ratios)}`;
 
+/** A picture or a video call whose seed its model takes, or its refusal: a model without seeds would drop it and charge in
+ *  full. Checked last, so the models offered for the seed are those that make the rest of the call (`again`). */
+function withSeed<C extends { model: GenModel }>(
+  call: C,
+  args: Record<string, unknown>,
+  again: (args: Record<string, unknown>) => object,
+): C | Refused {
+  const m = call.model;
+  if (m.supports_seed || askedFor(args.seed) === undefined) return call;
+  const seeded = others(m, (other) => other.supports_seed);
+  const takers = seeded.filter((other) => !("error" in again({ ...args, model: other.id })));
+  const instead = takers.length
+    ? `, or use a model that takes one: ${ids(takers)}`
+    : ` (${ids(seeded)} take one, but not this call's other settings)`;
+  return { error: `${m.id} takes no seed: leave seed out${instead}` };
+}
+
 export interface ImageCall {
   model: GenModel;
   count: number;
@@ -211,16 +228,19 @@ export function imageCall(
   const quality = callQuality(m, args.quality);
   if (quality === null) return { error: settingRefusal(m, "quality", args.quality) };
   const words = callWords(m, args.prompt, args.negative_prompt);
+  const again = (asked: Record<string, unknown>) => imageCall(asked, canvas);
   if (references.length && m.references_own_size) {
     const refused = ownSizeRefusal(m, args, references.length);
-    return refused ? { error: refused } : { model: m, count: 1, references, quality, words };
+    return refused
+      ? { error: refused }
+      : withSeed({ model: m, count: 1, references, quality, words }, args, again);
   }
   const resolution = callResolution(m, args.resolution, true);
   if (resolution === null) return { error: settingRefusal(m, "resolution", args.resolution) };
   const aspect = callAspect(m, args.aspect_ratio, canvas);
   if (!m.aspect_ratios.includes(aspect)) return { error: shapeRefusal(m) };
   const count = imageCount(m, args.count);
-  return { model: m, count, references, aspect, resolution, quality, words };
+  return withSeed({ model: m, count, references, aspect, resolution, quality, words }, args, again);
 }
 
 export interface VideoCall {
@@ -282,17 +302,21 @@ export function videoCall(
   if (!m.aspect_ratios.includes(aspect)) return { error: shapeRefusal(m) };
   const seconds = videoSeconds(m, args.duration, references.length > 0);
   if (seconds === null) return { error: lengthRefusal(m, args.duration, references.length > 0) };
-  return {
-    model: m,
-    start,
-    end,
-    references,
-    seconds,
-    aspect,
-    resolution,
-    audio: videoAudio(args.generate_audio),
-    words: callWords(m, args.prompt, args.negative_prompt),
-  };
+  return withSeed(
+    {
+      model: m,
+      start,
+      end,
+      references,
+      seconds,
+      aspect,
+      resolution,
+      audio: videoAudio(args.generate_audio),
+      words: callWords(m, args.prompt, args.negative_prompt),
+    },
+    args,
+    (asked) => videoCall(asked, canvas),
+  );
 }
 
 export interface VoiceCall {
@@ -325,24 +349,68 @@ export interface MusicCall {
   style: string;
 }
 
-/** What generate_music makes of a call's model, its lyrics and its style note. A model that takes no lyrics would make an
- *  instrumental, at the full price, so a call that names them for one is refused. */
+/** What generate_music makes of a call's model, its lyrics and its style note. A model that cannot give something the call
+ *  asks would leave it out at the full price (lyrics or a style note it does not take, vocals from an instrumental model, a
+ *  seed), so such a call is refused. */
 export function musicCall(args: Record<string, unknown>): MusicCall | Refused {
   const model = resolveMusicModel(args.model);
   if (!model)
     return { error: `unknown music model '${args.model}'; options: ${MUSIC_IDS.join(", ")}` };
   const lyrics = String(args.lyrics ?? "").trim();
   const style = String(args.style_instructions ?? "").trim();
-  const noLyrics = Boolean(lyrics) && !model.supports_lyrics;
-  const noStyle = Boolean(style) && !model.supports_style_instructions;
-  if (!noLyrics && !noStyle) return { model, lyrics, style };
-  const what = [noLyrics && "lyrics", noStyle && "style_instructions"].filter(Boolean);
-  const instead = [noLyrics && "leave lyrics out", noStyle && "put the style in the prompt"];
-  const takers = MUSIC_MODELS.filter(
-    (other) => (!lyrics || other.supports_lyrics) && (!style || other.supports_style_instructions),
-  );
+  // What the call asks that not every model gives: its name, what to do without it, and whether a model gives it.
+  const asks = [
+    {
+      asked: Boolean(lyrics),
+      what: "lyrics",
+      without: "leave lyrics out",
+      by: (m: AudioModel) => Boolean(m.supports_lyrics),
+    },
+    {
+      asked: Boolean(style),
+      what: "style_instructions",
+      without: "put the style in the prompt",
+      by: (m: AudioModel) => Boolean(m.supports_style_instructions),
+    },
+    {
+      // Lyrics are sung whatever `instrumental` says, so only a call without them asks for vocals this way.
+      asked: !lyrics && args.instrumental === false,
+      what: "vocals",
+      without: "leave instrumental on",
+      by: (m: AudioModel) => Boolean(m.supports_lyrics),
+    },
+    {
+      asked: askedFor(args.seed) !== undefined,
+      what: "seed",
+      without: "leave seed out",
+      by: (m: AudioModel) => Boolean(m.supports_seed),
+    },
+  ].filter((ask) => ask.asked);
+  const missing = asks.filter((ask) => !ask.by(model));
+  if (!missing.length) return { model, lyrics, style };
+  const makers = (wanted: typeof asks) => MUSIC_MODELS.filter((m) => wanted.every((a) => a.by(m)));
+  const instead = (wanted: typeof asks) => wanted.map((a) => a.without).join(" and ");
+  const takes = `${model.id} takes no ${missing.map((a) => a.what).join(" and no ")}`;
+  const takers = makers(asks);
+  if (takers.length) {
+    const them =
+      missing.length > 2
+        ? "all"
+        : missing.length === 2
+          ? "both"
+          : missing[0].what === "seed"
+            ? "one"
+            : "them";
+    return {
+      error: `${takes}: use a model that takes ${them} (${ids(takers)}), or ${instead(missing)}`,
+    };
+  }
+  // No model takes a seed with the rest of what was asked, so the seed is what goes.
+  const rest = asks.filter((a) => a.what !== "seed");
+  const unmet = missing.filter((a) => a.what !== "seed");
+  const use = unmet.length ? ` and use ${ids(makers(rest))}, or ${instead(unmet)}` : "";
   return {
-    error: `${model.id} takes no ${what.join(" and no ")}: use a model that takes ${what.length > 1 ? "both" : "them"} (${ids(takers)}), or ${instead.filter(Boolean).join(" and ")}`,
+    error: `${takes}, and no music model takes a seed with ${rest.map((a) => a.what).join(" and ")}: leave seed out${use}`,
   };
 }
 
@@ -360,6 +428,26 @@ export function callArguments(tool: string, raw: unknown): Record<string, unknow
     return null;
   const args = numbersFromText(tool, dropStrictNulls(tool, raw as Record<string, unknown>));
   return unknownParams(tool, args).length ? null : clampArgs(tool, args);
+}
+
+/** Why a generation call is refused as it stands, in its tool's words, or null (another tool, or nothing here refuses it).
+ *  Read before the person is asked, so they are never asked to allow a call that will not be made. */
+export function refusedCall(
+  tool: string,
+  raw: unknown,
+  canvas: CanvasShape | null | undefined,
+): string | null {
+  const args = callArguments(tool, raw);
+  if (!args) return null;
+  const call =
+    tool === "generate_image"
+      ? imageCall(args, canvas)
+      : tool === "generate_video"
+        ? videoCall(args, canvas)
+        : tool === "generate_voiceover"
+          ? voiceCall(args)
+          : musicCall(args);
+  return "error" in call ? call.error : null;
 }
 
 /** The call as it will be sent, for the person to say yes to: its arguments with every setting it left open filled in (the

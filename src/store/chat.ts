@@ -91,7 +91,7 @@ import {
   type ClientSession,
 } from "./transcriptFile";
 import { buildFeedbackBundle } from "./feedbackBundle";
-import { GENERATION_TOOLS, settledCall } from "../tools/genCalls";
+import { GENERATION_TOOLS, refusedCall, settledCall } from "../tools/genCalls";
 import { projectCanvas } from "../tools/generation";
 import { openToolHost, type ToolHost } from "../tools/host";
 import type { MutationOrigin } from "../project/MutationGate";
@@ -1447,6 +1447,12 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         if (!GENERATION_TOOLS.has(name)) return null;
         const store = exec.host.store();
         return settledCall(name, args, await projectCanvas(store ? { store } : null));
+      },
+      // A paid generation its tool would refuse is answered with its words, so the person is never asked to allow one.
+      refusal: async (name, args) => {
+        if (!GENERATION_TOOLS.has(name)) return null;
+        const store = exec.host.store();
+        return refusedCall(name, args, await projectCanvas(store ? { store } : null));
       },
       noteForRound: () =>
         !superseded() && awareness.atToolRound(docReading(exec.host.projectId))

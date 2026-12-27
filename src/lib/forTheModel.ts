@@ -185,6 +185,8 @@ export const FOR_THE_MODEL: readonly string[] = [
   "leave count out",
   "leave duration out",
   "leave lyrics out",
+  "leave instrumental on",
+  "leave seed out",
   "use a model that takes",
   "use a model that makes",
   "start_frame (the clip interpolates start_frame -> end_frame)",
