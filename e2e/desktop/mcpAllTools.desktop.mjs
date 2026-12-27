@@ -264,7 +264,7 @@ try {
     args: ["-i", "{in0}", "-t", "1", "-c", "copy", "{out}"],
     output_name: "ff.mp4",
   });
-  // A command that writes text: its `output_ref` is the one thing read_file reads.
+  // A command that writes text, read back by the `output_ref` it returns.
   const measured = await step("run_ffmpeg", {
     inputs: [videoRef],
     args: [
@@ -284,7 +284,7 @@ try {
   const statsRef = measured?.output_ref;
   const read = await step(
     "read_file",
-    { path_or_key: statsRef },
+    { path: statsRef },
     (p) => `${String(p?.content).length} chars`,
   );
   record(
@@ -296,8 +296,8 @@ try {
   await refused(
     "read_file (the timeline)",
     "read_file",
-    { path_or_key: "internals/timeline.json" },
-    /not readable|get_timeline/i,
+    { path: "internals/timeline.json" },
+    /editor's own records.*get_timeline/i,
   );
 
   // ---- tracks ----

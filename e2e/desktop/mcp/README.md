@@ -42,8 +42,8 @@ setups' Copy and Install, and an agent talking to a signed-out app are the brows
 
 Two older WebDriver lanes beside the folder (`npm run e2e:mcp-alltools`, `npm run e2e:mcp-behaviour`), kept to today's
 tools (art-daddy/backlog#460: from 15 Sep to 6 Dec they called tools and parameters that no longer exist and failed the
-same on every build). They start the app themselves, so they run in the real-app slot, against the local QA server, and
-never call a paid tool.
+same on every build). They start the app themselves, so they run in the real-app slot, with the page pointed at the shared
+stand-in server (`scripts/qa/standInServer.mjs`), and never call a paid tool.
 
 - `mcpAllTools`: the app's `tools/list` must be exactly the catalog's active tools (`src/contract/catalog.json`, read by the
   lane, so a tool added later fails it until the lane drives it); a withdrawn tool must be neither listed nor callable;
