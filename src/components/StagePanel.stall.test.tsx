@@ -62,6 +62,25 @@ vi.mock("../store/editor", () => {
 import StagePanel from "./StagePanel";
 import { previewAudio } from "../preview/audioEngine";
 
+const oneClip = h.timeline;
+/** A video track cut at these frames, from 0 to the end of the last shot. */
+const cutAt = (frames: number[]) => ({
+  canvas: oneClip.canvas,
+  tracks: [
+    {
+      id: "v1",
+      kind: "video",
+      clips: frames.slice(1).map((end, i) => ({
+        id: `c${i}`,
+        kind: "video",
+        source: "a.mp4",
+        timeline_in: frames[i],
+        timeline_out: end,
+      })),
+    },
+  ],
+});
+
 let due: FrameRequestCallback[] = [];
 let now = 0;
 /** Where the sound engine was last told to play from, and when; null while it is paused. */
@@ -111,6 +130,7 @@ function playing() {
 }
 
 beforeEach(() => {
+  h.timeline = oneClip;
   h.playhead = 0;
   h.draws = true;
   h.starved = false;
@@ -168,6 +188,33 @@ describe("StagePanel: sound while the picture is late", () => {
     frames(1, 30);
     expect(h.playhead).toBeGreaterThanOrEqual(148 / 30);
     expect(h.playhead).toBeLessThan(5);
+  });
+
+  // At a cut the new shot is read from another place in the file, which can take longer than the grace: run through
+  // on it, a shot of three frames was never drawn.
+  it.each([
+    ["last", [0, 147, 150]],
+    ["in the middle", [0, 90, 93, 150]],
+  ])("waits for a three-frame shot %s until its picture is there", (_, cuts) => {
+    const [, from, to] = cuts;
+    h.timeline = cutAt(cuts);
+    h.playhead = (from - 20) / 30;
+    playing();
+    let reached: number | undefined;
+    let seen = false;
+    for (let i = 0; i < 60; i++) {
+      const frame = Math.round(h.playhead * 30);
+      const inShot = frame >= from && frame < to;
+      if (inShot) reached ??= now;
+      // The worker names the missing picture two display frames after the playhead gets there, and has it at 150 ms.
+      const waited = now - (reached ?? now);
+      const lacking = inShot && waited >= 32 && waited < 150;
+      if (lacking !== h.starved) starve(lacking);
+      seen ||= inShot && waited >= 150;
+      frames(1);
+    }
+    expect(seen).toBe(true);
+    expect(h.playhead).toBeGreaterThanOrEqual(to / 30);
   });
 
   it("waits for the new picture after a jump, on the very tick that sees the jump", () => {

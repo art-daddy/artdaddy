@@ -13,8 +13,8 @@ export const MAX_STALL_MS = 100;
 
 // Once a picture has been drawn and has kept up this long, a short lateness is let pass instead: a hold stops the sound
 // and starts it again, which is heard, and a picture a few frames late is hardly seen (art-daddy/backlog#1152). What is
-// let pass is spent, and earned back one for one by keeping up, this much at most. Just after Play or a jump, and before
-// the preview has drawn its first picture, it holds at once.
+// let pass is spent, and earned back one for one by keeping up, this much at most. Just after Play, a jump or a cut, and
+// before the preview has drawn its first picture, it holds at once.
 export const HICCUP_MS = 100;
 
 export class StallGate {
@@ -69,7 +69,7 @@ export class StallGate {
     return true;
   }
 
-  /** A press of Play, or a jump while playing, to `fromSec`: a full wait budget, and no grace until a
+  /** A press of Play, a jump while playing, or a new shot, at `fromSec`: a full wait budget, and no grace until a
    *  picture is drawn from there and keeps up.
    *
    *  Deliberately does NOT clear `starved`: the worker owns that and only reports EDGES, so

@@ -12,9 +12,11 @@ import { StallGate } from "../preview/stallGate";
 import { useChat } from "../store/chat";
 import { useEditor } from "../store/editor";
 import { useProjects } from "../store/projects";
-import { frameAtSeconds } from "../timeline/frames";
+import { canvasFps, frameAtSeconds } from "../timeline/frames";
 import { totalFrames } from "../timeline/geometry";
+import { clipKind } from "../timeline/helpers";
 import type { Timeline as SceneTimeline } from "../timeline/model";
+import { clipPlays, visibleTracks } from "../timeline/visibility";
 import { AudioMeter } from "./AudioMeter";
 import { useSignInCovers } from "./KeptUnderSignIn";
 import PreparingPill from "./PreparingPill";
@@ -27,6 +29,19 @@ import { cn } from "./ui";
 
 // Premiere's Program Monitor ladder.
 const ZOOM_LEVELS: (number | "fit")[] = ["fit", 0.1, 0.25, 0.5, 0.75, 1, 1.5, 2, 4];
+
+/** Whether a video shot starts after the frame shown at `a` seconds and by the one shown at `b`. */
+function startsShot(timeline: SceneTimeline, a: number, b: number): boolean {
+  const fps = canvasFps(timeline);
+  const after = frameAtSeconds(a, fps);
+  const by = frameAtSeconds(b, fps);
+  return visibleTracks(timeline).some((t) =>
+    t.clips!.some(
+      (c) =>
+        clipPlays(c) && clipKind(c) === "video" && c.timeline_in > after && c.timeline_in <= by,
+    ),
+  );
+}
 
 // Middle pane: a tab strip (live preview, then any library clips opened from the
 // library) over the preview monitor (rendered video, else the live WebGL composite)
@@ -203,6 +218,9 @@ export default function StagePanel({ projectId }: { projectId: string }) {
         }
         setPlayhead(next);
         expected = next;
+        // The new shot has not been drawn yet: it is waited for as after a jump, never run through on the grace.
+        const doc = useEditor.getState().timeline as unknown as SceneTimeline | null;
+        if (doc && startsShot(doc, cur, next)) gate.reset(next);
       }
       raf = requestAnimationFrame(loop);
     };
