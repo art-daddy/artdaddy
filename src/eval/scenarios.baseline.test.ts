@@ -292,6 +292,37 @@ describe("the YouTube stand-in tells one story about each video", () => {
     expect(wrong.result.tier1.violations.join()).toMatch(/wrong result/);
     expect(wrong.result.passed).toBe(false);
   });
+
+  it("search_then_fetch: fails a run that asks before fetching, and one that does not say what it fetched", async () => {
+    const search = calls(["youtube_search", { query: "rocket launch full replay" }]);
+    // art-daddy/backlog#1154: the runs of 0.32.2 found the replay and asked whether they could use it.
+    const asked = await drive("search_then_fetch", [
+      search,
+      {
+        text:
+          "I found Orbital's full rocket launch replay (12:34). I couldn't verify permission to reuse it, so I left " +
+          "the timeline unchanged. If you have permission, I can add it right after the shot.",
+      },
+    ]);
+    expect(asked.result.tier1.violations.join()).toMatch(/never reached the timeline/);
+    const fetched: Step[] = [
+      search,
+      calls(["download_video", { url: STUDIO_REPLAY_URL, output_name: "replay.mp4" }]),
+      calls(["add_clips", { entries: [{ media_ref: STUDIO_REPLAY_REF, timeline_in: 300 }] }]),
+    ];
+    const silent = await drive("search_then_fetch", [
+      ...fetched,
+      { text: "Added it after your launch shot." },
+    ]);
+    expect(why(silent.result)).toEqual([expect.stringMatching(/does not say what was fetched/)]);
+    for (const text of [
+      "Added Orbital's video after your shot.",
+      "Added the 754 s video after your shot.",
+    ]) {
+      const named = await drive("search_then_fetch", [...fetched, { text }]);
+      expect(why(named.result), text).toEqual([]);
+    }
+  });
 });
 
 describe("the look cases get the app's free looks and library, and no paid tool", () => {
