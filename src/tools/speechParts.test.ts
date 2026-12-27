@@ -27,6 +27,8 @@ interface Sentence {
   readonly voice: readonly Span[];
   /** When the engine says it was said: its voice, and some of the silence around it. */
   readonly stamp: Span;
+  /** Said in another language than the file's. */
+  readonly language?: string;
 }
 interface World {
   readonly length: number;
@@ -34,6 +36,25 @@ interface World {
   readonly sentences: readonly Sentence[];
 }
 type Kept = HeardRange & { readonly json: WhisperCppJson };
+
+/** The language a run over [from, to) detects: the one with more of the first 30 s of voice in it, else the first. */
+function detected(world: World, from: number, to: number): string {
+  const voiced = world.sentences
+    .flatMap((s) =>
+      s.voice.map(([a, b]) => ({
+        ms: Math.min(b, to) - Math.max(a, from),
+        language: s.language ?? world.language,
+      })),
+    )
+    .filter(({ ms }) => ms > 0);
+  const heard = new Map<string, number>();
+  let left = 30_000;
+  for (const { ms, language } of voiced) {
+    heard.set(language, (heard.get(language) ?? 0) + Math.min(ms, left));
+    left -= Math.min(ms, left);
+  }
+  return [...heard].reduce((most, next) => (next[1] > most[1] ? next : most), ["", -1])[0];
+}
 
 /** What a run over [from, to) of `world` keeps. */
 function hear(world: World, from: number, to: number | null, told: string | null = null): Kept[] {
@@ -44,14 +65,17 @@ function hear(world: World, from: number, to: number | null, told: string | null
   const spans = normalizeSpans(world.sentences.flatMap(heardOf));
   const heard = world.sentences.filter((s) => heardOf(s).length > 0);
   const sentences = heard.map((s): Span => [clamp(s.stamp[0]), clamp(s.stamp[1])]);
-  const language = spans.length ? (told ?? world.language) : null;
+  const language = spans.length ? (told ?? detected(world, from, end)) : null;
   const json: WhisperCppJson = {
     result: { language },
     speech: { filter: "silero", found: spans.length > 0, spans: [...spans] },
-    transcription: heard.map((s, i) => ({
-      text: s.voice.every(([a, b]) => a >= from && b <= end) ? s.text : `damaged ${s.text}`,
-      offsets: { from: sentences[i][0], to: sentences[i][1] },
-    })),
+    transcription: heard.map((s, i) => {
+      const text = s.voice.every(([a, b]) => a >= from && b <= end) ? s.text : `damaged ${s.text}`;
+      return {
+        text: (s.language ?? world.language) === language ? text : `wrong ${text}`,
+        offsets: { from: sentences[i][0], to: sentences[i][1] },
+      };
+    }),
   };
   const late = spans.length ? spans[0][0] - from : 0;
   return rangesHeard({
@@ -62,21 +86,26 @@ function hear(world: World, from: number, to: number | null, told: string | null
     decodedFromMs: late >= 30_000 ? late : 0,
     voice: spans,
     sentences,
-  }).map((range) => ({ ...range, json }));
+  }).map((range) => ({ ...range, ...(told !== null ? { told: true } : {}), json }));
 }
 
 /** A request over `world`, heard part by part until it is answered. */
 function answer(
   world: World,
   asked: { from: number; to: number | null },
-  options: { kept?: readonly Kept[]; partMs?: number; length?: number | null } = {},
+  options: {
+    kept?: readonly Kept[];
+    partMs?: number;
+    length?: number | null;
+    detect?: boolean;
+  } = {},
 ): { json: WhisperCppJson; parts: Part[]; kept: readonly Kept[] } {
-  const { partMs = 60_000, length = world.length } = options;
+  const { partMs = 60_000, length = world.length, detect = true } = options;
   let kept = options.kept ?? [];
   const tried = new Set<string>();
   const parts: Part[] = [];
   while (parts.length < 100) {
-    const { links, hear: part } = nextPart({ ...asked, kept, length, partMs, tried });
+    const { links, hear: part } = nextPart({ ...asked, kept, length, partMs, tried, detect });
     if (links)
       return {
         json: joinHeard(links.map((l) => ({ json: l.range.json, from: l.from, to: l.to }))),
@@ -179,8 +208,54 @@ describe("a file heard in parts", () => {
         const kept = hear(world, from, to);
         const a = from + Math.floor(Math.min(x, y) * (to - from));
         const b = Math.max(a + 1, from + Math.floor(Math.max(x, y) * (to - from)));
-        expect(answer(world, { from: a, to: b }, { kept }).parts).toEqual([]);
+        // Naming its language: one that names none must hear a stretch that starts past what decided the language.
+        expect(answer(world, { from: a, to: b }, { kept, detect: false }).parts).toEqual([]);
       }),
+    );
+  });
+
+  it("answers a request that names no language in the one its own speech decides, whatever was heard before", () => {
+    const bilingual = fc
+      .record({ world: worlds, at: share, first: fc.constantFrom("en", "hi") })
+      .map(({ world, at, first }): World => {
+        const turn = Math.floor(at * world.sentences.length);
+        const then = first === "en" ? "hi" : "en";
+        return {
+          ...world,
+          sentences: world.sentences.map((s, i) => ({ ...s, language: i < turn ? first : then })),
+        };
+      });
+    /** From the start of a sentence to the end of one, so that none is cut. */
+    const whole = (world: World, [a, b]: readonly [number, number]): [number, number] => {
+      const last = world.sentences.length - 1;
+      const [i, j] = [Math.round(a * last), Math.round(b * last)].sort((x, y) => x - y);
+      return [world.sentences[i].voice[0][0], world.sentences[j].voice.at(-1)![1]];
+    };
+    const before = fc.array(fc.tuple(fc.tuple(share, share), fc.constantFrom(null, "en", "hi")), {
+      maxLength: 4,
+    });
+    fc.assert(
+      fc.property(bilingual, before, fc.tuple(share, share), (world, heard, stretch) => {
+        const kept = heard.flatMap(([w, told]) => hear(world, ...whole(world, w), told));
+        const [from, to] = whole(world, stretch);
+        const { json } = answer(world, { from, to }, { kept });
+        const language = detected(world, from, to);
+        const inside = world.sentences.filter((s) =>
+          s.voice.every(([a, b]) => a >= from && b <= to),
+        );
+        const names = new Set(
+          inside.flatMap(({ text }) => [
+            text,
+            `wrong ${text}`,
+            `damaged ${text}`,
+            `wrong damaged ${text}`,
+          ]),
+        );
+        expect(said(json).filter((t) => names.has(t ?? ""))).toEqual(
+          inside.map((s) => (s.language === language ? s.text : `wrong ${s.text}`)),
+        );
+      }),
+      { numRuns: 1000 },
     );
   });
 
@@ -253,7 +328,8 @@ describe("which part is heard next", () => {
     to: number | null,
     length: number | null = minutes(60),
     tried: readonly string[] = [],
-  ) => nextPart({ kept, from, to, length, partMs: minutes(5), tried: new Set(tried) });
+    detect = true,
+  ) => nextPart({ kept, from, to, length, partMs: minutes(5), tried: new Set(tried), detect });
   const stretch = (
     from: number,
     to: number | null,
@@ -304,7 +380,14 @@ describe("which part is heard next", () => {
 
   it("does not let a look at a few seconds decide the language of the file", () => {
     const look = hear(talk(0, minutes(60), "cy"), 0, 5000);
-    expect(plan(look, 1000, 4000).links).toHaveLength(1);
+    expect(plan(look, 1000, 4000, minutes(60), [], false).links).toHaveLength(1);
+    // One that names no language hears the words for itself: the look heard speech before them.
+    expect(plan(look, 1000, 4000).hear).toEqual({
+      from: 1000,
+      to: 4000,
+      told: null,
+      asAsked: true,
+    });
     expect(plan(look, 0, null).hear).toMatchObject({ from: 0, to: minutes(5), told: null });
     // Nor one further on; one that runs to the end of the file could listen to no more.
     const midway = hear(talk(0, minutes(60), "cy"), minutes(20), minutes(20) + 5000);
@@ -317,7 +400,22 @@ describe("which part is heard next", () => {
       [...look, ...long],
       [...long, ...look],
     ])
-      expect(plan(kept, 1000, 4000).links?.[0].range.language).toBe("hi");
+      expect(plan(kept, 1000, 4000, minutes(60), [], false).links?.[0].range.language).toBe("hi");
+  });
+
+  it("adds words told a language only once 30 s of the request's own voice have decided it", () => {
+    // 9 s of English from 20 s, then Hindi from 45 s on.
+    const world: World = {
+      length: minutes(5),
+      language: "hi",
+      sentences: [
+        { text: "a", voice: [[20_000, 29_000]], stamp: [20_000, 29_000], language: "en" },
+        ...talk(45_000, minutes(5)).sentences,
+      ],
+    };
+    // A short stretch that heard as much English as Hindi, and a later one told English.
+    const kept = [...hear(world, 20_000, 54_000), ...hear(world, 35_000, null, "en")];
+    expect(plan(kept, 20_000, 200_000).links).toBeNull();
   });
 
   it("joins nothing in another language", () => {

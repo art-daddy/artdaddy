@@ -1723,8 +1723,8 @@ function answersIn(data: WhisperCppJson, lang: string): boolean {
 /** The transcript {@link runWhisper} would return for this request, WITHOUT running anything:
  *  this window's own, or the whole file's (which answers every window), or null. For a request that names a language,
  *  one made with the language detected answers too, when the engine heard that language ({@link readKeys}). So do
- *  stretches of the file that hold all of the request together ({@link planParts}): a clip trimmed after its words were
- *  made keeps them. */
+ *  stretches of the file that hold all of the request together ({@link planParts}): a clip cut down after its words were
+ *  made keeps them while what is left of it may still decide their language ({@link nextPart}). */
 export async function peekTranscript(
   ctx: ClientToolContext,
   src: string,
@@ -1848,7 +1848,15 @@ async function planParts(
   for (;;) {
     const kept = (await keptFor(ctx, keys)).filter((r) => !gone.has(r.key));
     const heard = new Set([...met, ...kept.map(partName)]);
-    const plan = nextPart({ kept, from, to, length, partMs, tried: heard });
+    const plan = nextPart({
+      kept,
+      from,
+      to,
+      length,
+      partMs,
+      tried: heard,
+      detect: keys.lang === "auto",
+    });
     if (plan.hear) {
       if (plan.hear.asAsked || !(await listKept(ctx, keys, plan.hear)))
         return { words: null, hear: plan.hear, kept };
@@ -2388,7 +2396,7 @@ async function runWhisperOnce(
     (part && win.key !== "" && out ? partKey(out, partTold) : out) ?? scratchBase,
     filterOn,
   );
-  const run = async (): Promise<ParsedTranscript> => {
+  const hear = async (fullWav: string): Promise<ParsedTranscript> => {
     // A run that ended after the look above and before this one was registered has kept its words by now.
     const meanwhile = await firstCached(ctx, readKeys(keys, part));
     if (meanwhile) return parseWhisperCpp(meanwhile);
@@ -2427,7 +2435,6 @@ async function runWhisperOnce(
     // clock, which the extract does not have, so that it may be joined to others where the filter says it pauses; so is a
     // window of a file with no extract while files are heard in parts.
     const audioOf = identity ?? src;
-    const fullWav = await wavPathFor(ctx, audioOf);
     let onFileClock =
       win.key !== "" &&
       (part !== undefined ||
@@ -2572,6 +2579,12 @@ async function runWhisperOnce(
         await release();
       }
     });
+  };
+  const run = async (): Promise<ParsedTranscript> => {
+    // Held before anything looks for it or waits: the run that made it lets it go only after its words are kept, so from
+    // here on they are found, or the extract stays for this run to cut.
+    const fullWav = await wavPathFor(ctx, identity ?? src);
+    return holdingWavs(ctx.store, [fullWav], () => hear(fullWav));
   };
   if (joined) return run();
   try {

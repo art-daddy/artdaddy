@@ -239,17 +239,23 @@ describe("a long file, heard in parts", () => {
 describe("a stretch of a file of an hour", () => {
   const HOUR = talk(3600);
 
-  it("inside one that was heard starts no engine: a clip that was trimmed, moved or split", async () => {
+  it("inside one that was heard starts no engine where its language is its own: a clip cut at its end", async () => {
     const r = spokenRig({ [SRC]: HOUR });
     await stretch(r, 1800, 1980);
     expect(r.decoded()).toEqual([[1800, 1980, "auto"]]);
     for (const [from, to] of [
-      [1820, 1980],
       [1800, 1900],
-      [1850.5, 1853.25],
+      [1800, 1850],
     ])
       expect(said(await stretch(r, from, to), from, to)).toEqual(written(HOUR, from, to));
     expect(r.decoded()).toHaveLength(1);
+    // Cut at its start, its first speech may be in another language: it is heard itself.
+    expect(said(await stretch(r, 1820, 1980), 1820, 1980)).toEqual(written(HOUR, 1820, 1980));
+    expect(r.decoded().slice(1)).toEqual([[1820, 1980, "auto"]]);
+    // A request that names the language is answered from anywhere inside.
+    const named = await runWhisper(r.ctx(), SRC, "small", "en", { start: 1850.5, end: 1853.25 });
+    expect(said(named, 1850.5, 1853.25)).toEqual(written(HOUR, 1850.5, 1853.25));
+    expect(r.decoded()).toHaveLength(2);
   });
 
   it("that grew is heard only where it grew", async () => {
@@ -259,10 +265,14 @@ describe("a stretch of a file of an hour", () => {
     expect(r.decoded().slice(1)).toEqual([[1969.5, 2040, "en"]]);
     expect(said(await stretch(r, 1750, 1900), 1750, 1900)).toEqual(written(HOUR, 1750, 1900));
     expect(r.decoded().slice(2)).toEqual([[1750, 1809.5, "auto"]]);
-    // Two stretches of the file with a gap between them: the gap alone is heard.
+    // Two stretches of the file with a gap between them: the gap is heard, and before it the start, which is heard
+    // for its own language.
     await stretch(r, 2100, 2200);
     expect(said(await stretch(r, 1760, 2190), 1760, 2190)).toEqual(written(HOUR, 1760, 2190));
-    expect(r.decoded().slice(4)).toEqual([[2029.5, 2109.5, "en"]]);
+    expect(r.decoded().slice(4)).toEqual([
+      [1760, 1809.5, "auto"],
+      [2029.5, 2109.5, "en"],
+    ]);
   });
 
   it("is not heard again for the whole file", async () => {
@@ -378,19 +388,23 @@ describe("get_transcript", () => {
       b - from,
     ]);
 
-  it("needs no engine after a trim, and hears only what a longer clip adds", async () => {
+  it("needs no engine after a trim at its end, and hears only what a longer clip adds", async () => {
     const file = talk(3600);
     const r = spokenRig({ [SRC]: file });
     play(r, 1800, 1980);
     expect(await wordsOf(r)).toEqual(heardIn(file, 1800, 1980));
     expect(r.decoded()).toEqual([[1799, 1981, "auto"]]);
-    play(r, 1820, 1950);
-    expect(await wordsOf(r)).toEqual(heardIn(file, 1820, 1950));
+    play(r, 1800, 1950);
+    expect(await wordsOf(r)).toEqual(heardIn(file, 1800, 1950));
     expect(r.decoded()).toHaveLength(1);
-    play(r, 1820, 2010);
-    expect(await wordsOf(r)).toEqual(heardIn(file, 1820, 2010));
+    play(r, 1800, 2010);
+    expect(await wordsOf(r)).toEqual(heardIn(file, 1800, 2010));
     // From the last pause of what was heard: the sentence at 1980 s was cut by its end.
     expect(r.decoded().slice(1)).toEqual([[1979.5, 2011, "en"]]);
+    // Cut at its start, its first speech may be in another language: it is heard itself.
+    play(r, 1820, 1950);
+    expect(await wordsOf(r)).toEqual(heardIn(file, 1820, 1950));
+    expect(r.decoded().slice(2)).toEqual([[1819, 1951, "auto"]]);
   });
 
   it("needs no engine for what the background has heard of the file", async () => {
@@ -405,6 +419,34 @@ describe("get_transcript", () => {
     });
     expect(await wordsOf(r)).toEqual(heardIn(file, 1800, 1980));
     expect(r.decoded()).toEqual([[1799, 1981, "auto"]]);
+  });
+
+  // Its first 500 s are English, the rest Hindi.
+  const SWITCHING = talk(3600, { language: (atS) => (atS < 500 ? "en" : "hi") });
+
+  it("hears a clip cut down to what is said in another language, and keeps one cut at its end", async () => {
+    const r = spokenRig({ [SRC]: SWITCHING });
+    play(r, 400, 630);
+    await wordsOf(r);
+    // Cut at its end, it still holds the speech its language was decided from.
+    play(r, 400, 480);
+    expect(await wordsOf(r)).toEqual(heardIn(SWITCHING, 400, 480));
+    expect(r.decoded()).toEqual([[399, 631, "auto"]]);
+    play(r, 550, 590);
+    expect(await wordsOf(r)).toEqual(heardIn(SWITCHING, 550, 590));
+    // Heard by itself, and again with what Hindi needs: it was started with English's setting.
+    expect(r.decoded().slice(1)).toEqual([
+      [549, 591, "auto"],
+      [549, 591, "auto"],
+    ]);
+  });
+
+  it("does not answer a clip from a part that was told the language of what came before it", async () => {
+    const r = spokenRig({ [SRC]: SWITCHING });
+    await stretch(r, 200, 1000);
+    expect(r.decoded().map(([, , told]) => told)).toEqual(["auto", "en", "en"]);
+    play(r, 600, 640);
+    expect(await wordsOf(r)).toEqual(heardIn(SWITCHING, 600, 640));
   });
 
   it("finds out what a clip says from its own speech, not from the speech heard before it", async () => {
@@ -637,6 +679,80 @@ describe("a clip's own transcript, beside what parts hear", () => {
         const kept = await peekTranscript(r.ctx(), src, "small", undefined, window);
         for (const t of [clip.parsed, kept])
           expect([t?.words[0]?.word, t?.words[0]?.start_seconds]).toEqual(["s5w0", 50]);
+      } finally {
+        publish.open();
+        finish.open();
+        await all;
+      }
+    },
+  );
+
+  // Its words are kept by then, and its extract is let go unless someone holds it.
+  it.each([1, 2, 3])(
+    "is not left without audio when the whole file's run ends while path %i of the clip is prepared",
+    async (n) => {
+      const src = "/media/seek-done.mp4";
+      // A seek into it ends well with nothing in it.
+      const r = spokenRig({ [src]: { ...talk(120), onlyFromStart: true } });
+      const { runner, store } = r.ctx();
+      const gate = () => {
+        let open!: () => void;
+        const ready = new Promise<void>((done) => (open = done));
+        return { open, ready };
+      };
+      const converting = gate();
+      const publish = gate();
+      const published = gate();
+      const finish = gate();
+      let pending = "";
+      const rename = store.rename.bind(store);
+      store.rename = async (from, to) => {
+        await rename(from, to);
+        if (from === pending) published.open();
+      };
+      const whole: typeof runner = {
+        ...runner,
+        run: async (program, args, signal) => {
+          if (program === "ffmpeg" && flagValues(args, "-i")[0] === src) {
+            pending = args[args.length - 1]!;
+            converting.open();
+            await publish.ready;
+          }
+          if (program === "whisper-cli" && !args.includes(SPANS_ONLY_FLAG)) await finish.ready;
+          return runner.run(program, args, signal);
+        },
+      };
+      let wavPaths = 0;
+      const clipStore = {
+        ...store,
+        prepareWork: async (rel: string) => {
+          if (rel.endsWith(".wav")) {
+            wavPaths++;
+            // The extract appears by the second path at the latest, and the run over the file ends at path `n`.
+            if (wavPaths === Math.min(n, 2)) {
+              publish.open();
+              await published.ready;
+            }
+            if (wavPaths === n) {
+              finish.open();
+              await all;
+            }
+          }
+          return store.prepareWork(rel);
+        },
+      };
+      const all = runWhisper(r.ctx({ runner: whole, background: true }), src);
+      try {
+        await Promise.race([
+          converting.ready,
+          all.then(() => Promise.reject(new Error("never extracted the whole file"))),
+        ]);
+        const window = { start: 50, end: 80 };
+        const clip = await transcribeSpan(r.ctx({ store: clipStore as typeof store }), src, window);
+        expect(wavPaths).toBeGreaterThanOrEqual(n);
+        const kept = await peekTranscript(r.ctx(), src, "small", undefined, window);
+        for (const t of [clip.parsed, kept])
+          expect(t?.words.find((w) => w.start_seconds === 60)?.word).toBe("s6w0");
       } finally {
         publish.open();
         finish.open();
