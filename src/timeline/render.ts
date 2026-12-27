@@ -262,6 +262,12 @@ function peak(size: Animatable | undefined, fallback: number): number {
   return isNum(size) ? size : Math.max(...size.map((k) => k.v));
 }
 
+/** The smallest one. */
+function trough(size: Animatable | undefined, fallback: number): number {
+  if (size === undefined) return fallback;
+  return isNum(size) ? size : Math.min(...size.map((k) => k.v));
+}
+
 /** Whether an animated box keeps its shape all the way: its width and its height move by the same keyframes, in proportion (to the 2 pixels their even
  *  sizes round by). */
 function keepsShape(w: Animatable | undefined, h: Animatable | undefined): boolean {
@@ -1276,15 +1282,16 @@ interface Input {
   /** A video whose fresh read showed no display matrix, rotation or crop: ffmpeg adds no filter of its own, sized at the first frame. */
   asStored?: true;
   /** A video whose file changes its picture where the clip reads it (pictureChanges.ts). `ends`: the second of the clip's source span its file has
-   *  pictures up to, when the span goes on past it, else null. `resizes`: the clip plays across a change of the picture's size. */
-  change?: { ends: number | null; resizes: boolean };
+   *  pictures up to, when the span goes on past it, else null. `resizes`: the clip plays across a change of the picture's size. `sameShape`: every
+   *  size of the file's picture there has one shape. */
+  change?: { ends: number | null; resizes: boolean; sameShape: boolean };
 }
 /** What the load noted of a change in the clip's file (pictureChanges.ts), as its input carries it. */
 function changeIn(clip: Clip, si: number, so: number): Pick<Input, "change"> {
   const noted = pictureChangeOf(clip[PICTURE_CHANGE_FIELD]);
   if (!noted || so <= si) return {};
   const ends = noted.ends !== null && noted.ends < so ? noted.ends - si : null;
-  return { change: { ends, resizes: noted.resizes } };
+  return { change: { ends, resizes: noted.resizes, sameShape: noted.sameShape } };
 }
 /** How far a frame window moves one clip's stream: K of its output frames are never produced. */
 interface Shift {
@@ -2937,9 +2944,15 @@ function buildSingleRenderCommandOnce(
       const tallest = evenPx(peak(r.sizeH, h));
       pixels.push(preScale);
       // The pictures of a clip's own graph (`sized`) go to the zoom at the size each was scaled to: it takes any. Whatever else runs on them in the
-      // main graph is made for one size, the first it sees, so for that they get the box: before the zoom, which takes it along (their overflow cut or
-      // their bars added), or, where the box changes its shape as it zooms, a clear one of the largest size after it.
-      if (sized && fit !== "stretch" && (fit === "cover" || !ownAll || seeThrough)) {
+      // main graph is made for one size, the first it sees. Pictures of one shape have one here as they are; those of different shapes get the box:
+      // before the zoom, which takes it along (their overflow cut or their bars added), or, where the box changes its shape as it zooms, a clear one
+      // of the largest size after it.
+      if (
+        sized &&
+        !sized.sameShape &&
+        fit !== "stretch" &&
+        (fit === "cover" || !ownAll || seeThrough)
+      ) {
         if (!keepsShape(r.sizeW, r.sizeH)) clearBox = { w: widest, h: tallest };
         else if (fit === "cover") toOneSize = [`crop=${widest}:${tallest}`];
         else {
@@ -3039,8 +3052,36 @@ function buildSingleRenderCommandOnce(
       ];
     };
     // Where the box changes its shape as it zooms and something left to run on the pictures remembers or counts them, that runs before the zoom, as in
-    // one graph: on each picture stretched to one size, which holds it in full, then back at its own.
+    // one graph: on each picture stretched to one size, never smaller than one of them, so nothing is lost, then back at its own.
     const restore = clearBox !== null && !ownAll;
+    // A picture inside its box fits the largest box. One that fills it is first cut, in the clip's own graph, to what a box of any of its shapes shows
+    // of it and round that what runs on it reads; what is left fits the widest and the tallest of those shapes. Past four times as wide as tall, or as
+    // tall as wide, it is squeezed.
+    let stretched: { w: number; h: number } | null = restore ? clearBox : null;
+    let bounds: readonly string[] = [];
+    if (stretched && fit === "cover") {
+      const { w: widest, h: tallest } = stretched;
+      const narrowest = evenPx(trough(r.sizeW, w));
+      const shortest = evenPx(trough(r.sizeH, h));
+      const reach =
+        Math.ceil(reachFrom(ownStack) + (glow ? 3 * glow.sig * pxScale : 0)) + ZOOM_REACH;
+      const cut = (side: string, most: string): string =>
+        `'${side}-floor(max(${side}-(${most}),0)/4)*4'`;
+      bounds = [
+        `crop=w=${cut("iw", `ceil(ih*${(widest / shortest).toFixed(6)})+${2 * reach}`)}` +
+          `:h=${cut("ih", `ceil(iw*${(tallest / narrowest).toFixed(6)})+${2 * reach}`)}`,
+      ];
+      const fits = (side: number, other: number, ratio: number): number =>
+        2 *
+        Math.ceil(
+          Math.max(side + 2, Math.min(4 * other, Math.ceil((other + 2) * ratio) + 2 * reach + 4)) /
+            2,
+        );
+      stretched = {
+        w: fits(widest, tallest, widest / shortest),
+        h: fits(tallest, widest, tallest / narrowest),
+      };
+    }
     if (sized) {
       const stack = r.preAlpha.slice(0, ownStack);
       const chain = [`[${r.inputIdx}:v]setsar=1`, ...pixels, ...stack].join(",");
@@ -3048,6 +3089,7 @@ function buildSingleRenderCommandOnce(
       // pictures that go to their zoom as they are: it changes the format, as in one graph. ffmpeg passes pictures between two graphs in a clock of
       // whole frames where it knows their rate, so times are rounded and the last picture was lost: `strip_fps` keeps the file's own clock.
       const end = [
+        ...bounds,
         ...toOneSize,
         ...(ownAll && (zoom === null || toOneSize.length > 0) ? ["format=yuva420p"] : []),
         `tpad=stop_mode=clone:stop=-1,setpts=PTS:strip_fps=1[own${i}]`,
@@ -3055,7 +3097,7 @@ function buildSingleRenderCommandOnce(
       ownGraphs.push(
         ownAll && glow ? [...bloom(chain, glow), `[g${i}o]${end}`].join(";") : `${chain},${end}`,
       );
-      const onBars = !ownAll && !restore && fit === "contain";
+      const onBars = !ownAll && !restore && fit === "contain" && toOneSize.length > 0;
       graded = onBars ? onTheBox(r.preAlpha, r.customs, i, ownStack) : r.preAlpha.slice(ownStack);
       glowOnBars = onBars;
     } else if (own) {
@@ -3140,22 +3182,17 @@ function buildSingleRenderCommandOnce(
           `[zp${i}]${zoom}[zz${i}];[zc${i}][zz${i}]overlay=x=(W-w)/2:y=(H-h)/2:threads=1`
         : null;
     if (lay !== null) zoom = null;
-    // The one size the pictures are stretched to where effects run before the zoom (`restore`): a picture inside its box fits the box, one that fills it
-    // may be up to twice as wide or as tall.
-    const stretched =
-      clearBox && restore
-        ? fit === "cover"
-          ? {
-              w: evenPx(Math.max(clearBox.w, 2 * clearBox.h)),
-              h: evenPx(Math.max(clearBox.h, 2 * clearBox.w)),
-            }
-          : clearBox
-        : null;
     if (stretched)
       parts.push(
         `split=2[zs${i}][zr${i}];[zs${i}]scale=${stretched.w}:${stretched.h}:flags=neighbor`,
       );
     else if (lay !== null) parts.push(lay);
+    // The pictures a clip's own graph gave of one shape are one size here (above). Held to the first's all the same, so that one the read did not see
+    // cannot break what runs after.
+    else if (sized?.sameShape && sizeAnim !== null && fit !== "stretch")
+      parts.push(
+        `split=2[one${i}][first${i}];[first${i}]trim=end_frame=1[onesize${i}];[one${i}][onesize${i}]scale=w=rw:h=rh:flags=neighbor`,
+      );
     // Colour grade + ordered effects act on the opaque, scaled clip, before a contained clip's bars (a picture held once already ran them, before its repeat).
     if (!gradeOnce) parts.push(...graded);
     // Alpha-aware transform stage: fit/crop and per-clip opacity precede rotation.

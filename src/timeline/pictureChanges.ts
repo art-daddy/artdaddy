@@ -8,8 +8,9 @@
 // A picture changes only at a key frame, so only key frames are read, and only round the seconds the clips use. Where the codec writes the picture's
 // shape in a header of its own the headers are compared, and only round a header that changed are key frames decoded: ten minutes of 4K HEVC that
 // never changes take about two seconds, and took 44 with its key frames decoded. A header can change and the picture not (a new level): that is no
-// change. Not followed: a file made of key frames alone (ProRes, a camera's intra modes: every frame would have to be read), one that states no frame
-// rate, and a VP9 or AV1 stream that changes its size between two key frames.
+// change. Where the read cannot tell (a failed or timed-out read, a changed header whose picture was not decoded), the clips there are taken to meet
+// a change of size. Not followed: a file made of key frames alone (ProRes, a camera's intra modes: every frame would have to be read), a VP9 stream
+// that changes its size between two key frames, and an AV1 one that does without a new sequence header.
 import type { ClientToolContext } from "../tools/context";
 import type { CommandResult, CommandRunner } from "../tools/command";
 import { forEachVideoSource, stampOf, videoSources } from "./decodedFrames";
@@ -26,6 +27,8 @@ export interface PictureChange {
   ends: number | null;
   /** False when the clip sees its picture at one size: its format or colour changes there, or the size changes only just before or after. */
   resizes: boolean;
+  /** Whether every size read of the file's picture there has one shape (width to height); false when the read could not tell. */
+  sameShape: boolean;
 }
 
 /** Seconds of a file, `from` up to `to`. */
@@ -34,14 +37,31 @@ export interface Span {
   to: number;
 }
 
-/** What a file's key frames showed, in seconds of the file. */
-export interface KeyPictures {
-  /** The key frames whose picture (from a header list: whose header) differs from the one before. */
+/** What a decode of a file's key frames showed, in seconds of the file. */
+export interface DecodedPictures {
+  /** The key frames at which ffmpeg builds its graph again. */
   changes: number[];
-  /** Those that change its size; a header list tells none. */
+  /** Those that change its size. */
   resizes: number[];
-  /** The key frames seen. */
+  /** The pictures decoded. */
   seen: number[];
+  /** Their sizes, width x height. */
+  sizes: Set<string>;
+}
+
+/** What the header of each key frame of one stretch tells. */
+export interface HeaderList {
+  /** Where the header changed: from the last key frame with the old one to the first with the new. */
+  changes: Span[];
+  seen: number[];
+}
+
+/** What the read of a file's key frames showed. */
+interface KeyPictures extends DecodedPictures {
+  /** The latest key frame read, by its header or decoded. */
+  latest: number;
+  /** Where the read could not tell. */
+  unsure: Span[];
 }
 
 /** What a file says before its key frames are read. */
@@ -62,6 +82,8 @@ const ROUND_S = 1;
 /** How far past a clip's end its file's last picture is looked for, in seconds: a packet listing stops at the first picture past its end, and pictures
  *  shown before that one can be stored after it. */
 const PAST_END_S = 3;
+/** How far before a second a file is read from, in seconds, where a seek to that second can land past it: a transport stream has no index. */
+const LOOK_BACK_S = 30;
 /** The most stretches of one file read; with more, the nearest are read as one. */
 const MOST_STRETCHES = 16;
 /** How many of a file's stretches are decoded at a time. */
@@ -92,28 +114,31 @@ export function __resetPictureChanges(): void {
 /** The change a render's clip copy carries, or null. */
 export function pictureChangeOf(value: unknown): PictureChange | null {
   if (!value || typeof value !== "object") return null;
-  const { ends, resizes } = value as { ends?: unknown; resizes?: unknown };
+  const { ends, resizes, sameShape } = value as Partial<Record<keyof PictureChange, unknown>>;
   return {
     ends: typeof ends === "number" && Number.isFinite(ends) ? ends : null,
     resizes: resizes !== false,
+    sameShape: sameShape === true,
   };
 }
 
-/** The facts ffprobe gave of a file, or null for a file whose changes are not followed (above) or that has no picture. */
-export function parseFileFacts(stdout: string): FileFacts | null {
+/** The facts ffprobe gave of a file; null for a file whose changes are not followed (above) or that has no picture; undefined when it gave none. */
+export function parseFileFacts(stdout: string): FileFacts | null | undefined {
   const read = parsed(stdout);
+  if (!Array.isArray(read.streams)) return undefined;
   const stream = rows(read.streams)[0];
+  if (!stream) return null;
   const packets = rows(read.packets);
-  const [frames, seconds] = String(stream?.r_frame_rate ?? "")
+  if (packets.length > 0 && packets.every((packet) => String(packet.flags ?? "").startsWith("K")))
+    return null;
+  const [frames, seconds] = String(stream.r_frame_rate ?? "")
     .split("/")
     .map(Number);
-  if (!(frames > 0 && seconds > 0)) return null;
-  if (packets.every((packet) => String(packet.flags ?? "").startsWith("K"))) return null;
   const format = (read.format ?? {}) as Record<string, unknown>;
   return {
     codec: String(stream.codec_name ?? ""),
     start: Number(format.start_time) || 0,
-    frame: seconds / frames,
+    frame: frames > 0 && seconds > 0 ? seconds / frames : 1 / 30,
   };
 }
 
@@ -152,46 +177,55 @@ export function stretchesToRead(spans: readonly Span[]): Span[] {
   return stretches;
 }
 
-/** The key frames of `stretches` by the header each carries, from ffmpeg's `framemd5` list (stream, dts, pts, duration, size, hash; a transport
- *  stream's lines go on after the hash). A time in it counts from its stretch's start. */
-export function parseHeaderList(stdout: string, stretches: readonly Span[]): KeyPictures {
+/** The key frames of each of `stretches` by the header it carries, from ffmpeg's `framemd5` list (stream, dts, pts, duration, size, hash; a
+ *  transport stream's lines go on after the hash). A time in it counts from its stretch's start. A key frame is timed by its dts, at or before the
+ *  time it is shown: with its other packets left out, an MP4 gives key frames after the first the wrong pts. */
+export function parseHeaderList(stdout: string, stretches: readonly Span[]): HeaderList[] {
   const tick = new Map<number, number>();
-  const before = new Map<number, string>();
-  const found: KeyPictures = { changes: [], resizes: [], seen: [] };
+  const before: ({ header: string; at: number } | undefined)[] = [];
+  const lists: HeaderList[] = stretches.map(() => ({ changes: [], seen: [] }));
   for (const line of stdout.split(/\r?\n/)) {
     const clock = /^#tb (\d+): (\d+)\/(\d+)/.exec(line);
     if (clock) tick.set(Number(clock[1]), Number(clock[2]) / Number(clock[3]));
     const row = /^(\d+),\s*([^,\s]+),\s*([^,\s]+),\s*[^,\s]+,\s*[^,\s]+,\s*([0-9a-f]+)/.exec(line);
     if (!row) continue;
     const stretch = Number(row[1]);
-    const stamp = [row[3], row[2]].map(Number).find(Number.isFinite);
+    const stamp = [row[2], row[3]].map(Number).find(Number.isFinite);
     const at = stretches[stretch]?.from + (stamp ?? NaN) * (tick.get(stretch) ?? NaN);
     if (!Number.isFinite(at)) continue;
+    const last = before[stretch];
+    if (last && last.header !== row[4]) lists[stretch].changes.push({ from: last.at, to: at });
+    lists[stretch].seen.push(at);
+    before[stretch] = { header: row[4], at };
+  }
+  return lists;
+}
+
+/** The pictures a decode's log lists of a stretch that starts at `from`, or null when a line of one could not be read: showinfo writes it in pieces
+ *  and another thread's line can come between them. A graph counts its pictures from 0, so a count that does not go up is a graph ffmpeg built
+ *  again, a change, as is a new `s:` (width x height), which is a resize too. */
+export function parseDecodedList(stderr: string, from: number): DecodedPictures | null {
+  const found: DecodedPictures = { changes: [], resizes: [], seen: [], sizes: new Set() };
+  let before: { n: number; size: string } | undefined;
+  for (const line of stderr.split(/\r?\n/)) {
+    if (!line.includes("pts_time:")) continue;
+    const picture = /n:\s*(\d+) pts:\s*\S+\s+pts_time:(\S+).*?\ss:(\d+x\d+)/.exec(line);
+    if (!picture) return null;
+    const [n, at, size] = [Number(picture[1]), from + Number(picture[2]), picture[3]];
+    if (!Number.isFinite(at)) return null;
     found.seen.push(at);
-    const header = before.get(stretch);
-    if (header !== undefined && header !== row[4]) found.changes.push(at);
-    before.set(stretch, row[4]);
+    found.sizes.add(size);
+    if (before && (n <= before.n || size !== before.size)) found.changes.push(at);
+    if (before && size !== before.size) found.resizes.push(at);
+    before = { n, size };
   }
   return found;
 }
 
-/** The key frames, of a stretch that starts at `from`, at which ffmpeg built its graph, from a decode's log: a graph counts its pictures from 0 and
- *  only its first is listed, so each after the stretch's first is a change, and one whose `s:` (width x height) differs is a resize. A line is not
- *  asked to begin with its filter's name: another thread's half-written line can come before it. */
-export function parseGraphStarts(stderr: string, from: number): KeyPictures {
-  const found: KeyPictures = { changes: [], resizes: [], seen: [] };
-  let size: string | undefined;
-  for (const line of stderr.split(/\r?\n/)) {
-    const start = /n:\s*0 pts:\s*\S+\s+pts_time:(\S+).*?\ss:(\d+x\d+)/.exec(line);
-    if (!start) continue;
-    const at = from + Number(start[1]);
-    if (!Number.isFinite(at)) continue;
-    found.seen.push(at);
-    if (size !== undefined) found.changes.push(at);
-    if (size !== undefined && size !== start[2]) found.resizes.push(at);
-    size = start[2];
-  }
-  return found;
+/** Whether pictures of `sizes` (width x height) all have one shape. */
+function oneShape(sizes: ReadonlySet<string>): boolean {
+  const [first, ...rest] = [...sizes].map((size) => size.split("x").map(Number));
+  return !!first && rest.every(([w, h]) => w * first[1] === h * first[0]);
 }
 
 /** When the pictures of ffprobe's packet list are shown, those an edit list leaves out not counted, a picture of no stated length for one frame. */
@@ -245,99 +279,164 @@ async function ask(
 
 const QUESTION = ["-v", "error", "-select_streams", "v:0", "-read_intervals"];
 
-/** The arguments that open each stretch of a file for its key frames alone, from the one before the stretch on. */
-function keyFramesOf(path: string, stretches: readonly Span[], decoder: readonly string[]) {
+/** The arguments that open each stretch of a file for its key frames alone, from the one before the stretch on; from the file's start without a
+ *  seek, which can land past the first one in a file without an index. */
+function keyFramesOf(path: string, stretches: readonly Span[], options: readonly string[]) {
   return stretches.flatMap(({ from, to }) => [
-    ...["-noaccurate_seek", "-discard:v", "nokey", ...decoder],
-    ...["-ss", from.toFixed(6), "-to", to.toFixed(6), "-i", path],
+    ...["-noaccurate_seek", ...options],
+    ...(from > 0 ? ["-ss", from.toFixed(6)] : []),
+    ...["-to", to.toFixed(6), "-i", path],
   ]);
 }
 
-/** The key frames of `stretches`, by their headers where the codec has one, else decoded; null when neither answered. */
-async function readKeyFrames(
-  runner: CommandRunner,
-  path: string,
-  codec: string,
+/** `read`'s list for each of `stretches`, from the key frame before the stretch on: a seek can land past its second, and a stretch whose first key
+ *  frame comes later than it asks is read again from further back, then from the file's start. Null when a read failed. */
+async function fromBefore<List extends { seen: number[] }>(
   stretches: readonly Span[],
-  stop: ReadStop,
-): Promise<KeyPictures | null> {
-  const header = SHAPE_HEADER.get(codec);
-  if (header) {
-    const run = await ask(
-      runner,
-      "ffmpeg",
-      [
-        ...["-hide_banner", "-nostdin", "-v", "error"],
-        ...keyFramesOf(path, stretches, []),
-        ...stretches.flatMap((_, k) => ["-map", `${k}:v:0`]),
-        ...["-c", "copy", "-bsf:v", header, "-f", "framemd5", "-"],
-      ],
-      stop,
+  frame: number,
+  read: (wanted: readonly Span[]) => Promise<List[] | null>,
+): Promise<List[] | null> {
+  const lists = await read(stretches);
+  const from = stretches.map((stretch) => stretch.from);
+  for (const back of [LOOK_BACK_S, Infinity]) {
+    if (!lists) break;
+    const late = stretches.flatMap((stretch, k) =>
+      from[k] > 0 && !(lists[k].seen[0] <= stretch.from + frame + 0.002) ? [k] : [],
     );
-    const found = run && parseHeaderList(run.stdout, stretches);
-    if (found && found.seen.length > 0) {
-      if (found.changes.length === 0) return found;
-      // A header can change and the picture not (a new level): the key frames round each change are decoded.
-      const around = stretchesToRead(found.changes.map((at) => ({ from: at, to: at })));
-      const decoded = await decodeKeyFrames(runner, path, around, stop);
-      return decoded && { ...decoded, seen: found.seen };
-    }
+    if (late.length === 0) break;
+    for (const k of late) from[k] = Math.max(0, stretches[k].from - back);
+    const again = await read(late.map((k) => ({ from: from[k], to: stretches[k].to })));
+    if (!again) return null;
+    late.forEach((k, i) => (lists[k] = again[i]));
   }
-  return decodeKeyFrames(runner, path, stretches, stop);
+  return lists;
 }
 
-/** The key frames of `stretches` at which ffmpeg builds its graph again, decoded; null when the file did not answer. Each stretch is a command of its
- *  own, a few at a time, its decoder on two threads: the graphs of one command write their lines at once and showinfo writes a picture's line in
- *  pieces, so changes of one stretch were lost in another's lines, and with a decoder's own count of threads sixteen stretches of a 4K file held
- *  6 GB. */
-async function decodeKeyFrames(
+/** The key frames of `stretches` by the header each carries (SHAPE_HEADER); null when ffmpeg failed. */
+async function listHeaders(
+  runner: CommandRunner,
+  path: string,
+  header: string,
+  stretches: readonly Span[],
+  stop: ReadStop,
+): Promise<HeaderList[] | null> {
+  const run = await ask(
+    runner,
+    "ffmpeg",
+    [
+      ...["-hide_banner", "-nostdin", "-v", "error"],
+      ...keyFramesOf(path, stretches, ["-discard:v", "nokey"]),
+      ...stretches.flatMap((_, k) => ["-map", `${k}:v:0`]),
+      ...["-c", "copy", "-bsf:v", header, "-f", "framemd5", "-"],
+    ],
+    stop,
+  );
+  return run?.code === 0 ? parseHeaderList(run.stdout, stretches) : null;
+}
+
+/** The key frames of `stretches` decoded; null when one failed. Each stretch is a command of its own, a few at a time, its decoder on two threads:
+ *  the graphs of one command write their lines at once and showinfo writes a picture's line in pieces, so changes of one stretch were lost in
+ *  another's lines, and with a decoder's own count of threads sixteen stretches of a 4K file held 6 GB. */
+async function decodePictures(
   runner: CommandRunner,
   path: string,
   stretches: readonly Span[],
   stop: ReadStop,
-): Promise<KeyPictures | null> {
+): Promise<DecodedPictures[] | null> {
   const quick = ["-skip_frame", "nokey", "-skip_loop_filter", "all", "-skip_idct", "all"];
-  const found: KeyPictures = { changes: [], resizes: [], seen: [] };
+  const lists: DecodedPictures[] = [];
   let next = 0;
-  let answered = true;
+  let failed = false;
   const worker = async (): Promise<void> => {
-    while (answered && next < stretches.length) {
-      const stretch = stretches[next++];
+    while (!failed && next < stretches.length) {
+      const k = next++;
       const run = await ask(
         runner,
         "ffmpeg",
         [
           ...["-hide_banner", "-nostdin", "-v", "info", "-nostats"],
-          ...keyFramesOf(path, [stretch], [...quick, "-threads:v", "2"]),
-          ...["-map", "0:v:0", "-vf", "select='eq(n,0)',showinfo=checksum=0"],
-          ...["-f", "null", "-"],
+          ...keyFramesOf(path, [stretches[k]], [...quick, "-threads:v", "2"]),
+          ...["-map", "0:v:0", "-vf", "showinfo=checksum=0", "-f", "null", "-"],
         ],
         stop,
       );
-      const part = run && parseGraphStarts(run.stderr, stretch.from);
-      if (part && (run?.code === 0 || part.seen.length > 0))
-        for (const key of ["changes", "resizes", "seen"] as const) found[key].push(...part[key]);
-      else answered = false;
+      const list = run?.code === 0 ? parseDecodedList(run.stderr, stretches[k].from) : null;
+      if (list) lists[k] = list;
+      else failed = true;
     }
   };
   await Promise.all(Array.from({ length: Math.min(DECODES_AT_ONCE, stretches.length) }, worker));
-  return answered && found.seen.length > 0 ? found : null;
+  return failed ? null : lists;
 }
 
-/** For each of the clips that play `spans` of a file, the change it meets or null; null for them all when the file did not answer. */
+const together = (lists: readonly DecodedPictures[]): DecodedPictures => ({
+  changes: lists.flatMap((list) => list.changes),
+  resizes: lists.flatMap((list) => list.resizes),
+  seen: lists.flatMap((list) => list.seen),
+  sizes: new Set(lists.flatMap((list) => [...list.sizes])),
+});
+
+/** The key frames of `stretches`: by their headers where the codec has one, decoding only round the headers that changed, else decoded. Where a read
+ *  failed, or a changed header's picture was not decoded, it says it could not tell. */
+async function readKeyFrames(
+  runner: CommandRunner,
+  path: string,
+  { codec, frame }: FileFacts,
+  stretches: readonly Span[],
+  stop: ReadStop,
+): Promise<KeyPictures> {
+  const decode = (wanted: readonly Span[]) =>
+    fromBefore(wanted, frame, (reads) => decodePictures(runner, path, reads, stop));
+  const none = (): KeyPictures => ({ ...together([]), latest: -Infinity, unsure: [] });
+  const header = SHAPE_HEADER.get(codec);
+  const listed = header
+    ? await fromBefore(stretches, frame, (reads) => listHeaders(runner, path, header, reads, stop))
+    : null;
+  if (listed?.some((list) => list.seen.length > 0)) {
+    const latest = Math.max(...listed.flatMap((list) => list.seen));
+    const changed = listed.flatMap((list) => list.changes);
+    if (changed.length === 0) return { ...none(), latest };
+    // A header can change and the picture not (a new level): the key frames round each change are decoded. Up to 16 pictures are stored ahead of
+    // their turn, so the new one is shown at most that much after its header's time.
+    const margin = Math.max(ROUND_S, 16 * frame);
+    const spans = changed.map(({ from, to }) => ({ from, to: to + margin }));
+    const decoded = await decode(stretchesToRead(spans));
+    if (!decoded) return { ...none(), latest, unsure: spans };
+    const found = together(decoded);
+    // A change the decode saw, or a header that changed nothing: a picture before it and the new one decoded, and ffmpeg's graph the same.
+    const unsure = spans.filter((span, k) => {
+      const { from, to } = changed[k];
+      const after = (at: number): boolean => at > to - 0.002 && at < span.to + 0.002;
+      const before = (at: number): boolean => at > from - 0.002 && at < to - 0.002;
+      return !found.changes.some(after) && !(found.seen.some(before) && found.seen.some(after));
+    });
+    return { ...found, latest: Math.max(latest, ...found.seen), unsure };
+  }
+  const decoded = await decode(stretches);
+  const found = decoded && together(decoded);
+  // Not one picture of a video decoded tells nothing.
+  if (!found || found.seen.length === 0) return { ...none(), unsure: [{ from: 0, to: Infinity }] };
+  return { ...found, latest: Math.max(...found.seen), unsure: [] };
+}
+
+/** For each of the clips that play `spans` of a file, the change it meets or null, and whether the read could tell them all; null when the file's
+ *  pictures were not listed. */
 async function changesIn(
   runner: CommandRunner,
   path: string,
   facts: FileFacts,
   spans: readonly Span[],
   stop: ReadStop,
-): Promise<(PictureChange | null)[] | null> {
-  const keys = await readKeyFrames(runner, path, facts.codec, stretchesToRead(spans), stop);
-  if (!keys) return null;
-  const meets = ({ from, to }: Span): boolean =>
-    to > from && keys.changes.some((at) => at > from - ROUND_S && at < to + ROUND_S);
+): Promise<{ changes: (PictureChange | null)[]; sure: boolean } | null> {
+  const keys = await readKeyFrames(runner, path, facts, stretchesToRead(spans), stop);
+  const sure = keys.unsure.length === 0;
+  const untold = ({ from, to }: Span): boolean =>
+    keys.unsure.some((gap) => gap.from < to + ROUND_S && gap.to > from - ROUND_S);
+  const meets = (span: Span): boolean =>
+    span.to > span.from &&
+    (untold(span) || keys.changes.some((at) => at > span.from - ROUND_S && at < span.to + ROUND_S));
   const met = spans.filter(meets);
-  if (met.length === 0) return spans.map(() => null);
+  if (met.length === 0) return { changes: spans.map(() => null), sure };
   const at = (second: number): string => (facts.start + second).toFixed(6);
   const pictures = async (intervals: readonly string[]) => {
     const fields = "packet=pts_time,dts_time,duration_time,flags";
@@ -371,21 +470,25 @@ async function changesIn(
   }
   // A file joined byte by byte (transport streams, MPEG) starts its clock again at the join. ffmpeg plays on from there and ffprobe's list does not, so
   // its last picture comes before a key frame ffmpeg found: the file goes on, nobody knows for how long.
-  if (last && Math.max(...keys.seen) > last.from + facts.frame / 2) last = null;
-  return spans.map((span) =>
+  if (last && keys.latest > last.from + facts.frame / 2) last = null;
+  const changes = spans.map((span) =>
     meets(span) && (shows(keys.seen, span) || shows(times, span))
       ? {
           ends: last && last.to < span.to ? justBeforeEnd(last) : null,
-          // A size change the clip does not play across (its own end lands on it) leaves it one size.
-          resizes: keys.resizes.some((at) => at > span.from + 0.001 && at < span.to - 0.000002),
+          // A size change the clip does not play across (its own end lands on it) leaves it one size. Where the read could not tell, it has one.
+          resizes:
+            untold(span) ||
+            keys.resizes.some((at) => at > span.from + 0.001 && at < span.to - 0.000002),
+          sameShape: !untold(span) && oneShape(keys.sizes),
         }
       : null,
   );
+  return { changes, sure };
 }
 
 /** For each of the clips that play `spans` of the file at `path`, the change of its picture it meets; null: the file does not change there, or its
- *  changes are not followed (above); undefined: the file did not answer. Answered from the cache while the file keeps its size; only an answer is
- *  kept, so a file that did not answer before `stop` is asked again next time. */
+ *  changes are not followed (above); undefined: the file did not answer. Answered from the cache while the file keeps its size; only a read that
+ *  could tell is kept, so one that failed or ran out of time is made again next time. */
 export async function readPictureChanges(
   ctx: Pick<ClientToolContext, "store" | "runner">,
   path: string,
@@ -396,21 +499,27 @@ export async function readPictureChanges(
   let file = known.get(path);
   if (!file || stamp === null || file.stamp !== stamp) {
     const entries = "stream=codec_name,r_frame_rate:format=start_time:packet=flags";
-    const args = [...QUESTION, "%+#4", "-show_entries", entries, "-of", "json", path];
+    const args = [...QUESTION, "%+#16", "-show_entries", entries, "-of", "json", path];
     const run = await ask(ctx.runner, "ffprobe", args, stop);
-    if (run?.code !== 0) return spans.map(() => undefined);
-    file = { stamp: stamp ?? "", facts: parseFileFacts(run.stdout), clips: new Map() };
+    const facts = run?.code === 0 ? parseFileFacts(run.stdout) : undefined;
+    if (facts === undefined) return spans.map(() => undefined);
+    file = { stamp: stamp ?? "", facts, clips: new Map() };
     if (stamp !== null) known.set(path, file);
   }
   const { facts, clips } = file;
   if (!facts) return spans.map(() => null);
   const keyOf = ({ from, to }: Span): string => `${from}:${to}`;
   const fresh = spans.filter((span) => !clips.has(keyOf(span)));
-  if (fresh.length > 0)
-    (await changesIn(ctx.runner, path, facts, fresh, stop))?.forEach((change, i) =>
-      clips.set(keyOf(fresh[i]), change),
-    );
-  return spans.map((span) => clips.get(keyOf(span)));
+  const answers = new Map<string, PictureChange | null>();
+  const read = fresh.length > 0 ? await changesIn(ctx.runner, path, facts, fresh, stop) : null;
+  read?.changes.forEach((change, i) => {
+    answers.set(keyOf(fresh[i]), change);
+    if (read.sure) clips.set(keyOf(fresh[i]), change);
+  });
+  return spans.map((span) => {
+    const key = keyOf(span);
+    return clips.has(key) ? clips.get(key) : answers.get(key);
+  });
 }
 
 /** Keeps on the render's copy of each video clip the change of its file's picture that it meets (`picture_change`), after the sources are resolved to
@@ -440,5 +549,6 @@ export async function notePictureChanges(
   if (stop.cancel?.aborted) return;
   for (const clips of videoSources(timeline).values())
     for (const clip of clips)
-      if (!answered.has(clip)) clip[PICTURE_CHANGE_FIELD] = { ends: null, resizes: true };
+      if (!answered.has(clip))
+        clip[PICTURE_CHANGE_FIELD] = { ends: null, resizes: true, sameShape: false };
 }

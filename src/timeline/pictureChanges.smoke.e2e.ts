@@ -555,8 +555,109 @@ describe("art-daddy/backlog#1100: an export of a video whose picture changes siz
       "wide",
     );
     for (const clip of timeline.tracks[0]!.clips!) clip.media_ref = file;
-    const met = across.map(() => ({ ends: null, resizes: true }));
+    const met = across.map(() => ({ ends: null, resizes: true, sameShape: false }));
     expect(await marksOf("many", timeline)).toEqual([...met, undefined]);
+  });
+
+  // What remembers pictures runs before a zoom that changes the shape of its box, on every picture stretched to one size. Stretched to a smaller one,
+  // a picture wider than its box lost its detail there, even while its file had not changed yet.
+  it.each([
+    { then: "another shape", after: [128, 72] },
+    { then: "the same shape", after: [128, 36] },
+  ])(
+    "keeps the detail of a picture wider than its box, which changes to $then later",
+    async ({ then, after }) => {
+      // One-pixel strokes, twice as many across as the box has columns. The twin's pieces are one size, so it takes one graph.
+      const strokes = async ([w, h]: number[]): Promise<[string, number]> => {
+        const made = joinPath(ROOT, `strokes-${w}x${h}.mkv`);
+        const drawn = `color=black:s=${w}x${h}:r=${FPS}:d=1,format=yuv420p,geq=lum='if(mod(X,2),235,16)':cb=128:cr=128`;
+        await ff(["-y", "-f", "lavfi", "-i", drawn, ...x264(), "-crf", "1", made]);
+        return [made, 1];
+      };
+      const wide = await strokes([256, 72]);
+      const file = (name: string) =>
+        joinPath(ROOT, `strokes-${then.replace(/\W/g, "_")}-${name}.mp4`);
+      await join(file("changes"), [wide, await strokes(after)]);
+      await join(file("twin"), [wide, wide]);
+      // The pairs of neighbouring pixels across which a stroke starts or ends, in each frame.
+      const strokesIn = async (name: string): Promise<number[]> => {
+        const clips = [motion, denoise, grain].map((effect, k): Shot => ({
+          ...{ plays: null, at: 60 * k, frames: 60 },
+          look: {
+            fit: "cover",
+            transform: {
+              scale_x: [
+                { t: 0, v: 1 },
+                { t: 14, v: 1 },
+                { t: 35, v: 0.6 },
+              ],
+            },
+            effects: [effect],
+          },
+        }));
+        const timeline = timelineOf({ tracks: [clips] }, "wide");
+        for (const clip of timeline.tracks[0]!.clips!) clip.media_ref = file(name);
+        return (await picturesOf(timeline)).map((picture) =>
+          picture.reduce(
+            (count, red, k) =>
+              k % 3 === 0 && k % (3 * W) !== 3 * (W - 1) && Math.abs(red - picture[k + 3]!) > 100
+                ? count + 1
+                : count,
+            0,
+          ),
+        );
+      };
+      const [shown, twin] = [await strokesIn("changes"), await strokesIn("twin")];
+      expect(twin[0]).toBeGreaterThan((W - 2) * H);
+      // Until the file changes, in each of the three clips, and after it too where the shape stays: the twin then shows its own strokes.
+      const lost = shown.flatMap((count, frame) =>
+        frame % 60 < 30 && count < 0.99 * twin[frame]!
+          ? [`frame ${frame}: ${count} of ${twin[frame]}`]
+          : [],
+      );
+      expect(lost).toEqual([]);
+    },
+  );
+
+  // A transport stream has no index, and ffmpeg times a key frame it only lists wrong in a file of few frames a second: a seek to such a file can
+  // land past its second. The change must not be taken for none.
+  it.each([
+    { kind: "an MP4 of few frames a second", ext: "mp4", rate: 6, bframes: 8 },
+    { kind: "a transport stream", ext: "ts", rate: FPS, bframes: 2 },
+  ])("follows a change of size in $kind, which a seek can miss", async ({ ext, rate, bframes }) => {
+    const made = async (
+      color: string,
+      size: string,
+      seconds: number,
+    ): Promise<[string, number]> => {
+      const piece = joinPath(ROOT, `seek-${ext}-${color}.mkv`);
+      const drawn = `color=${color}:s=${size}:r=${rate}:d=${seconds}`;
+      const gop = ["-g", "450", "-sc_threshold", "0", "-bf", String(bframes)];
+      await ff(["-y", "-f", "lavfi", "-i", drawn, ...x264(), ...gop, piece]);
+      return [piece, seconds];
+    };
+    const file = joinPath(ROOT, `seek.${ext}`);
+    const [blue, lime] = [await made("blue", "192x108", 6), await made("lime", "108x108", 4)];
+    await join(file, [blue, lime]);
+    const timeline = timelineOf(
+      {
+        tracks: [
+          [{ plays: null, at: 0, frames: 300, look: { fit: "contain", effects: [motion] } }],
+          [{ plays: null, at: 0, frames: 30, look: { opacity: 0.5 } }],
+        ],
+      },
+      "wide",
+    );
+    timeline.tracks[0]!.clips![0]!.media_ref = file;
+    timeline.tracks[1]!.clips![0]!.media_ref = blue[0];
+    expect(await marksOf(`seek-${ext}`, timeline)).toEqual([
+      expect.objectContaining({ resizes: true, sameShape: false }),
+    ]);
+    const shown = await picturesOf(timeline);
+    expect(shown.length).toBe(300);
+    const middle = (frame: number) =>
+      shown[frame]!.subarray((36 * W + 64) * 3, (36 * W + 64) * 3 + 3);
+    expect([middle(150)[2]! > 200, middle(225)[1]! > 200]).toEqual([true, true]);
   });
 
   it("ends where its file's pictures end, however far past its last key frame that is", async () => {

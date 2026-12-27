@@ -5732,7 +5732,9 @@ describe("exportTimelineTool", () => {
     const copy = joinPath("C:/proj", proxyRel(original));
     await fs.writeTextFile(copy, "the preview copy");
     const inputsOf = (args: string[]): string[] => args.filter((_, i) => args[i - 1] === "-i");
-    const graphOf = (args: string[]): string => args[args.indexOf("-filter_complex") + 1] ?? "";
+    // Every graph of a command: a clip whose picture the fake probes cannot tell to stay one size has a graph of its own.
+    const graphOf = (args: string[]): string =>
+      args.filter((_, i) => args[i - 1] === "-filter_complex").join(";");
     try {
       for (const word of [null, "both"]) {
         if (word === null) localStorage.removeItem("artdaddy-look-lean-v1");
