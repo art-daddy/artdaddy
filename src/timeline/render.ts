@@ -30,12 +30,7 @@ import { resumedWork, workNow, type Work } from "../api/sessionGate";
 import { isSignedOutGate, useAuth, whenAccountKnown } from "../store/auth";
 import { compileAnim, sampleAnim } from "./anim";
 import { brandRatio, endcardFile, watermarkFile, type Branding } from "./branding";
-import {
-  brandingChoice,
-  MARK_CORNER,
-  markPlacement,
-  type BrandingSwitches,
-} from "./brandingChoice";
+import { brandingChoice, MARK_CORNER, markPlacement } from "./brandingChoice";
 import { brandingSwitchesFor } from "../store/brandingSwitches";
 import { recoverBrandAsset } from "./brandRecovery";
 import { loadTimeline } from "./engine";
@@ -201,7 +196,6 @@ import {
   type MovedTo,
 } from "./exportQueue";
 import { restartSwitchedOn } from "./exportRestart";
-import { SEGMENTS_RESTART_REASON } from "./segmentsRestart";
 import type { ClipAgain } from "./exportItems";
 import { attempts, type RestartLink } from "./exportAttempts";
 import type { ExportStory } from "./exportTrace";
@@ -986,8 +980,6 @@ export async function exportBranding(
   canvas: { width: number; height: number },
   cancel: AbortSignal | undefined,
   work?: Work,
-  /** The switches to use in place of the person's current ones; the account's policy still says whether they apply. */
-  kept?: BrandingSwitches,
 ): Promise<{ branding: Branding | null; warning?: string }> {
   // An editor that opened before its saved session was confirmed does not know whose export this is until the check
   // answers: the account's choice of branding waits for that, briefly, and then goes on with what is known.
@@ -1009,7 +1001,7 @@ export async function exportBranding(
   const current = policy !== null && useAuth.getState().profile === account && !isSignedOutGate();
   const choice = brandingChoice(
     current ? policy : null,
-    current && account ? (kept ?? brandingSwitchesFor(account.user_id)) : null,
+    current && account ? brandingSwitchesFor(account.user_id) : null,
   );
   if (!choice.watermark && !choice.endCard) return { branding: null };
   const dir = await bundledBrandDir();
@@ -5362,7 +5354,6 @@ async function prepareRender(
   kind: "deliverable" | "working",
   options: ExportOptions = {},
   routing?: { args: Args; processor: boolean; again?: boolean },
-  kept?: BrandingSwitches,
 ): Promise<
   | { ok: false; result: Result }
   | {
@@ -5373,7 +5364,7 @@ async function prepareRender(
       route?: RouteOutcome;
     }
 > {
-  const r = await loadForRender(ctx, kind, options.mode, kept);
+  const r = await loadForRender(ctx, kind, options.mode);
   if (!r.ok) return r;
   const routed = routing && kind === "deliverable" ? decideRoute(ctx, routing.args) : null;
   // A Fast export asks for Fast's encoder, except that a start again on the processor keeps the processor's own and Fast's size, rate and quality.
@@ -5571,7 +5562,6 @@ export async function loadForRender(
   ctx: ClientToolContext,
   kind: "deliverable" | "working",
   requestedMode?: ExportMode,
-  kept?: BrandingSwitches,
 ): Promise<
   | { ok: false; result: Result }
   | {
@@ -5697,14 +5687,7 @@ export async function loadForRender(
 
   let branding: Branding | undefined;
   if (kind === "deliverable") {
-    const b = await exportBranding(
-      ctx.store,
-      ctx.runner,
-      seconds.canvas,
-      ctx.signal,
-      ctx.work,
-      kept,
-    );
+    const b = await exportBranding(ctx.store, ctx.runner, seconds.canvas, ctx.signal, ctx.work);
     branding = b.branding ?? undefined;
     if (b.warning) extraWarnings.push(b.warning);
   }
@@ -6528,27 +6511,6 @@ function verbatimStem(path: unknown): string | null {
   return stem === "" ? null : stem;
 }
 
-/** What an export was admitted with, which the app's own restart of one drawn in segments keeps to: what stood at the
- *  file the person named (`standingAt`; absent when the app chose a free name itself) and the parts of the brand it
- *  carried. */
-export interface AsAdmitted {
-  readonly standing?: string | null;
-  readonly brand: BrandingSwitches;
-}
-
-/** What is at `path`, as one string: "" for nothing, a file's size and last write. Null when the platform cannot tell. */
-async function standingAt(store: ProjectStoreAccess, path: string): Promise<string | null> {
-  const seen = await store.lookAt(path);
-  if (seen === null) return (await store.exists(path).catch(() => true)) ? null : "";
-  if (seen.kind === "missing") return "";
-  return seen.kind === "file" && seen.mtimeMs !== null ? `${seen.size}:${seen.mtimeMs}` : null;
-}
-
-const drawnParts = (branding: Branding | undefined): BrandingSwitches => ({
-  watermark: !!branding?.watermark,
-  endCard: !!branding?.endcard,
-});
-
 /** Returns as soon as the export is QUEUED. Everything that can refuse it — validation,
  *  unresolved media, offline sources, a busy destination — still happens in this turn; only the
  *  encode is deferred, and the chat is told when it lands. `retrying` is set only by the chat card's
@@ -6569,7 +6531,6 @@ export async function exportTimelineTool(
     /** The app's own restart of an export that spent extra memory for speed and stopped for memory: built frugal (ExportOptions `frugal`). */
     frugal?: true;
     restart?: RestartLink;
-    held?: AsAdmitted;
   },
   moved?: MovedTo,
 ): Promise<Result> {
@@ -6617,11 +6578,6 @@ export async function exportTimelineTool(
     const free = await freeName(ctx.store, f.dir, stem, ".mp4", new Set(), ctx.signal);
     Object.assign(dest, { path: free.path, filename: free.filename, defaulted: false });
   }
-  // What stood at a file the person named, as they chose it: the app's restart of a segmented export replaces only that.
-  const named = !folder && !dest.defaulted;
-  const standing = named
-    ? await checkForExport(ctx.signal, () => standingAt(ctx.store, dest.path))
-    : undefined;
   // Media linked in place can be moved or deleted between import and export. Premiere renders
   // red "Media Offline" frames; shipping a deliverable with holes in it is worse than being told,
   // so name what is gone. Checked here rather than in runRenderPlan: preview shares that path and
@@ -6653,10 +6609,6 @@ export async function exportTimelineTool(
       error: "export requires atomic destination-volume staging on this platform",
     };
   const target = stagingPathFor(dest.path);
-  // The app's own restart of an export drawn in segments is the export the person started: under the branding it began
-  // with, and over no file but the one that stood at the name they chose.
-  const restartOfSegments =
-    retrying?.restart?.kind === "auto" && retrying.restart.meta.reason === SEGMENTS_RESTART_REASON;
   const prepared = await prepareRender(
     ctx,
     target,
@@ -6676,7 +6628,6 @@ export async function exportTimelineTool(
       ...(exportFlag("segments") && !retrying?.unsegmented ? {} : { segments: false }),
     },
     { args, processor: retrying?.processor === true, again: retrying !== undefined },
-    restartOfSegments ? retrying?.held?.brand : undefined,
   );
   if (!prepared.ok) return prepared.result;
   // An export the app starts again by itself goes on with the project the first attempt was admitted on: an export is a
@@ -6691,26 +6642,6 @@ export async function exportTimelineTool(
       error:
         "the project was edited after this export began, so it was not started again by itself",
     };
-
-  if (restartOfSegments) {
-    const held = retrying?.held;
-    const now = named
-      ? await checkForExport(ctx.signal, () => standingAt(ctx.store, dest.path))
-      : undefined;
-    if (!held || (named && (now === null || now !== held.standing)))
-      return {
-        ok: false,
-        error:
-          "the file at the chosen name changed after this export began, so it was not started again by itself",
-      };
-    const parts = drawnParts(prepared.branding);
-    if (parts.watermark !== held.brand.watermark || parts.endCard !== held.brand.endCard)
-      return {
-        ok: false,
-        error:
-          "the branding this export would carry changed after it began, so it was not started again by itself",
-      };
-  }
 
   const sub = await queueRenderJob(
     ctx,
@@ -6739,10 +6670,7 @@ export async function exportTimelineTool(
       ...(prepared.route?.quick ? { route: "quick" as const } : {}),
       // If it fails, one click on the chat card starts it again, and the app's own restart starts it the same way: given with the
       // request, so the export has it from the moment it is admitted, however soon it fails.
-      startAgain: retryOf(callArgs, ctx, moved, retrying?.plain, retrying?.unsegmented, undefined, {
-        standing,
-        brand: drawnParts(prepared.branding),
-      }),
+      startAgain: retryOf(callArgs, ctx, moved, retrying?.plain, retrying?.unsegmented),
     },
   );
 
@@ -6814,7 +6742,6 @@ export function retryOf(
   staysPlain?: true,
   staysUnsegmented?: true,
   clip?: ClipAgain,
-  held?: AsAdmitted,
 ): ExportRetry {
   const request = { ...args };
   const later = ctx.detach?.() ?? ctx;
@@ -6853,7 +6780,6 @@ export function retryOf(
         ...(options.unsegmented || staysUnsegmented ? { unsegmented: true as const } : {}),
         ...(options.frugal ? { frugal: true as const } : {}),
         ...(clip ? { clip } : {}),
-        ...(held ? { held } : {}),
       },
       folder ? { dir: folder } : undefined,
     );

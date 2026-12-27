@@ -26,9 +26,10 @@
 // payload. Until then the picture was counted once, at 0.3 bits a pixel whatever the quality, against 12 GB: the report's hour of 4K, 6.35 GB
 // on the AMD chip, was counted at 33.6 GB and never segmented, while High in HD was counted below what the chip writes. For now that count
 // is held too (24 Dec 2026, review of art-daddy/artdaddy#257 round 1): an export is segmented only when both counts admit it, so nothing
-// 0.32.x makes in one piece is made in parts while the restart in one piece re-reads the project (F2) and an export queued behind a
-// segmented one can start with less room than its parts leave once removed (F3). The measured count only narrows 0.32.x's door (long High
-// in HD keeps today's path); long 4K, the report's hour among it, is made in parts once both are fixed and the old count goes.
+// 0.32.x makes in one piece is made in parts. The measured count alone would admit exports whose files can outgrow it, with nothing to start
+// them again in one piece from the version captured at Export (F2), and an export queued behind a segmented one can start with less room
+// than its parts leave once removed (F3). The measured count only narrows 0.32.x's door (long High in HD keeps today's path); long 4K, the
+// report's hour among it, is made in parts once both are fixed and the old count goes.
 
 import type { ChipMaker } from "./exportEncoder";
 import type { ExportQuality, FinalEncoderKind } from "./exportOptions";
@@ -92,8 +93,9 @@ interface SegmentPictureRow {
  *
  *  Busy 4K at 30 is the one kind counted short: the chip wrote 0.255, 0.112 and 0.053 bits a pixel for it at High, Medium and Low, against the
  *  0.172, 0.057 and 0.023 of the calm 4K the report's hour is made of (6.35 GB), and counting it in full would keep that hour from segments.
- *  Such an export, when its files fill the scratch, starts again in one piece (segmentsRestart.ts). So may any export whose footage the chip
- *  writes past its row and the quarter over it; none of the files measured did.
+ *  0.32.x's count, held beside this one (segmentLegacyScratchBytes), lets no export into segments that 0.32.x would not draw in them, so such
+ *  an export, or any whose footage the chip writes past its row and the quarter over it (none of the files measured did), fares no worse than
+ *  on 0.32.x.
  *
  *  Not measured, and so not counted: NVIDIA and Intel. The 0.31.0 report carries what their chips wrote: NVIDIA (a T4, Medium only) 0.232 at
  *  HD, 0.172 at 4K and 0.162 at 4K at 60, and Intel the same bytes at every quality, 0.060 at HD and 0.023 at 4K; such a maker joins
@@ -266,10 +268,10 @@ export function segmentScratchBytes(
 export const SEGMENT_LEGACY_BITS_PER_PIXEL = 0.3;
 export const SEGMENT_LEGACY_SCRATCH_BYTES = 12_000_000_000;
 
-/** The scratch an export is counted at by 0.32.x's count, in bytes: held beside the measured one (`segmentRefusal`) until the restart in one
- *  piece exports the version captured at Export and an export queued behind a segmented one cannot start with less room than its parts leave
- *  (review of art-daddy/artdaddy#257 round 1, F2 and F3). Infinity when there is no picture (a side that is not positive), no rate or no
- *  length to count. */
+/** The scratch an export is counted at by 0.32.x's count, in bytes: held beside the measured one (`segmentRefusal`) until an export whose
+ *  files outgrow their count starts again in one piece from the version captured at Export, and an export queued behind a segmented one
+ *  cannot start with less room than its parts leave (review of art-daddy/artdaddy#257 round 1, F2 and F3). Infinity when there is no picture
+ *  (a side that is not positive), no rate or no length to count. */
 export function segmentLegacyScratchBytes(
   facts: Pick<SegmentFacts, "frames" | "fps" | "width" | "height" | "sound">,
 ): number {

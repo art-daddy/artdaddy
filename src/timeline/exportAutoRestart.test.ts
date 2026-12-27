@@ -9,7 +9,6 @@ import { __resetExportFlags, __setExportFlag } from "../api/exportFlags";
 import ExportCard from "../components/ExportCard";
 import ExportDialog from "../components/ExportDialog";
 import { useAuth } from "../store/auth";
-import { useBrandingSwitches } from "../store/brandingSwitches";
 import { useEditor } from "../store/editor";
 import { liveFeedOf, useExportJob } from "../store/exportJob";
 import {
@@ -49,7 +48,6 @@ import {
   type JobSpec,
 } from "../tools/jobSupervisor";
 import { joinPath, ProjectStoreAccess } from "../tools/store";
-import type { BrandingSwitches } from "./brandingChoice";
 import { findChip, markChipSuspect } from "./chipTest";
 import { __resetDecodedFrames } from "./decodedFrames";
 import { ctxApplyOp, ensureTimeline, loadTimeline } from "./engine";
@@ -98,12 +96,6 @@ vi.mock("../api/exportEvents", () => ({
 }));
 // The app's resource folder holds the brand's files (exportReadKit.ts `BRAND_DIR`), and nothing is fetched from the server.
 vi.mock("@tauri-apps/api/path", () => ({ resolveResource: async () => "/res/brand" }));
-// The server's export policy for the signed-in account (null: no answer, the full branding).
-const policy = vi.hoisted(() => ({ answer: null as Record<string, unknown> | null }));
-vi.mock("../api/auth", async (importOriginal) => {
-  const real = await importOriginal<typeof import("../api/auth")>();
-  return { ...real, fetchExportPolicy: vi.fn(async () => policy.answer) };
-});
 vi.mock("./brandRecovery", () => ({ recoverBrandAsset: vi.fn(async () => null) }));
 vi.mock("./chipTest", async (importOriginal) => {
   const real = await importOriginal<typeof import("./chipTest")>();
@@ -203,7 +195,6 @@ beforeEach(() => {
   reported.length = 0;
   decided.length = 0;
   useAuth.setState({ profile: null });
-  policy.answer = null;
   pc.available = 8 * GIB;
   pc.destinationFree = null;
   pc.executionSeconds = null;
@@ -559,15 +550,13 @@ describe("the app starts an export again by itself when the PC ran short of memo
     });
     expect(listExportRecords()[0].restarting).toBeUndefined();
     expect(restartDecisions().map((d) => d.record)).toEqual(["eligible"]);
-    // What the decision was shown: the system ended it for memory, no stop for standing still, and its output not at its cap. Its words do not name the chip.
+    // What the decision was shown: the system ended it for memory, and no stop for standing still. Its words do not name the chip.
     expect(restartDecisions()[0].failure).toEqual({
       code: "memory_limit",
       guard: "os",
       stopKind: null,
       stopSeconds: null,
       chipCaused: false,
-      outputCap: false,
-      diskFull: false,
     });
 
     // The assistant holds the first id and sees one export, running, on its second attempt: not a failure and not two.
@@ -3680,11 +3669,11 @@ describe("a long export drawn in segments, when it stops", () => {
     expect(t.jobs.submitted).toHaveLength(1);
   });
 
-  // A failure no recipe can cause (a drive that cannot be written, a source that is gone) is not the segments' doing, but segments write
+  // A failure no recipe can cause (a full drive, one that cannot be written, a source that is gone) is not the segments' doing, but segments write
   // files of their own that today's command does not: the person's Try again is today's command all the same, never in segments, and so is the
   // Try again after the same failure again (art-daddy/artdaddy#171, review round 2, S2). A lean export keeps its recipe after such a failure, as
-  // before: exportRetryPlain.test.ts. A full drive is the segments' doing when they sit on it beside the joined file: the next test.
-  it.each(["storage_unavailable", "source_unavailable"] as const)(
+  // before: exportRetryPlain.test.ts.
+  it.each(["storage_full", "storage_unavailable", "source_unavailable"] as const)(
     "failed for %s, a failure no recipe can cause, the person's Try again is today's command, never in segments, and so is the one after it",
     async (reason) => {
       const { t, first } = await longEdit();
@@ -3722,37 +3711,6 @@ describe("a long export drawn in segments, when it stops", () => {
     },
   );
 
-  // The segments sit on the disk beside the joined file, so a full disk can be theirs below any room the app set aside (review of #257 round 1,
-  // F1): started again by itself once, in one piece. A full disk again in one piece stands, and the person's Try again is today's command.
-  it("found the disk full, it starts again by itself once in one piece; full again, it stands, and its Try again is today's command", async () => {
-    const { t, first } = await longEdit();
-    early(t, first);
-    const error = `native render failed: ${FAILURE_TEXTS.storage_full}\n`;
-    t.jobs.exit(first, -1, error);
-    await flush(40);
-    expect(restartDecisions().map((d) => d.record)).toEqual(["eligible"]);
-    expect(restartDecisions()[0].failure).toMatchObject({ guard: null, diskFull: true });
-    expect(t.jobs.submitted, "started again by itself").toHaveLength(2);
-    const again = t.jobs.submitted[1];
-    expect((again.meta.plan as Any).stepRoles, "not in segments").toBeUndefined();
-    expect((again.meta.plan as Any).transport, "streamed").toBe("partition-pipes-v1");
-    t.jobs.exit(again.id, -1, error);
-    await flush(40);
-    expect(t.jobs.submitted, "one restart by itself, never two").toHaveLength(2);
-    const failed = listExportRecords()[0];
-    expect(failed).toMatchObject({ state: "failed", canRetry: true });
-    expect(failureOf(failed.error).code).toBe("storage_full");
-    await retryExport(first);
-    await flush(40);
-    expect(t.jobs.submitted).toHaveLength(3);
-    const third = t.jobs.submitted[2];
-    expect((third.meta.plan as Any).stepRoles, "not in segments").toBeUndefined();
-    expect((third.meta.plan as Any).transport, "streamed").toBe("partition-pipes-v1");
-    expect(handed(t, third)).toBe(STAGING_TRY_AGAIN);
-    t.jobs.exit(third.id, 0);
-    await whenExportsSettle();
-  });
-
   it("started again by itself after a memory stop, and failed again for another reason, its person's Try again is today's command, never in segments", async () => {
     const { t, first } = await longEdit();
     early(t, first);
@@ -3777,334 +3735,6 @@ describe("a long export drawn in segments, when it stops", () => {
     expect(handed(t, third)).toBe(STAGING_TRY_AGAIN);
     t.jobs.exit(third.id, 0);
     await whenExportsSettle();
-  });
-
-  // art-daddy/backlog#604: the room a segmented export's files need is counted before it starts, from what the graphics chip was measured to write at
-  // each quality, with a margin, and a count can still come short (a busier picture than any measured). The app process stops an export whose files
-  // outgrow the room it was given: its segments, or the joined file in the room the segments leave it. Such an export starts again once by itself, in
-  // one piece: today's streamed command, the person's own Try again byte for byte, however much of it was made, and it ends done.
-  const SEGMENTS_FULL = "native render failed: export scratch budget exceeded before write\n";
-  const ROOM = 1_073_741_824;
-  const JOIN_FULL = `native render failed: native output capacity exceeded: offset=${ROOM - 65_536}, bytes=262144, cap=${ROOM}\n`;
-  // The account the app process gives of the joined file it removed, the room's own numbers in it, then the join's end.
-  const JOIN_REMOVED = `native output write boundary refused completion: ${JSON.stringify({
-    limit: ROOM,
-    observed: ROOM,
-    producer_complete: false,
-    sink_error: null,
-    cleaned: true,
-  })}\nnative render failed: worker exited with code 1\n`;
-  /** ... the first segment made and part of the second: past a quarter of its pictures. */
-  const pastAQuarter = (t: Awaited<ReturnType<typeof setup>>, id: string) => {
-    early(t, id);
-    late(t, id);
-  };
-
-  it.each([
-    ["its segments outgrew the room counted for them, early", SEGMENTS_FULL, early],
-    [
-      "its segments outgrew the room counted for them, past a quarter of its pictures",
-      SEGMENTS_FULL,
-      pastAQuarter,
-    ],
-    ["its joined file outgrew the room its segments left it", JOIN_FULL, inTheJoin],
-    ["its joined file was removed at the room its segments left it", JOIN_REMOVED, inTheJoin],
-  ])(
-    "stopped because %s, it starts again once by itself in one piece, the person's Try again byte for byte, and ends done with the whole video",
-    async (_how, stderr, upTo) => {
-      const { t, first } = await longEdit();
-      upTo(t, first);
-      t.jobs.exit(first, -1, stderr);
-      await flush(40);
-      expect(
-        restartDecisions().map((d) => d.record),
-        "started again by itself",
-      ).toEqual(["eligible"]);
-      expect(t.jobs.submitted).toHaveLength(2);
-      const again = t.jobs.submitted[1];
-      expect((again.meta.plan as Any).stepRoles, "not in segments").toBeUndefined();
-      expect((again.meta.plan as Any).transport, "streamed").toBe("partition-pipes-v1");
-      expect(handed(t, again)).toBe(STAGING_TRY_AGAIN);
-      expect(listExportRecords()[0]).toMatchObject({
-        state: "running",
-        attempt: 2,
-        restarted: "in_one_piece",
-        restartReason: "segments_scratch",
-      });
-      const [listed] = await outcomes();
-      expect(listed).toMatchObject({ job_id: first, attempt: 2, restarted: "in_one_piece" });
-      t.jobs.exit(again.id, 0);
-      const ended = await whenExportEnds(first);
-      expect(ended).toMatchObject({ state: "done" });
-      expect(new TextDecoder().decode(await t.store.readBytes(ended!.destPath))).toBe(
-        "a whole video",
-      );
-      await whenExportsSettle();
-    },
-  );
-
-  it("started again in one piece and stopped again, it is not started a second time: the failure shows, and Try again is today's command", async () => {
-    const { t, first } = await longEdit();
-    early(t, first);
-    t.jobs.exit(first, -1, SEGMENTS_FULL);
-    await flush(40);
-    expect(t.jobs.submitted).toHaveLength(2);
-    const again = t.jobs.submitted[1];
-    t.jobs.exit(again.id, -1, JOIN_FULL);
-    await flush(40);
-    expect(t.jobs.submitted, "one restart by itself, never two").toHaveLength(2);
-    expect(listExportRecords()[0]).toMatchObject({ state: "failed", canRetry: true });
-    await retryExport(first);
-    await flush(40);
-    expect(t.jobs.submitted).toHaveLength(3);
-    expect(handed(t, t.jobs.submitted[2])).toBe(STAGING_TRY_AGAIN);
-    t.jobs.exit(t.jobs.submitted[2].id, 0);
-    await whenExportsSettle();
-  });
-
-  // Review of art-daddy/artdaddy#257 round 1, F4: the card said the segments' words for an export they started again in one piece only when
-  // that stopped for memory, which they are not about, and the plain words when it really did not fit again. Each failure in its own words.
-  const NOT_EVEN_IN_ONE_PIECE =
-    "This export did not fit the space set aside for exports, even in one piece. Export a shorter part or choose a lower quality.";
-  it.each([
-    [
-      "outgrew the room counted for its files in one piece too",
-      SEGMENTS_FULL,
-      NOT_EVEN_IN_ONE_PIECE,
-    ],
-    ["reached the room left for its file in one piece too", JOIN_FULL, NOT_EVEN_IN_ONE_PIECE],
-    ["was removed at the room left for its file", JOIN_REMOVED, NOT_EVEN_IN_ONE_PIECE],
-    [
-      "ran short of memory",
-      SHORT,
-      "Your PC ran short of memory. Close other programs and try again.",
-    ],
-    [
-      "found the disk full",
-      `native render failed: ${FAILURE_TEXTS.storage_full}\n`,
-      "A drive ran out of space. Free up some space and try again.",
-    ],
-  ])(
-    "started again in one piece by itself, then it %s: the card says so in the words for that failure",
-    async (_how, stderr, sentence) => {
-      const { t, first } = await longEdit();
-      early(t, first);
-      useEditor.setState({ projectId: "p", store: t.store });
-      render(createElement(ExportCard));
-      t.jobs.exit(first, -1, SEGMENTS_FULL);
-      await act(async () => {
-        await flush(40);
-      });
-      expect(t.jobs.submitted, "started again by itself").toHaveLength(2);
-      t.jobs.exit(t.jobs.submitted[1].id, -1, stderr);
-      await act(async () => {
-        await flush(40);
-      });
-      expect(t.jobs.submitted, "one restart by itself, never two").toHaveLength(2);
-      expect(listExportRecords()[0]).toMatchObject({
-        state: "failed",
-        attempt: 2,
-        restartReason: "segments_scratch",
-      });
-      expect(screen.getByText("Export stopped")).toBeVisible();
-      expect(screen.getByText(sentence)).toBeVisible();
-      expect(screen.queryAllByText(/even in one piece/)).toHaveLength(
-        sentence === NOT_EVEN_IN_ONE_PIECE ? 1 : 0,
-      );
-    },
-  );
-
-  it("with segments switched off while it ran, it is not started again by itself: the failure shows, and Try again is today's command", async () => {
-    const { t, first } = await longEdit();
-    try {
-      __setExportFlag("segments", false);
-      early(t, first);
-      t.jobs.exit(first, -1, SEGMENTS_FULL);
-      await flush(40);
-      expect(restartDecisions().map((d) => d.record)).toEqual(["flag_off"]);
-      expect(t.jobs.submitted).toHaveLength(1);
-      expect(listExportRecords()[0]).toMatchObject({
-        job_id: first,
-        state: "failed",
-        canRetry: true,
-      });
-      await retryExport(first);
-      await flush(40);
-      expect(t.jobs.submitted).toHaveLength(2);
-      expect(handed(t, t.jobs.submitted[1])).toBe(STAGING_TRY_AGAIN);
-      t.jobs.exit(t.jobs.submitted[1].id, 0);
-      await whenExportsSettle();
-    } finally {
-      __setExportFlag("segments", true);
-    }
-  });
-
-  it("drawn in one piece, an export that outgrew the room for its files is not started again by itself: no segments to leave out", async () => {
-    const t = await setup();
-    const first = await t.exportNow();
-    await flush();
-    expect(first.ok, JSON.stringify(first)).toBe(true);
-    expect((t.jobs.submitted[0].meta.plan as Any)?.stepRoles, "in one piece").toBeUndefined();
-    t.jobs.exit(first.job_id, -1, SEGMENTS_FULL);
-    await flush(40);
-    expect(t.jobs.submitted).toHaveLength(1);
-    expect(listExportRecords()[0]).toMatchObject({ job_id: first.job_id, state: "failed" });
-  });
-
-  // Review of art-daddy/artdaddy#257, round 2 (F1 and F2): the restart after a full disk is the export the person started. It replaces only the
-  // file that stood at the chosen name when they chose it, and it carries the brand parts their export was started with.
-  describe("started again after a full disk, it keeps what the export was started with", () => {
-    const CHOSEN = "C:/Users/test/Videos/cut.mp4";
-    const DISK_FULL = `native render failed: ${FAILURE_TEXTS.storage_full}\n`;
-    const PAID = "paid";
-
-    /** The one look the app takes at a file to tell whether it changed, its size and last write, which MemFs does not keep. */
-    const lookable = (fs: Fs) => {
-      const written = new Map<string, number>();
-      Object.assign(fs, {
-        stat: async (p: string) => {
-          const value = fs.files.get(joinPath(p));
-          if (value === undefined) throw new Error(`ENOENT ${p}`);
-          const mtimeMs = written.get(joinPath(p)) ?? 0;
-          return { isDirectory: false, size: String(value).length, mtimeMs };
-        },
-      });
-      return written;
-    };
-
-    /** {@link longCuts}, exported with `args` and handed to the app process in segments, stopped in its join by a full disk. */
-    async function fullAtTheJoin(
-      t: Awaited<ReturnType<typeof longCuts>>,
-      args: Record<string, unknown>,
-      meanwhile: () => void | Promise<void>,
-    ) {
-      const first = (await exportTimelineTool(
-        args,
-        agentToolContext(
-          { store: t.store, runner: t.nextPage().runner },
-          new AbortController().signal,
-        ),
-      )) as Any;
-      await flush();
-      expect(first.ok, JSON.stringify(first)).toBe(true);
-      expect((t.jobs.submitted[0].meta.plan as Any).stepRoles).toContain("join");
-      inTheJoin(t, first.job_id);
-      await meanwhile();
-      t.jobs.exit(first.job_id, -1, DISK_FULL);
-      await flush(40);
-      return first.job_id as string;
-    }
-    /** The export failed for the full disk, as it does without a restart: nothing was started again. */
-    const notStartedAgain = async (t: Awaited<ReturnType<typeof longCuts>>, id: string) => {
-      expect(t.jobs.submitted, "not started again").toHaveLength(1);
-      expect(listExportRecords()[0]).toMatchObject({
-        job_id: id,
-        state: "failed",
-        canRetry: true,
-        error: expect.stringContaining("No space left on device"),
-      });
-      await whenExportsSettle();
-    };
-
-    it.each([
-      ["a file arrived at the empty name the person chose", null, "a copy another app put there"],
-      ["the file the person chose to replace changed", "an older cut", "a newer cut!"],
-    ])(
-      "%s while its parts were drawn: not started again, and that file is left as it is",
-      async (_how, chosen, then) => {
-        const t = await longCuts();
-        const written = lookable(t.fs);
-        if (chosen !== null) await t.fs.writeTextFile(CHOSEN, chosen);
-        const id = await fullAtTheJoin(t, { output_path: CHOSEN }, async () => {
-          await t.fs.writeTextFile(CHOSEN, then);
-          written.set(CHOSEN, 1);
-        });
-        await notStartedAgain(t, id);
-        expect(t.fs.files.get(CHOSEN)).toBe(then);
-      },
-    );
-
-    it("the file the person chose to replace, unchanged: started again in one piece, and it replaces that file", async () => {
-      const t = await longCuts();
-      lookable(t.fs);
-      await t.fs.writeTextFile(CHOSEN, "an older cut");
-      const id = await fullAtTheJoin(t, { output_path: CHOSEN }, () => undefined);
-      expect(t.jobs.submitted, "started again").toHaveLength(2);
-      t.jobs.exit(t.jobs.submitted[1].id, 0);
-      expect(await whenExportEnds(id)).toMatchObject({ state: "done" });
-      await whenExportsSettle();
-      expect(t.fs.files.get(CHOSEN)).toBe("a whole video");
-    });
-
-    /** A paid account that may leave either brand part out, with `switches` as the person set them, and the brand's files, the
-     *  end card measured at 2 s. */
-    async function paidWith(t: Awaited<ReturnType<typeof longCuts>>, switches: BrandingSwitches) {
-      useAuth.setState({ status: "unlocked", profile: { user_id: PAID } as Any });
-      useBrandingSwitches.getState().set(PAID, switches);
-      policy.answer = {
-        user_id: PAID,
-        watermark: true,
-        end_card: true,
-        watermark_optional: true,
-        end_card_optional: true,
-      };
-      await t.fs.writeTextFile("/res/brand/endcard-9x16.mp4", "an end card");
-      await t.fs.writeTextFile("/res/brand/watermark-9x16.png", "a watermark");
-      const runner = t.nextPage().runner;
-      const run = runner.run.bind(runner);
-      runner.run = async (program, args, signal) =>
-        program === "ffprobe" &&
-        args.includes("format=duration") &&
-        args.at(-1) === "/res/brand/endcard-9x16.mp4"
-          ? { code: 0, stdout: "2\n", stderr: "" }
-          : run(program, args, signal);
-    }
-    /** What an attempt's file carries of the brand: its length (the end card's 2 s come after the timeline's) and whether
-     *  its commands draw the watermark. */
-    const brandOf = (
-      t: Awaited<ReturnType<typeof longCuts>>,
-      spec: (typeof t.jobs.submitted)[number],
-    ) => {
-      const at = `${joinPath(spec.cwd ?? "?")}/`;
-      const files = [...t.fs.files.entries()].filter(([key]) => key.startsWith(at));
-      return {
-        duration: (spec.meta.plan as Any).duration as number,
-        watermark: JSON.stringify([spec.args, spec.steps, files]).includes("watermark-9x16.png"),
-      };
-    };
-
-    describe("on a paid account", () => {
-      let status: ReturnType<typeof useAuth.getState>["status"];
-      beforeEach(() => void (status = useAuth.getState().status));
-      afterEach(() => {
-        useBrandingSwitches.setState({ saved: {} });
-        localStorage.removeItem("artdaddy:export-branding");
-        useAuth.setState({ status, profile: null });
-      });
-
-      it("the branding switches turned while it ran: started again with the parts it was started with", async () => {
-        const t = await longCuts();
-        await paidWith(t, { watermark: true, endCard: false });
-        const id = await fullAtTheJoin(t, {}, () =>
-          useBrandingSwitches.getState().set(PAID, { watermark: false, endCard: true }),
-        );
-        expect(t.jobs.submitted, "started again").toHaveLength(2);
-        const [first, again] = t.jobs.submitted;
-        expect(brandOf(t, first)).toEqual({ duration: 82, watermark: true });
-        expect(brandOf(t, again)).toEqual({ duration: 82, watermark: true });
-        t.jobs.exit(again.id, 0);
-        expect(await whenExportEnds(id)).toMatchObject({ state: "done" });
-        await whenExportsSettle();
-      });
-
-      it("the server giving no policy as it would start again, so the end card left out would be drawn: not started again", async () => {
-        const t = await longCuts();
-        await paidWith(t, { watermark: true, endCard: false });
-        const id = await fullAtTheJoin(t, {}, () => void (policy.answer = null));
-        expect(brandOf(t, t.jobs.submitted[0])).toEqual({ duration: 82, watermark: true });
-        await notStartedAgain(t, id);
-      });
-    });
   });
 
   // Review of art-daddy/artdaddy#190, round 7 (blocking): the switch of segments was read at the queue's door but not as the render was handed
