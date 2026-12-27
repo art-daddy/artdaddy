@@ -36,6 +36,7 @@ import { TopBarGetMoreCredits } from "./GetMoreCreditsButton";
 import RecordDialog from "./RecordDialog";
 import { useRecordPanel } from "../store/recordPanel";
 import ImportProgress from "./ImportProgress";
+import { LicencesDialog } from "./LicencesDialog";
 import McpPanel from "./McpPanel";
 import { NewProjectDialog, OpenProjectDialog } from "./ProjectDialogs";
 import { ShortcutSheet } from "./ShortcutSheet";
@@ -777,6 +778,7 @@ function AboutDialog({ onClose }: { onClose: () => void }) {
   const [server, setServer] = useState(apiBase());
   const [serverError, setServerError] = useState<string | null>(null);
   const [serverNotice, setServerNotice] = useState<string | null>(null);
+  const [showLicences, setShowLicences] = useState(false);
 
   const saveServer = () => {
     setServerError(null);
@@ -791,12 +793,22 @@ function AboutDialog({ onClose }: { onClose: () => void }) {
     }
   };
 
+  // In place of About, not on top of it, so Escape closes one dialog.
+  if (showLicences) return <LicencesDialog onClose={onClose} />;
+
   return (
     <Overlay title={`About ${BRAND.displayName}`} onClose={onClose}>
       <p className="text-sm text-neutral-300">
         {BRAND.displayName} — {BRAND.tagline}.
       </p>
       <p className="mt-2 text-xs text-neutral-500">Timeline contract v{contractVer || "?"}</p>
+      <button
+        type="button"
+        onClick={() => setShowLicences(true)}
+        className="mt-2 text-sm text-ink underline underline-offset-2"
+      >
+        Open-source licenses
+      </button>
       <div className="mt-4 border-t border-neutral-800 pt-3">
         <button
           type="button"

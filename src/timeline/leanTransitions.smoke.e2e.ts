@@ -5,20 +5,20 @@
 // alphas, so a contained clip's transparent bars stay transparent on any frame, whatever size the recording arrives at), wherever the source has no
 // alpha and the stage before the `geq` is exactly `format=yuva420p`. Anything else keeps today's text.
 //
-// Each shape below is planned by the export's own builder (buildLeanRenderCommand: the lean switches as they stand, ffmpeg's answers, the second
-// build). Today's text is the same plan with its masks read back into the `geq`s they replaced (__leanTransitions.ts; leanTransitions.test.ts
-// proves the read-back is the text staging builds). Two kinds of test, kept apart:
+// Each shape below is planned as the export plans it: the load's read of each source (decodedFrames.ts), then the export's own builder
+// (buildLeanRenderCommand: the lean switches as they stand, ffmpeg's answers, the second build). The `resized` shape alone goes without the
+// load's read (below). Today's text is the same plan with its masks read back into the `geq`s they replaced (__leanTransitions.ts;
+// leanTransitions.test.ts proves the read-back is the text staging builds). Two kinds of test, kept apart:
 // - OUTCOME GUARDS render. Each command's picture just before the encoder (its inputs and graph, its mapped video to framemd5; never the encoded
 //   file, which the encoder's threads change from run to run) goes through the shipped ffmpeg: the masks give today's pictures bit for bit, every
 //   frame is there at its time and they move, a mask one frame early gives other pictures (so the comparison can fail), and a whip costs under
-//   half of today's processor time. A recording that changes size inside the window makes ffmpeg build its graph a second time. When the change
-//   is later than the clip's second frame the film varies from run to run: a masked run must then equal one of today's (`meeting`) and have at
-//   least 59 frames. When it is on the second frame there is one right film: each frame of those films is also held against the one picture it
-//   must show, with the masks and in today's way, and one wrong picture, one lost frame and a mask that replaces the alpha (#296's first fault)
-//   are each shown to fail that. What ffmpeg does at such a change in today's way too is art-daddy/backlog#1100: with the change on the second
-//   frame the film runs a frame longer, which `faults` writes down as it is, and a later change can leave ffmpeg waiting for ever. An export now
-//   keeps its first graph for the common clip shapes (the #1100 tests at the end); these plans carry no facts from the export's load, so ffmpeg
-//   still rebuilds it here, as it does for the other shapes.
+//   half of today's processor time. With the load's facts an export keeps its graph where a recording changes size inside the window, for the
+//   common clip shapes (art-daddy/backlog#1100, the tests at the end). Without them ffmpeg builds its graph a second time there, as it still does
+//   for the other shapes: the `resized` shape holds that. Its change is on the second frame the clip shows, so there is one right film: each
+//   frame of its films is also held against the one picture it must show, with the masks and in today's way, and one wrong picture, one lost
+//   frame and a mask that replaces the alpha (#296's first fault) are each shown to fail that. What ffmpeg does at such a change in today's way
+//   too is art-daddy/backlog#1100: the film runs a frame longer, which `faults` writes down as it is. A change later than the second frame varies
+//   from run to run and can leave ffmpeg waiting for ever (art-daddy/backlog#1142).
 // - ROUTE CHECKS read the plans and render nothing: which clips and dips took a mask, one for each full-frame geq it replaced. They catch a silent
 //   return to the `geq`, and prove nothing about pixels.
 //   npx vitest run --config vitest.smoke.config.ts src/timeline/leanTransitions.smoke.e2e.ts
@@ -230,8 +230,9 @@ interface Variant {
   fps?: number;
   /** False when the clip keeps today's `geq`: an opacity before its alpha stage, or a wipe right whose window stays open. */
   masked?: (kind: TransitionKind) => boolean;
-  /** The recording changes size inside the window, so ffmpeg rebuilds its graph there and a run's pictures vary (`meeting`). */
-  reinits?: boolean;
+  /** The recording changes size inside the window, where the export keeps its graph (art-daddy/backlog#1100). A rebuilt graph's pictures depend
+   *  on thread timing, and the rebuild can wait for ever (art-daddy/backlog#1142). */
+  keepsGraph?: boolean;
 }
 
 const open = new Set(["wipe-r"]);
@@ -261,7 +262,7 @@ const VARIANTS: Variant[] = [
     name: "a recording that changes size inside the window",
     b: () => media.varying,
     sourceIn: 27,
-    reinits: true,
+    keepsGraph: true,
   },
   {
     name: "resized on 2nd frame",
@@ -287,7 +288,7 @@ interface Shape {
   clip: boolean;
   /** The dip's colour layer took the mask. */
   dip: boolean;
-  reinits: boolean;
+  keepsGraph: boolean;
   /** As in Variant. */
   resized?: boolean;
   frames?: number;
@@ -303,7 +304,7 @@ function shapeOf(kind: TransitionKind, v: Variant): Shape {
     kind,
     clip: v.masked?.(kind) ?? true,
     dip: kind === "dip-to-black" || kind === "dip-to-white",
-    reinits: v.reinits === true,
+    keepsGraph: v.keepsGraph === true,
     resized: v.resized,
     frames: v.frames,
     timeline: () => {
@@ -336,7 +337,7 @@ const CARD: Shape = {
   kind: "whip",
   clip: true,
   dip: false,
-  reinits: false,
+  keepsGraph: false,
   timeline: () =>
     ({
       units: "frames",
@@ -355,12 +356,26 @@ const CARD: Shape = {
     }) as unknown as Timeline,
 };
 
+/** The timeline as the export's load leaves it: each video source's frames read (decodedFrames.ts). */
+async function loaded(timeline: Timeline): Promise<Timeline> {
+  await noteDecodedFrames(
+    {
+      store: { byteSize: async (file: string) => (await fsp.stat(file)).size },
+      runner: nodeRunner,
+    } as unknown as Parameters<typeof noteDecodedFrames>[0],
+    timeline,
+    { deadline: new AbortController().signal, cancel: undefined },
+  );
+  return timeline;
+}
+
 /** How often a plan is asked for. The export gives ffmpeg 10 s for its answer about a clip, and on a full PC a plan and its two films, 1 to 3 s
  *  otherwise, have taken up to 63 s. */
 const ROUNDS = 6;
-/** A shape's plan as the export makes it (buildLeanRenderCommand: the lean switches as they stand, ffmpeg's answers, the second build). When an
- *  answer does not come in time the export draws that clip in today's way, as it should, but the plan then says nothing about the masks: it is
- *  asked for again. A plan that had its answers is taken as it is, with its mask or without. */
+/** A shape's plan as the export makes it (the load's reads, then buildLeanRenderCommand: the lean switches as they stand, ffmpeg's answers, the
+ *  second build). A `resized` shape goes without the load's reads, so ffmpeg rebuilds its graph at the change, which is what `faults` reads.
+ *  When an answer does not come in time the export draws that clip in today's way, as it should, but the plan then says nothing about the
+ *  masks: it is asked for again. A plan that had its answers is taken as it is, with its mask or without. */
 async function askedFor(shape: Shape): Promise<RenderPlan> {
   for (let round = 0; round < ROUNDS; round++) {
     let unanswered = 0;
@@ -372,12 +387,8 @@ async function askedFor(shape: Shape): Promise<RenderPlan> {
         return result;
       },
     };
-    const plan = await buildLeanRenderCommand(
-      { runner, signal: undefined },
-      shape.timeline(),
-      OUT,
-      {},
-    );
+    const timeline = shape.resized ? shape.timeline() : await loaded(shape.timeline());
+    const plan = await buildLeanRenderCommand({ runner, signal: undefined }, timeline, OUT, {});
     if (unanswered === 0) return plan;
   }
   throw new Error(`ffmpeg gave no answer in the export's time, ${ROUNDS} times in a row`);
@@ -389,6 +400,22 @@ function planOf(shape: Shape): Promise<RenderPlan> {
   if (!plans.has(shape)) plans.set(shape, askedFor(shape));
   return plans.get(shape)!;
 }
+
+/** The plan's commands that draw pictures. */
+const pictureCommands = (plan: RenderPlan): string[][] =>
+  plan.steps?.length
+    ? plan.steps.filter((step) => step.role !== "audio").map((step) => step.args)
+    : [plan.args];
+
+/** For each time those commands read `file`, whether the graph runs on where its picture size changes (`-reinit_filter:v 0`). */
+const keptReads = (plan: RenderPlan, file: string): boolean[] =>
+  pictureCommands(plan).flatMap((args) =>
+    args.flatMap((arg, i) =>
+      arg === "-i" && args[i + 1] === file
+        ? [args.slice(args.lastIndexOf("-i", i - 1) + 1, i).includes("-reinit_filter:v")]
+        : [],
+    ),
+  );
 
 const graphs = (plan: RenderPlan): string[] => [
   plan.filterComplex,
@@ -427,11 +454,8 @@ async function render(
   const files = plan.assFiles.map((f) =>
     f.name.endsWith(".ffgraph") ? { ...f, content: edit(f.content) } : f,
   );
-  const commands = plan.steps?.length
-    ? plan.steps.filter((step) => step.role !== "audio").map((step) => step.args)
-    : [plan.args];
   const pictures: Pictures = { frames: [], cpuS: 0 };
-  for (const [k, command] of commands.entries()) {
+  for (const [k, command] of pictureCommands(plan).entries()) {
     const staged = graphFromFile(command.map(edit), files);
     for (const f of staged.files) await fsp.writeFile(joinPath(dir, f.name), f.content);
     const args = staged.args;
@@ -491,26 +515,6 @@ function pictures(shape: Shape, arm: keyof typeof ARMS): Promise<Pictures> {
   return renders.get(tag)!;
 }
 
-/** When ffmpeg rebuilds its graph for a new frame size, which frames the old graph still held depends on thread timing, so each arm, today's
- *  `geq` too, gives one of several pictures from run to run (art-daddy/backlog#1080, Linux). Renders both again until a masked run's pictures
- *  are one of today's runs', and returns that pair, or else the first pair: what the mask drew otherwise never meets. */
-async function meeting(shape: Shape): Promise<readonly [masked: Pictures, today: Pictures]> {
-  const masked = [await pictures(shape, "masked")];
-  const today = [await pictures(shape, "today")];
-  const pair = () => {
-    for (const m of masked)
-      for (const t of today)
-        if (JSON.stringify(m.frames) === JSON.stringify(t.frames)) return [m, t] as const;
-    return null;
-  };
-  const plan = await planOf(shape);
-  for (let again = 1; again <= 8 && !pair(); again++) {
-    masked.push(await render(plan, `${SHAPES.indexOf(shape)}-masked-${again}`));
-    today.push(await render(plan, `${SHAPES.indexOf(shape)}-today-${again}`, todaysText));
-  }
-  return pair() ?? [masked[0], today[0]];
-}
-
 const RESIZED = SHAPES.filter((shape) => shape.resized);
 /** What is wrong with a film of a recording that changes size inside the window, frame by frame; empty when each frame has the one picture it
  *  must have. ffmpeg builds its second graph for square frames only and fills the time before the clip with the first of them, so those
@@ -551,13 +555,10 @@ describe("art-daddy/backlog#772 outcome guards: the pictures before the encoder,
   it.each(SHAPES.filter((shape) => shape.clip || shape.dip))(
     "$name: the masks give today's pictures, bit for bit, every frame, and they move",
     async (shape) => {
-      const [masked, today] = shape.reinits
-        ? await meeting(shape)
-        : [await pictures(shape, "masked"), await pictures(shape, "today")];
+      const masked = await pictures(shape, "masked");
+      const today = await pictures(shape, "today");
       const film = framesOf(masked);
-      // What a `reinits` film holds varies from run to run (`meeting`), so only the number of its frames is asked for.
-      if (shape.reinits) expect(film.length).toBeGreaterThanOrEqual(59);
-      else expect(film.map((frame) => frame.at)).toEqual([...Array(shape.frames ?? 60).keys()]);
+      expect(film.map((frame) => frame.at)).toEqual([...Array(shape.frames ?? 60).keys()]);
       // ...and the frames move: the films are in them
       expect(new Set(film.map((frame) => frame.picture)).size).toBeGreaterThan(10);
       expect(masked.frames).toEqual(today.frames);
@@ -629,6 +630,14 @@ describe("art-daddy/backlog#772 route checks: which graph the plan builds (nothi
     // More than a plan's six rounds take, so one that never had its answers fails with that reason.
     90_000,
   );
+
+  it.each(SHAPES.filter((shape) => shape.keepsGraph))(
+    "$name: the graph runs on where the size changes, so both texts draw one picture every run",
+    async (shape) => {
+      expect(keptReads(await planOf(shape), media.varying)).toEqual([true]);
+    },
+    90_000,
+  );
 });
 
 // art-daddy/backlog#1100: a recording whose picture size changes partway made ffmpeg rebuild the export's whole graph at the change. The rebuild
@@ -658,17 +667,6 @@ describe("art-daddy/backlog#1100: a recording whose picture size changes partway
         },
       ],
     }) as unknown as Timeline;
-  const loaded = async (timeline: Timeline): Promise<Timeline> => {
-    await noteDecodedFrames(
-      {
-        store: { byteSize: async (file: string) => (await fsp.stat(file)).size },
-        runner: nodeRunner,
-      } as unknown as Parameters<typeof noteDecodedFrames>[0],
-      timeline,
-      { deadline: new AbortController().signal, cancel: undefined },
-    );
-    return timeline;
-  };
   const framesOf = async (
     timeline: Timeline,
     engine: ExportOptions["engine"],
