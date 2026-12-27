@@ -119,9 +119,9 @@ const anyFactsArb: fc.Arbitrary<SegmentFacts> = fc.record({
 });
 
 /** Whether 0.32.x's count of the scratch holds the export (staging 495cc387), written out: its picture once at 0.3 bits a delivered pixel and
- *  its lossless sound at 768,000 bytes a second, against 12 GB. Until an export whose files outgrow their count starts again in one piece from
- *  the version captured at Export, and an export queued behind a segmented one cannot start with less room than its parts leave (review of
- *  #257 round 1, F2 and F3), an export is segmented only when this holds it too. */
+ *  its lossless sound at 768,000 bytes a second, against 12 GB. Until a restart in one piece exports the version captured at Export and an
+ *  export queued behind a segmented one cannot start with less room than its parts leave (review of #257 round 1, F2 and F3), an export is
+ *  segmented only when this holds it too. */
 function within032Count(facts: SegmentFacts): boolean {
   const picture = (facts.frames * facts.width * facts.height * 0.3) / 8;
   const sound = facts.sound ? (facts.frames / facts.fps) * 768_000 : 0;
@@ -426,8 +426,8 @@ describe("the scratch segments are counted at", () => {
       const counted = segmentScratchBytes(exportOf(file));
       if (!(counted >= 2 * 1.25 * file.bytes)) short.push(`${file.name} ${file.quality}`);
     }
-    // Busy 4K at 30 is counted at the calm 4K the report's hour is made of: its files take more than counted, and 0.32.x's count, held beside
-    // this one, keeps it from segments wherever 0.32.x would. Counting it in full would keep the report's hour of 4K from segments.
+    // Busy 4K at 30 is counted at the calm 4K the report's hour is made of: its files take more than counted, and such an export restarts in
+    // one piece when they fill the scratch (segmentsRestart.ts). Counting it in full would keep the report's hour of 4K from segments.
     expect(short).toEqual(["4K30 busy high", "4K30 busy medium", "4K30 busy low"]);
   });
 
