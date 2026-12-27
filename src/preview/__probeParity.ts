@@ -91,7 +91,20 @@ function tapped(
   return outer;
 }
 
-async function shoot(c: ParityCase, frame: number): Promise<ParityShot> {
+/** A case open in a preview client of its own: `rest` puts the playhead on a frame, as a person who pauses there
+ *  does, and answers the settled picture. */
+interface Stage {
+  rest(frame: number, quietMs?: number): Promise<ImageData>;
+  /** Since the last `rest` began: how many times the runtime drew, and how long the picture took to settle. */
+  renders(): number;
+  settledMs(): number;
+  png(): string;
+  /** Anything the preview reported going wrong (a source it could not show, a render error). */
+  errors: string[];
+  close(): void;
+}
+
+function openCase(c: ParityCase): Stage {
   const timeline = c.timeline((media) => PARITY_MEDIA[media]);
   const fps = timeline.canvas.fps;
   const canvas = document.createElement("canvas");
@@ -106,7 +119,7 @@ async function shoot(c: ParityCase, frame: number): Promise<ParityShot> {
   let lastRender = 0;
   let stalled = false;
   let textOut = 0;
-  const started = performance.now();
+  let started = performance.now();
   const client = createPreviewClient(canvas, {
     createWorker: () => {
       throw new Error("the parity probe draws with the main-thread runtime");
@@ -135,28 +148,49 @@ async function shoot(c: ParityCase, frame: number): Promise<ParityShot> {
     report: () => undefined,
     onError: (message) => errors.push(message),
   });
-  try {
-    client.setStore(store);
-    client.render(timeline, frame / fps);
-    const sources = timelineSources(timeline).length;
-    for (;;) {
-      await sleep(50);
-      const now = performance.now();
-      const settled =
-        renders > 0 &&
-        !stalled &&
-        textOut === 0 &&
-        sized.size >= sources &&
-        now - lastRender >= SETTLE_MS;
-      if (settled || errors.length) break;
-      if (now - started > SHOT_LIMIT_MS) {
-        errors.push(
-          `did not settle in ${SHOT_LIMIT_MS} ms (renders ${renders}, stalled ${stalled}, text outstanding ${textOut}, sources sized ${sized.size}/${sources})`,
-        );
-        break;
+  client.setStore(store);
+  const sources = timelineSources(timeline).length;
+  return {
+    errors,
+    renders: () => renders,
+    settledMs: () => Math.round(lastRender - started),
+    png: () => snapshot.toDataURL("image/png"),
+    async rest(frame, quietMs = SETTLE_MS) {
+      renders = 0;
+      started = performance.now();
+      client.render(timeline, frame / fps);
+      for (;;) {
+        await sleep(50);
+        const now = performance.now();
+        const settled =
+          renders > 0 &&
+          !stalled &&
+          textOut === 0 &&
+          sized.size >= sources &&
+          now - lastRender >= quietMs;
+        if (settled || errors.length) break;
+        if (now - started > SHOT_LIMIT_MS) {
+          errors.push(
+            `did not settle in ${SHOT_LIMIT_MS} ms (renders ${renders}, stalled ${stalled}, text outstanding ${textOut}, sources sized ${sized.size}/${sources})`,
+          );
+          break;
+        }
       }
-    }
-    const pixels = pen.getImageData(0, 0, snapshot.width, snapshot.height);
+      return pen.getImageData(0, 0, snapshot.width, snapshot.height);
+    },
+    close() {
+      client.dispose();
+      // Release the context now rather than at garbage collection: a page holds only a few.
+      canvas.getContext("webgl2")?.getExtension("WEBGL_lose_context")?.loseContext();
+      canvas.remove();
+    },
+  };
+}
+
+async function shoot(c: ParityCase, frame: number): Promise<ParityShot> {
+  const at = openCase(c);
+  try {
+    const pixels = await at.rest(frame);
     const blocks = pool(fromRgba(pixels.data, pixels.width, pixels.height), PARITY_BLOCK);
     return {
       case: c.name,
@@ -164,16 +198,40 @@ async function shoot(c: ParityCase, frame: number): Promise<ParityShot> {
       w: blocks.w,
       h: blocks.h,
       blocks: Array.from(blocks.rgb),
-      png: snapshot.toDataURL("image/png"),
-      renders,
-      settledMs: Math.round(lastRender - started),
-      errors,
+      png: at.png(),
+      renders: at.renders(),
+      settledMs: at.settledMs(),
+      errors: at.errors,
     };
   } finally {
-    client.dispose();
-    // Release the context now rather than at garbage collection: a page holds only a few.
-    canvas.getContext("webgl2")?.getExtension("WEBGL_lose_context")?.loseContext();
-    canvas.remove();
+    at.close();
+  }
+}
+
+/** What a person sees who rests on each of `frames` in turn, in ONE client, whose decoder goes on from where it
+ *  was: line `y` of the settled picture (RGB, left to right). It stops at the first frame that does not come. */
+export interface ParityWalk {
+  lines: number[][];
+  errors: string[];
+}
+
+async function walk(name: string, frames: readonly number[], y: number): Promise<ParityWalk> {
+  const c = ALL_PARITY_CASES.find((p) => p.name === name);
+  if (!c) throw new Error(`no parity case named ${name}`);
+  stage(`${name}, ${frames.length} frames in turn`);
+  const at = openCase(c);
+  const lines: number[][] = [];
+  try {
+    for (const frame of frames) {
+      const { data, width } = await at.rest(frame, 100);
+      if (at.errors.length) break;
+      const line = data.subarray(y * width * 4, (y + 1) * width * 4);
+      lines.push(Array.from(line).filter((_, i) => i % 4 !== 3));
+    }
+    return { lines, errors: at.errors };
+  } finally {
+    at.close();
+    stage("idle");
   }
 }
 
@@ -206,5 +264,6 @@ async function drawTimeline(timeline: Timeline, frame: number): Promise<ParitySh
 Object.assign(window, {
   __parityDraw: draw,
   __parityDrawTimeline: drawTimeline,
+  __parityWalk: walk,
   __parityReady: true,
 });
