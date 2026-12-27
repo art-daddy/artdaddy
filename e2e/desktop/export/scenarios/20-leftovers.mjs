@@ -21,7 +21,7 @@ import { appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, rmSyn
 import path from "node:path";
 
 import { arenaDir, arenaLook, arenaWatch, isRender, ownSince } from "../arena.mjs";
-import { cardState, openExportDialog, pressInDialog, startExport } from "../journey.mjs";
+import { cardState, dialogState, openExportDialog, pressInDialog, startExport } from "../journey.mjs";
 import { busyClip, colourClip, decodesCleanly, endCardSeconds, ffmpeg, partialsIn, probe } from "../media.mjs";
 import { outDir } from "./01-dialog.mjs";
 import { addClips, clipsOn, importLinked, mcp, savedClips } from "./14-streamed-read.mjs";
@@ -84,12 +84,21 @@ async function answerQuestion(t) {
 
 /** Export the open project through the Export dialog, once its look at the graphics chip has answered (as a person reads it first). */
 async function exportByDialog(t, file) {
-  await openExportDialog(t.d);
-  await t.d
-    .waitFor(`(() => { const row = document.querySelector('[aria-label="export video"] [data-testid=chip-row]');
-      return !!row && !/^Checking/.test((row.querySelector('[data-testid=chip-row-note]')?.textContent ?? '').trim()); })()`, 60_000)
-    .catch(() => t.note("the chip row did not settle within 60 s"));
-  await sleep(1000);
+  for (let attempt = 1; ; attempt++) {
+    await openExportDialog(t.d);
+    await t.d
+      .waitFor(`(() => { const row = document.querySelector('[aria-label="export video"] [data-testid=chip-row]');
+        return !!row && !/^Checking/.test((row.querySelector('[data-testid=chip-row-note]')?.textContent ?? '').trim()); })()`, 60_000)
+      .catch(() => t.note("the chip row did not settle within 60 s"));
+    await sleep(1000);
+    const dialog = await dialogState(t.d);
+    if (dialog.settings || attempt === 2) break;
+    // Record what a person would see, then close it and open it again, as they would.
+    t.note(`the Export dialog offered no settings: ${JSON.stringify(dialog).slice(0, 600)}`);
+    await t.shot(`dialog-without-settings-${path.basename(file, ".mp4")}`).catch(() => {});
+    await closeDialog(t);
+    await sleep(5000);
+  }
   return startExport(t.d, t.pid, file, { overwrite: existsSync(file) });
 }
 
@@ -182,7 +191,8 @@ async function watch(t, names, { feed, arena, ms = 20 * 60_000, onLook = null, r
     for (const p of feed.of(t.pid)) {
       if (!record.procs[p.pid]) {
         const fs = /\s-fs\s+"?(\d+)/.exec(p.cmd)?.[1];
-        record.procs[p.pid] = { role: p.role, index: p.index ?? null, fsMB: fs ? mb(Number(fs)) : null, firstSeen: Math.round(performance.now() - t0) };
+        record.procs[p.pid] = { role: p.role, index: p.index ?? null, fsMB: fs ? mb(Number(fs)) : null, firstSeen: Math.round(performance.now() - t0),
+          ...(p.role === "other" ? { cmd: String(p.cmd).slice(0, 400) } : {}) };
       }
     }
     for (const f of left(arena)) record.scratchPeakMB[f.name] = Math.max(record.scratchPeakMB[f.name] ?? 0, f.mb);
@@ -252,10 +262,15 @@ async function nothingLeft(t, what, arena, out, feed, skip = new Set()) {
   t.check(`${what}: these exports' folders are gone from the scratch`, still.length === 0,
     still.length ? `${JSON.stringify(still)} holding ${JSON.stringify(files.slice(0, 8).map((f) => `${f.file} ${f.bytes} B`))}` : `gone ${Math.round(performance.now() - t0)} ms after the last look`);
   t.check(`${what}: no partial file is left beside the destinations`, partialsIn(out).length === 0, partialsIn(out).join(", "));
+  const running = () => feed.of(t.pid).filter((p) => exporting(p, out));
   const t1 = performance.now();
-  while (feed.of(t.pid).length && performance.now() - t1 < 30_000) await sleep(500);
-  t.check(`${what}: no ffmpeg of the app is left running`, feed.of(t.pid).length === 0, JSON.stringify(feed.of(t.pid).map((p) => p.role)));
+  while (running().length && performance.now() - t1 < 30_000) await sleep(500);
+  t.check(`${what}: no ffmpeg of these exports is left running`, running().length === 0, JSON.stringify(running().map((p) => p.role)));
+  for (const p of feed.of(t.pid)) t.note(`${what}: another ffmpeg of the app still runs (${p.role}, pid ${p.pid}): ${String(p.cmd).slice(0, 500)}`);
 }
+
+/** An ffmpeg of an export, not the library's background work (a lighter preview copy, a poster, a loudness read), which may run on. */
+const exporting = (p, out) => p.role !== "other" || /ftp:\/\/export:|[\\/]render-[0-9a-f]{8}-/i.test(p.cmd) || String(p.cmd).includes(out);
 
 // ---------------------------------------------------------------------------------------------------------------------------------------
 
@@ -339,14 +354,14 @@ async function endsBadly(t, how) {
       appendFileSync(src, Buffer.alloc(65536));
       t.note(`refused-join: added 64 KiB to the source once the last segment (${late.index}) was running`);
     }
-    // Stuck: no ffmpeg of the app for 90 s while an export has not ended.
+    // Stuck: no ffmpeg of these exports for 90 s while an export has not ended.
     let idle = null;
     await watch(t, [a, b], {
       feed,
       arena,
       record,
       onLook: () => {
-        if (feed.of(t.pid).length) idle = null;
+        if (feed.of(t.pid).some((p) => exporting(p, out))) idle = null;
         else idle ??= performance.now();
         return idle !== null && performance.now() - idle > 90_000 ? "stop" : null;
       },
@@ -367,7 +382,7 @@ async function endsBadly(t, how) {
     else if (how === "fail") t.check("fail: the first export ended (failed, or finished after the app started it again)", !!x && ENDED.includes(x.state), about(x));
     else t.check("refused-join: the first export failed, its join refused for the changed source", x?.state === "failed", about(x));
     t.check(`${how}: the queued export ran and finished after the first ended`, y?.state === "done",
-      stuck ? `still ${y?.state} with no ffmpeg of the app for 90 s (first: ${x0?.state}); jobs ${jobsThen}` : about(y));
+      stuck ? `still ${y?.state} with no ffmpeg of these exports for 90 s (first: ${x0?.state}); jobs ${jobsThen}` : about(y));
     if (y?.state === "done") delivered(t, "the queued export", second, 3);
     if (how === "refused-join" && x?.state === "failed") {
       // The source as it was, the project as it was: Try again, on the card above the chat.
