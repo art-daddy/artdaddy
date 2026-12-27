@@ -41,6 +41,7 @@ import {
   READY,
   STATE_NEW,
   STATE_SUBSCRIBED,
+  TOPUP_READY,
   UPGRADE,
   deferred,
   harness,
@@ -913,6 +914,32 @@ describe("a payment in progress", () => {
     await waitFor(() => expect(h.api.refresh).toHaveBeenCalledTimes(1));
     fireEvent.click(screen.getByRole("button", { name: "Stop waiting" }));
     expect(screen.queryByText(/Waiting for your payment/)).toBeNull();
+  });
+
+  it("goes on looking for a paid top-up, and stops waiting when it stops looking (art-daddy/backlog#1141)", async () => {
+    const { h } = await open(STATE_SUBSCRIBED);
+    h.api.createCheckout.mockResolvedValueOnce(TOPUP_READY);
+    h.api.checkout.mockResolvedValue({ ...TOPUP_READY, payment_status: "succeeded" });
+    await pastTheWait();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Add credits" }));
+      });
+      await act(async () => vi.advanceTimersByTimeAsync(60_000));
+      expect(screen.getByText("Your payment went through.")).toBeInTheDocument();
+      expect(screen.getByText(/Waiting for your credits/)).toBeInTheDocument();
+      h.api.refresh.mockClear();
+      await act(async () => vi.advanceTimersByTimeAsync(60_000));
+      expect(h.api.refresh).toHaveBeenCalled(); // the account never shows the credits: spent, or not booked yet
+
+      await act(async () => vi.advanceTimersByTimeAsync(POLL_GIVE_UP_MS));
+      expect(screen.queryByText(/Waiting for your/)).toBeNull();
+      expect(screen.getByText("Your payment went through.")).toBeInTheDocument();
+      expect(h.api.checkout).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("looks again when the person comes back to the window", async () => {

@@ -571,9 +571,8 @@ describe("a payment landing", () => {
     ...held,
     wallet: { ...held.wallet!, topup: credits },
   });
-  const wentThrough = { waiting: null, notice: "Your payment went through." };
 
-  it("a paid top-up that was spent before it was read ends the wait (art-daddy/backlog#1141)", async () => {
+  it("a paid top-up that was spent before it was read is said to have gone through (art-daddy/backlog#1141)", async () => {
     const held = stateOf("state_scheduled_downgrade"); // 3500 top-up credits
     const h = await loaded(held);
     h.api.createCheckout.mockResolvedValueOnce(TOPUP_READY);
@@ -582,9 +581,10 @@ describe("a payment landing", () => {
     h.api.checkout.mockResolvedValue(paidFor(id));
 
     await reading(h, topup(held, 3300)); // 1000 bought and 1200 spent since the page opened
-    await vi.waitFor(() => expect(h.s()).toMatchObject(wentThrough));
-    expect(h.api.checkout.mock.calls).toEqual([[h.grant, id]]);
-    expect(h.api.refresh).toHaveBeenCalledTimes(2); // read again after the server said it was paid
+    await vi.waitFor(() => expect(h.api.refresh).toHaveBeenCalledTimes(2)); // read again after the server said it was paid
+    expect(h.s().notice).toBe("Your payment went through.");
+    await reading(h, topup(held, 3300));
+    expect(h.api.checkout.mock.calls).toEqual([[h.grant, id]]); // known paid: not asked again
     await h.s().buyTopup(10);
     expect(h.idsSent()[1]).not.toBe(id); // paid: the next one is a new purchase
   });
@@ -601,6 +601,23 @@ describe("a payment landing", () => {
     await h.s().refresh({ force: true });
     await vi.waitFor(() => expect(h.s()).toMatchObject(paid));
     expect(h.s().state?.wallet?.topup).toBe(4500);
+  });
+
+  it("a top-up paid before it is booked is waited for until its credits show (art-daddy/backlog#1141)", async () => {
+    const held = stateOf("state_scheduled_downgrade");
+    const h = await loaded(held);
+    h.api.createCheckout.mockResolvedValueOnce(TOPUP_READY);
+    await h.s().buyTopup(10);
+    h.api.checkout.mockResolvedValue(paidFor(h.idsSent()[0]));
+
+    await reading(h, held); // the checkout says paid; the account does not show it, nor on the read after
+    await vi.waitFor(() => expect(h.api.refresh).toHaveBeenCalledTimes(2));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(h.s().waiting).not.toBeNull();
+    expect(h.s().notice).toBe("Your payment went through.");
+
+    await reading(h, topup(held, 4500));
+    expect(h.s()).toMatchObject(paid);
   });
 
   it("a top-up's late answer does not end a wait for something else", async () => {

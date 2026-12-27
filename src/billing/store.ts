@@ -89,6 +89,8 @@ export interface WaitingFor {
    *  by more top-up credits than `topupOver`, the fewest read since the page opened (a purchase only adds to them,
    *  spending only takes away); null until the account has been read. */
   buys: { plan: string } | { topupOver: number | null };
+  /** The checkout says the top-up is paid, but no read has shown its credits yet. */
+  paid?: boolean;
 }
 
 export interface BillingStore {
@@ -427,8 +429,9 @@ export function createBillingStore(deps: BillingDeps) {
       return reread(w);
     };
 
-    /** Ask the checkout a top-up is waited for whether it was paid. Once it was, the account is read again, late enough
-     *  for the server to have booked it: that read ends the wait itself when it shows the credits. */
+    /** Ask the checkout a top-up is waited for whether it was paid. Once it was, that is said, and the account is read
+     *  again, late enough for the server to have booked it. The wait goes on until a read shows the credits, or the
+     *  screen stops looking for them: the checkout can say paid before they are booked. */
     const askPaid = async (w: Work, a: Awaiting): Promise<void> => {
       if (a.asking) return;
       a.asking = true;
@@ -436,10 +439,11 @@ export function createBillingStore(deps: BillingDeps) {
         const view = await fresh(w, deps.api.checkout(w.grant, a.id));
         if (view.payment_status !== "succeeded") return;
         ended(w, a);
-        if ((await rereadLater(w)) === null) return;
-        if (awaiting !== a || !toppingUp(get().waiting)) return; // over already, or waiting for something else
+        const { waiting } = get();
+        if (awaiting !== a || !waiting || !toppingUp(waiting)) return; // over already, or waiting for something else
         awaiting = null;
-        set({ waiting: null, notice: "Your payment went through." });
+        set({ waiting: { ...waiting, paid: true }, notice: "Your payment went through." });
+        await rereadLater(w);
       } catch {
         /* the next read asks again */
       } finally {
