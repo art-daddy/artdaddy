@@ -231,6 +231,13 @@ export const nodeFs: FsLike = {
     const s = await fsp.stat(p);
     return { isDirectory: s.isDirectory(), size: s.size, mtimeMs: s.mtimeMs };
   },
+  // As the app's `file_record` (src-tauri/src/jobs.rs): another after any write, even one that puts the
+  // write time back.
+  async fileRecord(p) {
+    const s = await fsp.stat(p, { bigint: true });
+    if (!s.isFile()) throw new Error(`not a file: ${p}`);
+    return `${s.size}:${s.mtimeNs}:${s.ctimeNs}:${s.dev}:${s.ino}`;
+  },
   async probeMedia(p, headBytes) {
     const hash = createHash("sha256");
     const head = new Uint8Array(headBytes);

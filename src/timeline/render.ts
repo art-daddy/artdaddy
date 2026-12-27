@@ -28,7 +28,7 @@ import { useExportJob } from "../store/exportJob";
 import { fetchExportPolicy } from "../api/auth";
 import { exportOwnerOf } from "../api/exportOwner";
 import { resumedWork, workNow, type Work } from "../api/sessionGate";
-import { isSignedOutGate, useAuth, whenAccountKnown } from "../store/auth";
+import { isSignedOutGate, signedInAccount, whenAccountKnown } from "../store/auth";
 import { compileAnim, sampleAnim } from "./anim";
 import { brandRatio, endcardFile, watermarkFile, type Branding } from "./branding";
 import { brandingChoice, MARK_CORNER, markPlacement } from "./brandingChoice";
@@ -204,39 +204,16 @@ import type { ExportStory } from "./exportTrace";
 import { describeExpectedForAssistant } from "./exportWords";
 import type { ExportQuestionKind } from "./exportQuestions";
 import { sourceHasAudio } from "./placement";
-import { clipPlays, outputGate, suppressClip } from "./visibility";
+import { canvasDuration, clipPlays, outputGate, suppressClip } from "./visibility";
 import { assertNever } from "./transition";
+
+export { canvasDuration };
 
 type Result = Record<string, unknown>;
 type Args = Record<string, unknown>;
 const NOT_READY: Result = { ok: false, error: "client tool runtime not ready" };
 
 const DEFERRED_FIELDS: string[] = [];
-
-/** How long the OUTPUT is: the last frame that anything actually contributing to it occupies.
- *
- *  It used to be the last frame on ANY track. The render plan filters hidden/muted tracks, so the
- *  two disagreed and the file was padded to the length of material it did not contain: a 15.8s cut
- *  exported as a 40.8s file, 25 seconds of it black, because a hidden track still ran to 40.8s. The
- *  user's workaround was to delete the track rather than hide it.
- *
- *  Same gate the compositor uses, so hiding a lane cannot change the picture and the length by two
- *  different rules again. Deliberately does NOT consult `clipPlays`: `suppressClip` sets the same
- *  `disabled` flag for a purely technical reason (a source with no audio stream, which ffmpeg would
- *  otherwise reject), and reading it here made a normal export come out zero-length. A clip the USER
- *  disabled at the tail therefore still sets the length — a residual, and the smaller of the two. */
-export function canvasDuration(timeline: Timeline): number {
-  const gate = outputGate(timeline);
-  let end = 0;
-  for (const t of gate.tracks) {
-    for (const c of t.clips ?? []) {
-      if (!gate.admits(t, String(c.kind ?? "video"))) continue;
-      const to = Number(c.timeline_out);
-      if (!Number.isNaN(to)) end = Math.max(end, to);
-    }
-  }
-  return end;
-}
 
 interface Box {
   x: number;
@@ -816,7 +793,8 @@ export async function bundledBrandDir(): Promise<string | null> {
   return _brandDirCache;
 }
 
-/** The longest an export's branding waits for the account of an editor opened before its session was confirmed. */
+/** How long an export's branding waits for who is signed in when no check of the sign-in is out; a check that is out is waited for
+ *  until it answers, the export is cancelled or the check is plainly broken (store/auth.ts). */
 const ACCOUNT_WAIT_MS = 10_000;
 
 /** The watermark + end card for a canvas, recovering missing assets before an explicit
@@ -827,12 +805,13 @@ export async function exportBranding(
   canvas: { width: number; height: number },
   cancel: AbortSignal | undefined,
   work?: Work,
+  onSignInWait?: (waiting: boolean) => void,
 ): Promise<{ branding: Branding | null; warning?: string }> {
   // An editor that opened before its saved session was confirmed does not know whose export this is until the check
-  // answers: the account's choice of branding waits for that, briefly, and then goes on with what is known.
-  await whenAccountKnown(ACCOUNT_WAIT_MS, cancel);
+  // answers: the account's choice of branding waits for that, so that a check still out never counts as the free plan.
+  await whenAccountKnown(ACCOUNT_WAIT_MS, cancel, work, onSignInWait);
   if (cancel?.aborted) return { branding: null };
-  const account = useAuth.getState().profile;
+  const account = signedInAccount();
   // An export is for whoever asked for it (`work`) and can have waited in the queue since: its policy is asked for them, and not at all when
   // another account is the one signed in by now.
   const owner = resumedWork(work);
@@ -840,15 +819,15 @@ export async function exportBranding(
   // off on a paid plan is neither looked for nor waited on. No answer, an answer that comes after the account changed, or a sign-out on the
   // way is the full branding.
   const policy =
-    account?.user_id && owner !== null && !isSignedOutGate()
-      ? await untilAborted(fetchExportPolicy(account.user_id, owner), cancel)
+    account && owner !== null && !isSignedOutGate()
+      ? await untilAborted(fetchExportPolicy(account, owner), cancel)
       : null;
   // A cancelled export is not branded: nothing more is read or fetched for it.
   if (cancel?.aborted) return { branding: null };
-  const current = policy !== null && useAuth.getState().profile === account && !isSignedOutGate();
+  const current = policy !== null && signedInAccount() === account && !isSignedOutGate();
   const choice = brandingChoice(
     current ? policy : null,
-    current && account ? brandingSwitchesFor(account.user_id) : null,
+    current && account ? brandingSwitchesFor(account) : null,
   );
   if (!choice.watermark && !choice.endCard) return { branding: null };
   const dir = await bundledBrandDir();
@@ -1750,6 +1729,8 @@ function segmentFacts(
     width: streamed.output.width,
     height: streamed.output.height,
     sound: streamed.audio !== undefined,
+    // The quality the chip's arguments are built at (`chipVideoArgs`).
+    quality: options.quality ?? "medium",
   };
 }
 
@@ -5224,7 +5205,12 @@ async function prepareRender(
       route?: RouteOutcome;
     }
 > {
-  const r = await loadForRender(ctx, kind, options.mode);
+  const r = await loadForRender(
+    ctx,
+    kind,
+    options.mode,
+    routing && !routing.again ? signInWaitSaid(ctx) : undefined,
+  );
   if (!r.ok) return r;
   const routed = routing && kind === "deliverable" ? decideRoute(ctx, routing.args) : null;
   // A Fast export asks for Fast's encoder, except that a start again on the processor keeps the processor's own and Fast's size, rate and quality.
@@ -5336,6 +5322,14 @@ function requestOf(mode: ExportMode | undefined): ModeRequest {
   return mode === "fast" ? "fast" : mode === "quality" ? "full" : "auto";
 }
 
+/** The Export dialog says the same while its export waits for the check of the saved sign-in, which decides what it carries (art-daddy/backlog#1143). The
+ *  same export is told as for the chip's test: the dialog's own. */
+function signInWaitSaid(ctx: ClientToolContext): ((waiting: boolean) => void) | undefined {
+  return exportVia(ctx) === "menu"
+    ? (waiting) => useExportJob.getState().setCheckingSignIn(waiting)
+    : undefined;
+}
+
 /** An export started from the Export dialog says there while it waits for a chip's test before it is queued (art-daddy/backlog#750): the dialog's own job follows
  *  it then, and the store keeps the words to that moment (store/exportJob.ts `saysCheckingChip`). The chat and MCP have no such line. Only the dialog's own
  *  export is told (prepareRender): a Try again or the app's own restart reads as the menu here, as it does for the Mode row below (its context is the detached
@@ -5422,6 +5416,7 @@ export async function loadForRender(
   ctx: ClientToolContext,
   kind: "deliverable" | "working",
   requestedMode?: ExportMode,
+  onSignInWait?: (waiting: boolean) => void,
 ): Promise<
   | { ok: false; result: Result }
   | {
@@ -5547,7 +5542,14 @@ export async function loadForRender(
 
   let branding: Branding | undefined;
   if (kind === "deliverable") {
-    const b = await exportBranding(ctx.store, ctx.runner, seconds.canvas, ctx.signal, ctx.work);
+    const b = await exportBranding(
+      ctx.store,
+      ctx.runner,
+      seconds.canvas,
+      ctx.signal,
+      ctx.work,
+      onSignInWait,
+    );
     branding = b.branding ?? undefined;
     if (b.warning) extraWarnings.push(b.warning);
   }
