@@ -30,6 +30,8 @@ interface Picture {
   key: boolean;
   size: string;
   header?: string;
+  /** When its packet is read; absent: at its turn. */
+  dts?: number;
 }
 interface Film {
   /** Where the file's own clock starts. */
@@ -95,7 +97,7 @@ function pc(file: {
           if (arg === "-to") to = Number(args[k + 1]);
           if (arg !== "-i") return;
           const end = to;
-          const keys = from(second, file.late).filter((p) => p.key && p.at < end);
+          const keys = from(second, file.late).filter((p) => p.key && (p.dts ?? p.at) < end);
           stretches.push({ second, keys });
           [second, to] = [0, Infinity];
         });
@@ -106,7 +108,7 @@ function pc(file: {
             `#tb ${k}: 1/90000`,
             ...keys
               .map((p) => {
-                const dts = Math.round((p.at - second) * 90000);
+                const dts = Math.round(((p.dts ?? p.at) - second) * 90000);
                 return [k, dts, dts + 120000, 1, 9, p.header ?? p.size];
               })
               .map((row) => row.join(", ")),
@@ -306,6 +308,21 @@ describe("the clips an export gives a graph of their own", () => {
     ];
     const found = await marks(pc({ film: changing, bytes: 1 }).ctx, spans);
     expect(found.map((mark) => mark?.resizes)).toEqual([false, true, false]);
+  });
+
+  it("are found past a clip's end where the export's read still reaches them, pictures being stored ahead of their turn", async () => {
+    const film = filmOf(
+      [
+        { frames: 90, size: "a1" },
+        { frames: 90, size: "b2" },
+      ],
+      0,
+      "1/1",
+    );
+    // At 1 frame a second, B-frames put a key frame two seconds before its turn: the export reads it, and ffmpeg builds its graph again.
+    film.pictures[90].dts = 1;
+    const found = await marks(pc({ film, bytes: 1 }).ctx, [{ from: 0, to: 1.5 }]);
+    expect(found).toEqual([{ ends: null, resizes: false, sameShape: false }]);
   });
 
   it("are not those whose file's header changes and its picture does not", async () => {

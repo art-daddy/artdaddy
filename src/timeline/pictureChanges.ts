@@ -77,8 +77,10 @@ export interface FileFacts {
 export type Shown = Span;
 
 /** How far round a clip its file is read, and how near a change still reaches the clip, in seconds: ffmpeg decodes from the key frame before the clip,
- *  and past its end by the pictures the codec stores ahead of their turn (up to 16). */
+ *  and past its end by the pictures the codec stores ahead of their turn (`aheadOf`). */
 const ROUND_S = 1;
+/** How far past a second ffmpeg decodes pictures shown after it: up to 16 are stored ahead of their turn. */
+const aheadOf = (frame: number): number => Math.max(ROUND_S, 16 * frame);
 /** How far past a clip's end its file's last picture is looked for, in seconds: a packet listing stops at the first picture past its end, and pictures
  *  shown before that one can be stored after it. */
 const PAST_END_S = 3;
@@ -396,9 +398,8 @@ async function readKeyFrames(
     const latest = Math.max(...listed.flatMap((list) => list.seen));
     const changed = listed.flatMap((list) => list.changes);
     if (changed.length === 0) return { ...none(), latest };
-    // A header can change and the picture not (a new level): the key frames round each change are decoded. Up to 16 pictures are stored ahead of
-    // their turn, so the new one is shown at most that much after its header's time.
-    const margin = Math.max(ROUND_S, 16 * frame);
+    // A header can change and the picture not (a new level): the key frames round each change are decoded.
+    const margin = aheadOf(frame);
     const spans = changed.map(({ from, to }) => ({ from, to: to + margin }));
     const decoded = await decode(stretchesToRead(spans));
     if (!decoded) return { ...none(), latest, unsure: spans };
@@ -434,7 +435,8 @@ async function changesIn(
     keys.unsure.some((gap) => gap.from < to + ROUND_S && gap.to > from - ROUND_S);
   const meets = (span: Span): boolean =>
     span.to > span.from &&
-    (untold(span) || keys.changes.some((at) => at > span.from - ROUND_S && at < span.to + ROUND_S));
+    (untold(span) ||
+      keys.changes.some((at) => at > span.from - ROUND_S && at < span.to + aheadOf(facts.frame)));
   const met = spans.filter(meets);
   if (met.length === 0) return { changes: spans.map(() => null), sure };
   const at = (second: number): string => (facts.start + second).toFixed(6);
