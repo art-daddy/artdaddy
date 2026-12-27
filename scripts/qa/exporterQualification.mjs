@@ -9,10 +9,24 @@ import { coldStartFailure } from "./exporterColdStart.mjs";
 // The SHA-256 of a file of any size, read as a stream. Node refuses to read a file of 2 GiB or more into one Buffer
 // (ERR_FS_FILE_TOO_LARGE), and a two-hour export is 3.6 GB: a verification that holds the delivered file in memory
 // cannot judge the longest promise line at all, whatever the product did.
+// The harness asks for every source file at once and each read holds 4 MiB: 2,023 of them held about 8 GB, which the
+// 8 GB computer case counts as the app's memory. So only this many are read at a time.
+const HASHES_AT_ONCE = 4;
+let hashing = 0;
+const waitingToHash = [];
+
 export async function sha256OfFile(filename) {
-  const hash = createHash("sha256");
-  for await (const chunk of createReadStream(filename, { highWaterMark: 4 * 1024 * 1024 })) hash.update(chunk);
-  return hash.digest("hex");
+  if (hashing < HASHES_AT_ONCE) hashing++;
+  else await new Promise((resolve) => waitingToHash.push(resolve));
+  try {
+    const hash = createHash("sha256");
+    for await (const chunk of createReadStream(filename, { highWaterMark: 4 * 1024 * 1024 })) hash.update(chunk);
+    return hash.digest("hex");
+  } finally {
+    const next = waitingToHash.shift();
+    if (next) next();
+    else hashing--;
+  }
 }
 
 // Both picture discriminators ("closer than a blank frame", "closer than the wrong-orientation control") collapse
@@ -185,9 +199,11 @@ export function temporarySpaceFailures(declared, evidence) {
 }
 
 // The estimate the product states is one fact of a question, "Estimated time", in the words people read: the time ("under a minute",
-// "about 4 min", "about 1 h 20 min") and then where it came from, in brackets: "(from earlier exports on this PC)" for a measurement,
-// "(a rough guess from the size of the video: ...)" when nothing like it has run on this PC yet (src/timeline/exportQuestions.ts).
-const MEASURED_ESTIMATE = /Estimated time: (under a minute|about (?:(\d+) min|(\d+) h(?: (\d+) min)?)) \(from earlier exports on this PC\)/;
+// "about 4 min", "about 1 h 20 min") and then where it came from, in brackets: "(from earlier exports on this PC)" for a time enough
+// exports like it measured, "(a rough guess from earlier exports on this PC: ...)" for one only one or two of them measured (both are
+// this PC's own history), and "(a rough guess from the size of the video: ...)" when nothing like it has run on this PC yet
+// (src/timeline/exportQuestions.ts).
+const MEASURED_ESTIMATE = /Estimated time: (under a minute|about (?:(\d+) min|(\d+) h(?: (\d+) min)?)) \((?:a rough guess )?from earlier exports on this PC[):]/;
 const GUESSED_ESTIMATE = /Estimated time: [^\n]*\(a rough guess from the size of the video/;
 
 // A confirmation is the only place the product prints a time estimate. When it prints one it must be the measured

@@ -16,7 +16,7 @@
 //   native render encoder: {"chip":true,"ended":"faulted","final":true,"status":"signal 11"}
 //   native render failed: <why>
 import type { ExportLimit } from "../api/exportVocabulary";
-import { MEMORY_REFUSED, causeOf } from "../api/exportReason";
+import { MEMORY_REFUSED, causeOf, reasonOfError } from "../api/exportReason";
 
 /** How an export's worker ended, as the app process that owns it saw it (stream.rs `EncoderEnd`): `faulted` a crash of its own,
  *  `failed` an error before anything else was stopped (or the app process ended it after the run was stopped for its own end),
@@ -170,4 +170,30 @@ export function outputCapReached(text: string): boolean {
     if (room !== undefined && room > 0 && reached !== undefined && reached >= room) return true;
   }
   return false;
+}
+
+/** How a write says the disk itself is full, under whatever room the app left the export: Windows' errors 112 (ERROR_DISK_FULL) and 39
+ *  (ERROR_HANDLE_DISK_FULL) by their numbers, since Windows words them in the PC's own language, and ENOSPC and EDQUOT in the words the
+ *  app process (Rust) and ffmpeg print for them. A number alone is Windows' only when its line does not carry another system's words for
+ *  it (39 is "Directory not empty" and 112 "Host is down" elsewhere). */
+const DISK_FULL_WORDS =
+  /No space left on device|Dis[ck] quota exceeded|There is not enough space on the disk|The disk is full|\bE(?:NOSPC|DQUOT)\b/i;
+const WINDOWS_DISK_FULL = /\(os error (?:112|39)\)/;
+const NOT_DISK_FULL = /Directory not empty|Host is down/i;
+
+/** Whether a failure's text says a write found the disk full: the physical disk, not the room the app left the export
+ *  (`outputCapReached`). Every failure the app already calls a full disk (exportReason.ts `reasonOfError`, `storage_full`) is one, and so
+ *  are the words above on any line of the text, its workers' lines included. Like the room, it is not one of the limits `limitThatFired`
+ *  reads, and the report files such a failure as it always did. */
+export function diskFullReached(text: string): boolean {
+  const all = String(text ?? "");
+  return (
+    reasonOfError(all) === "storage_full" ||
+    all
+      .split(/\r?\n/)
+      .some(
+        (line) =>
+          DISK_FULL_WORDS.test(line) || (WINDOWS_DISK_FULL.test(line) && !NOT_DISK_FULL.test(line)),
+      )
+  );
 }

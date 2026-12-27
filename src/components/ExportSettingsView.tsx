@@ -108,7 +108,7 @@ export default function ExportSettingsView({
     const now = factsOf(canvas?.width, canvas?.height, canvas?.fps, workload);
     const { choice: chosen, overrides: set } = latest.current;
     const sent = resolveChoice(chosen, set, now, undefined, fastChoice);
-    onStart(payloadFor(chosen, sent.shown, sent.kept, workload && look.offered ? null : "quality"));
+    onStart(payloadFor(chosen, sent.shown, sent.kept, null));
   };
 
   const sizes = sizeEntries(facts);

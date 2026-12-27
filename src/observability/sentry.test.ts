@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import fc from "fast-check";
+import { tokenFor } from "../test/signInKit";
 
 // Stable mock fns (the `mock` prefix lets the hoisted factory reference them and
 // keeps the same instances across vi.resetModules()).
@@ -239,6 +240,27 @@ describe("beforeSend", () => {
     expect(out.extra.model_id).toBe("m");
   });
 
+  // art-daddy/backlog#1115: an error's words can name the person's files.
+  it("takes file names and folders out of what an error says", async () => {
+    vi.stubEnv("VITE_SENTRY_DSN", "https://k@example.com/1");
+    const s = await fresh();
+    s.initSentry();
+    s.identifyUser("qa_account");
+    const beforeSend = (mockInit.mock.calls[0][0] as Any).beforeSend as (e: Any) => Any;
+    const out = beforeSend({
+      message: "could not read C:\\Users\\Zq Jones\\Zq film.mp4: Permission denied",
+      exception: {
+        values: [{ type: "Error", value: "/Users/zq/Zq film.mov: moov atom not found" }],
+      },
+      extra: { where: { at: "/home/zq/Zq films" }, code: 3 },
+      tags: { last: "\\\\Zqnas\\share\\a.wav" },
+    });
+    expect(JSON.stringify(out)).not.toMatch(/zq/i);
+    expect(out.message).toBe("could not read [file].mp4: Permission denied");
+    expect(out.exception.values[0].value).toBe("[file].mov: moov atom not found");
+    expect(out.extra.code).toBe(3);
+  });
+
   // Six of 21 client issues arrived as "<unknown>" with a blank location: a non-Error value
   // handed to captureException. They cost quota and triage and say nothing, so they are
   // dropped before they leave the process.
@@ -276,7 +298,7 @@ describe("beforeSend", () => {
     ).not.toBeNull();
   });
 
-  it("expires unresolved startup errors and bounds the waiting queue", async () => {
+  it("lets startup errors that nobody was named for go after a minute without a person, and bounds the queue", async () => {
     vi.useFakeTimers();
     vi.stubEnv("VITE_SENTRY_DSN", "https://k@example.com/1");
     const sentry = await fresh();
@@ -288,7 +310,11 @@ describe("beforeSend", () => {
       Promise.resolve(beforeSend({ message: `startup ${index}` })),
     );
     await vi.advanceTimersByTimeAsync(60_000);
-    expect(await Promise.all(events)).toEqual(Array(60).fill(null));
+    const sent = await Promise.all(events);
+    expect(sent.slice(0, 50)).toEqual(
+      Array.from({ length: 50 }, (_, index) => ({ message: `startup ${index}` })),
+    );
+    expect(sent.slice(50)).toEqual(Array(10).fill(null));
     sentry.identifyUser("later_account");
   });
 
@@ -324,6 +350,94 @@ describe("beforeSend", () => {
       user: { id: "current_account" },
     });
   });
+});
+
+// The renewal of the saved session already names an account, before the server has said that it is still signed in.
+describe("an error made before its sign-in was confirmed (art-daddy/backlog#224)", () => {
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  /** An app with an error in it, whose editor opened before the check (`early`) or waits for it. The server's answer to
+   *  the check of the session is the test's to give. */
+  async function started(early = true) {
+    vi.stubEnv("VITE_SENTRY_DSN", "https://k@example.com/1");
+    const sentry = await fresh();
+    const { useAuth } = await import("../store/auth");
+    const { setClerkTokenProvider } = await import("../api/auth");
+    const { identityChanged } = await import("../api/identity");
+    const { holdUntilVerified } = await import("../api/sessionGate");
+    let answer!: (status: number) => void;
+    vi.stubGlobal("fetch", (url: string) =>
+      url.endsWith("/auth/verify")
+        ? new Promise<Response>((resolve) => {
+            answer = (status) => resolve(new Response('{"ok":true}', { status }));
+          })
+        : Promise.resolve(new Response("{}", { status: 503 })),
+    );
+    holdUntilVerified();
+    useAuth.setState({ status: "checking", early });
+    sentry.initSentry();
+    mockSetUser.mockClear();
+    const beforeSend = (mockInit.mock.calls[0][0] as Any).beforeSend;
+    let sent: unknown = "waiting";
+    const report = Promise.resolve(beforeSend({ message: "start-up failure" })).then(
+      (event) => (sent = event),
+    );
+    return {
+      beforeSend,
+      identityChanged,
+      report,
+      sent: () => sent,
+      /** The app holds `account`'s session and asks the server about it. */
+      check(account: string): Promise<void> {
+        setClerkTokenProvider(async () => tokenFor(account));
+        const checked = useAuth.getState().verify();
+        sentry.identifyUser(account, `${account}@example.com`);
+        return checked;
+      },
+      answer: (status: number) => answer(status),
+    };
+  }
+
+  it.each([
+    ["is sent with their name once the server confirms them", 200],
+    ["is never sent when the server refuses them", 401],
+  ])("%s, and names nobody before that", async (_, status) => {
+    const editor = await started();
+    const checked = editor.check("user_a");
+    await tick();
+    expect(editor.sent()).toBe("waiting");
+    expect(mockSetUser).not.toHaveBeenCalled();
+    editor.answer(status);
+    await checked;
+    const event = await editor.report;
+    const person = { id: "user_a", email: "user_a@example.com" };
+    if (status === 200) {
+      expect(event).toMatchObject({ message: "start-up failure", user: person });
+      expect(mockSetUser).toHaveBeenLastCalledWith(person);
+    } else {
+      expect(event).toBeNull();
+      expect(mockSetUser).not.toHaveBeenCalledWith(person);
+    }
+  });
+
+  it.each([
+    ["an editor that opened early", true],
+    ["a start that waited", false],
+  ])(
+    "in %s, is not given to someone who signs in before its own account was named: it goes out without a person",
+    async (_, early) => {
+      const editor = await started(early);
+      editor.identityChanged(); // the other person's sign-in link, while the renewal is still out
+      const checked = editor.check("user_b");
+      await tick();
+      editor.answer(200);
+      await checked;
+      expect(await editor.report).toEqual({ message: "start-up failure" });
+      expect(await editor.beforeSend({ message: "their own" })).toMatchObject({
+        user: { id: "user_b" },
+      });
+    },
+  );
 });
 
 // Five testers were using the app while every issue read "0 users affected", because

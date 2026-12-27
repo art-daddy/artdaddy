@@ -71,6 +71,7 @@ import { __setExportFlag } from "../api/exportFlags";
 import { SECTIONS, SHORTCUTS, shortcutLabels } from "../timeline/shortcuts";
 import { useChat } from "../store/chat";
 import { creditWallFromBody } from "../api/creditWall";
+import { identityEpoch } from "../api/identity";
 import { clearUsage, refreshUsage } from "../api/usage";
 import BillingNavigator from "../billing/BillingNavigator";
 import { __resetBillingRequests } from "../billing/returnLink";
@@ -342,8 +343,67 @@ describe("MenuBar", () => {
       whenExportEnds.mockResolvedValue({ state: "done", destPath: "D:/films/alpha.mp4" });
       await startExport();
 
-      await waitFor(() => expect(useExportJob.getState().savedTo).toBe("D:/films/alpha.mp4"));
+      await waitFor(() => expect(useExportJob.getState().savedTo).toBe("D:\\films\\alpha.mp4"));
     });
+
+    // Between the Save As and the tool's answer the queue holds nothing, yet the export is under way: a quit asks first, and its Quit stops the
+    // export here (review round 1 of art-daddy/artdaddy#295). One the queue admitted as it stopped is the quit's to cancel, not the dialog's too.
+    it("holds the export as preparing until the tool answers, and a quit's stop reaches the tool's call", async () => {
+      const { exportsInFlight } = await import("../timeline/exportQueue");
+      const { stopPreparations } = await import("../timeline/exportPreparation");
+      cancelExport.mockClear();
+      let answer: (reply: ToolReply) => void = () => undefined;
+      let signal: AbortSignal | undefined;
+      runTool.mockImplementationOnce(
+        (_name: string, _args: Record<string, unknown>, ctx?: { signal?: AbortSignal }) => {
+          signal = ctx?.signal;
+          return new Promise<ToolReply>((resolve) => (answer = resolve));
+        },
+      );
+      await startExport();
+      await waitFor(() => expect(signal).toBeDefined());
+      expect(exportsInFlight()).toBe(true);
+      const stopped = stopPreparations();
+      expect(signal?.aborted).toBe(true);
+      answer({ ok: true, job_id: "j1", saved_to: "alpha.mp4" });
+      await stopped;
+      expect(exportsInFlight()).toBe(false);
+      await waitFor(() => expect(useExportJob.getState().phase).toBe("cancelled"));
+      expect(cancelExport).not.toHaveBeenCalled();
+    });
+  });
+
+  // An Export pressed before the app's look at the graphics chip has answered waits for that look (art-daddy/backlog#750). With the
+  // dialog closed, the top bar is what is left of the export: it says what the export is waiting for, and goes back to the
+  // export's own progress once the look has answered.
+  it("with the dialog closed, the top bar says the export is waiting for the chip look, then goes back to its progress (art-daddy/backlog#750)", () => {
+    renderBar("/p/test");
+    act(() => {
+      useExportJob.getState().begin(() => {});
+      useExportJob.getState().setCheckingChip(true);
+    });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    const badge = screen.getByRole("button", { name: "export progress" });
+    expect(badge).toHaveTextContent("Checking this PC's graphics chip\u2026");
+
+    act(() => useExportJob.getState().setCheckingChip(false));
+    expect(badge).toHaveTextContent("Exporting\u2026");
+    expect(badge).not.toHaveTextContent("graphics chip");
+  });
+
+  it("with the dialog closed, the top bar says the export is waiting for the sign-in check, then goes back to its progress (art-daddy/backlog#1143)", () => {
+    renderBar("/p/test");
+    act(() => {
+      useExportJob.getState().begin(() => {});
+      useExportJob.getState().setCheckingSignIn(true);
+    });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    const badge = screen.getByRole("button", { name: "export progress" });
+    expect(badge).toHaveTextContent("Checking your sign-in\u2026");
+
+    act(() => useExportJob.getState().setCheckingSignIn(false));
+    expect(badge).toHaveTextContent("Exporting\u2026");
+    expect(badge).not.toHaveTextContent("sign-in");
   });
 
   it("sends the chosen delivery settings, not the defaults", async () => {
@@ -517,6 +577,17 @@ describe("MenuBar", () => {
     expect(screen.getByText(/AI video editor/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
     expect(screen.queryByText(/AI video editor/)).not.toBeInTheDocument();
+  });
+
+  it("Help → About → Open-source licenses shows the licenses in place of About, and Close leaves both", () => {
+    renderBar();
+    fireEvent.click(screen.getByRole("button", { name: "Help" }));
+    fireEvent.click(screen.getByText(`About ${BRAND.displayName}`));
+    fireEvent.click(screen.getByRole("button", { name: "Open-source licenses" }));
+    expect(screen.getByRole("heading", { name: "Open-source licenses" })).toBeInTheDocument();
+    expect(screen.queryByText(/AI video editor/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(screen.queryByRole("heading", { name: "Open-source licenses" })).not.toBeInTheDocument();
   });
 
   // The MCP panel's own Close used to clear another dialog's flag and do nothing: only Esc or a click outside closed it.
@@ -788,6 +859,7 @@ describe("Get more credits beside the profile button", () => {
               requested: 200,
             },
           }),
+          identityEpoch(),
         ),
     );
   }

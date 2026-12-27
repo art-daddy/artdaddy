@@ -106,3 +106,28 @@ export function outputGate(timeline: Timeline): {
     admits: (track, clipKind) => (clipKind === "audio" ? sounds.has(track) : draws.has(track)),
   };
 }
+
+/** How long the OUTPUT is: the last frame that anything actually contributing to it occupies.
+ *
+ *  It used to be the last frame on ANY track. The render plan filters hidden/muted tracks, so the
+ *  two disagreed and the file was padded to the length of material it did not contain: a 15.8s cut
+ *  exported as a 40.8s file, 25 seconds of it black, because a hidden track still ran to 40.8s. The
+ *  user's workaround was to delete the track rather than hide it.
+ *
+ *  Same gate the compositor uses, so hiding a lane cannot change the picture and the length by two
+ *  different rules again. Deliberately does NOT consult `clipPlays`: `suppressClip` sets the same
+ *  `disabled` flag for a purely technical reason (a source with no audio stream, which ffmpeg would
+ *  otherwise reject), and reading it here made a normal export come out zero-length. A clip the USER
+ *  disabled at the tail therefore still sets the length — a residual, and the smaller of the two. */
+export function canvasDuration(timeline: Timeline): number {
+  const gate = outputGate(timeline);
+  let end = 0;
+  for (const t of gate.tracks) {
+    for (const c of t.clips ?? []) {
+      if (!gate.admits(t, String(c.kind ?? "video"))) continue;
+      const to = Number(c.timeline_out);
+      if (!Number.isNaN(to)) end = Math.max(end, to);
+    }
+  }
+  return end;
+}

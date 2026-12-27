@@ -282,8 +282,8 @@ export function askFor(
     : { kind: "b", figure: null };
 }
 
-/** What `onStart` is handed. The shown values are the sent values. Quality sends no route, so its object is the 0.28.0 one key for key (`qualityMode` is what 0.28.0 sends as `mode` where no Mode
- *  row is drawn: "quality" until the app's look has answered, else null so the app decides). Fast sends the route with the explicit flags and leaves `mode` to the app. `overrides` are the clamped ones. */
+/** What `onStart` is handed. The shown values are the sent values. Quality sends no route, so its object is the 0.28.0 one key for key (`qualityMode` is what is sent as `mode` where no Mode row is
+ *  drawn: the view sends null, so the app decides however early Export is pressed, art-daddy/backlog#750). Fast sends the route with the explicit flags and leaves `mode` to the app. `overrides` are the clamped ones. */
 export function payloadFor(
   choice: Choice,
   shown: Levers,

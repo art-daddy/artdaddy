@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 
+import { identityEpoch } from "../api/identity";
 import type { ProjectListEntry } from "../api/types";
 import { BRAND } from "../brand";
 import { onOsDragOver, onOsDrop, webOwnsFileDrops } from "../lib/osDrop";
@@ -79,10 +80,10 @@ export default function ProjectPicker() {
   const requestSeq = useRef(0);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  // A prompt being started goes with its project, so it is no longer a draft; one that could not start is again.
+  // A prompt being started stays a draft until its project has it (`start`): Home can be made again before that.
   useEffect(() => {
-    keepHomeDraft(busy ? { text: "", footage: [], aspect } : { text, footage, aspect });
-  }, [busy, text, footage, aspect]);
+    keepHomeDraft({ text, footage, aspect });
+  }, [text, footage, aspect]);
 
   useEffect(() => {
     void refresh();
@@ -127,6 +128,7 @@ export default function ProjectPicker() {
     const prompt = text.trim();
     if (!prompt || busy) return;
     const request = ++requestSeq.current;
+    const identity = identityEpoch();
     setBusy(true);
     setError(null);
     let createdId: string | null = null;
@@ -135,8 +137,9 @@ export default function ProjectPicker() {
       if (request !== requestSeq.current) return;
       createdId = p.id;
       // The footage comes in once the project is open, and the prompt goes out after it (ChatView).
-      setFirstPrompt(p.id, prompt, footage);
+      setFirstPrompt(p.id, prompt, footage, identity);
       await switchTo(p.id);
+      keepHomeDraft({ text: "", footage: [], aspect });
     } catch (e) {
       if (createdId) discardFirstPrompt(createdId);
       if (request !== requestSeq.current) return;

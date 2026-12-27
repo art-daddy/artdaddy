@@ -8,6 +8,7 @@ import { ProjectStoreAccess, joinPath, type FsLike, type MediaProbe } from "./st
 import { __resetExportFlags, __setExportFlag } from "../api/exportFlags";
 import { resetImportBatches, withImportBatch } from "../store/importJobs";
 import { registerTestDocument, resetTestDocuments } from "../test/timelineKit";
+import { appleDoubleBytes } from "../test/appleDoubleFixture";
 import { doRedo, doUndo, loadTimeline, replaceTimeline } from "../timeline/engine";
 import { emptyTimeline, type Timeline } from "../timeline/model";
 import { validateTimeline } from "../timeline/validate";
@@ -559,6 +560,9 @@ describe("delete", () => {
   });
   const DROPPED =
     "transition_in removed from clip 'c2' on track 'v' (crossfade, 15 frames): no clip comes before it on that track now";
+  // art-daddy/backlog#1109: and c2 stays where it was, so the picture is black before it now.
+  const BLACK =
+    "new gap on main track v: frames 0-30 (30 frames of black, 1 s), between the start of the timeline and clip 'c2'";
   it("a cascade that removes the clip a crossfade comes from drops the crossfade and says so (bare store)", async () => {
     const fs = new MockFs();
     seedClipFile(fs);
@@ -566,7 +570,7 @@ describe("delete", () => {
     const r = await runLib(ctxWith(fs), { action: "delete", id: "media_x" });
     expect(r.ok).toBe(true);
     expect(r.removed_clips).toBe(1);
-    expect(r.notes).toEqual([DROPPED]);
+    expect(r.notes).toEqual([DROPPED, BLACK]);
     const tl = JSON.parse(await fs.readTextFile(joinPath(DIR, "internals/timeline.json")));
     expect(tl.tracks[0].clips.map((c: Any) => c.id)).toEqual(["c2"]);
     expect(tl.tracks[0].clips[0].transition_in).toBeUndefined();
@@ -581,7 +585,7 @@ describe("delete", () => {
     await replaceTimeline(store, crossfaded());
     const del = await runLib(ctxWith(fs), { action: "delete", id: "media_x" });
     expect(del.ok).toBe(true);
-    expect(del.notes).toEqual([DROPPED]);
+    expect(del.notes).toEqual([DROPPED, BLACK]);
     const after = await loadTimeline(store);
     expect((after.tracks[0].clips ?? []).map((c) => c.id)).toEqual(["c2"]);
     expect(after.tracks[0].clips?.[0].transition_in).toBeUndefined();
@@ -1612,6 +1616,23 @@ describe("rescan", () => {
     expect(await fs.exists(joinPath(DIR, "library/raw.mp4"))).toBe(false);
     const cat = await readCat(fs);
     expect(cat.clips.map((c: Any) => c.id)).toEqual([id]);
+  });
+  // art-daddy/backlog#746: a project kept on a card or a shared drive and opened on a Mac gets a hidden `._` file
+  // beside each of its videos; the rescan took each for a new clip and renamed it to its hash, so its name no longer told.
+  it("leaves a Mac's hidden companion file in the library folder alone: no row, and not renamed", async () => {
+    const fs = new MockFs();
+    seed(fs, { clips: [] });
+    const bytes = new Uint8Array([10, 20, 30]);
+    fs.setBytes(joinPath(DIR, "library/raw.mp4"), bytes);
+    fs.setBytes(joinPath(DIR, "library/._raw.mp4"), appleDoubleBytes());
+    fs.setBytes(joinPath(DIR, "library/copied.mov"), appleDoubleBytes());
+    const id = await mediaId(bytes);
+    const r = await runLib(ctxWith(fs), { action: "rescan" });
+    expect(r.ok).toBe(true);
+    expect(r.added).toEqual([id]);
+    expect((await readCat(fs)).clips.map((c: Any) => c.id)).toEqual([id]);
+    expect(await fs.exists(joinPath(DIR, "library/._raw.mp4"))).toBe(true);
+    expect(await fs.exists(joinPath(DIR, "library/copied.mov"))).toBe(true);
   });
   it("removes a duplicate when the canonical file already exists", async () => {
     const fs = new MockFs();

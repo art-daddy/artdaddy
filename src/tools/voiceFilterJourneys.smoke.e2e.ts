@@ -271,7 +271,7 @@ beforeAll(async () => {
   installE2EDocuments();
   soup = speak(SOUP, "soup");
   soupVoice = voice(soup);
-});
+}, 180_000);
 afterAll(async () => {
   if (hadStorage) Object.defineProperty(globalThis, "localStorage", hadStorage);
   else delete (globalThis as Record<string, unknown>).localStorage;

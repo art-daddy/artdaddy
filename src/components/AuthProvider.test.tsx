@@ -78,6 +78,7 @@ vi.mock("../store/auth", async () => {
   return {
     useAuth,
     isSignedOutGate: actual.isSignedOutGate,
+    holdSignInCheck: () => () => undefined,
     authBypassed: () => mocks.bypassed ?? actual.authBypassed(),
   };
 });

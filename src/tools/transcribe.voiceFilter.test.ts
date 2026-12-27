@@ -1405,3 +1405,34 @@ describe("a one-word answer, through the filter as the app runs it (round 2, ite
     expect(t).toMatchObject({ words: [], language: null, voice: { found: false, spans: [] } });
   });
 });
+
+describe("a transcript the filter heard answers a request in the language it was heard in (art-daddy/backlog#150)", () => {
+  const languageOf = (args: readonly string[]): string => args[args.indexOf("-l") + 1];
+
+  it("a file in which the filter heard no voice answers a request in any language: nothing runs again", async () => {
+    const r = rig(patched(NO_VOICE));
+    const src = freshSrc();
+    await runWhisper(r.ctx, src);
+    expect(r.launches).toHaveLength(1);
+    const t = await runWhisper(r.ctx, src, "small", "hi");
+    expect(t).toMatchObject({ words: [], language: null, voice: { found: false, spans: [] } });
+    expect(r.launches).toHaveLength(1);
+  });
+
+  it("the words it heard as English answer a request in English, never one in Spanish; with the switch off, not even English", async () => {
+    const r = rig(patched(SPOKEN, DECODED));
+    const src = freshSrc();
+    const heard = await runWhisper(r.ctx, src);
+    expect(words(heard), "premise: it heard words").not.toEqual([]);
+    const ran = r.launches.length;
+    expect(words(await runWhisper(r.ctx, src, "small", "en"))).toEqual(words(heard));
+    expect(r.launches).toHaveLength(ran);
+    await runWhisper(r.ctx, src, "small", "es");
+    expect(r.launches.slice(ran).map(languageOf)).toContain("es");
+    // The switch is the way back to the transcripts made before the filter: what the filter heard answers nothing then.
+    __setExportFlag("speech_voice_filter", false);
+    const before = r.launches.length;
+    await runWhisper(r.ctx, src, "small", "en");
+    expect(r.launches.slice(before).map(languageOf)).toContain("en");
+  });
+});

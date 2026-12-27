@@ -393,7 +393,6 @@ async function main() {
         "naming the language the background heard also answers at once (under 5 s)",
         tEn < 5000,
         `${tEn} ms`,
-        "art-daddy/backlog#150: Captions asked for in a named language transcribe the clip again although the background already transcribed it",
       );
       const t1 = Date.now();
       const tr = (await mcp.call("get_transcript", {})).json;

@@ -185,7 +185,7 @@ describe("what Export hands over when nothing was changed", () => {
   it.each(PROJECTS)(
     "$name: the project as it is, at Medium, and the app decides how",
     async (p) => {
-      // the open project's canvas, and no workload: nothing was asked of the app, so Quality is what is sent
+      // the open project's canvas, and no workload: nothing was asked of the app, and the export decides for itself (art-daddy/backlog#750)
       setCanvas(p.width, p.height, p.fps);
       const open = mount(null);
       await settle();
@@ -195,7 +195,7 @@ describe("what Export hands over when nothing was changed", () => {
         resolution: "source",
         quality: "medium",
         fps: null,
-        mode: "quality",
+        mode: null,
       });
       open.unmount();
 
@@ -213,7 +213,7 @@ describe("what Export hands over when nothing was changed", () => {
     },
   );
 
-  it("with no project at all: the same, on Quality", async () => {
+  it("with no project at all: the same, and the app decides how", async () => {
     const view = mount(null);
     await settle();
     await view.user.click(exportButton());
@@ -221,7 +221,7 @@ describe("what Export hands over when nothing was changed", () => {
       resolution: "source",
       quality: "medium",
       fps: null,
-      mode: "quality",
+      mode: null,
     });
   });
 });
@@ -351,7 +351,7 @@ describe("what Export hands over once the person has picked", () => {
   ];
 
   describe.each([
-    ["no workload was given", false, "quality"],
+    ["no workload was given", false, null],
     ["the app has answered and offers nothing to choose", true, null],
   ] as const)("%s", (_look, withWorkload, mode) => {
     it.each(CASES)("$name", async (c) => {
@@ -380,7 +380,7 @@ describe("what Export hands over once the person has picked", () => {
       resolution: "1080p",
       quality: "low",
       fps: 30,
-      mode: "quality",
+      mode: null,
     });
   });
 });
@@ -436,7 +436,7 @@ describe("what Export does at the click", () => {
   });
 });
 
-describe("what Export hands over as `mode`: the app's look decides, exactly as 0.28.0 does", () => {
+describe("what Export hands over as `mode`: always the app's (null), however early Export is pressed (art-daddy/backlog#750)", () => {
   const PROJECT = workloadOf(1080, 1920, 30);
   const click = async (view: Mounted) => {
     await view.user.click(exportButton());
@@ -449,21 +449,21 @@ describe("what Export hands over as `mode`: the app's look decides, exactly as 0
     expect((await click(view)).mode).toBeNull();
   });
 
-  it("sends Quality while the app's answer has not come, and while it never will", async () => {
+  it("leaves it to the app while the app's answer has not come, and while it never will: the export looks for itself", async () => {
     vi.mocked(decideExportEncoder).mockImplementation(() => new Promise(() => undefined));
     const view = mount(PROJECT);
     await settle();
-    expect((await click(view)).mode).toBe("quality");
+    expect((await click(view)).mode).toBeNull();
   });
 
-  it("sends Quality when the look failed: nobody was offered anything", async () => {
+  it("leaves it to the app when the look failed: the export looks again for itself", async () => {
     vi.mocked(decideExportEncoder).mockImplementation(async () => Promise.reject(new Error("no")));
     const view = mount(PROJECT);
     await settle();
-    expect((await click(view)).mode).toBe("quality");
+    expect((await click(view)).mode).toBeNull();
   });
 
-  it("sends Quality for an answer that was made for other settings, until the app has answered for these", async () => {
+  it("leaves it to the app for an answer that was made for other settings too", async () => {
     vi.mocked(decideExportEncoder)
       .mockImplementationOnce(async () => decision())
       .mockImplementation(() => new Promise(() => undefined));
@@ -472,7 +472,7 @@ describe("what Export hands over as `mode`: the app's look decides, exactly as 0
     expect((await click(view)).mode).toBeNull();
     await choose(view, "quality", "High");
     await settle();
-    expect((await click(view)).mode).toBe("quality");
+    expect((await click(view)).mode).toBeNull();
   });
 
   it("asks the app about the shown settings, and again when they change", async () => {
@@ -494,7 +494,7 @@ describe("what Export hands over as `mode`: the app's look decides, exactly as 0
     expect(asked?.request).toBe("auto");
   });
 
-  it("does not choose for the person while the Graphics chip row has not answered, and does once it has", async () => {
+  it("leaves it to the app while the Graphics chip row has not answered, and once it has", async () => {
     // the app wants a Mode row (a chip proved itself) and the chip row's own first look is out
     let answer!: (resources: Resources) => void;
     const gate = new Promise<Resources>((resolve) => (answer = resolve));
@@ -502,7 +502,7 @@ describe("what Export hands over as `mode`: the app's look decides, exactly as 0
     vi.mocked(decideExportEncoder).mockImplementation(async () => wantsRow());
     const view = mount(PROJECT);
     await settle();
-    expect((await click(view)).mode).toBe("quality");
+    expect((await click(view)).mode).toBeNull();
     await act(async () => answer(resourcesWith([])));
     await settle();
     expect((await click(view)).mode).toBeNull();
@@ -666,7 +666,7 @@ describe("a project that shrinks while the view is open", () => {
     act(() => setCanvas(...c.to));
     await view.user.click(exportButton());
     const sent = sentBy(view.onStart);
-    expect(sent).toStrictEqual({ ...c.sent, quality: "medium", mode: "quality" });
+    expect(sent).toStrictEqual({ ...c.sent, quality: "medium", mode: null });
     neverAtOrAbove(sent, c.to);
   });
 
@@ -680,7 +680,7 @@ describe("a project that shrinks while the view is open", () => {
       button.click();
     });
     const sent = sentBy(view.onStart);
-    expect(sent).toStrictEqual({ ...c.sent, quality: "medium", mode: "quality" });
+    expect(sent).toStrictEqual({ ...c.sent, quality: "medium", mode: null });
     neverAtOrAbove(sent, c.to);
   });
 
@@ -694,7 +694,7 @@ describe("a project that shrinks while the view is open", () => {
       expect(box("resolution")).toHaveValue(c.sent.resolution === "source" ? "source" : c.shows);
       expect(box("frame rate")).toHaveValue(c.sent.fps === null ? "" : String(c.sent.fps));
       await view.user.click(exportButton());
-      expect(sentBy(view.onStart)).toStrictEqual({ ...c.sent, quality: "medium", mode: "quality" });
+      expect(sentBy(view.onStart)).toStrictEqual({ ...c.sent, quality: "medium", mode: null });
     },
   );
 
@@ -713,7 +713,7 @@ describe("a project that shrinks while the view is open", () => {
       resolution: "1080p",
       quality: "high",
       fps: 30,
-      mode: "quality",
+      mode: null,
     });
   });
 
@@ -731,7 +731,7 @@ describe("a project that shrinks while the view is open", () => {
       resolution: "source",
       quality: "low",
       fps: null,
-      mode: "quality",
+      mode: null,
     });
   });
 });

@@ -3,11 +3,13 @@
 // card reads this: the reply itself is left as it is, so the model, and a program over MCP, still read both.
 //
 // Where a reply carries a sentence of its own for the person, that sentence is what the card shows: a refusal for credits
-// (the case it was written for, or the words the agent is given to say, lib/outOfCredits.ts), an expired session and a
-// rate limit (each producer writes the phrase below, which marks it). Any other reply keeps its sentences up to the first
-// direction to the model, and of that sentence what comes before the direction when that is a statement of its own. A
-// direction is one the app writes, word for word (lib/forTheModel.ts): what the person named or wrote, a file's name or
-// a prompt a provider quotes, is theirs whatever its capitals ("REEL (NOT GRADED).mov").
+// (the case it was written for, or the words the agent is given to say, lib/outOfCredits.ts, as a refusal made now gives
+// them: art-daddy/backlog#1001), an expired session and a rate limit (each producer writes the phrase below, which marks
+// it). Any other reply keeps its sentences up to the first direction to the model, and of that sentence what comes
+// before the direction when that is a statement of its own. A direction is one the app writes, word for word
+// (lib/forTheModel.ts): what the person named or wrote, a file's name or a prompt a provider quotes, is theirs whatever
+// its capitals ("REEL (NOT GRADED).mov").
+import { wordedNow } from "../api/usage";
 import { SHOUTED_FACTS, firstDirection } from "./forTheModel";
 import { isCreditRefusal, isOutOfCredits, outOfCreditsHeadline, wordsToSay } from "./outOfCredits";
 
@@ -36,7 +38,8 @@ const STATEMENT_END = /[:;]\s|\s[\u2014\u2013]\s/g;
 export function forThePerson(error: string, tool?: string): string | null {
   let text = error.trim();
   if (tool && text.startsWith(`${tool}: `)) text = text.slice(tool.length + 2).trim();
-  const words = isCreditRefusal(text) ? wordsToSay(text) : null;
+  // A saved refusal gives the words to say for the billing state and the subscription now; its case is read as saved.
+  const words = isCreditRefusal(text) ? wordsToSay(wordedNow(text)) : null;
   if (words) return finished(words);
   if (isOutOfCredits(text)) return outOfCreditsHeadline(text);
   for (const [told, said] of SAID_FOR) if (text.includes(told)) return said;

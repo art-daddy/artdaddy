@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
+import fs from "node:fs";
 import { mkdtemp, open, readFile, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
+import { syncBuiltinESMExports } from "node:module";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -15,9 +18,9 @@ import {
   photoSamples, sha256OfFile, temporarySpaceFailures,
 } from "./exporterQualification.mjs";
 import { coldStartFailure } from "./exporterColdStart.mjs";
-import { freeLoopbackPort, qaServerOptionsForRun } from "./exporterVite.mjs";
-import { startRecovery } from "./exporterRecovery.mjs";
-import { BLACK_TAIL_PHOTO_PICTURES, REAL_ALLOWANCE_BYTES, REAL_CAPTION_SAMPLES, REAL_COLD_MESSAGE, REAL_MEASURED_MESSAGE, REAL_PHONE_PICTURES, REAL_PHOTO_PICTURES,
+import { freeLoopbackPort, listenOnFreePort, qaServerOptionsForRun } from "./exporterVite.mjs";
+import { crashOwned, startRecovery } from "./exporterRecovery.mjs";
+import { BLACK_TAIL_PHOTO_PICTURES, REAL_ALLOWANCE_BYTES, REAL_CAPTION_SAMPLES, REAL_COLD_MESSAGE, REAL_FEW_MESSAGE, REAL_MEASURED_MESSAGE, REAL_PHONE_PICTURES, REAL_PHOTO_PICTURES,
   REAL_WEB_PICTURES, STILL_PHOTO_PICTURES } from "./exporterQualification.fixtures.mjs";
 
 const library = JSON.parse(await readFile(new URL("./exporterPromiseCases.json", import.meta.url), "utf8"));
@@ -427,6 +430,9 @@ test("the estimate parser follows the text the product prints", () => {
   assert.ok(REAL_COLD_MESSAGE.includes(`Estimated time: ${RECORDED_TIME} (a rough guess from the size of the video`), "the recorded cold confirmation no longer states its time this way");
   assert.deepEqual(estimateFacts([{ message: REAL_MEASURED_MESSAGE }]), { provided: true, minutes: 25, guessStated: false });
   assert.deepEqual(estimateFacts([{ message: REAL_COLD_MESSAGE }]), { provided: false, minutes: null, guessStated: true });
+  // A time from only one or two exports like it is this PC's own history said as a rough guess: stated, and not the cold guess.
+  assert.ok(REAL_FEW_MESSAGE.includes(`Estimated time: ${RECORDED_TIME} (a rough guess from earlier exports on this PC:`), "the recorded few-exports confirmation no longer states its time this way");
+  assert.deepEqual(estimateFacts([{ message: REAL_FEW_MESSAGE }]), { provided: true, minutes: 25, guessStated: false });
   assert.deepEqual(estimateFacts([{ message: measured("under a minute") }]), { provided: true, minutes: 0, guessStated: false });
   assert.deepEqual(estimateFacts([{ message: measured("about 1 h 20 min") }]), { provided: true, minutes: 80, guessStated: false });
   assert.deepEqual(estimateFacts([{ message: measured("about 2 h") }]), { provided: true, minutes: 120, guessStated: false });
@@ -452,6 +458,12 @@ const estimates = (estimate = silent(), first = cold()) => ({ version: 1, cold: 
 test("an honest cold export followed by a repeated export with a measured estimate qualifies, silent or prompted", () => {
   for (const first of [cold(), coldSilent()])
     for (const second of [silent(), prompted()]) assert.deepEqual(estimateFailures(estimates(second, first)), []);
+  // After one earlier export the product calls its time a rough guess from this PC's exports: it said the estimate it had.
+  const fromOne = { ...prompted(), preflight: [{ message: REAL_FEW_MESSAGE, warning: false }] };
+  assert.deepEqual(estimateFailures(estimates(fromOne)), []);
+  // A cold export that claims this PC's history, even as a rough guess, still claims what it has not got.
+  const claimedFew = { ...cold(), preflight: [{ message: REAL_FEW_MESSAGE, warning: false }] };
+  assert.ok(estimateFailures(estimates(silent(), claimedFew)).includes("cold: a measured estimate was claimed without comparable local history"));
 });
 
 test("a repeated export that raised a confirmation must have said the estimate it had", () => {
@@ -603,6 +615,7 @@ test("the native harness serves its page with those options and carries no priva
   const source = await readFile(new URL("./exporterNative.mjs", import.meta.url), "utf8");
   assert.match(source, /server: await qaServerOptionsForRun\(\),/);
   assert.doesNotMatch(source, /server: \{ host: "127\.0\.0\.1"/);
+  assert.doesNotMatch(source, /vite\.listen\(/, "the harness must listen through listenOnFreePort");
 });
 
 // Vite 5.4 reads a configured port of 0 as "not set" and serves on 5173, so every run once shared one page origin, and with it any
@@ -642,6 +655,59 @@ test("the free-port pick never returns a port that is already held", async () =>
     }
   } finally {
     for (const server of held) await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+// Windows keeps port ranges for itself, so a port that was free when it was picked can be refused when the server listens.
+test("a page server that is refused a port starts again on another one, and names the ports when none will do", async () => {
+  const refusing = (refusal) => {
+    const asked = [];
+    return { asked, listen: async (port) => { asked.push(port); const error = refusal(port, asked.length); if (error) throw error; } };
+  };
+  const denied = (port) => Object.assign(new Error(`listen EACCES: permission denied 127.0.0.1:${port}`), { code: "EACCES" });
+  // What Vite 5.4 throws for a taken port when strictPort is on: no code.
+  const taken = (port) => new Error(`Port ${port} is already in use`);
+
+  // A port already refused is not tried again, even when the pick returns it.
+  const picks = [40_000, 40_001, 40_001, 40_002];
+  const twice = refusing((port, attempt) => attempt === 1 ? denied(port) : attempt === 2 ? taken(port) : null);
+  assert.equal(await listenOnFreePort(twice, 40_000, async () => picks.shift()), 40_002);
+  assert.deepEqual(twice.asked, [40_000, 40_001, 40_002]);
+
+  let next = 50_000;
+  const always = refusing(denied);
+  await assert.rejects(listenOnFreePort(always, 50_000, async () => ++next), /refused: 50000, 50001, 50002, 50003, 50004, 50005 \(listen EACCES/);
+  assert.equal(always.asked.length, 6);
+
+  // A pick that only ever returns the refused port ends as well.
+  let same = 0;
+  const once = refusing(denied);
+  await assert.rejects(listenOnFreePort(once, 40_000, async () => { assert.ok(++same < 50, "it went on picking"); return 40_000; }), /refused: 40000 \(listen EACCES/);
+  assert.deepEqual(once.asked, [40_000]);
+
+  const broken = refusing(() => Object.assign(new Error("listen EINVAL"), { code: "EINVAL" }));
+  await assert.rejects(listenOnFreePort(broken, 40_000), /listen EINVAL/);
+  assert.deepEqual(broken.asked, [40_000]);
+});
+
+test("a real Vite server whose port is taken serves on another one", async () => {
+  // How to end each thing, noted as soon as it exists.
+  const ends = [];
+  try {
+    const holder = net.createServer();
+    await new Promise((resolve) => holder.listen(0, "127.0.0.1", resolve));
+    ends.push(() => new Promise((resolve) => holder.close(resolve)));
+    const held = holder.address().port;
+    const root = await mkdtemp(path.join(os.tmpdir(), "exporter-vite-"));
+    ends.push(() => rm(root, { recursive: true, force: true }));
+    await writeFile(path.join(root, "index.html"), "<!doctype html><title>qa</title>");
+    const server = await createServer({ root, configFile: false, logLevel: "silent", server: { ...(await qaServerOptionsForRun()), port: held } });
+    ends.push(() => server.close());
+    const port = await listenOnFreePort(server, held);
+    assert.notEqual(port, held);
+    assert.equal(server.httpServer.address().port, port);
+  } finally {
+    for (const end of ends.reverse()) await end();
   }
 });
 
@@ -714,8 +780,22 @@ test("the harness page queues a promise pass as the Export dialog queues its exp
 
 test("the native proof's source set names every harness module a run depends on", async () => {
   const source = await readFile(new URL("./exporterNative.mjs", import.meta.url), "utf8");
-  for (const name of ["exporterVite.mjs", "exporterColdStart.mjs", "exporterQualification.mjs", "exporterConformance.ts", "exporterHistory.ts"])
+  for (const name of ["exporterVite.mjs", "exporterRecovery.mjs", "exporterColdStart.mjs", "exporterQualification.mjs", "exporterConformance.ts", "exporterHistory.ts"])
     assert.ok(source.includes(`"scripts/qa/${name}"`), `${name} is missing from the proof's source set`);
+});
+
+test("a crash is over only when the instance and every process it is about have ended, and a kill that leaves one is no crash", async () => {
+  const [child, app] = [0, 1].map(() => spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" }));
+  const bounds = { endMs: 300, pollMs: 10 };
+  try {
+    await assert.rejects(crashOwned(child, [app.pid], () => {}, bounds), new RegExp(`No crash: the instance and process ${app.pid} still ran`));
+    const late = await crashOwned(child, [app.pid], () => { child.kill("SIGKILL"); setTimeout(() => app.kill("SIGKILL"), 400); }, { endMs: 10_000, pollMs: 10 });
+    assert.ok(late.endedAfterMs >= 390, `the crash was over ${late.endedAfterMs} ms after the kill, before its app had ended`);
+    assert.throws(() => process.kill(app.pid, 0), { code: "ESRCH" });
+    const other = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+    try { await assert.rejects(crashOwned(other, [process.pid], () => other.kill("SIGKILL"), bounds), new RegExp(`No crash: process ${process.pid} still ran`)); }
+    finally { other.kill("SIGKILL"); }
+  } finally { for (const process of [child, app]) process.kill("SIGKILL"); }
 });
 
 // The recovery instance that exited 0 a moment after starting, in two of sixteen back-to-back pilots on 2026-10-23, was the single-instance
@@ -817,6 +897,40 @@ test("a file past Node's 2 GiB read limit is still hashed, and a plain read of t
     oracle.update(Buffer.alloc(3));
     assert.equal(await sha256OfFile(file), oracle.digest("hex"));
   });
+});
+
+// The timeout fails a limit that never gives a place back, which would otherwise wait for ever.
+test("however many files are asked for at once, only a few are open and held in memory at a time", { timeout: 20_000 }, async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "artdaddy-hash-many-"));
+  const createReadStream = fs.createReadStream;
+  let open = 0, peak = 0;
+  try {
+    const files = await Promise.all(Array.from({ length: 40 }, async (_, index) => {
+      const file = path.join(root, `${index}.rs`);
+      const bytes = randomBytes(100 + index);
+      await writeFile(file, bytes);
+      return { file, sha256: createHash("sha256").update(bytes).digest("hex") };
+    }));
+    fs.createReadStream = (...args) => {
+      const stream = createReadStream(...args);
+      peak = Math.max(peak, ++open);
+      let done = false;
+      const close = () => { if (!done) { done = true; open--; } };
+      return stream.once("end", close).once("error", close);
+    };
+    syncBuiltinESMExports();
+    assert.deepEqual(await Promise.all(files.map(({ file }) => sha256OfFile(file))), files.map(({ sha256 }) => sha256));
+    assert.ok(peak <= 4, `${peak} files open at once, 4 MiB of buffer each`);
+    // A file that cannot be read gives its place back, or a few of them would leave every later one waiting for ever.
+    const missing = Array.from({ length: 9 }, (_, index) => path.join(root, `missing-${index}`));
+    const outcomes = await Promise.allSettled([...missing, files[0].file].map((file) => sha256OfFile(file)));
+    assert.deepEqual(outcomes.map((outcome) => outcome.status), [...missing.map(() => "rejected"), "fulfilled"]);
+    assert.equal(outcomes.at(-1).value, files[0].sha256);
+  } finally {
+    fs.createReadStream = createReadStream;
+    syncBuiltinESMExports();
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 // Every `name(` call in a source text with its top-level arguments as written, so a conformance check reads the real call sites

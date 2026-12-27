@@ -105,7 +105,13 @@ const BREAKS: ReadonlyArray<[SegmentRefusal, Partial<SegmentFacts>]> = [
   ["slideshow", { fps: 1, canvasFps: 1, outFps: 1 }],
   // The chip smoke's 4K projects at one frame a second: two clips of 31 s in two parts, delivered at 480p.
   ["slideshow", { fps: 1, canvasFps: 1, outFps: 1, frames: 62, parts: 2, width: 854, height: 480 }],
+  // Half an hour of 8K: past both counts of the scratch.
   ["scratch", { width: 7680, height: 4320, frames: 30 * 60 * 30 }],
+  // Half an hour of 4K on Medium: within the measured count (9.5 GB), past 0.32.x's (18.2 GB), which for now is held too (review of #257
+  // round 1, F2 and F3).
+  ["scratch", { width: 3840, height: 2160, frames: 30 * 60 * 30 }],
+  // 50 minutes of HD on High: within 0.32.x's count (9.3 GB), past the measured one (25.1 GB).
+  ["scratch", { width: 1920, height: 1080, quality: "high", frames: 30 * 60 * 50 }],
 ];
 
 /** Every way the processor's file fails a condition of its own (art-daddy/backlog#606), from X264, with the word the rule must give for it. */
@@ -156,6 +162,16 @@ const anyFactsArb: fc.Arbitrary<SegmentFacts> = fc.record({
   quality: fc.constantFrom(...QUALITIES),
 });
 
+/** Whether 0.32.x's count of the scratch holds the export (staging 495cc387), written out: its picture once at 0.3 bits a delivered pixel and
+ *  its lossless sound at 768,000 bytes a second, against 12 GB. Until a restart in one piece exports the version captured at Export and an
+ *  export queued behind a segmented one cannot start with less room than its parts leave (review of #257 round 1, F2 and F3), an export is
+ *  segmented only when this holds it too. */
+function within032Count(facts: SegmentFacts): boolean {
+  const picture = (facts.frames * facts.width * facts.height * 0.3) / 8;
+  const sound = facts.sound ? (facts.frames / facts.fps) * 768_000 : 0;
+  return Math.ceil(picture + sound) <= 12_000_000_000;
+}
+
 /** An export the design admits, of any whole rate from 4 frames a second, length over a minute, picture, number of parts, sound and quality:
  *  the AMD chip's file on any PC, or the processor's on four threads on a PC with 16 logical processors or more, at 1080p's pixels or fewer. */
 const admittedArb: fc.Arbitrary<SegmentFacts> = fc
@@ -182,6 +198,7 @@ const admittedArb: fc.Arbitrary<SegmentFacts> = fc
   .filter(
     (facts) =>
       segmentScratchBytes(facts) <= SEGMENT_SCRATCH_BYTES &&
+      within032Count(facts) &&
       (facts.encoder === "chip" || facts.width * facts.height <= 1920 * 1080),
   );
 
@@ -223,7 +240,8 @@ function admitted(facts: SegmentFacts): boolean {
     facts.outFps === facts.fps &&
     // Not a slideshow: 4 frames a second or more, as the project states its rate (the owner's choice of 11 Dec 2026).
     facts.canvasFps >= 4 &&
-    segmentScratchBytes(facts) <= SEGMENT_SCRATCH_BYTES
+    segmentScratchBytes(facts) <= SEGMENT_SCRATCH_BYTES &&
+    within032Count(facts)
   );
 }
 
@@ -270,6 +288,17 @@ describe("which exports are drawn in segments", () => {
       }),
       { numRuns: 2000 },
     );
+  });
+
+  it("segments nothing 0.32.x's count keeps in one piece, for now (review of #257 round 1, F2 and F3)", () => {
+    for (const arb of [factsArb, anyFactsArb])
+      fc.assert(
+        fc.property(arb, (facts) => {
+          if (segmentRefusal(facts) === null)
+            expect(within032Count(facts), JSON.stringify(facts)).toBe(true);
+        }),
+        { numRuns: 2000 },
+      );
   });
 
   it("never segments the processor's file off four threads, below 16 logical processors or above 1080p's pixels, a chip maker not measured, a frugal build, a look or an export of a minute or less, whatever else holds", () => {
@@ -567,15 +596,19 @@ describe("the scratch segments are counted at", () => {
     expect(short).toEqual([]);
   });
 
-  it("segments the report's hour of 4K at 30 and ten minutes of 4K at 60 on Medium, which the scratch holds", () => {
+  it("counts the report's hour of 4K at 30 and ten minutes of 4K at 60 on Medium within the scratch, and for now segments only the ten minutes, as 0.32.x does", () => {
     // K4L60 and K6L10: 6.35 GB and 3.65 GB on the AMD chip (art-daddy/backlog#604), no sound.
     const k4l60 = { ...L10, frames: 108_061, width: 3840, height: 2160, sound: false };
     const k6l10 = { ...k4l60, frames: 36_122, fps: 60, canvasFps: 60, outFps: 60 };
-    expect(segmentRefusal(k4l60)).toBeNull();
-    expect(segmentRefusal(k6l10)).toBeNull();
+    expect(segmentScratchBytes(k4l60)).toBeLessThanOrEqual(SEGMENT_SCRATCH_BYTES);
+    expect(segmentScratchBytes(k6l10)).toBeLessThanOrEqual(SEGMENT_SCRATCH_BYTES);
     // Their files, twice over (the segments and the joined file), fit the scratch the count is held to.
     expect(2 * 6_353_412_667).toBeLessThan(SEGMENT_SCRATCH_BYTES);
     expect(2 * 3_654_902_123).toBeLessThan(SEGMENT_SCRATCH_BYTES);
+    // 0.32.x's count, held beside the measured one until F2 and F3 of #257's review are fixed, keeps the hour in one piece (33.6 GB) and
+    // admits the ten minutes (11.2 GB), which 0.32.x draws in segments too.
+    expect(segmentRefusal(k4l60)).toBe("scratch");
+    expect(segmentRefusal(k6l10)).toBeNull();
   });
 
   it("keeps an hour of 1080p with sound inside the limit, and refuses an hour of 8K", () => {
@@ -585,7 +618,7 @@ describe("the scratch segments are counted at", () => {
     expect(segmentRefusal({ ...hour, width: 7680, height: 4320 })).toBe("scratch");
   });
 
-  it("admits 4K at 30 on Medium up to the frame the count fills the scratch at, and refuses the next one", () => {
+  it("admits 4K at 30 on Medium up to the frame 0.32.x's count fills its 12 GB at, and refuses the next one, which the measured count holds", () => {
     const at = (frames: number): SegmentFacts => ({ ...L10, frames, width: 3840, height: 2160 });
     let fits = 1_801;
     let past = 30 * 60 * 60 * 4;
@@ -596,8 +629,10 @@ describe("the scratch segments are counted at", () => {
       if (segmentRefusal(at(middle)) === null) fits = middle;
       else past = middle;
     }
-    expect(segmentScratchBytes(at(fits))).toBeLessThanOrEqual(SEGMENT_SCRATCH_BYTES);
-    expect(segmentScratchBytes(at(past))).toBeGreaterThan(SEGMENT_SCRATCH_BYTES);
+    expect(within032Count(at(fits))).toBe(true);
+    expect(within032Count(at(past))).toBe(false);
+    // The edge is the count held for now (review of #257 round 1, F2 and F3), not the measured one: about 20 minutes, not about 56.
+    expect(segmentScratchBytes(at(past))).toBeLessThanOrEqual(SEGMENT_SCRATCH_BYTES);
   });
 
   it("counts sound at no less than today's lossless mix and the delivered AAC at its most", () => {
@@ -678,6 +713,9 @@ describe("the scratch segments are counted at", () => {
       { fps: -30 },
       { width: 0 },
       { height: Number.NaN },
+      // a picture of two negative sides has a positive area, and is still no picture (review of #257 round 1, gemini F1)
+      { width: -L10.width, height: -L10.height },
+      { width: -L10.width },
       { frames: Number.NaN },
       { frames: Infinity },
       { quality: "best" as unknown as ExportQuality },

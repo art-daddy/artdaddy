@@ -2,11 +2,12 @@
 
 These tests bring media in and look at it the way a person does: the library's + button, File > Import Media (linked
 or copied), a file dropped from Explorer onto the library or a track, a damaged file, a file the app does not open,
-Cancel, a folder that moved and one Relink for it, Copy into project, the List view, a clip opened in its own tab, a
-clip sent to the chat; and the live preview: the first picture, the transport, the ruler, the step keys, Play, Pause,
-Space, playing to the end, the sound on the master meter, a cut, the zoom, an HEVC phone video, an empty project and a
-machine with no WebGL2. They judge what the person gets: the screen (the stage's pixels, read from a screenshot) and
-the saved project (`internals/library.json`, `internals/timeline.json`, the project's own `library/` folder).
+a Mac's hidden `._` file and a recording ffmpeg cannot open, Cancel, a folder that moved and one Relink for it, Copy
+into project, the List view, a clip opened in its own tab, a clip sent to the chat; and the live preview: the first
+picture, the transport, the ruler, the step keys, Play, Pause, Space, playing to the end, the sound on the master
+meter, a cut, the zoom, an HEVC phone video, an empty project and a machine with no WebGL2. They judge what the person
+gets: the screen (the stage's pixels, read from a screenshot) and the saved project (`internals/library.json`,
+`internals/timeline.json`, the project's own `library/` folder).
 
 `bigOutput.spec.ts` has the agent join clips with `run_ffmpeg` into a film over the 64 MiB read ceiling: the model must
 be told its `media_ref`, and the film must be filed by its content and placed by that ref. It also presses Stop while
@@ -87,6 +88,23 @@ expected failures:
 File > Import Media says only "Linked 0 file(s)" (art-daddy/backlog#143), and a refusal in a drop is replaced by a
 later failure in the same drop (one notice at a time). The real-app half (a drag from the shell, a folder included, the
 Windows Open dialog's name box, `import_media` over MCP) is `e2e/desktop/media-library/unsupported.mjs`.
+
+## A Mac's hidden file, and a file ffmpeg cannot open
+
+`appleDouble.spec.ts` (art-daddy/backlog#746) brings in a card as a Mac leaves it: `clip.MOV` and, beside it, the
+hidden `._clip.MOV` a Mac writes beside every file it copies to a card, a Windows disk or a share (4 KB of Finder
+notes in the AppleDouble format, made by `src/test/appleDoubleFixture.ts`). Both are dropped on the library, picked in
+the + button's, File > Import Media's and the paperclip's Open dialog, and given to the agent's `import_media`, the
+hidden file alone and the card's folder. Only the clip may come in: the test reads the notice's exact words, the
+library's tiles, the chat's attachments, what File > Import Media says it linked, what the agent is told, and the saved
+catalog. Then a recording cut off before it was saved (an MP4's opening box and its pictures, with no index after
+them), which ffmpeg cannot open: with the captions lane's speech stand-in (`../captions-and-transcription/lib/speech.ts`)
+the transcript pass runs as it does for a person, so the status bar must say the transcript failed and was not tried
+again, and after the project is closed and opened again no ffmpeg may run on the file, for its sound or its loudness. A
+video dropped after the reopen is the proof that each pass had its turn: its queue is first in, first out. The mark
+must be kept in the app's cache, never in the project. The picture and preview copy pass is not judged: it fails
+without an error, so it is not marked. What the agent is told is the same in every engine, so that test runs in
+Chromium only (`chromiumCovers()`); the rest, what the person sees and clicks, runs in Chromium and WebKit.
 
 ## A file the agent brings in from a link
 

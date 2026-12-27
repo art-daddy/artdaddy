@@ -16,6 +16,9 @@ vi.mock("../store/auth", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../store/auth")>()),
   authBypassed: () => build.bypass,
 }));
+// Saving the open projects before a required update's screen; what the save does is saveOpenProjects.test.ts's own.
+const saving = vi.hoisted(() => ({ saveOpenProjects: vi.fn(async (_ms: number) => undefined) }));
+vi.mock("../project/saveOpenProjects", () => saving);
 
 beforeEach(() => {
   build.bypass = false;
@@ -85,7 +88,7 @@ it.each(["checking", "unverified", "required"] as const)(
   },
 );
 
-it("permits a previously verified build and immediately blocks it when an update becomes required", () => {
+it("permits a previously verified build, blocks it at once when an update becomes required, and puts the update screen in its place once the open projects are saved", async () => {
   const edit = vi.fn();
   const dispose = vi.fn();
   function EditorProbe() {
@@ -107,16 +110,50 @@ it("permits a previously verified build and immediately blocks it when an update
   expect(screen.getByText("Editing surface")).toBeVisible();
   fireEvent.click(screen.getByText("Editing surface"));
   expect(edit).toHaveBeenCalledTimes(1);
+  let saved!: () => void;
+  saving.saveOpenProjects.mockImplementationOnce(
+    () => new Promise<undefined>((resolve) => (saved = () => resolve(undefined))),
+  );
   act(() => useCompatibility.setState({ status: "required" }));
-  expect(screen.getByText("Editing surface")).not.toBeVisible();
   fireEvent.click(screen.getByText("Editing surface"));
   fireEvent.keyDown(window, { key: "Delete" });
   expect(edit).toHaveBeenCalledTimes(1);
+  // What was done in this build is still being written: it stays in view until it is (art-daddy/backlog#224).
+  expect(screen.getByText("Editing surface")).toBeVisible();
+  expect(screen.queryByText("ArtDaddy update required")).not.toBeInTheDocument();
+  await act(async () => saved());
+  expect(screen.getByText("Editing surface")).not.toBeVisible();
   expect(dispose).not.toHaveBeenCalled();
   expect(screen.getByText("ArtDaddy update required")).toBeInTheDocument();
   act(() => useCompatibility.setState({ status: "allowed" }));
   expect(screen.getByText("Editing surface")).toBeVisible();
   expect(dispose).not.toHaveBeenCalled();
+});
+
+// The sign-in screen that stands in for an editor opened before its sign-in was confirmed (art-daddy/backlog#224) sits
+// outside this gate: whatever the build check is waiting for, the person must be able to sign in there.
+it("lets the sign-in screen over a kept editor answer while the build is not confirmed", () => {
+  const signIn = vi.fn();
+  const edit = vi.fn();
+  useCompatibility.setState({
+    status: "unverified",
+    error: "Verify this build with the selected service before continuing.",
+  });
+  render(
+    <>
+      <CompatibilityGate>
+        <button onClick={edit}>Editing surface</button>
+      </CompatibilityGate>
+      <div data-sign-in-gate>
+        <button onClick={signIn}>Log in or sign up</button>
+      </div>
+      <button onClick={edit}>Something else</button>
+    </>,
+  );
+  fireEvent.click(screen.getByText("Log in or sign up"));
+  fireEvent.click(screen.getByText("Something else"));
+  expect(signIn).toHaveBeenCalledOnce();
+  expect(edit).not.toHaveBeenCalled();
 });
 
 // UJ-082, launch screen 2: the build check is a request to the server. While it is out and the app has been up for 3 s, the screen says what is slow;

@@ -441,6 +441,8 @@ jobs:
               --config src-tauri/tauri.conf.json \
               --baseline scripts/ci/macosMinOs.baseline.json \
               --expect-config src-tauri/tauri.conf.json || FAIL=1
+            # Every program and resource in the image has its licence text (scripts/licenceComponents.mjs).
+            node scripts/licences.mjs --verify "$APP/Contents/Resources" || FAIL=1
           fi
           hdiutil detach "$MNT" -quiet || true
           echo "path=$DMG" >> "$GITHUB_OUTPUT"

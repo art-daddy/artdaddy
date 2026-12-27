@@ -26,9 +26,11 @@ import {
   type Mutate,
 } from "../timeline/engine";
 import type { Timeline } from "../timeline/model";
+import { newMainTrackGaps } from "../timeline/gaps";
 import { settleTransitions } from "../timeline/settleTransitions";
 import type { ProjectDocument } from "../project/ProjectDocument";
 import { VIDEO_EXTS } from "../media/formats";
+import { isAppleDoubleHead, isAppleDoubleName } from "../media/appleDouble";
 import { writeLibraryCatalog } from "./libraryCatalog";
 import { fileIdentity, nameKey, presenceOf, removeLibraryFiles } from "./libraryRemove";
 import { projectReferences, type ProjectReferences } from "./mediaGc";
@@ -212,7 +214,7 @@ async function cascadeDelete(
         await writeCatalog(store, c);
       },
     });
-    // What the clips' removal did to the transitions left behind them (dropped or shortened), for the reply.
+    // What the clips' removal left behind them (transitions dropped or shortened, black on the main track).
     const settled = Array.isArray(applied.receipt.notes) ? applied.receipt.notes : [];
     return {
       ok: true,
@@ -228,11 +230,12 @@ async function cascadeDelete(
   }
 
   // Bare store WITH references (no session/undo): cascade on disk so no dangling ref survives. It writes without the
-  // edit pipeline, so it settles the transitions the removal leaves behind itself (art-daddy/backlog#748).
+  // edit pipeline, so it says what the removal left behind itself: transitions (art-daddy/backlog#748) and gaps (#1109).
   let notes: string[] = [];
   if (usingClips > 0 && timeline) {
+    const before = structuredClone(timeline);
     removeUsing(timeline);
-    notes = settleTransitions(timeline);
+    notes = [...settleTransitions(timeline), ...newMainTrackGaps(before, timeline)];
     await overwriteTimeline(store, timeline);
   }
 
@@ -522,6 +525,9 @@ async function runLibraryOp(
           if (e.isDirectory) continue;
           const ext = extOf(e.name);
           if (!VIDEO_EXT.has(ext)) continue;
+          // The hidden `._` file a Mac leaves beside each file in a folder it opens (media/appleDouble.ts) is never media: it
+          // is left where it is, neither taken in nor renamed, by its name or, under any name, by what it holds.
+          if (isAppleDoubleName(e.name)) continue;
           let abs = joinPath(dir, e.name);
           // What the file held, from one read between two looks at it: a file that changed while it was read is left
           // for the next rescan, and its hash is bound to when it was written (art-daddy/backlog#824).
@@ -532,6 +538,7 @@ async function runLibraryOp(
           } catch {
             continue;
           }
+          if (isAppleDoubleHead(bytes)) continue;
           const after = await store.fileStamp(abs).catch(() => null);
           if (
             (before === null) !== (after === null) ||

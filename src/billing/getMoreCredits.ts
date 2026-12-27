@@ -37,10 +37,13 @@ function follow(): void {
 }
 
 /** For src/api/creditWall.ts, the one reader of refusals for credits: a request was refused for needing more than the
- *  `remaining` credits that were left. Kept only while paid plans are open, for the account it was refused for. */
+ *  `remaining` credits that were left. Kept only while paid plans are open, for the account it was refused for. A refusal
+ *  the balance has already passed (it shows more credits than were left then: they rose since) is not kept, as one heard
+ *  before that rise would have gone with it. */
 export function noteNotEnough(remaining: number): void {
   const grant = billingGrant();
   if (grant === null || !Number.isFinite(remaining)) return;
+  if (getUsage().remaining > remaining) return;
   record = { grant, remaining };
   stopWatching ??= subscribeUsage(follow);
   for (const fn of [...listeners]) fn();

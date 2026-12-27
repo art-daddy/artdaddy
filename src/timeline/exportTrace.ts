@@ -310,6 +310,29 @@ export class SleepWatch {
   }
 }
 
+/** One moment on both of the page's clocks: the wall clock (`Date.now`), which a person, the network's time or a wake can set back or
+ *  forward, and the monotonic clock (`performance.now`), which only goes forward (art-daddy/backlog#366). */
+export interface ClockMark {
+  readonly wall: number;
+  readonly mono: number;
+}
+
+/** Both clocks, now. */
+export function markClocks(): ClockMark {
+  return { wall: Date.now(), mono: performance.now() };
+}
+
+/** How long it was from `from` to `to`, in ms by the monotonic clock: what the estimate learns of a run. Null when the two clocks
+ *  disagree about it by more than {@link SLEEP_GAP_SECONDS}, the gap a watch reads as a sleep: the wall clock was set back or forward
+ *  in between, or the PC was suspended and the monotonic clock stopped through it, as it does on some systems. A run either crossed is
+ *  not learned. A smaller disagreement (a clock set by a few seconds) leaves the monotonic span, which no setting of the clock moves. */
+export function agreedSpanMs(from: ClockMark, to: ClockMark): number | null {
+  const mono = to.mono - from.mono;
+  const wall = to.wall - from.wall;
+  if (!Number.isFinite(mono) || !Number.isFinite(wall) || mono < 0) return null;
+  return Math.abs(wall - mono) > SLEEP_GAP_SECONDS * 1000 ? null : mono;
+}
+
 /** What a {@link RunWatch} keeps of one step of the run (one ffmpeg process of the job): when it last moved (its start, or a block of its
  *  own that differed from its last), its last progress, whether it has made its first picture, and whether it is over. */
 interface StepWatch {

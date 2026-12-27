@@ -11,7 +11,7 @@
 //  - the Off choice says "(slower)" exactly where the row's Off note says what Off costs: still named "Off", described by the mark; never beside Auto.
 // Mutants this file must kill: the line only with the door open, or with it open too; a line on Auto with no hint; two lines (Off and the driver); the click not saving Auto, or saving it without the
 // chip being tested; "take longer" where the chip never passed; the mark inside the choice's name, beside Auto, or where Off costs nothing.
-import { act, configure, render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -48,9 +48,6 @@ vi.mock("../tools/tauri", () => ({
     async remove(): Promise<void> {}
   },
 }));
-
-// The row's first look runs the real chip test, whose modules load on first use: a wait ends as soon as the page says what it should; this bounds only one that never does.
-configure({ asyncUtilTimeout: 10_000 });
 
 const FLAGS: readonly ExportFlagName[] = [
   "chip_amd",

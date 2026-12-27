@@ -2,6 +2,7 @@ import { useEffect, useRef, useSyncExternalStore } from "react";
 import { Route, Routes, useLocation, useNavigate, useParams } from "react-router-dom";
 
 import AuthProvider from "./components/AuthProvider";
+import KeptUnderSignIn from "./components/KeptUnderSignIn";
 import ProfilePage from "./components/ProfilePage";
 import SettingsPage from "./components/SettingsPage";
 import BillingNavigator from "./billing/BillingNavigator";
@@ -156,24 +157,26 @@ export default function App() {
         if (allow) return; // the guard already resolved — let the OS close the window
         // An export dies with the app, so a quit while one runs asks first (owner decision
         // 2026-10-05). Before anything else: an export does not belong to the open project, and
-        // No must leave everything exactly as it was. On Quit the exports are stopped cleanly (their
-        // partial files removed), then the close is raised again and the guard runs as usual.
+        // No must leave everything exactly as it was. An export runs from the moment it was asked for
+        // (the Save As, the tool's call) to its end, preparing before it is queued included: the queue
+        // says whether one does (exportQueue.ts `exportsInFlight`). On Quit the exports are stopped
+        // cleanly (a preparing one never starts, a running one's partial file is removed), then the
+        // close is raised again and the guard runs as usual.
         // That close does not ask again: an export that would not stop in time would otherwise
         // re-ask on every Quit and the app could never be left. It dies with the app, and the
         // partial file it leaves is cleaned up at the next start. The answer covers that one close.
         const answered = exportsAnswered;
         exportsAnswered = false;
         const exportQueue = await import("./timeline/exportQueue");
-        if (!answered && exportQueue.listExports().length) {
+        if (!answered && exportQueue.exportsInFlight()) {
           event.preventDefault();
           const { confirmDestructive } = await import("./lib/confirm");
           if (!(await confirmDestructive("An export is still running. Quit and stop it?"))) {
             useCloseCoordinator.getState().setExitIntent("quit"); // a later quit is an ordinary one
             return;
           }
-          for (const e of exportQueue.listExports()) exportQueue.cancelExport(e.job_id);
           await Promise.race([
-            exportQueue.whenExportsSettle(),
+            exportQueue.stopExportsForQuit(),
             new Promise((r) => setTimeout(r, 10_000)), // a stuck export must not stop the quit
           ]);
           exportsAnswered = true;
@@ -222,23 +225,25 @@ export default function App() {
 
   return (
     <AuthProvider>
-      <CompatibilityGate>
-        <div className="flex h-full flex-col">
-          <MenuBar />
-          <UpdateBanner />
-          <div className="min-h-0 flex-1">
-            <Routes location={editingLocation.current}>
-              <Route path="/" element={<Shell projectId={null} />} />
-              <Route path="/profile" element={<ProfilePage />} />
-              <Route path="/settings" element={<SettingsPage />} />
-              {billing && <Route path="/billing" element={<BillingPage />} />}
-              <Route path="/p/:projectId" element={<ShellRoute />} />
-            </Routes>
+      <KeptUnderSignIn>
+        <CompatibilityGate>
+          <div className="flex h-full flex-col">
+            <MenuBar />
+            <UpdateBanner />
+            <div className="min-h-0 flex-1">
+              <Routes location={editingLocation.current}>
+                <Route path="/" element={<Shell projectId={null} />} />
+                <Route path="/profile" element={<ProfilePage />} />
+                <Route path="/settings" element={<SettingsPage />} />
+                {billing && <Route path="/billing" element={<BillingPage />} />}
+                <Route path="/p/:projectId" element={<ShellRoute />} />
+              </Routes>
+            </div>
+            <StatusBar />
           </div>
-          <StatusBar />
-        </div>
-        {billing && <BillingNavigator />}
-      </CompatibilityGate>
+          {billing && <BillingNavigator />}
+        </CompatibilityGate>
+      </KeptUnderSignIn>
       <CloseFailedDialog />
       <ExportQuestionDialog />
     </AuthProvider>

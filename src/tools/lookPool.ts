@@ -19,6 +19,7 @@
 // at once took longer as 16 processes than as 4 (median of four batches 145 s against 119 s, same window, a loaded PC).
 import { launchForLook, type CommandResult, type CommandRunner } from "./command";
 import { slotWaited } from "./lookReport";
+import { holdCopiesBack } from "./workGate";
 
 /** What a look process makes: a frame of one source (inspect_media, the overview sheet), or a frame of the timeline. */
 export type LookKind = "media" | "timeline";
@@ -170,7 +171,7 @@ export class LookPool {
   }
 
   /** A look of `kind` begins: it wants `lanes` processes at once. `onTogether` hears the number of OTHER looks running
-   *  whenever it rises (it starts at 0, alone). */
+   *  whenever it rises (it starts at 0, alone). No lighter copy of a video is made until it ends (workGate.ts). */
   begin(
     lanes: number,
     onTogether?: (others: number) => void,
@@ -186,6 +187,7 @@ export class LookPool {
       ...(onTogether ? { onTogether } : {}),
     };
     this.looks.add(look);
+    const letCopiesGo = holdCopiesBack();
     const others = this.looks.size - 1;
     for (const one of this.looks) {
       if (others <= one.others) continue;
@@ -210,6 +212,7 @@ export class LookPool {
         if (ended) return;
         ended = true;
         this.looks.delete(look);
+        letCopiesGo();
       },
     };
   }

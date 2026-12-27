@@ -9,6 +9,7 @@ import { ExportMemFs, registerTestDocument, resetTestDocuments } from "../test/t
 import { __setHeldOffByBuild } from "../api/exportFlags";
 import { ensureTimeline } from "./engine";
 import { __resetExportQueue, listExportRecords, whenExportsSettle } from "./exportQueue";
+import { FEW_EXPORTS } from "./exportOptions";
 import { describeExpected } from "./exportWords";
 import { addClipsTool } from "./placement";
 import { exportTimelineTool } from "./render";
@@ -261,6 +262,14 @@ describe("the export reply", () => {
   // reads as a promise). Whichever door asked, the same function builds the reply. The build's state is the shipped one.
   describe("how long it is expected to take", () => {
     const DOORS = ["menu", "chat", "mcp"] as const;
+    /** What this PC measured of the earlier export, made one that needs no heads-up (inside twice the video's length), as FEW_EXPORTS such
+     *  exports: enough of its kind for a sure time (exportOptions.ts, art-daddy/backlog#366). One alone is a rough guess, which is not said. */
+    const measuredAsSure = () =>
+      useExportJob.setState((state) => ({
+        calibrations: state.calibrations.flatMap((c) =>
+          Array.from({ length: FEW_EXPORTS }, () => ({ ...c, elapsedSeconds: 12 })),
+        ),
+      }));
     // Every export that ends adds to what this PC has measured: start each of these knowing nothing, so the
     // estimate is a guess until a test exports the project once.
     beforeEach(() => {
@@ -307,9 +316,7 @@ describe("the export reply", () => {
           useExportJob.getState().calibrations.length,
           "the earlier export left a measurement",
         ).toBeGreaterThan(0);
-        useExportJob.setState((state) => ({
-          calibrations: state.calibrations.map((c) => ({ ...c, elapsedSeconds: 12 })),
-        }));
+        measuredAsSure();
         const r = await exportNineSeconds({ brandAssets: true, door });
         expect(r.ok, JSON.stringify(r)).toBe(true);
         const record = listExportRecords().find((row) => row.job_id === r.job_id);
@@ -336,9 +343,7 @@ describe("the export reply", () => {
         useExportJob.getState().calibrations.length,
         "the earlier export left a measurement",
       ).toBeGreaterThan(0);
-      useExportJob.setState((state) => ({
-        calibrations: state.calibrations.map((c) => ({ ...c, elapsedSeconds: 12 })),
-      }));
+      measuredAsSure();
       const r = await exportNineSeconds({ brandAssets: false, outputPath: "D:/Videos/cut.mp4" });
       expect(r.ok, JSON.stringify(r)).toBe(true);
       expect(String(r.note)).toMatch(/^Expected: /);

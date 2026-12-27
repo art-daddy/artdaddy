@@ -1,14 +1,17 @@
 import fc from "fast-check";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { liveFeedOf, useExportJob } from "./exportJob";
+import { liveFeedOf, saysCheckingChip, useExportJob } from "./exportJob";
 import { COST_FEATURES } from "../timeline/costShape";
 import { ENCODER_IDS } from "../timeline/exportEncoder";
 import {
+  CALIBRATION_ENGINES,
   EXPORT_SPEED_REVISION,
+  estimateExport,
   estimateExportFromHistory,
   extraMemoryPeaks,
   peakSamples,
+  shownEstimate,
   type ExportCalibration,
 } from "../timeline/exportOptions";
 import { GIB } from "../timeline/exportPlan";
@@ -207,6 +210,7 @@ describe("local export calibration records", () => {
       cost: { crossfade: { frames: 90, windowFrames: 30, mp: 2.07 } },
       timing: "watched",
       standstillSeconds: 25,
+      paceSeconds: 12,
       settings: "extra_memory",
       stopped: true,
       elapsedSeconds: 0,
@@ -399,6 +403,44 @@ describe("the cost summary a history record may carry", () => {
     expect(estimateExportFromHistory(...shape, "segments-v1", read, "chip-amd").seconds).toBe(16);
     for (const engine of ["file-sequence-v1", "partition-pipes-v1"] as const)
       expect(estimateExportFromHistory(...shape, engine, read, "chip-amd").seconds).toBeNull();
+  });
+
+  // A list holding the word passes the check of its text and is kept as the list, as every build kept it, so what the app decides with
+  // reads it as before; the family level of the pace then threw on it (`startsWith is not a function`), and with it the choice of the encoder.
+  it("keeps a record whose quality, engine or encoder is a list holding the word as it was kept before, and every estimate still reads (review of art-daddy/artdaddy#303, F4)", async () => {
+    localStorage.clear();
+    const notWords = [
+      { ...sample, encoder: ["x264-crf"] },
+      { ...sample, encoder: ["chip-amd"] },
+      { ...sample, engine: ["partition-pipes-v1"] },
+      { ...sample, quality: ["medium"] },
+      { ...sample, engine: ["file-sequence-v1"] },
+    ];
+    for (const row of notWords)
+      expect(() =>
+        useExportJob.getState().rememberCalibration(JSON.parse(JSON.stringify(row))),
+      ).not.toThrow();
+    vi.resetModules();
+    const read = (await import("./exportJob")).useExportJob.getState().calibrations;
+    expect(read.map((row) => [row.quality, row.engine, row.encoder])).toEqual([
+      ["medium", "partition-pipes-v1", ["x264-crf"]],
+      ["medium", "partition-pipes-v1", ["chip-amd"]],
+      ["medium", ["partition-pipes-v1"], "x264-crf"],
+      ["medium", "partition-pipes-v1", "x264-crf"],
+      ["medium", ["file-sequence-v1"], "x264-crf"],
+    ]);
+    // A list holding an engine says no pace either: the one-pass list would be taken for a run in parts.
+    const onePass = [sample.workload, sample.output, "medium", "file-sequence-v1"] as const;
+    expect(shownEstimate(...onePass, [read[4]]).basis).toBe("guess");
+    // An export of another picture reads every level of the PC's history, the family one included.
+    const workload = { ...sample.workload, width: 1280, height: 720 };
+    const output = { width: 1280, height: 720, fps: 30 };
+    for (const encoder of ENCODER_IDS)
+      for (const engine of CALIBRATION_ENGINES)
+        expect(() => {
+          estimateExport(workload, output, "medium", engine, read, encoder);
+          shownEstimate(workload, output, "medium", engine, read, encoder);
+        }).not.toThrow();
   });
 
   it.each(damaged)(
@@ -1134,5 +1176,61 @@ describe("the time left of the running export, as the store keeps it", () => {
     expect(describeLiveStatus(live(), Date.now())).toBe(
       "Still working · 2 min in · Encoding · 44% · about 3 min left",
     );
+  });
+});
+
+describe("the dialog's export while it waits for the chip's test (art-daddy/backlog#750)", () => {
+  afterEach(() => useExportJob.getState().reset());
+
+  it("is said only of the dialog's own export while it prepares with no id, and a new export or a reset starts without it", () => {
+    const job = () => useExportJob.getState();
+    job().reset();
+    job().setCheckingChip(true);
+    expect(job().checkingChip).toBe(false); // no export, nothing waits
+    job().begin(null);
+    job().setCheckingChip(true);
+    expect(job().checkingChip).toBe(true);
+    job().setCheckingChip(false);
+    expect(job().checkingChip).toBe(false);
+    // Once the queue has given the job an id, word of a wait is about another export.
+    job().attach("j1");
+    job().setCheckingChip(true);
+    expect(job().checkingChip).toBe(false);
+    job().begin(null);
+    job().setCheckingChip(true);
+    job().begin(null);
+    expect(job().checkingChip).toBe(false);
+    job().setCheckingChip(true);
+    job().reset();
+    expect(job().checkingChip).toBe(false);
+  });
+
+  // Review round 1 of art-daddy/artdaddy#295: the words belong to one wait of one job. The queue's id or the job's end closes that wait, whatever was told
+  // of it, and the dialog and the top bar never say them of a job past it.
+  it("ends its wait when the queue gives the job its id", () => {
+    const job = () => useExportJob.getState();
+    job().begin(null);
+    job().setCheckingChip(true);
+    expect(saysCheckingChip(job())).toBe(true);
+    job().attach("j1");
+    expect(job().checkingChip).toBe(false);
+    expect(saysCheckingChip(job())).toBe(false);
+  });
+
+  it("ends its wait when the job ends", () => {
+    const job = () => useExportJob.getState();
+    job().begin(null);
+    job().setCheckingChip(true);
+    job().finish({ phase: "cancelled" });
+    expect(job().checkingChip).toBe(false);
+    expect(saysCheckingChip(job())).toBe(false);
+  });
+
+  it("is said only while the job prepares with no id yet, whatever the flag holds", () => {
+    const held = { ...useExportJob.getState(), checkingChip: true };
+    expect(saysCheckingChip({ ...held, phase: "preparing", jobId: "j2" })).toBe(false);
+    expect(saysCheckingChip({ ...held, phase: "rendering", jobId: null })).toBe(false);
+    expect(saysCheckingChip({ ...held, phase: "failed", jobId: null })).toBe(false);
+    expect(saysCheckingChip({ ...held, phase: "preparing", jobId: null })).toBe(true);
   });
 });

@@ -32,9 +32,12 @@ import {
   type MovedTo,
 } from "./exportQueue";
 import { refusalReport, type ExportRefusalFacts } from "../api/agentEvents";
+import { exportOwnerOf } from "../api/exportOwner";
+import type { Work } from "../api/sessionGate";
 import type { ExportStory } from "./exportTrace";
 import type { RestartLink } from "./exportAttempts";
 import { awaitingReply, type Lane } from "./exportAwaiting";
+import { holdExportPreparation } from "./exportPreparation";
 import { limitThatFired } from "./nativeDiagnostics";
 import { totalExpectation, type Expectation, type ExportOptions } from "./exportOptions";
 import { describeExpectedForAssistant } from "./exportWords";
@@ -55,6 +58,7 @@ import {
   retryOf,
   safeName,
   stagingPathFor,
+  type AsAdmitted,
   type RenderPlan,
 } from "./render";
 
@@ -110,9 +114,15 @@ export async function runWithMoves(
  *  {@link exportTool} itself: nobody is waiting on a reply to them. */
 export async function exportToolCall(args: Args, ctx: ClientToolContext | null): Promise<Result> {
   if (!ctx || ctx.surface !== "mcp" || !ctx.signal) return exportTool(args, ctx);
-  const lane = openExportLane(ctx.signal);
+  // The request prepares from the call on (exportPreparation.ts), and a quit stops it: through the lane's signal while the lane
+  // follows the call, and through the queue's Cancel of its files once it waits on the person (exportQueue.ts `stopExportsForQuit`).
+  // The lane's own signal goes in unchanged: the queue knows a request's lane by it.
+  const quit = new AbortController();
+  const call = anySignal([ctx.signal, quit.signal]);
+  const release = holdExportPreparation(() => quit.abort());
+  const lane = openExportLane(call.signal);
   const base = ctx.detach?.() ?? ctx;
-  const work = exportTool(args, {
+  const work = runExport(args, {
     ...ctx,
     signal: lane.signal,
     // The request's commands stop with the request, not with the call: the runner the call came with stops with the call.
@@ -124,6 +134,11 @@ export async function exportToolCall(args: Args, ctx: ClientToolContext | null):
       },
     },
   });
+  const prepared = (): void => {
+    call.off();
+    release();
+  };
+  void work.then(prepared, prepared);
   const first = await Promise.race([
     work.then(
       (result) => ({ result }),
@@ -138,12 +153,13 @@ export async function exportToolCall(args: Args, ctx: ClientToolContext | null):
   }
   const files = exportLaneFiles(lane);
   void work.then(
-    (result) => settleLane(lane, result),
+    (result) => settleLane(lane, result, ctx.work),
     (error: unknown) =>
-      settleLane(lane, {
-        ok: false,
-        error: error instanceof Error ? error.message : String(error),
-      }),
+      settleLane(
+        lane,
+        { ok: false, error: error instanceof Error ? error.message : String(error) },
+        ctx.work,
+      ),
   );
   return awaitingReply(
     files,
@@ -154,8 +170,8 @@ export async function exportToolCall(args: Args, ctx: ClientToolContext | null):
 
 /** How a request ended whose caller was answered while it waited on the person. Its files that were not admitted end in
  *  manage_exports as the request did, and each is reported as any refused export is: the call's own trace saw only the
- *  answer that it was waiting, so nothing else reports them. */
-function settleLane(lane: Lane, result: Result): void {
+ *  answer that it was waiting, so nothing else reports them. `asked` is that call's own: whose the report is. */
+function settleLane(lane: Lane, result: Result, asked: Work | undefined): void {
   if (result.ok !== false) {
     endExportLane(lane, null);
     return;
@@ -170,7 +186,12 @@ function settleLane(lane: Lane, result: Result): void {
     .then(({ reportExport }) => {
       for (const file of ended)
         void reportExport(
-          refusalReport(facts, { elapsed_ms: elapsed, operation: file.operation, error }),
+          refusalReport(facts, {
+            elapsed_ms: elapsed,
+            operation: file.operation,
+            error,
+            work: asked,
+          }),
         ).catch(() => undefined);
     })
     .catch(() => undefined);
@@ -179,8 +200,28 @@ function settleLane(lane: Lane, result: Result): void {
 /** The `export` tool: separate files when the call names any, else the whole timeline. `retrying` is the chat
  *  card's Try again (render.ts retryOf), never a tool argument; so is `placed`, the folder the person chose for it
  *  instead of the one the call named. A Try again (or the app's own restart) of one clip of a call that delivered
- *  several files names that clip (`retrying.clip`): it alone is started again. */
+ *  several files names that clip (`retrying.clip`): it alone is started again. Every way an export starts comes here
+ *  (the Export menu through the tool host, the chat, the card's Try again, the app's own restart; an outside assistant's
+ *  call through {@link exportToolCall}), so the export is held as preparing from here until the queue admits or refuses
+ *  it (exportPreparation.ts): a quit in that time asks first, and its Quit stops it through the call's signal. */
 export async function exportTool(
+  args: Args,
+  ctx: ClientToolContext | null,
+  retrying?: Retrying,
+  placed?: MovedTo,
+): Promise<Result> {
+  const quit = new AbortController();
+  const release = holdExportPreparation(() => quit.abort());
+  const either = anySignal([ctx?.signal, quit.signal]);
+  try {
+    return await runExport(args, ctx && { ...ctx, signal: either.signal }, retrying, placed);
+  } finally {
+    either.off();
+    release();
+  }
+}
+
+async function runExport(
   args: Args,
   ctx: ClientToolContext | null,
   retrying?: Retrying,
@@ -259,8 +300,8 @@ export interface ClipAgain {
 
 /** How a failed export is started again (render.ts retryOf): the rung it failed at and the one to start at, the processor
  *  after the graphics chip failed it, 0.27.0's recipe, without segments (an export that was drawn in them, exportQueue.ts
- *  `startsUnsegmented`), the frugal command, the attempt it continues, and for one clip of a call, that clip. Never a tool
- *  argument. */
+ *  `startsUnsegmented`), the frugal command, the attempt it continues, for one clip of a call, that clip, and what the
+ *  whole timeline's export was admitted with. Never a tool argument. */
 export interface Retrying {
   from: Rung;
   minRung: Rung;
@@ -270,6 +311,7 @@ export interface Retrying {
   frugal?: true;
   restart?: RestartLink;
   clip?: ClipAgain;
+  held?: AsAdmitted;
 }
 
 /** What one call's timeline was loaded as, for its clips' renders. */
@@ -578,6 +620,7 @@ async function exportItemsTool(args: Args, ctx: ClientToolContext | null): Promi
               stagePath: p.stage,
               filename: p.filename,
               origin: ctx.origin,
+              owner: exportOwnerOf(ctx.work),
               via: exportVia(ctx),
               submissionSignal: ctx.signal,
               copyOf: p.ref,

@@ -94,14 +94,24 @@ describe("a card that says a request needed more credits than were left", () => 
     expect(screen.queryByRole("button", { name: OFFER })).toBeNull();
   });
 
-  it("offers nothing once plans close, though the words were said while they were open", async () => {
+  // A saved refusal is read as a refusal made now would be (art-daddy/backlog#1001): words said while paid plans were open
+  // name a way to get more that is gone once they close, so the card says what one made now says, and names no way.
+  it("once plans close, words said while they were open read as a refusal made now: no way named, nothing offered", async () => {
     await balance({ billing: "live" });
     const said = await placedAfterTheRefusal();
     await balance({}); // the next balance says paid plans are closed for the account
+    const now = await placedAfterTheRefusal();
     render(<ToolCalls calls={[said]} ctx={ctx} />);
-    expect(screen.getByText(WORDS).children).toHaveLength(0);
+    const line = screen.getByText(
+      (_, el) => el?.textContent === forThePerson(now.error!, now.name),
+    );
+    expect(line.children).toHaveLength(0);
+    expect(screen.queryByText(WORDS)).toBeNull();
+    expect(screen.queryByText(/credits page/i)).toBeNull();
     expect(screen.queryByRole("button", { name: OFFER })).toBeNull();
     fireEvent.click(screen.getByRole("button", { expanded: false }));
+    expect(screen.queryByText(WORDS)).toBeNull();
+    expect(screen.queryByText(/credits page/i)).toBeNull();
     expect(screen.queryByRole("button", { name: OFFER })).toBeNull();
   });
 });

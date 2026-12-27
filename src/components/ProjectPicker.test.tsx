@@ -23,9 +23,15 @@ const { pickMediaPaths } = vi.hoisted(() => ({
 vi.mock("../lib/upload", async (orig) => ({ ...(await orig<object>()), pickMediaPaths }));
 
 import ProjectPicker from "./ProjectPicker";
+import { identityChanged } from "../api/identity";
 import { OS_DROP_EVENT } from "../lib/osDrop";
 import { __resetComposer } from "../store/composer";
-import { peekFirstFootage, peekFirstPrompt, setFirstPrompt } from "../store/firstPrompt";
+import {
+  peekFirstFootage,
+  peekFirstPrompt,
+  setFirstPrompt,
+  takeFirstPrompt,
+} from "../store/firstPrompt";
 
 afterEach(() => {
   setFirstPrompt("", "");
@@ -407,5 +413,38 @@ describe("the prompt when Home is made again", () => {
     after.unmount();
     render(<ProjectPicker />);
     expect(box()).toHaveValue("Make my other reel");
+  });
+});
+
+// The editor can open before its saved sign-in is confirmed (art-daddy/backlog#224), so the server can refuse the account, and
+// someone else can sign in, while the disk is still making the project of a prompt.
+describe("a prompt whose project is still being made when someone else signs in", () => {
+  /** Home, with Start pressed, and the disk's answer. */
+  async function started() {
+    let finish!: (project: { id: string }) => void;
+    create.mockReturnValueOnce(new Promise((resolve) => (finish = resolve)));
+    const home = render(<ProjectPicker />);
+    await userEvent.type(screen.getByLabelText(/Describe what you want/), "Make my reel");
+    await userEvent.click(screen.getByRole("button", { name: "Start" }));
+    return { home, made: () => act(async () => finish({ id: "p1" })) };
+  }
+
+  it("goes to its project as words for the person to send, not as a prompt that sends itself", async () => {
+    const { made } = await started();
+    identityChanged();
+    await made();
+    expect(switchTo).toHaveBeenCalledWith("p1");
+    expect(peekFirstPrompt("p1")).toBe("Make my reel");
+    expect(takeFirstPrompt("p1")).toBeNull();
+  });
+
+  it("is still in the box when Home is built again before the project is there", async () => {
+    const { home, made } = await started();
+    home.unmount();
+    identityChanged();
+    render(<ProjectPicker />);
+    await made();
+    expect(screen.getByLabelText(/Describe what you want/)).toHaveValue("Make my reel");
+    expect(peekFirstPrompt("p1")).toBeNull();
   });
 });

@@ -1,6 +1,7 @@
 import manifest from "../../src-tauri/resources/brand/manifest.json";
 import { authedFetch } from "../api/auth";
 import { apiBase } from "../api/config";
+import { accountFetch } from "../api/sessionGate";
 import { settledWithin } from "../lib/settledWithin";
 import { appCacheRoot } from "../tools/dataRoot";
 import { joinPath } from "../tools/store";
@@ -21,7 +22,7 @@ async function download(name: AssetName, signal: AbortSignal): Promise<Uint8Arra
     { signal, redirect: "error", cache: "no-store" },
     (url, init) => {
       if (apiBase() !== base) throw new Error("branding backend changed during authorization");
-      return fetch(url, init);
+      return accountFetch(url, init);
     },
   );
   if (!response.ok || signal.aborted) {

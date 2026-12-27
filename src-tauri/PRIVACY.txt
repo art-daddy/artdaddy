@@ -1,11 +1,11 @@
 ARTDADDY PRIVACY POLICY
 
-Last reviewed 22 December 2026. The current version is always at https://artdaddy.app/privacy
+Last reviewed 24 December 2026. The current version is always at https://artdaddy.app/privacy
 
-ArtDaddy is a desktop application. Your footage, your projects and your edits stay on your computer. The only things that leave are the AI requests you explicitly make, plus the data described in full below.
+ArtDaddy is a desktop application. Your footage, your projects and your edits stay on your computer. The only things that leave are the requests its AI features make when you use them, plus the data described in full below.
 
 
-WHAT NEVER LEAVES YOUR MACHINE
+WHAT HAPPENS ON YOUR MACHINE
 
 - Your media. Files are referenced where they already sit on disk. They are not copied to a cloud library and they are not uploaded in order to be edited.
 - Editing and export. Rendering runs locally through a bundled copy of ffmpeg. Exported files are written to a folder you choose.
@@ -21,15 +21,20 @@ When you use an AI feature
 
 Asking the agent to do something, generating a shot, or asking a question about footage sends a request through our hosted service to an AI provider. Depending on the feature, that request contains:
 
-- the text of your prompt;
-- a description of your current timeline and media, so the agent knows what it is editing;
-- for questions about footage specifically (for example "find the moment where she laughs"), frames or audio from the clip you asked about.
+- the text of your prompt, and the chat so far: earlier messages, pictures you attached and what the agent's tools returned;
+- a description of your current timeline and media, so the agent knows what it is editing, and the names of files you tried to add that did not arrive;
+- for questions about footage specifically (for example "find the moment where she laughs"), frames or audio from the clip you asked about;
+- for a generation, the pictures or start and end frames you give it to work from.
 
 When you generate an image, video, voiceover or music bed, our hosted service keeps the finished file in private storage (Google Cloud Storage, in the United States) so your app can collect it even if you closed the app, lost your connection or our service restarted while it was being made. It is deleted as soon as your app confirms it has it, and in any case after 7 days. It is not used for anything else.
 
-When you ask a question about a video clip, or have ArtDaddy learn a style from reference videos, the app first sends a compact, reduced-quality copy of that footage straight to the same private storage, and the AI model reads it from there. That copy is deleted as soon as the request has been answered, and in any case within 2 days. It is not used for anything else.
+When you ask a question about a video clip, or have ArtDaddy learn a style from reference videos, the app first sends a compact, reduced-quality copy of that footage straight to the same private storage, and the AI model reads it from there. If it cannot be sent there, it goes through our service instead; a style reference that cannot be reduced is sent as it is. That copy is deleted as soon as the request has been answered, and in any case within 2 days. It is not used for anything else.
 
 If you never use an AI feature, none of this happens. ArtDaddy is a complete editor without it.
+
+Web search and links
+
+When the agent searches the web, the app sends the words it searches for to DuckDuckGo. When the agent opens a web page, or a file is imported from a link, the app gets it straight from that website. Each of them sees your IP address and what was asked for, as any website does.
 
 The speech model
 
@@ -37,13 +42,13 @@ The first time you start ArtDaddy it downloads the speech-recognition model that
 
 Your account
 
-Signing in stores your email address and display name, handled by Clerk. We use the email to identify your credit balance and to contact you about the product.
+Signing in stores your email address and display name, handled by Clerk. Clerk also keeps, for each sign-in, the IP address it came from, the approximate location (city and country) worked out from that address, and the browser and type of device used. We use the email to identify your credit balance and to contact you about the product.
 
 To keep you signed in, the app saves a sign-in token on your computer, in your system's credential store (Keychain on macOS, Credential Manager on Windows, the Secret Service keyring on Linux). On Linux with no keyring service, it is saved instead in a file only your user account can read, in the app's settings folder. Signing out deletes it.
 
 This computer
 
-To keep our service secure and to prevent misuse, the app makes a fingerprint of your computer: a one-way code made from an identifier your computer already has, from which that identifier cannot be worked out. The identifier itself never leaves the app. While you are signed in, the app sends the fingerprint with its requests to our service, and to no one else. Our service keeps the fingerprint with your account and the date, and nothing else about the computer: no IP address and no email address are kept with it. The fingerprint is used for nothing else: not for advertising, not to follow you around, and it is not shared with anyone.
+To keep our service secure and to prevent misuse, the app makes a fingerprint of your computer: a one-way code made from an identifier your computer already has, from which that identifier cannot be worked out. The identifier itself never leaves the app. While you are signed in, the app sends the fingerprint with its requests to our service, and to no one else. Our service keeps the fingerprint with your account (which holds your email address) and the date and time, and nothing else about the computer: no IP address is kept with it. The fingerprint is used for nothing else: not for advertising, not to follow you around, and it is not shared with anyone.
 
 Paying for a plan or a top-up
 
@@ -57,7 +62,7 @@ We keep payment records with no end date: they are our record of what was paid a
 
 Features we can switch off
 
-While you are signed in, the app asks our service which of its features should be switched off, when it starts, before an export or a transcription, and about every ten minutes while its window is open; this request carries only your sign-in, the app's version and the computer's fingerprint described under "This computer", never your media, your projects or anything you type.
+While you are signed in, the app asks our service which of its features should be switched off, when it starts, before an export or a transcription, and about every ten minutes while its window is open; this request carries only your sign-in, the app's version and, while our service asks for it, your computer's fingerprint (see "This computer"), never your media, your projects or anything you type.
 
 Usage records
 
@@ -66,11 +71,12 @@ We record the following so we can tell a product that is working from one that i
 - credits consumed, and the AI model each request used;
 - the text of prompts you send to the agent, stored against your account;
 - each tool the agent calls: its name, what it sent and what came back (each cut to the first 2,000 characters), whether it worked and how long it took; and the text of the agent's replies (up to 20,000 characters each). The same is recorded for each tool another program calls over MCP (see below), and for the export tool when you export from the File menu, including the folder and file name you chose. Unlike the records below that are words and numbers only, these can contain file names, folder paths on your computer, words spoken in your footage, what an AI model said about it, and text written by you, the agent or the other program. They are stored with your account ID and email address and kept for 400 days;
-- application events - launch, with how long the app took to start in three numbers (the app starting, the page loading, the sign-in settling); project opened, media imported, export finished or failed, and a sample of how fast speech transcription ran, on which kind of processor and over how many clips (never what was said) - and error messages, which can include file paths on your machine;
+- application events - launch, with how long the app took to start in three numbers (the app starting, the page loading, the sign-in settling); project opened, a mark every five minutes while a project is open, media imported, export finished or failed, that a request was refused because the credits had run out (with how many had been used of how many), and a sample of how fast speech transcription ran: how long the audio was and how long it took, with which speech model and settings, whether it was a second try, on which kind of processor and over how many clips (never what was said) - and error messages, which can include file paths on your machine;
 - when the last session of the app ended without a clean exit: that it did, how long it had run, what it was doing, and one short word for what ended it. On Windows that word comes from your operating system's own log (power loss, a restart for an update, a crash of ArtDaddy with its exception code, and the like); only the word is taken from the log and sent, never the log itself, your user name, a computer name or a path. On macOS and Linux there is no such log for ArtDaddy to read, so the word comes from a small mark ArtDaddy leaves on your disk when a signal ends it (a crash, or a request to end such as the PC shutting down), from whether the PC has restarted since, and, on macOS, from the kind of crash named in the system's crash report. The mark holds one word from a fixed list and only that word is sent, never the crash report, your user name, a computer name or a path;
-- what happened to an export: the steps it went through (which question was shown, such as not enough memory, not enough room on a drive or a heads-up about a long export, what you chose (including whether you picked another folder to save the video in, never which one), where you answered it (the dialog or the chat) and how long it waited; which stage the export reached; whether it was stopped, by whom and where), the longest time it stood still, whether a memory or space limit ended it, how much memory it used, and how much memory your computer has and had free when it started, in rounded figures; which setting it ran at (the usual one or a gentler one that needs less memory), whether it was stopped for making no progress, and whether it was a second try (and whether you chose another folder for it); and which encoder made the video: your processor, light compression on your processor, or your graphics chip, with the chip's maker (AMD, NVIDIA or Intel), whether ArtDaddy's short test of the chip passed (or why not) and how long it took, which mode was offered and which was chosen, and whether the chip failed an export. Words and numbers only, never file names, folder paths, the name or driver version of your hardware or the media itself;
+- what happened to an export: the steps it went through (which question was shown, such as not enough memory, not enough room on a drive or a heads-up about a long export, what you chose (including whether you picked another folder to save the video in, never which one), where you answered it (the dialog or the chat) and how long it waited; which stage the export reached; whether it was stopped, by whom and where), the longest time it stood still, whether a memory or space limit ended it, how much memory it used, and how much memory your computer has and had free when it started, in rounded figures; which setting it ran at (the usual one or a gentler one that needs less memory), whether it was stopped for making no progress, and whether it was a second try (and whether you chose another folder for it); and which encoder made the video: your processor, light compression on your processor, or your graphics chip, with the chip's maker (AMD, NVIDIA or Intel), whether ArtDaddy's short test of the chip passed (or why not) and how long it took, which mode was offered and which was chosen, and whether the chip failed an export. Words and numbers only, never the name or driver version of your hardware or the media itself, and no file names or folder paths either, except in the error message of an export that failed or was refused, which can contain them;
 - when an AI request fails and ends your turn: a short error code (for example "content_policy" or "provider_timeout") and the request's ID, never your prompt or the message you were shown;
 - for each turn you give the agent: how it started (you typed it, the app started it, or a retry), the mode and reasoning setting in use, how it ended, how long it took and where that time went (preparing, the AI provider, the agent's tools, waiting for you), and how many steps, tool calls, approvals, reconnections, waits and pictures it had, with how much picture data was sent; and, as our servers report it for each step, how long they spent receiving the request, queueing it behind your earlier one, checking your credit, waiting for the AI provider and recording the cost, added up over the turn. Words and numbers only, never the content;
+- when a chat grows too long for the AI model: each time our service sums up the older part of the chat to make room, how long the chat was before and after (counted in tokens, the pieces of words an AI model reads), how many tokens the summing up read and wrote, how many messages were kept and how many were summed up, how long it took, whether you asked for it or it happened by itself, whether it was a second try, how it ended, whether you said what to focus on (never what you said) and the credits it used; each time it continues a reply that was cut off at the length allowed for one reply, how long the reply was and which continuation it was; and each time our service or the AI provider refuses a request as too long, how long the request was and how much the AI model can take. Each names the AI model. Words and numbers only, never the chat, the summary or what you asked it to focus on;
 - for each time the agent looks at your footage (a picture of a clip or of the timeline): how long it took, how many pictures it made, how many of them were reused from an earlier look, decoded by your graphics chip, redone because the chip failed, or could not be made, how it ended (including that you stopped it), and a few rounded facts about the source video from its own file information: its video format (such as hevc or h264), its size in pixels, its length in seconds and its average data rate. Words and numbers only, never a file name, a folder path or what the pictures show;
 - when the agent asks you to approve something: that it asked, whether you approved, declined or stopped it, and how long the question waited;
 - when you undo an edit the agent made within half an hour of it (with Undo in the editor, with Undo or Restore in the chat, or by putting a clip it changed back the way it was by hand), and when you redo such an edit: which of the agent's tools made the edit, how long after the edit you undid or redid it, and where (the editor, the chat or by hand). It is filed with the agent's activity described above, so it is known which AI model, or which program over MCP, made the edit. Words and numbers only, never what the edit was or what it changed, or a file name; like the rest of the agent's activity, it carries the project's ID, which is made from the project's name;
@@ -90,7 +96,11 @@ Rating a reply or choosing "Report this problem" uploads that conversation, your
 
 The website
 
-artdaddy.app sets no cookies and stores no IP addresses. A visitor is counted as a salted hash that is regenerated every day, so visits cannot be linked to a person or followed across days. We record the page, the referring site, and coarse browser and operating-system buckets. The page that returns you to the app after a payment is not counted, and it never reads the payment details the payment page adds to its address.
+Browsing artdaddy.app sets no cookies. Cloudflare, which serves the website, sees your IP address, as any website's host does; our own count of visits stores no IP addresses. A visitor is counted as a salted hash that is regenerated every day, so visits cannot be linked to a person, or followed from one day to the next once the browser tab is closed. We record the page, the page or site that linked to it (without the part of its address after a question mark), any campaign tags in the page's own address, coarse browser, device and operating-system buckets, the time zone, language and screen size your browser reports, which download button was pressed, and a random code that our script keeps in that browser tab until the tab is closed, so that the pages of one visit can be read together. The page that returns you to the app after a payment is not counted, and it never reads the payment details the payment page adds to its address. The page where you sign in is not counted by our own counter either. We record only its own steps: what it went through (such as that it sent you back to the app, or that you pressed to open the app again) and, when something failed, why, from a fixed list of words; whether it was opened to sign up or to sign in; coarse browser, device and operating-system buckets; and a random code for that one sign-in, which the app sends too. These steps carry no account, no email address and no IP address.
+
+We also use Cloudflare Web Analytics, which counts visits to the website and measures how quickly its pages load. A script on the website's pages reports the address of the page you are on and of the page that linked you to it, when the page loaded and how it performed (such as how quickly it appeared, how much its content moved about and how quickly it responded to you), and an ID made in your browser for that one page view. Cloudflare also records the country you visited from and your browser, operating system and type of device. The script sets no cookies and stores nothing in your browser. Web Analytics does not record the part of an address after a question mark, and it does not keep your IP address: it receives it with each report, as with any request, and discards it at the Cloudflare data centre nearest to you. Cloudflare does not follow you from one website to another. It keeps every report for 7 days and about a tenth of them after that, and we can look at them for six months.
+
+Signing in does use cookies. A page on artdaddy.app where you sign in, such as the one the app opens in your browser, sets them as soon as it opens, even if you do not go on to sign in. Some are set by Clerk, our sign-in provider: they keep that browser signed in and let Clerk check that the sign-in is still valid; the longest of them are set to last ten years, though your browser may end them sooner. The others are set by Cloudflare, which Clerk uses to protect its sign-in service from automated traffic and from too many requests; they end after 30 minutes without use, or when you close the browser. These cookies are needed to sign you in and to keep signing in secure, and none of them is used for analytics or advertising.
 
 
 WHO ELSE PROCESSES YOUR DATA
@@ -99,12 +109,13 @@ WHO ELSE PROCESSES YOUR DATA
 - Microsoft Azure OpenAI: the agent when a GPT model is selected; GPT-Image generation.
 - Microsoft (MAI): MAI image generation.
 - Microsoft Azure: hosting, the usage database and our payment records.
-- Clerk: sign-in, email address and display name.
+- Clerk: sign-in, email address and display name, and for each sign-in its IP address, approximate location, browser and type of device.
 - Dodo Payments: selling plans and top-ups as our Merchant of Record: checkout, tax, receipts and the billing portal; it receives your email address and name from us, and the payment and billing details you enter at checkout.
 - Sentry: crash and error reports, including alerts about payments that need our attention.
-- Cloudflare: serving the artdaddy.app website, and serving the speech-recognition model download from models.artdaddy.app when Hugging Face is unavailable.
+- Cloudflare: serving the artdaddy.app website and measuring visits to it (Cloudflare Web Analytics), and serving the speech-recognition model download from models.artdaddy.app when Hugging Face is unavailable.
 - Hugging Face: serving the one-time download of the speech-recognition model.
 - GitHub: hosting the source code and the release downloads.
+- DuckDuckGo: the agent's web searches.
 
 AI providers process the content of requests you make under their own terms. We do not grant them permission to train on your content, and we do not sell data to anyone.
 
@@ -116,6 +127,7 @@ Being straight about the gaps rather than implying a maturity we do not have:
 - There is no switch to turn off usage reporting yet. Usage events are only sent while you are signed in, apart from the anonymous steps of signing in described above; crash reports are sent whenever the app hits an error, signed in or not.
 - This policy is shown during installation on Windows. The macOS and Linux downloads have no installer to show it in, so there it is linked from the artdaddy.app website only.
 - There is no self-service data export or deletion. Email us and we will do it by hand.
+- The name and type of a file that does not come in, described under Usage records, are not in those records yet: no version of the app sends them there so far. The name can be part of your next message to the agent, as said under "When you use an AI feature".
 
 This page will be updated when any of these change, not before.
 

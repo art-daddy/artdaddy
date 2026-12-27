@@ -93,15 +93,25 @@ const exportsQ = vi.hoisted(() => ({
   cancel: vi.fn(),
   stuck: false, // an export that ignores being stopped and never settles
 }));
-vi.mock("./timeline/exportQueue", () => ({
-  listExports: () => [...exportsQ.running],
-  cancelExport: (id: string) => {
+vi.mock("./timeline/exportQueue", () => {
+  const cancelExport = (id: string) => {
     exportsQ.cancel(id);
     if (!exportsQ.stuck) exportsQ.running = exportsQ.running.filter((e) => e.job_id !== id);
     return true;
-  },
-  whenExportsSettle: () => (exportsQ.stuck ? new Promise<void>(() => {}) : Promise.resolve()),
-}));
+  };
+  const whenExportsSettle = () =>
+    exportsQ.stuck ? new Promise<void>(() => {}) : Promise.resolve();
+  return {
+    listExports: () => [...exportsQ.running],
+    exportsInFlight: () => exportsQ.running.length > 0,
+    cancelExport,
+    whenExportsSettle,
+    stopExportsForQuit: async () => {
+      for (const e of [...exportsQ.running]) cancelExport(e.job_id);
+      await whenExportsSettle();
+    },
+  };
+});
 const ask = vi.hoisted(() => vi.fn());
 vi.mock("./lib/confirm", () => ({ confirmDestructive: (m: string) => ask(m) }));
 
