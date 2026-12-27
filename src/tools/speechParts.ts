@@ -326,14 +326,16 @@ function linksOf<R extends HeardRange>(last: Step<R>): Link<R>[] {
 export function nextPart<R extends HeardRange>(asked: PartsAsked<R>): PartsPlan<R> {
   const { kept, from, to, length, partMs, tried, detect } = asked;
   const until = to ?? Infinity;
-  /** Whether a stretch found its language for this request: from its own audio, with no speech before the request. */
-  const own = (r: R): boolean => !detect || (!r.told && spoken(r.voice, r.from, from) <= PAD_MS);
+  /** Whether a stretch found its language for this request: from its own audio, with no voice before the request. A span
+   *  of its record holds the padding around a voice too, but where an edge of the audio cut the padding it may be voice
+   *  throughout, so no length of one is taken for silence. */
+  const own = (r: R): boolean => !detect || (!r.told && spoken(r.voice, r.from, from) === 0);
   /** Whether it may also choose the request's language alone: what decided it is what the request says. */
   const decides = (r: R): boolean =>
     !detect ||
     languageIn(r, from, until) === null ||
     (own(r) &&
-      (spoken(r.voice, from, until) >= GUESS_MS || spoken(r.voice, until, Infinity) <= PAD_MS));
+      (spoken(r.voice, from, until) >= GUESS_MS || spoken(r.voice, until, Infinity) === 0));
 
   let alone: R | null = null;
   const width = (r: R): number => (r.to ?? Infinity) - r.from;

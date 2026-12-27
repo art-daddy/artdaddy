@@ -209,6 +209,8 @@ export function spokenRig(files: Readonly<Record<string, SpokenFile>>) {
     const outs = flagValues(args, "-of");
     flagValues(args, "-f").forEach((wav, i) => {
       const cut = cutOf(wav);
+      // As whisper-cli does with audio that is not there: it cannot read it, ends as if all were well and writes nothing.
+      if (cut.to <= cut.from) return;
       const file = files[cut.src];
       const spans = voiceIn(file, cut);
       const json = isFilter(args)

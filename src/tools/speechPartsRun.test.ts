@@ -449,6 +449,24 @@ describe("get_transcript", () => {
     expect(await wordsOf(r)).toEqual(heardIn(SWITCHING, 600, 640));
   });
 
+  // A span of the filter's record holds the padding around a voice; at an edge of the file it can be mostly the voice.
+  it.each([0.2, 0.1])(
+    "hears a clip trimmed %s s into a file past a short cue in another language, as one run does",
+    async (start) => {
+      const file: SpokenFile = {
+        lengthMs: 56_000,
+        sentences: [
+          { language: "en", words: [{ text: "no", from: 0, to: 233 }] },
+          ...talk(56, { language: () => "hi" }).sentences.filter((s) => s.words[0].from >= 40_000),
+        ],
+      };
+      const r = spokenRig({ [SRC]: file });
+      await stretch(r, 0, 54);
+      expect(await stretch(r, start, 54)).toEqual(await inOneRun(file, { start, end: 54 }));
+      expect(r.decoded()).toContainEqual([start, 54, "auto"]);
+    },
+  );
+
   it("finds out what a clip says from its own speech, not from the speech heard before it", async () => {
     const both = talk(180, { language: (atS) => (atS < 60 ? "en" : "hi") });
     const file = {
@@ -760,6 +778,47 @@ describe("a clip's own transcript, beside what parts hear", () => {
       }
     },
   );
+});
+
+// An mkv with a broken index, say: ffmpeg's seek into it ends well and writes no audio.
+describe("a file that can only be read from its start", () => {
+  const file: SpokenFile = { ...LONG, onlyFromStart: true };
+
+  it("answers a clip asked while its first part is heard", async () => {
+    const r = spokenRig({ [SRC]: file });
+    const jobs = new FakeJobs();
+    __setJobSupervisor(jobs);
+    const finish = r.asJobs(jobs, (l) => !l.filter && l.to === 300);
+    noteAudioLength(SRC, 1000);
+    const background = hearNextPart(r.ctx({ background: true }), SRC, undefined, ALL);
+    await until(() => r.decoded().length === 1);
+    const held = jobs.started.at(-1)!;
+    try {
+      expect(said(await stretch(r, 320, 350), 320, 350)).toEqual(written(file, 320, 350));
+    } finally {
+      finish(held);
+      await background;
+    }
+  });
+
+  it.each([true, false])(
+    "answers a clip asked before the file's own run starts (parts=%s)",
+    async (parts) => {
+      __setExportFlag("speech_in_parts", parts);
+      const r = spokenRig({ [SRC]: file });
+      expect(said(await stretch(r, 320, 350), 320, 350)).toEqual(written(file, 320, 350));
+      expect(
+        said((await peekTranscript(r.ctx(), SRC, "small", undefined, { start: 320, end: 350 }))!),
+      ).toEqual(written(file, 320, 350));
+    },
+  );
+
+  it("is not taken for an engine without the voice filter's patch when asked past the end of its audio", async () => {
+    const r = spokenRig({ [SRC]: LONG });
+    await expect(stretch(r, 1100, 1130)).rejects.toThrow();
+    expect(said(await stretch(r, 100, 130), 100, 130)).toEqual(written(LONG, 100, 130));
+    expect(r.launches.filter((l) => l.filter).map((l) => l.from)).toEqual([1000, 100]);
+  });
 });
 
 describe("a linked file that is replaced while it is heard", () => {

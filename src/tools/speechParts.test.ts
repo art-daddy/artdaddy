@@ -403,6 +403,21 @@ describe("which part is heard next", () => {
       expect(plan(kept, 1000, 4000, minutes(60), [], false).links?.[0].range.language).toBe("hi");
   });
 
+  it("takes no language from a stretch that heard any voice outside the request, however little", () => {
+    const heard = (...voice: Span[]): HeardRange => ({
+      from: 0,
+      to: 54_000,
+      language: "en",
+      joins: true,
+      pauses: [],
+      voice,
+    });
+    expect(plan([heard([200, 20_000])], 200, 53_800).links).toHaveLength(1);
+    // 200 ms of a span that begins the file may all be voice, and so may one the stretch's end cut.
+    expect(plan([heard([0, 440], [1000, 20_000])], 200, 53_800).links).toBeNull();
+    expect(plan([heard([1000, 20_000], [53_900, 54_000])], 200, 53_800).links).toBeNull();
+  });
+
   it("adds words told a language only once 30 s of the request's own voice have decided it", () => {
     // 9 s of English from 20 s, then Hindi from 45 s on.
     const world: World = {

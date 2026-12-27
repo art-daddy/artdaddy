@@ -2450,9 +2450,15 @@ async function runWhisperOnce(
       winWav = await wavPathFor(ctx, audioOf, win.key);
     }
     const { start, end } = win;
-    const wavs = winWav ? [fullWav, winWav] : [fullWav];
-    return holdingWavs(ctx.store, wavs, async () => {
-      const wav =
+    // A window cut from the source holds no audio where the file can only be read from its start (a broken index: ffmpeg
+    // seeks past what there is and ends as if all were well). The whole file's extract is read from its start, so such a
+    // window is cut from that, as it is when that is on disk: into a file of its own, so no run that shares the window's
+    // path sees it change.
+    const readWav = winWav && !part && start > 0 ? winWav.replace(/\.wav$/i, ".read.wav") : null;
+    // What the launch reads and removes; that second file joins it only when it is used.
+    const wavs = [fullWav, winWav].filter((w): w is string => w !== null);
+    return holdingWavs(ctx.store, readWav === null ? wavs : [...wavs, readWav], async () => {
+      let wav =
         winWav === null
           ? await extractWav(ctx, src, fullWav)
           : await extractWav(
@@ -2464,6 +2470,11 @@ async function runWhisperOnce(
       // Cut from another file than the one the part was planned for, it must not be heard as that one.
       if (part && (await ctx.store.fileIdentity(src, ctx.libraryRow?.(src))) !== part.identity)
         throw new FileReplaced();
+      if (readWav !== null && (await holdsNothing(ctx, wav))) {
+        wav = await extractWav(ctx, await extractWav(ctx, src, fullWav), readWav, { start, end });
+        onFileClock = false;
+        wavs.push(readWav);
+      }
       if (part && win.key !== "" && (await holdsNothing(ctx, wav))) {
         // Past the end of the file's audio, when the length it was given is wrong; or a file that can only be read from
         // its start. The audio a run over the whole file would hear says which.
@@ -2623,10 +2634,11 @@ async function wavSeconds(ctx: ClientToolContext, wav: string): Promise<number |
 /** Less audio than this says nothing. */
 const NO_AUDIO_S = 0.25;
 
-/** Whether the extract `wav` has no audio in it to speak of; false when its size cannot be read. */
+/** Whether the extract `wav` has no audio in it to speak of; false when its size cannot be read, or when it is shorter
+ *  than a WAV's header, which ffmpeg writes even over no audio. */
 async function holdsNothing(ctx: ClientToolContext, wav: string): Promise<boolean> {
   const bytes = await ctx.store.byteSize(wav).catch(() => null);
-  return typeof bytes === "number" && (bytes - 44) / 32_000 < NO_AUDIO_S;
+  return typeof bytes === "number" && bytes >= 44 && (bytes - 44) / 32_000 < NO_AUDIO_S;
 }
 
 /** Keep that there is nothing more to hear from where this window starts: the file's audio has ended there. */
@@ -3237,6 +3249,10 @@ async function engineFor(
     const heard: Array<{ speech: unknown; record: SpeechRecord } | null> = [];
     for (const m of items) heard.push(await filterOutput(ctx.store, m));
     if (heard.every((h) => h === null)) {
+      // An engine writes nothing for audio that is not there (a window past the end of the file's audio), which says
+      // nothing of its patch.
+      const inputs = items.map((_, i) => nthFile(decoding, i) ?? "");
+      if ((await Promise.all(inputs.map((w) => holdsNothing(ctx, w)))).every(Boolean)) return null;
       engineUnpatched = true;
       reportVoiceFilter("engine_unpatched");
       return null;
