@@ -5,6 +5,8 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 
+import type { Locator } from "@playwright/test";
+
 import { expect, test, type AgentRig } from "../agent-and-models/lib/qa";
 import { PLANS_SCREEN } from "../../../src/lib/outOfCredits";
 
@@ -26,6 +28,7 @@ function subscriber(qa: AgentRig, from: string) {
   let plan = from;
   let scheduled: unknown = null;
   let changesFail = false;
+  let plans = samples.plans;
   const state = () => ({
     ...sub,
     subscription: {
@@ -38,7 +41,7 @@ function subscriber(qa: AgentRig, from: string) {
   qa.server.usage = { ...samples.usage_subscriber };
   qa.server.billingAnswer = (method, p, body) => {
     const asked = (body ?? {}) as { plan?: unknown; request_id?: unknown };
-    if (method === "GET" && p === "/billing/plans") return { status: 200, body: samples.plans };
+    if (method === "GET" && p === "/billing/plans") return { status: 200, body: plans };
     if (p === "/billing/state" || p === "/billing/refresh") return { status: 200, body: state() };
     if (method === "POST" && p === "/billing/plan-change/preview") {
       const preview =
@@ -72,6 +75,11 @@ function subscriber(qa: AgentRig, from: string) {
     failChanges() {
       changesFail = true;
     },
+    /** The plan list no longer has the account's plan, so the screen cannot tell which way a change goes. */
+    unlist(key: string) {
+      const listed = (samples.plans.plans as Sample[]).filter((p) => p.key !== key);
+      plans = { ...samples.plans, plans: listed };
+    },
   };
 }
 
@@ -98,6 +106,16 @@ async function pressPlanButton(qa: AgentRig, name: string, size = DESKTOP) {
   // The button is below the window at this size.
   await asker.evaluate((el) => el.scrollIntoView({ block: "end" }));
   await asker.click();
+}
+
+/** Wholly in the window, with nothing (such as the message that stays in view) lying over it. */
+async function expectPressable(button: Locator) {
+  await expect(button).toBeInViewport({ ratio: 1, timeout: 5_000 });
+  const covered = await button.evaluate((el) => {
+    const r = el.getBoundingClientRect();
+    return !el.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
+  });
+  expect(covered).toBe(false);
 }
 
 /** A Max subscriber asks "Downgrade to Starter", the account moves to Pro elsewhere, and they say yes. */
@@ -159,15 +177,79 @@ test.describe("a yes to a plan change the account has moved past", () => {
       await expect(part).toBeInViewport({ ratio: 1, timeout: 5_000 });
   });
 
-  test("shows that a move down failed where the person is looking", async ({ qa }) => {
-    subscriber(qa, "max").failChanges();
+  for (const [where, size] of [
+    ["where the person is looking", DESKTOP],
+    ["in the narrowest window", NARROW],
+  ] as const) {
+    test(`shows that a move down failed ${where}`, async ({ qa }) => {
+      subscriber(qa, "max").failChanges();
+      await pressPlanButton(qa, "Downgrade to Starter", size);
+      const dialog = qa.page.getByRole("dialog", { name: "Downgrade to Starter?" });
+      await dialog.getByRole("button", { name: "Downgrade", exact: true }).click();
+      const failed = qa.page.getByRole("alert");
+      await expect(failed).toBeVisible({ timeout: 15_000 });
+      await expect(dialog).toHaveCount(0);
+      await expect(failed).toBeInViewport({ ratio: 1, timeout: 5_000 });
+      expect(planChanges(qa)).toHaveLength(1);
+    });
+  }
+
+  test("keeps an upgrade asked again pressable under the message in the narrowest window", async ({
+    qa,
+  }) => {
+    const account = subscriber(qa, "starter");
+    await pressPlanButton(qa, "Upgrade to Max", NARROW);
+    const question = qa.page.getByRole("group", { name: "Confirm plan change" });
+    const yes = question.getByRole("button", { name: "Continue to payment", exact: true });
+    await expect(question).toBeVisible({ timeout: 15_000 });
+    account.moveElsewhere("pro");
+    await yes.click();
+    await expect(question).toContainText("to move from Pro to Max", { timeout: 15_000 });
+    await expect(qa.page.getByRole("alert")).toBeInViewport({ ratio: 1, timeout: 5_000 });
+    await expectPressable(yes);
+    await expectPressable(question.getByRole("button", { name: "Cancel", exact: true }));
+    expect(planChanges(qa)).toEqual([]);
+  });
+
+  test("asks a move down the screen cannot place in the dialog", async ({ qa }) => {
+    subscriber(qa, "max").unlist("max");
+    await pressPlanButton(qa, "Change to Pro", NARROW);
+    const dialog = qa.page.getByRole("dialog", { name: "Downgrade to Pro?" });
+    await expect(dialog).toContainText("Until then you keep Max", { timeout: 15_000 });
+    await expect(qa.page.getByRole("group", { name: "Confirm plan change" })).toHaveCount(0);
+    await dialog.getByRole("button", { name: "Downgrade", exact: true }).click();
+    await expect(qa.page.getByText(/Your plan will switch to Pro on/)).toBeVisible({
+      timeout: 15_000,
+    });
+    expect(planChanges(qa)).toHaveLength(1);
+  });
+
+  test("sends nothing for Escape on the dialog asked again, and one change for a double click", async ({
+    qa,
+  }) => {
+    const account = subscriber(qa, "max");
     await pressPlanButton(qa, "Downgrade to Starter");
     const dialog = qa.page.getByRole("dialog", { name: "Downgrade to Starter?" });
-    await dialog.getByRole("button", { name: "Downgrade", exact: true }).click();
-    const failed = qa.page.getByRole("alert");
-    await expect(failed).toBeVisible({ timeout: 15_000 });
+    const yes = dialog.getByRole("button", { name: "Downgrade", exact: true });
+    const askedAgainAfterAMoveTo = async (plan: string) => {
+      await expect(dialog).toBeVisible();
+      account.moveElsewhere(plan);
+      await yes.click();
+      await expect(dialog.getByRole("alert")).toContainText("so nothing was changed", {
+        timeout: 15_000,
+      });
+    };
+    await askedAgainAfterAMoveTo("pro");
+    await qa.page.keyboard.press("Escape");
     await expect(dialog).toHaveCount(0);
-    await expect(failed).toBeInViewport({ timeout: 5_000 });
+    expect(planChanges(qa)).toEqual([]);
+
+    await qa.page.getByRole("button", { name: "Downgrade to Starter", exact: true }).click();
+    await askedAgainAfterAMoveTo("max");
+    await yes.dblclick();
+    await expect(qa.page.getByText(/Your plan will switch to Starter on/)).toBeVisible({
+      timeout: 15_000,
+    });
     expect(planChanges(qa)).toHaveLength(1);
   });
 
