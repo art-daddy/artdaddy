@@ -834,7 +834,8 @@ function pcCorrectedSeconds(
 
 /** The decision estimate: what the app decides with by itself (the encoder's setting, the questions that hold an export, its execution
  *  limit, the queue's admission, a restart's route). The rule before art-daddy/backlog#366, exactly ({@link slowestEstimate}): the
- *  correction a person reads ({@link shownEstimate}) never changes or holds an export by itself. Which reader gets which of the two is
+ *  correction a person reads ({@link shownEstimate}) never changes or holds an export by itself. The one exception is where the Quality |
+ *  Fast choice starts (exportEstimates.ts, art-daddy/backlog#609), which follows the card's time. Which reader gets which of the two is
  *  listed in estimateReaders.conformance.test.ts. */
 export function estimateExport(
   workload: RenderWorkload,
@@ -847,7 +848,8 @@ export function estimateExport(
   return slowestEstimate(workload, output, quality, engine, history, encoder);
 }
 
-/** The shown estimate: what a person reads (the dialog, the Mode row, the card, the assistant, the help banner). Its sizes and memory as
+/** The shown estimate: what a person reads (the dialog, the Mode row, the card, the assistant, the help banner), and where the Quality |
+ *  Fast choice starts. Its sizes and memory as
  *  {@link estimateExport} reads them, and its time corrected by this PC's own exports ({@link pcCorrectedSeconds}), or, with none, the
  *  guess from its size. Its time is a rough guess unless enough exports of exactly its kind measured it ({@link sureOfKind}). An export
  *  whose sizes give no guess (an empty timeline: nothing to draw) has no time, never zero (review of art-daddy/artdaddy#303, F7). Under the

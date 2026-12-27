@@ -231,6 +231,8 @@ describe("the line of both times", () => {
     expect(of({ basis: "pc-scaled" }, {})).toBe("pc-scaled");
     expect(of({ basis: "pc-scaled" }, { guessed: true })).toBe("guess");
     expect(of({ basis: "same-kind", guessed: true }, {})).toBe("same-kind");
+    // one or two exports of this kind (the card's rough time): said as earlier exports, never as nothing like it having run
+    expect(of({ basis: "few-of-kind", guessed: true }, {})).toBe("same-kind");
   });
 
   it("is nothing where a time is missing or the project cannot be read", () => {

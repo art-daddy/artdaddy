@@ -80,10 +80,12 @@ export function startFor(
   });
 }
 
-/** Where an estimate's time comes from: the estimate's own `basis` where it says one, else a guess or this PC's exports of this kind. */
+/** Where an estimate's time comes from: the estimate's own `basis` where it says one, else a guess or this PC's exports of this kind. One or two exports of exactly its kind are said as
+ *  earlier exports on this PC (the reply still marks the time a rough guess, as the card does). */
 function basisOf(estimate: DialogEstimate): TimesBasis {
   const basis = (estimate as { readonly basis?: unknown }).basis;
   if (basis === "guess" || basis === "pc-scaled" || basis === "same-kind") return basis;
+  if (basis === "few-of-kind") return "same-kind";
   return estimate.guessed ? "guess" : "same-kind";
 }
 

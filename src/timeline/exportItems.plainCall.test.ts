@@ -4,6 +4,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { __resetExportFlags, __setExportFlag, __setHeldOffByBuild } from "../api/exportFlags";
+import { __setExportConfirmationForTests } from "../lib/confirm";
 import { useAuth } from "../store/auth";
 import { useExportJob } from "../store/exportJob";
 import { flush, longProject, setupExport, type Any, type ExportRig } from "../test/chipExportKit";
@@ -96,6 +97,7 @@ beforeEach(() => {
 });
 afterEach(async () => {
   if (current) await finish(current);
+  __setExportConfirmationForTests(null);
   __resetExportFlags();
   __setHeldOffByBuild(null);
   useExportJob.setState({ calibrations: [], modeRowOnScreen: null });
@@ -247,23 +249,38 @@ describe("a plain call starts where the Export window opens", () => {
     await t.nothingStarted();
   });
 
-  it("reads the real estimate from this PC's history: Quality on the processor's faster setting, worked out from a twenty-minute measurement of the normal one, is asked about", async () => {
-    // The kit's project (2 s, vertical 1080x1920) measured at ten minutes on the normal setting; a later run of it took twenty. An export
-    // that long gets the processor's faster setting (`faster_x264`, on by default), which has not run here: its time is the slowest
-    // measurement divided by the cautious gain, a guess of about 10 minutes. Without the history the guess from the size is seconds.
-    const rig = await longProject(null);
-    const [, measured] = useExportJob.getState().calibrations;
-    useExportJob.getState().rememberCalibration({ ...measured, elapsedSeconds: 1200 });
-    const t = await world(null, rig);
-    const asked = await t.call({});
+  it("reads this PC's history as the export card does: the corrected time, not the slowest run, says whether it asks and what it quotes", async () => {
+    // The kit's project (2 s, vertical 1080x1920) measured on the normal setting (`faster_x264` off, so a long export keeps it; `estimate_v2` off, as this build ships it). The card's time is the
+    // middle of the three runs; the older decision estimate is the slowest one, twenty minutes. The export is long on that estimate, so the queue asks the person before it starts: they continue.
+    __setExportFlag("faster_x264", false);
+    __setExportFlag("estimate_v2", false);
+    __setExportConfirmationForTests(async () => "continue");
+    const measuredAt = async (...seconds: number[]) => {
+      if (current) await finish(current);
+      const rig = await longProject(null);
+      const [, measured] = useExportJob.getState().calibrations;
+      const t = await world(null, rig);
+      useExportJob.setState({
+        calibrations: seconds.map((s) => ({ ...measured, elapsedSeconds: s, paceSeconds: s })),
+      });
+      return t;
+    };
+
+    const slow = await measuredAt(360, 420, 1200);
+    const asked = await slow.call({});
     expect(asked).toMatchObject({ ok: true, status: "choose" });
     expect(asked.choices[0]).toEqual({
       mode: "quality",
       size: "1080x1920",
-      time: "about 10 min",
-      guessed: true,
+      time: "about 7 min",
+      guessed: false,
     });
-    expect(asked.choices[1]).toMatchObject({ mode: "fast", size: "720x1280" });
-    expect(t.jobs.submitted).toHaveLength(1); // the measuring export only
+    expect(await slow.call({})).toMatchObject({ ok: true, mode: "quality" });
+    expect(listExportRecords()[0].expected?.seconds).toBe(420);
+
+    // Two minutes on the card, though the slowest run took twenty: no question, Quality starts.
+    const quick = await measuredAt(100, 120, 1200);
+    expect(await quick.call({})).toMatchObject({ ok: true, mode: "quality" });
+    expect(listExportRecords()[0].expected?.seconds).toBe(120);
   });
 });
