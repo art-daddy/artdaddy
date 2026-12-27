@@ -39,8 +39,8 @@ const ROOT = path
   .resolve("reports", "qa", "picture-changes", `smoke-${process.pid}-${Date.now()}`)
   .replace(/\\/g, "/");
 const [W, H, FPS, SECONDS] = [128, 72, 30, 3];
-/** What one ffmpeg run may take: a second or two is usual, a busy computer can take a minute, and one that waits for ever is ended here. */
-const HANG_MS = 120_000;
+/** What one ffmpeg run may take: a second or two is usual, a busy computer can take two minutes, and one that waits for ever is ended here. */
+const HANG_MS = 300_000;
 vi.setConfig({ testTimeout: 5 * HANG_MS });
 const ENGINES = ["file-sequence-v1", "partition-pipes-v1"] as const;
 const TOLERANCE = process.arch === "arm64" ? EXPORT_TOLERANCE.arm64 : EXPORT_TOLERANCE.x64;
@@ -308,7 +308,7 @@ async function expectTwins(
   edit: Edit,
   engine: (typeof ENGINES)[number] = ENGINES[0],
   graphsInFiles = false,
-): Promise<void> {
+): Promise<Buffer[]> {
   const shown = await picturesOf(timelineOf(edit, "changes"), engine, graphsInFiles);
   const wide = await twin(edit, "wide");
   const square = await twin(edit, "square");
@@ -328,9 +328,22 @@ async function expectTwins(
     ];
   });
   expect(wrong).toEqual([]);
+  return shown;
 }
 
-/** The steady clip, then the changing one, which changes a second into itself: long after the first clip's end. */
+/** The box round what a picture lights, as [left, top, right, bottom]: the canvas round a clip is black. */
+function lit(rgb: Buffer): number[] {
+  const box = [W, H, -1, -1];
+  for (let pixel = 0; pixel < W * H; pixel++) {
+    if (Math.max(rgb[pixel * 3], rgb[pixel * 3 + 1], rgb[pixel * 3 + 2]) <= 16) continue;
+    const [x, y] = [pixel % W, Math.floor(pixel / W)];
+    box[0] = Math.min(box[0], x);
+    box[1] = Math.min(box[1], y);
+    box[2] = Math.max(box[2], x);
+    box[3] = Math.max(box[3], y);
+  }
+  return box;
+}
 const CUT: Edit = {
   tracks: [
     [
@@ -470,7 +483,20 @@ describe("art-daddy/backlog#1100: an export of a video whose picture changes siz
       near: 2,
       skip: [15, 20],
     }));
-    await expectTwins({ tracks: [[{ plays: null, at: 0, frames: 30 }, ...shots]] });
+    const edit: Edit = { tracks: [[{ plays: null, at: 0, frames: 30 }, ...shots]] };
+    const shown = await expectTwins(edit);
+    // Blended box sizes light what is round the box, too faintly for the blocks to tell: what is lit must be where the twin's is.
+    const twinsOf = { wide: await twin(edit, "wide"), square: await twin(edit, "square") };
+    const spread = shown.flatMap((picture, frame) => {
+      const [shot, size] = [shotAt(edit, frame), sizeAt(edit, frame)];
+      if (shot?.skip && frame - shot.at >= shot.skip[0] && frame - shot.at < shot.skip[1])
+        return [];
+      const [box, right] = [lit(picture), lit(twinsOf[size][frame])];
+      return box.every((edge, k) => Math.abs(edge - right[k]) <= 2)
+        ? []
+        : [`frame ${frame}: lit ${box.join(",")}, its twin ${right.join(",")}`];
+    });
+    expect(spread).toEqual([]);
   });
 
   it("follows a change of format alone, with the clip's chain as in one graph", async () => {
