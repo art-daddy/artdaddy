@@ -88,9 +88,9 @@ const BANS: ReadonlyArray<{ name: string; pattern: RegExp; bad: readonly string[
 
 // What the new texts are free to say: each must pass every ban above (and the picture claims of the names guard).
 const LEGIT: readonly string[] = [
-  "Leave `mode` out (Quality) unless the person wants it quick, a draft, a preview or is in a hurry ('fast'), and `advanced` out unless the person names a value; never set either on your own to speed an export up.",
-  "When the user wants it quick, a draft, a preview or is in a hurry, pass `mode` 'fast' and nothing else.",
-  "Never cancel a slow export to start it again as `mode` 'fast': Fast is the user's choice.",
+  "Pass `mode` when the person says which ('quality' for a final export, 'fast' for a quick one, a draft or a preview); otherwise leave it and `advanced` out, and the app picks as its Export window opens, or replies 'choose' when Quality would take 5 minutes or more: then ask the person once, with both sizes and times, never when they already said.",
+  "When the user says which, pass it and nothing else: 'quality' for a final or best export, 'fast' when they want it quick, a draft, a preview or are in a hurry.",
+  "Never cancel a running export to start it again as `mode` 'fast' without the user's yes.",
   "If an export fails, say in plain words what happened and offer to try again as it was; do not start it again, or change a setting without the user's yes.",
   "Never guess how long an export takes; quote only a time the app gives you (`time_left_s`), when asked.",
   "A slow export is not a failed one: do NOT cancel it or lower its settings because it is slow or looks stuck.",
@@ -157,9 +157,30 @@ const RULES: ReadonlyArray<{ at: string; rule: string; pattern: RegExp }> = [
   },
   {
     at: "export",
-    rule: "a quick, draft or preview request is `mode` 'fast' and nothing else",
+    rule: "a mode the user says is passed, and nothing else: Quality for a final export, Fast for a quick, draft or preview one",
     pattern:
-      /When the user wants it quick, a draft, a preview or is in a hurry, pass `mode` 'fast' and nothing else/,
+      /When the user says which, pass it and nothing else: 'quality' for a final or best export, 'fast' when they want it quick, a draft, a preview or are in a hurry/,
+  },
+  {
+    at: "export",
+    rule: "the start is told in one line with its mode and size",
+    pattern: /when you tell the user it started, say both in one line/,
+  },
+  {
+    at: "export",
+    rule: "a 'choose' reply started nothing",
+    pattern: /One reply starts nothing and is not admitted: status 'choose' \(see CHOOSE\)/,
+  },
+  {
+    at: "export",
+    rule: "a 'choose' reply is asked about once, with both sizes and times",
+    pattern:
+      /Ask the user ONCE which one they want, giving both sizes and times \(say so when a time is a rough guess\), then call export again with the `mode` they pick/,
+  },
+  {
+    at: "export",
+    rule: "no question when the user already said what they want",
+    pattern: /Never ask when the user already said what they want/,
   },
   {
     at: "export",
@@ -211,15 +232,20 @@ const RULES: ReadonlyArray<{ at: string; rule: string; pattern: RegExp }> = [
   },
   {
     at: "export",
-    rule: "a slow export is never cancelled to start it again as Fast",
+    rule: "a running export is never cancelled to start it again as Fast without the user's yes",
     pattern:
-      /Never cancel a slow export to start it again as `mode` 'fast': Fast is the user's choice/,
+      /Never cancel a running export to start it again as `mode` 'fast' without the user's yes/,
+  },
+  {
+    at: "export",
+    rule: "the times of a 'choose' reply are quoted when the user is asked to pick",
+    pattern: /and the two `time`s of a 'choose' reply when you ask them to pick/,
   },
   {
     at: "export.mode",
-    rule: "Quality is the default, and Fast only for a quick, draft or preview request, never because the project is big or slow",
+    rule: "set when the user says which, left out for a plain request, which the app decides as its window opens or asks about",
     pattern:
-      /Default 'quality' \(leave it out\)[^]*Set 'fast' when the user wants it quick, a draft, a preview or is in a hurry[^]*Never set it on your own because the project is big or an export is slow/,
+      /Set it when the user says which: 'quality' for a final or best export, 'fast' when they want it quick, a draft, a preview or are in a hurry\. Leave it out for a plain request: the app picks as its Export window opens, or replies 'choose'/,
   },
   {
     at: "export.advanced",

@@ -2,8 +2,8 @@
 // advanced settings under an "advanced" param object ... make sure the default values of all settings are specified"). This guard walks both from their real sources, the window as it
 // renders (the real ExportDialog with `quickRoute`, on a PC with a graphics chip so that every row is drawn, and on projects of other sizes and rates) and the tool as the catalog gives it to
 // the model, and fails on drift either way:
-//  - the window's Quality | Fast toggle is the tool's top-level `mode`, value for value, and the choice the window opens on, on a PC where Quality takes a minute or less (Quality, for every
-//    project: timeline/exportStart.ts), is the default `mode` states (where it opens elsewhere, a plain call starts the same: timeline/exportItems.plainCall.test.ts);
+//  - the window's Quality | Fast toggle is the tool's top-level `mode`, value for value, and `mode` states no default, because a plain call opens where the window does
+//    (timeline/exportStart.ts; on a PC where Quality takes a minute or less that is Quality, for every project; elsewhere: timeline/exportItems.plainCall.test.ts);
 //  - every row behind the window's "Advanced settings" door is one key of `advanced`, named by its label (lower case, a space written `_`), `advanced` has no key the window lacks, and nothing
 //    the window shows is a top-level argument;
 //  - every entry a row offers is a value its key takes, and a call with it reaches the exporter as that entry (`readExportCall`, the registry's door); a list's values are the union of what
@@ -288,15 +288,19 @@ const naming = (value: unknown): RegExp =>
     : new RegExp(`(^|[^\\w.])${escaped(String(value))}([^\\w.]|$)`);
 
 describe("the export tool's `mode` and `advanced` are the Export window's settings, one for one", () => {
-  it("draws the Quality | Fast toggle as the one setting outside the door: it is `mode`, value for value, and on a PC where Quality takes a minute or less the window opens on the default `mode` states", async () => {
+  it("draws the Quality | Fast toggle as the one setting outside the door: it is `mode`, value for value, which names no default, and on a PC where Quality takes a minute or less the window opens on Quality", async () => {
     await openOn(UHD60, true);
     const toggle = choiceGroup();
     expect(toggle.getAttribute("role")).toBe("radiogroup");
     const radios = within(toggle).getAllByRole("radio") as HTMLInputElement[];
     expect(radios.map((radio) => radio.value)).toEqual(mode.enum);
     expect(radios.map((radio) => words(radio.closest("label")).toLowerCase())).toEqual(mode.enum);
-    expect(radios.find((radio) => radio.checked)?.value).toBe(mode.default);
-    expect(defaultSentence(mode)).toMatch(naming(mode.default));
+    expect(radios.find((radio) => radio.checked)?.value).toBe("quality");
+    // A default would tell the model that a plain call is Quality, but a plain call opens as the window does.
+    expect(mode).not.toHaveProperty("default");
+    expect(mode.description).toMatch(
+      /Leave it out for a plain request: the app picks as its Export window opens/,
+    );
   });
 
   it("has one `advanced` key per row behind the door, named by the row's label, no key the window lacks, and nothing the window shows at the top level", async () => {
