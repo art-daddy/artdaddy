@@ -2672,7 +2672,9 @@ impl Supervisor {
     let asked = PathBuf::from(&owner.dest_path);
     let key = export_path_key(&asked);
     let superseded = deliveries.values().any(|other| !matches!(other.state.as_str(), "cancelled" | "failed") &&
-      other.supersedes.iter().any(|film| film == id));
+      (other.supersedes.iter().any(|film| film == id) ||
+        // An older version recorded no `supersedes`: there the export of the same name admitted later is the newer choice.
+        (other.created_at > owner.created_at && export_path_key(Path::new(&other.dest_path)) == key)));
     let fresh = self.admitted_now(&owner) && !self.films().kept.contains(id) && !superseded;
     let replacing = replace && owner.replace && fresh;
     // A folder at the name a new export of this launch asked for refuses the save, as it always has.

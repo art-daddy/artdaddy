@@ -452,6 +452,29 @@ fn the_newest_export_of_a_name_gets_it_whichever_is_saved_first() {
   }
 }
 
+/// An older version's journal records no `supersedes`: the export admitted later is still the newer choice of the name.
+#[test]
+fn without_a_record_of_the_choice_the_export_admitted_later_gets_the_name() {
+  for older_first in [false, true] {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("journal");
+    let mut jobs = owner(&root);
+    let older = finished(&jobs, dir.path(), "older", "reel.mp4", b"the older film");
+    assert!(!jobs.fail_checked(&older.id, Some(true)).unwrap());
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    let newer = finished(&jobs, dir.path(), "newer", "reel.mp4", b"the newer film");
+    let receipt = root.join("newer.json");
+    let mut stored: serde_json::Value = serde_json::from_slice(&std::fs::read(&receipt).unwrap()).unwrap();
+    assert!(stored.as_object_mut().unwrap().remove("supersedes").is_some());
+    std::fs::write(&receipt, serde_json::to_vec(&stored).unwrap()).unwrap();
+    jobs = owner(&root);
+    let order = if older_first { [&older, &newer] } else { [&newer, &older] };
+    for delivery in order { jobs.publish_delivery(&delivery.id).unwrap(); }
+    assert_eq!(std::fs::read(&newer.dest_path).unwrap(), b"the newer film", "older first {older_first}");
+    assert_eq!(std::fs::read(dir.path().join("reel 2.mp4")).unwrap(), b"the older film", "older first {older_first}");
+  }
+}
+
 /// A finished film an earlier launch could not save waits for its name, so a new export may choose it.
 #[test]
 fn a_finished_film_of_an_earlier_launch_leaves_its_name_to_a_new_export() {
