@@ -343,16 +343,11 @@ test.describe("voice-over on the 3.8 voices", () => {
     );
     const id = await qa.openProject("sweep_qa_voice_refused");
     await qa.send("Record it with the 3.9 voice, then with Morgan");
-    await gen.allowButton.click();
-    await expect.poll(() => told.length, { timeout: 20_000 }).toBe(1);
-    await gen.allowButton.click();
+    // No Allow card for either: the turn goes on to its reply on its own.
     await expect(qa.reply("Neither of those is available.")).toBeVisible({ timeout: 20_000 });
     await qa.idle();
     expect(quotesAfterModel).toBe(0);
-    test.info().annotations.push({
-      type: "price questions for a voice the tool refuses",
-      description: String(gen.desk.quotes.length - quotesAfterModel),
-    });
+    expect(gen.desk.quotes).toHaveLength(0);
     expect(gen.desk.calls()).toHaveLength(0);
     expect(await gen.generatedRows(id)).toHaveLength(0);
     expect(told.map((t) => String(t.result.error))).toEqual([

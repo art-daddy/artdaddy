@@ -1,0 +1,19 @@
+{
+  "id": "sweep_qa338_old_b9a997",
+  "name": "sweep_qa338_old_chat",
+  "schemaVersion": 1,
+  "createdAt": "2026-12-27T03:43:19.932Z",
+  "modifiedAt": "2026-12-27T03:43:21.308Z",
+  "activeTimeline": "timeline.json",
+  "settings": {
+    "canvas": {
+      "width": 1080,
+      "height": 1920,
+      "fps": 30
+    },
+    "model_id": "",
+    "active_style": "",
+    "active_workflow": "",
+    "planning_mode": "beats"
+  }
+}
