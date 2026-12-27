@@ -228,7 +228,9 @@ const BUILT_FROM_DATA: Readonly<Record<string, string>> = {
     "a file name and a clip id from the case's own seed, between quote characters it spells out",
   "scenarios/gap_async.ts: bunderless than ":
     "DURATION: NUM adds the number words of NUMBER_WORDS (object keys), which are words with no apostrophe",
-  "scenarios/gap_context.ts: other": "a clip's name (drone or city) from the case's own seed",
+  "scenarios/gap_async.ts: NUMsUNITbstos": "TO_AFTER: NUM adds the same number words as DURATION",
+  "scenarios/gap_context.ts: bnamewb":
+    "saysStillThere: a clip's name (drone) from the case's own seed",
   "scenarios/gap_languages.ts: bwb": "one of SPOKEN_ENGLISH's words, one plain word each",
   "scenarios/gap_languages.ts: bhari i  1b": "the day number, a digit",
   "scenarios/studio.ts: wbproreshs264VID":
