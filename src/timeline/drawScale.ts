@@ -94,13 +94,14 @@ export type ClipDrawRule = DrawRule | "each-effect";
 
 /** Every property of a clip in the timeline's schema (`$defs.clip.properties`) and every other field of a clip the export reads
  *  (drawScale.test.ts records each read). `layout` is the model's box in canvas pixels, which the export does not read (it draws
- *  `transform`); `stretch` and `audio_filter` are not read by the export either. `decoded_frame` and `still_*` are what the export itself
- *  read in the source's bytes. */
+ *  `transform`); `stretch` and `audio_filter` are not read by the export either. `decoded_frame`, `decoded_as_stored` and `still_*` are
+ *  what the export itself read in the source's bytes. */
 export const CLIP_DRAW_RULES: Readonly<Record<string, ClipDrawRule>> = {
   id: "unread",
   kind: "unitless",
   media_ref: "source",
   decoded_frame: "source",
+  decoded_as_stored: "source",
   still_reader: "source",
   still_facts: "source",
   disabled: "unitless",

@@ -208,6 +208,7 @@ const CLIP_SAMPLES: Record<string, { clips: Any[]; tracks?: Any[]; quiet?: true 
     clips: [video({ decoded_frame: { width: 3840, height: 2160, pixFmt: "yuv420p" } })],
     quiet: true,
   },
+  decoded_as_stored: { clips: [video({ decoded_as_stored: true })] },
   still_reader: {
     clips: [video({ kind: "image", media_ref: "/still.gif", still_reader: "gif" })],
     quiet: true,
