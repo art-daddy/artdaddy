@@ -384,6 +384,8 @@ pub struct Supervisor {
   fingerprints: Arc<fingerprints::Fingerprints>,
   players: Arc<decoded::Players>,
   kept_films: Arc<Mutex<KeptFilms>>,
+  /// The names the person has chosen with Save As for exports not admitted yet, by the page's token (`claim_export_name`).
+  claimed_names: Arc<Mutex<HashMap<String, String>>>,
   #[cfg(test)]
   initial_entry_hook: Option<InitialEntryHook>,
   /// Runs while the record of a finished move is written, under the lock of the exports; an error is a failed write.
@@ -1014,6 +1016,12 @@ pub struct ExportDelivery {
   /// (`publish_delivery_replacing`).
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   pub replace: bool,
+  /// The waiting films of the same name this export was admitted over (`set_aside`): each goes beside it (`move_into_place`).
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub supersedes: Vec<String>,
+  /// What `delivery_list` answers the page for an unended export: whether it holds its name against no new one. Never written down.
+  #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+  pub set_aside: Option<bool>,
   /// The sha256 of the film that was played through in this launch (decoded.rs). Never written down: another launch plays it again.
   #[serde(skip)]
   decoded: Option<String>,
@@ -1027,6 +1035,8 @@ pub struct ExportDelivery {
 }
 
 impl ExportDelivery {
+  fn ended(&self) -> bool { matches!(self.state.as_str(), "published" | "cancelled" | "failed") }
+
   /// A restart reads only what the export it restarts read: the same files, unchanged (its own scratch, under `cwd`, aside).
   fn require_restart_sources(&self, cwd: Option<&str>) -> Result<(), String> {
     if self.restart_of.is_none() { return Ok(()); }
@@ -1175,7 +1185,7 @@ fn check_was_made(error: &str) -> bool {
 struct KeptFilms {
   /// Their last check could not be made.
   unchecked: HashSet<String>,
-  /// An end as "failed" was refused: they wait for another try, which replaces nothing.
+  /// An end as "failed" was refused: they wait for another try, which replaces nothing, and hold no name meanwhile (`set_aside`).
   kept: HashSet<String>,
 }
 
@@ -2059,6 +2069,7 @@ impl Supervisor {
       fingerprints: Arc::default(),
       players: Arc::default(),
       kept_films: Arc::default(),
+      claimed_names: Arc::default(),
       #[cfg(test)]
       initial_entry_hook: None,
       #[cfg(test)]
@@ -2630,7 +2641,13 @@ impl Supervisor {
     if destination_key(&stage_path) == destination_key(&dest_path) { return Err("staging aliases the destination".into()); }
     let mut deliveries = self.deliveries.lock().map_err(|error| error.to_string())?;
     if deliveries.len() >= EXPORT_JOURNAL_ENTRY_LIMIT { return Err("export recovery-intent budget is full; finish pending follow-ups before exporting".into()); }
-    if deliveries.values().chain(self.set_aside.values()).any(|entry| destination_key(&entry.dest_path) == destination_key(&dest_path) && entry.state != "published" && entry.state != "cancelled" && entry.state != "failed") {
+    // The newest choice of a name wins it: every film waiting for that name goes beside this export.
+    let mut supersedes = Vec::new();
+    for entry in deliveries.values().filter(|entry| !entry.ended() && destination_key(&entry.dest_path) == destination_key(&dest_path)) {
+      if !self.set_aside(entry) { return Err("export destination is already reserved".into()); }
+      supersedes.push(entry.id.clone());
+    }
+    if self.set_aside.values().any(|entry| !entry.ended() && destination_key(&entry.dest_path) == destination_key(&dest_path)) {
       return Err("export destination is already reserved".into());
     }
     if deliveries.contains_key(&id) || self.set_aside.contains_key(&id) { return Err("export intent already exists".into()); }
@@ -2661,7 +2678,7 @@ impl Supervisor {
       state: "failed".into(), identity: None, created_at: admitted_at, render_job: None, sources, recovery_attempts: 0, source, followups_done: false,
       command_sha256: None, worker_identity: None, producer_complete: false, execution_queued_at_ms, execution_queued_ms: 0,
       render_scratch: None, copy_scratch: None, stage_ownership: Some(InitialEntryOwnership::Planned),
-      admitted_launch: Some(self.launch_id.to_string()), replace, restart_of, restart_sources, decoded: None };
+      admitted_launch: Some(self.launch_id.to_string()), replace, restart_of, restart_sources, supersedes, set_aside: None, decoded: None };
     self.require_unleased_path(Path::new(&delivery.dest_path), deliveries.values().chain(std::iter::once(&delivery)), PathLeaseOperation::Mutation)?;
     let delivery = self.create_initial_entry(&mut deliveries, delivery, InitialEntryKind::Stage)?;
     let queued = if matches!(delivery.source, DeliverySource::Copy { .. }) { Some(self.retain_copy_job(&delivery, JobState::Queued)?) } else { None };
@@ -2767,6 +2784,42 @@ impl Supervisor {
   /// Whether this launch of the app admitted the export. What another one left is a recovery.
   fn admitted_now(&self, delivery: &ExportDelivery) -> bool { delivery.admitted_launch.as_deref() == Some(&*self.launch_id) }
 
+  /// Whether an unended export holds its name against no new one (art-daddy/backlog#545): a film of this launch kept for another
+  /// try, or any finished film an earlier launch did not save. It waits in its partial, and its next save goes beside a name a
+  /// newer choice has taken (`move_into_place`). One whose partial is gone may be at that name, and holds it, as does a kept film
+  /// whose move is under way.
+  fn set_aside(&self, delivery: &ExportDelivery) -> bool {
+    let waiting = if self.admitted_now(delivery) {
+      matches!(delivery.state.as_str(), "prepared" | "verified") && self.films().kept.contains(&delivery.id)
+    } else {
+      delivery.producer_complete && matches!(delivery.state.as_str(), "prepared" | "verified" | "publishing")
+    };
+    waiting && !matches!(entry_at(Path::new(&delivery.stage_path)), Ok(false))
+  }
+
+  /// The name the person chose with Save As is theirs from the choice on, though its export is admitted later: a waiting film
+  /// goes beside it (`move_into_place`). The page releases it once the export is admitted, or given up.
+  pub fn claim_export_name(&self, token: String, dest_path: String) -> Result<(), String> {
+    if !valid_delivery_id(&token) { return Err("invalid export name claim".into()); }
+    let dest = PathBuf::from(&dest_path);
+    if !dest.is_absolute() { return Err("export destination is not an absolute path".into()); }
+    let parent = dest.parent().ok_or("export destination has no parent")?.canonicalize().map_err(|error| error.to_string())?;
+    let key = export_path_key(&parent.join(dest.file_name().ok_or("export destination has no filename")?));
+    // Under the lock of the exports, so that no move of one is half way through while the name is claimed.
+    let _deliveries = self.deliveries.lock().map_err(|error| error.to_string())?;
+    self.claims().insert(token, key);
+    Ok(())
+  }
+
+  pub fn release_export_name(&self, token: &str) { self.claims().remove(token); }
+
+  /// The page that made the claims is gone.
+  pub fn release_export_names(&self) { self.claims().clear(); }
+
+  fn claims(&self) -> std::sync::MutexGuard<'_, HashMap<String, String>> {
+    self.claimed_names.lock().unwrap_or_else(|error| error.into_inner())
+  }
+
   /// Whether a film has to be played through before it may be saved (decoded.rs): every one of an earlier launch, once in this launch.
   fn must_play(&self, delivery: &ExportDelivery) -> bool {
     rendered_mp4(delivery) && !self.admitted_now(delivery) &&
@@ -2805,23 +2858,33 @@ impl Supervisor {
 
   /// Moves an export's partial to its destination, or to a free name beside it when something is there and the move replaces
   /// nothing. That move cannot replace (`move_without_replacing`), so a file saved at either name after the look at it is kept
-  /// too. The record says "publishing" and where before each move, so a crash between the two finishes there.
+  /// too. The record says "publishing" and where before each move, so a crash between the two finishes there. A film kept,
+  /// recovered or restarted also goes beside a name that another export holds, or that a newer choice has taken
+  /// (`supersedes`, a claim), free as it may be now.
   fn move_into_place(&self, root: ExportJournal<'_>, deliveries: &mut HashMap<String, ExportDelivery>, id: &str, replace: bool)
     -> Result<(), String> {
     let owner = deliveries.get(id).cloned().ok_or("unknown export intent")?;
     let asked = PathBuf::from(&owner.dest_path);
-    let fresh = self.admitted_now(&owner) && owner.restart_of.is_none() && !self.films().kept.contains(id);
+    let key = export_path_key(&asked);
+    let superseded = deliveries.values().any(|other| !matches!(other.state.as_str(), "cancelled" | "failed") &&
+      (other.supersedes.iter().any(|film| film == id) ||
+        // An older version recorded no `supersedes`: there the export of the same name admitted later is the newer choice.
+        (other.created_at > owner.created_at && export_path_key(Path::new(&other.dest_path)) == key)));
+    let fresh = self.admitted_now(&owner) && owner.restart_of.is_none() && !self.films().kept.contains(id) && !superseded;
     let replacing = replace && owner.replace && fresh;
     // A folder at the name a new export of this launch asked for refuses the save, as it always has.
     let folder = fresh && asked.is_dir();
-    let taken = open_export_paths(id, deliveries.values());
+    let claimed = self.claims().values().cloned().collect::<Vec<_>>();
+    let held = !fresh && (superseded || claimed.contains(&key) || deliveries.values().any(|other| other.id != id && !other.ended() &&
+      !owner.supersedes.contains(&other.id) && !self.set_aside(other) && export_path_key(Path::new(&other.dest_path)) == key));
+    let taken = open_export_paths(id, deliveries.values()).into_iter().chain(claimed).collect::<Vec<_>>();
     let mut refusals = 0;
     loop {
       let mut publishing = deliveries.get(id).cloned().ok_or("unknown export intent")?;
       publishing.state = "publishing".into();
       // The asked name again each time round: a try before may have recorded a name beside it.
       publishing.dest_path = owner.dest_path.clone();
-      if !(replacing || folder || nothing_at(&asked)) {
+      if !(replacing || folder || (nothing_at(&asked) && !held)) {
         publishing.dest_path = beside_destination(&asked, &taken)?;
         self.require_unleased_path(Path::new(&publishing.dest_path), deliveries.values(), PathLeaseOperation::ExportDestination(&publishing))?;
       }
@@ -2950,7 +3013,11 @@ impl Supervisor {
   pub fn cancel_delivery(&self, id: &str) -> Result<bool, String> { self.end_delivery(id, "cancelled", false) }
 
   pub fn delivery_list(&self) -> Vec<ExportDelivery> {
-    self.deliveries.lock().unwrap_or_else(|error| error.into_inner()).values().cloned().collect()
+    self.deliveries.lock().unwrap_or_else(|error| error.into_inner()).values().map(|entry| {
+      let mut listed = entry.clone();
+      if !entry.ended() { listed.set_aside = Some(self.set_aside(entry)); }
+      listed
+    }).collect()
   }
 
   pub fn with_unleased_path<T>(&self, path: &Path, operation: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
@@ -2980,6 +3047,11 @@ impl Supervisor {
         Some(owner.id.as_str())
       }
     };
+    // A kept or recovered film goes beside a name another export holds (`move_into_place`), so that name refuses it nothing.
+    let beside_names = matches!(operation, PathLeaseOperation::ExportDestination(owner)
+      if !self.admitted_now(owner) || self.films().kept.contains(&owner.id));
+    // Nor do the films an export was admitted over refuse it its name: they go beside it.
+    let superseded: &[String] = match operation { PathLeaseOperation::ExportDestination(owner) => &owner.supersedes, _ => &[] };
     let prefix = format!("{}/", target.trim_end_matches('/'));
     let target_file = if canonical.is_file() {
       Some(same_file::Handle::from_path(&canonical).map_err(|error| error.to_string())?)
@@ -3009,7 +3081,8 @@ impl Supervisor {
       for dependency in declared.into_iter().chain(delivery.sources.iter().map(|(path, _)| path.as_str()))
         .chain(staged.iter().map(String::as_str)).chain(delivery.copy_scratch.as_deref())
         .chain(stage_owned.then_some(delivery.stage_path.as_str()))
-        .chain((stage_owned && destination_owner != Some(delivery.id.as_str())).then_some(delivery.dest_path.as_str())) {
+        .chain((stage_owned && destination_owner != Some(delivery.id.as_str()) && !beside_names && !superseded.contains(&delivery.id) &&
+          !self.set_aside(delivery)).then_some(delivery.dest_path.as_str())) {
         let dependency = places.place(Path::new(dependency))?;
         if let Some(target_file) = target_file.as_ref().filter(|_| !dependency.away) {
           match same_file::Handle::from_path(&dependency.path) {
@@ -4149,6 +4222,12 @@ pub fn plugin<R: Runtime>() -> tauri::plugin::TauriPlugin<R> {
       }
       Ok(())
     })
+    // A reloaded page has lost the claims it made.
+    .on_page_load(|webview, payload| {
+      if payload.event() == tauri::webview::PageLoadEvent::Started {
+        if let Some(jobs) = webview.try_state::<Supervisor>() { jobs.release_export_names(); }
+      }
+    })
     .on_event(|app, event| {
       if let tauri::RunEvent::Exit = event {
         if let Some(jobs) = app.try_state::<Supervisor>() {
@@ -4258,6 +4337,19 @@ pub async fn jobs_cancel_export(jobs: tauri::State<'_, Supervisor>, id: String) 
 #[tauri::command]
 pub async fn jobs_export_intents(jobs: tauri::State<'_, Supervisor>) -> Result<Vec<ExportDelivery>, String> {
   supervisor_work(jobs.inner().clone(), |supervisor| Ok(supervisor.delivery_list())).await
+}
+
+#[tauri::command]
+pub async fn jobs_claim_export_name(jobs: tauri::State<'_, Supervisor>, token: String, dest_path: String) -> Result<(), String> {
+  supervisor_work(jobs.inner().clone(), move |supervisor| supervisor.claim_export_name(token, dest_path)).await
+}
+
+#[tauri::command]
+pub async fn jobs_release_export_name(jobs: tauri::State<'_, Supervisor>, token: String) -> Result<(), String> {
+  supervisor_work(jobs.inner().clone(), move |supervisor| {
+    supervisor.release_export_name(&token);
+    Ok(())
+  }).await
 }
 
 #[tauri::command]
@@ -6667,6 +6759,22 @@ mod export_delivery_tests {
     let published = jobs.publish_delivery_replacing("again", true).unwrap();
     assert_eq!(Path::new(&published.dest_path).file_name().unwrap(), "film 2.mp4");
     assert_eq!(std::fs::read(&film).unwrap(), b"the file the person chose to replace");
+  }
+
+  // A Save As chosen while the restart renders holds that name, though nothing is there yet: the restart goes beside it.
+  #[test]
+  fn a_restart_goes_beside_a_name_a_newer_save_as_has_claimed() {
+    let dir = tempfile::tempdir().unwrap();
+    let jobs = owner(&dir.path().join("journal"));
+    film_intent(&jobs, dir.path(), "first", None).unwrap();
+    jobs.fail_delivery("first").unwrap();
+    let again = film_intent(&jobs, dir.path(), "again", Some("first")).unwrap();
+    render_bytes(&jobs, &again, b"restarted export");
+    jobs.claim_export_name("claim-film".into(), again.dest_path.clone()).unwrap();
+    jobs.verify_delivery("again").unwrap();
+    let published = jobs.publish_delivery("again").unwrap();
+    assert_eq!(Path::new(&published.dest_path).file_name().unwrap(), "film 2.mp4");
+    assert!(!dir.path().join("film.mp4").exists());
   }
 
   // Review round 1 of #356: the restart rendered a linked video that changed after the export was asked for. It reads what the

@@ -844,6 +844,8 @@ pub fn run() {
       jobs::jobs_publish_export,
       jobs::jobs_cancel_export,
       jobs::jobs_export_intents,
+      jobs::jobs_claim_export_name,
+      jobs::jobs_release_export_name,
       jobs::jobs_fail_export,
       jobs::jobs_complete_export,
       jobs::jobs_copy_export,

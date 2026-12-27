@@ -511,6 +511,10 @@ async function overIpc(jobs: FakeJobs) {
         return delivery.cancel(id);
       case "jobs_fail_export":
         return delivery.fail(id);
+      case "jobs_claim_export_name":
+        return delivery.claim(args.token, args.destPath);
+      case "jobs_release_export_name":
+        return delivery.release(args.token);
       case "jobs_complete_export":
         return delivery.complete(id);
       case "jobs_copy_export":
@@ -628,6 +632,28 @@ describe("the app starts an export again by itself when the PC ran short of memo
     expect(await whenExportEnds(first.job_id)).toMatchObject({ state: "cancelled" });
     expect(t.jobs.submitted).toHaveLength(1);
     expect(restartDecisions()).toEqual([]);
+  });
+
+  it("gives the export it starts again no leave to replace a file saved while the first one rendered", async () => {
+    const t = await setup();
+    const reel = "C:/Users/test/Downloads/reel.mp4";
+    const first = (await exportTimelineTool(
+      { output_path: reel },
+      agentToolContext(
+        { store: t.store, runner: t.nextPage().runner },
+        new AbortController().signal,
+      ),
+    )) as Any;
+    expect(first.ok, first.error).toBe(true);
+    await flush();
+    await t.fs.writeTextFile(reel, "another app's film");
+    t.jobs.exit(first.job_id, -1, SHORT);
+    await flush(40);
+    expect(t.jobs.submitted).toHaveLength(2);
+    t.jobs.exit(t.jobs.submitted[1].id, 0);
+    await whenExportsSettle();
+    expect(await t.fs.readTextFile(reel)).toBe("another app's film");
+    expect(await t.fs.readTextFile("C:/Users/test/Downloads/reel 2.mp4")).toBe("a whole video");
   });
 
   it("goes only once: a second failure of the new attempt is final, and the person's Try again is one click from there", async () => {

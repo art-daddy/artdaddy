@@ -88,6 +88,9 @@ export interface ExportDelivery {
   source?: ExportDeliverySource;
   /** The encoder ended well: the finished film is whole on the disk, saved or not. */
   producer_complete?: boolean;
+  /** The film waits to be saved and holds its name against no export (jobs.rs `set_aside`); only the app process's `list`
+   *  says so. */
+  set_aside?: boolean;
   /** The failed export this one is the app's own restart of: it replaces no file and reads only what that one read. */
   restart_of?: string;
 }
@@ -98,6 +101,10 @@ export type ExportDeliverySource =
 export interface ExportDeliveryPort {
   protocol(): Promise<number>;
   stageScratch(id: string, files: readonly AssFile[], fonts: readonly string[]): Promise<string>;
+  /** The person has just chosen `destPath` with Save As, for an export not admitted yet: until `release(token)`, a film that
+   *  waits to be saved goes beside that name (jobs.rs `claim_export_name`). */
+  claim(token: string, destPath: string): Promise<void>;
+  release(token: string): Promise<void>;
   prepare(
     id: string,
     projectDir: string,
@@ -141,6 +148,8 @@ class TauriJobSupervisor implements JobSupervisor {
   // its sound) are held to the same rule here.
   readonly delivery: ExportDeliveryPort = {
     protocol: () => this.invoke<number>("jobs_export_protocol"),
+    claim: (token, destPath) => this.invoke<void>("jobs_claim_export_name", { token, destPath }),
+    release: (token) => this.invoke<void>("jobs_release_export_name", { token }),
     stageScratch: async (id, files, fonts) => {
       refuseCopyPaths([...files.flatMap((f) => listedFiles(f.content)), ...fonts]);
       return this.invoke<string>("jobs_stage_render_scratch", { id, files, fonts });
