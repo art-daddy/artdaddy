@@ -17,7 +17,7 @@ import {
   whenSessionVerified,
 } from "../api/sessionGate";
 import { readSignInHint } from "../api/signInHint";
-import { useAuth } from "../store/auth";
+import { useAuth, whenAccountKnown } from "../store/auth";
 
 const mocks = vi.hoisted(() => ({
   userId: null as string | null,
@@ -140,6 +140,7 @@ beforeEach(() => {
     profile: null,
     profileFor: null,
     hasStoredSession: false,
+    checksPending: 0,
   });
 });
 afterEach(() => {
@@ -397,5 +398,58 @@ describe("AuthProvider, what the next start goes on", () => {
     expect(readSignInHint()).toEqual({ account: "user_a" });
     await refused();
     expect(readSignInHint()).toBeNull();
+  });
+});
+
+// An export asked for meanwhile takes its branding from the plan, so it must not go on without one while the sign-in is still being
+// checked, however long the renewal is out and whatever the status says by then (art-daddy/backlog#1143).
+describe("AuthProvider, an export that waits for the sign-in to be checked", () => {
+  /** The renewal out now is answered when the test says. */
+  function holdRenewal() {
+    let answer: (result: DesktopSessionRefresh) => void = () => undefined;
+    mocks.refresh.mockImplementationOnce(() => new Promise((resolve) => (answer = resolve)));
+    return (result: DesktopSessionRefresh) => answer(result);
+  }
+  const pass = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+  const waiting = () => {
+    const over = vi.fn();
+    void whenAccountKnown(10_000).then(over);
+    return over;
+  };
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  });
+
+  it("goes on waiting while the start's renewal is out, after the app has shown Offline", async () => {
+    mocks.storedSessionKnown.mockReturnValue(true);
+    const renewed = holdRenewal();
+    app();
+    await pass(15_000);
+    expect(useAuth.getState().status).toBe("offline");
+    const over = waiting();
+    await pass(60_000);
+    expect(over).not.toHaveBeenCalled();
+    renewed({ status: "refreshed", hasStoredSession: true });
+    await pass(0);
+    expect(useAuth.getState().status).toBe("unlocked");
+    expect(over).toHaveBeenCalled();
+  });
+
+  it("waits for a renewal asked once the network is back, and goes on when it fails", async () => {
+    mocks.refresh.mockResolvedValueOnce({ status: "unavailable", hasStoredSession: true });
+    app();
+    await pass(0);
+    expect(useAuth.getState().status).toBe("offline");
+    const renewed = holdRenewal();
+    await act(async () => {
+      window.dispatchEvent(new Event("online"));
+    });
+    const over = waiting();
+    await pass(60_000);
+    expect(over).not.toHaveBeenCalled();
+    renewed({ status: "unavailable", hasStoredSession: true });
+    await pass(0);
+    expect(over).toHaveBeenCalled();
   });
 });

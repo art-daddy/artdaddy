@@ -6,9 +6,14 @@
 # Staged sidecar binaries + the bundled browser script (produced by
 # `npm run setup:sidecars`; large, platform-specific, not source).
 /binaries/
+# The licence of the staged Node.js, kept by scripts/fetch-sidecars.mjs.
+/licence-staging/
 /resources/artdaddy-browser.mjs
 /resources/artdaddy.mcpb
 /resources/ms-playwright/
 /resources/node_modules/
 /resources/whisper/
 /resources/speech/
+# Written by scripts/licences.mjs at build time; the README keeps the folder in cargo-only builds.
+/resources/licences/*
+!/resources/licences/README.txt

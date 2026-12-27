@@ -117,7 +117,8 @@ async function generateMusic(
   if (seedVal !== null && Number.isNaN(seedVal))
     return { ok: false, error: "seed must be an integer" };
 
-  // Lyrics or a style note for a model that takes none are refused here, before anything is spent (genCalls.ts musicCall).
+  // What the model cannot give (lyrics, a style note, vocals, a seed) is refused here, before anything is spent
+  // (genCalls.ts musicCall).
   const call = musicCall(args);
   if ("error" in call) return { ok: false, error: call.error };
   const { model: am, lyrics } = call;

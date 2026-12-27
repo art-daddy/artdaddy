@@ -129,6 +129,11 @@
 //   segments_apple
 //               the same for Apple's chip, once its encoder is measured, as for NVIDIA (off: as `segments_amd` off,
 //               for Apple)
+//   speech_in_parts
+//               the words of a long file are heard in parts, the stretch that is needed first, and what was heard of
+//               a file is used again for every other stretch of it (speechParts.ts); it needs `speech_voice_filter`
+//               too, whose record of the pauses says where a file may be cut (off: as in 0.32.2: every request is
+//               heard in one piece, whatever is kept of the same file, and a whole file is one run)
 //
 // `quick_export` and `quick_route` are independent. In this build `quick_export` only decides whether the Graphics chip row is drawn (ChipRow.tsx, chipRow.ts) and whether the chat card's chip line says that the person switched
 // the chip off in the dialog (ChipLine.tsx; the card has no switch of its own); nothing reads it for a Fast export, which is `quick_route`. A name that has shipped is never renamed or dropped, so its entry above is kept as it was.
@@ -136,7 +141,7 @@
 // THIS BUILD SHIPS `estimate_v2` AND `pc_check` OFF (OFF_IN_THIS_BUILD below), whatever the server says: the honest estimate did not meet the bar it was built against (E1, lane L11's
 // fit n1-202611170115: 24 % of the judged cells within 2 times against 90 %, 0 of 11 weak-profile cells, 85 % of the measured times inside the shown range against 90 %, five cells 4 times or
 // more under-estimated without "could take much longer"), and the speed check did not meet its (P1: the class and the reading against the reference export; P2: the disturbance of a running
-// export; PROBE-VERDICT n1), so the numbers they would show cannot be backed. The code is in the build and every other behaviour above runs, `quick_route` included (last paragraph).
+// export; PROBE-VERDICT n1), so the numbers they would show cannot be backed. The code is in the build and every other behaviour above runs, `speech_in_parts` aside (below), `quick_route` included (last paragraph).
 // HELD OFF ON PURPOSE, NOT DELETED (owner decision 2026-11-18): the 29 files whose header starts with these words stay with their tests (search src for "HELD OFF ON PURPOSE"). Nobody should delete them as "dead code".
 // Three things still run while they are held off: (1) the PC check service starts at launch in the desktop app (main.tsx:64, the dynamic import of timeline/estimateStart);
 // (2) the chip test takes its turn in the PC check's slot (the gate in timeline/chipTest.ts:446-472, installed by timeline/pcCheckStart.ts:125); (3) the memory-shape prior's start setting,
@@ -144,6 +149,9 @@
 // pending, and `memory_shape` is not in OFF_IN_THIS_BUILD). Line numbers are as of the commit that wrote this note.
 // To light the estimate and the speed check again: remove their names from OFF_IN_THIS_BUILD (one line each, with exportFlags.test.ts, which pins the list) AND bring new evidence that the numbers
 // they show can be backed (the bar and the miss are above: 24 % of the judged cells within 2 times against 90 %). The memory-shape prior also needs the owner's picture-gate answers (timeline/pictureGate.ts).
+//
+// `speech_in_parts` IS HELD OFF TOO: with it on, a whole file's audio that is written while one of its clips is being prepared can leave that clip failed, or kept as silent. Its compiled default stays true (the server lists it as
+// on), so only the hold keeps it off; the change that fixes this takes the name out of OFF_IN_THIS_BUILD, with the test that pins the list.
 //
 // `quick_route` IS NOT HELD OFF BY THE BUILD. It was held in the builds that had the rules of the Fast choice and the export's plumbing but not the Export dialog's choice, its words or its screens; the dialog's Quality | Fast choice is
 // in this build, so the name left OFF_IN_THIS_BUILD, in one commit that also carries every test that had assumed the hold. The server's answer now decides it like any other behaviour above: its file says true, and it can only turn the
@@ -198,6 +206,7 @@ export const EXPORT_FLAG_NAMES = [
   "segments_nvidia",
   "segments_intel",
   "segments_apple",
+  "speech_in_parts",
 ] as const;
 export type ExportFlagName = (typeof EXPORT_FLAG_NAMES)[number];
 
@@ -243,6 +252,7 @@ export const COMPILED_FLAG_DEFAULTS: Readonly<Record<ExportFlagName, boolean>> =
   segments_nvidia: true,
   segments_intel: true,
   segments_apple: true,
+  speech_in_parts: true,
 };
 
 /** Behaviours that are in this build and NOT shipped: they stay off whatever the server says, whatever the compiled default says and whatever a stored answer holds, because the proof they were
@@ -250,6 +260,7 @@ export const COMPILED_FLAG_DEFAULTS: Readonly<Record<ExportFlagName, boolean>> =
 export const OFF_IN_THIS_BUILD: ReadonlySet<ExportFlagName> = new Set<ExportFlagName>([
   "estimate_v2",
   "pc_check",
+  "speech_in_parts",
 ]);
 
 /** Tests only: forces the hold on (true) or off (false); null leaves it to the build's mode. */

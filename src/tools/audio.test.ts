@@ -517,7 +517,6 @@ describe("generate_music — success", () => {
         bpm: 120.7,
         style_instructions: "epic strings",
         lyrics: "la la",
-        seed: 7,
         model: "lyria-3-clip",
       },
       musicCtx(),
@@ -527,13 +526,20 @@ describe("generate_music — success", () => {
     expect(r.prompt).toBe("rock, happy, 120 BPM, epic strings, my prompt\nLyrics:\nla la");
     expect(r.instrumental).toBe(false); // forced off by lyrics
     expect(jobMeta().lyrics).toBe("generated lyrics");
-    expect(r.seed).toBeNull(); // this model takes none (list_models says so), so none is named as used
+    expect(r.seed).toBeNull(); // none asked
 
     const { body } = lastProxyCall();
     expect(body.args.backend_id).toBe("lyria-3-clip-preview");
     expect(body.args.interactions).toBe(true);
     expect(body.args.negative_prompt).toBe(""); // non-instrumental => no negative
-    expect(body.args.seed).toBe(7);
+  });
+
+  it("sends a seed to the model that takes one, and names it", async () => {
+    musicOk();
+    const r = await runTool("generate_music", { prompt: "x", seed: 7 }, musicCtx());
+    expect(r.ok).toBe(true);
+    expect(r.seed).toBe(7);
+    expect(lastProxyCall().body.args.seed).toBe(7);
   });
 
   // The default model sings nothing: dropped, the lyrics would have bought an instrumental the person did not ask for.
@@ -572,7 +578,11 @@ describe("generate_music — success", () => {
 
   it("honours an explicit instrumental=false without lyrics", async () => {
     musicOk();
-    const r = await runTool("generate_music", { prompt: "x", instrumental: false }, musicCtx());
+    const r = await runTool(
+      "generate_music",
+      { prompt: "x", instrumental: false, model: "lyria-3-clip" },
+      musicCtx(),
+    );
     expect(r.ok).toBe(true);
     expect(r.instrumental).toBe(false);
     expect(r.prompt).toBe("x"); // no "instrumental" token

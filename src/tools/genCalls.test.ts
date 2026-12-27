@@ -10,6 +10,7 @@ import {
   GENERATION_TOOLS,
   imageCall,
   musicCall,
+  refusedCall,
   settledCall,
   videoCall,
   voiceCall,
@@ -89,6 +90,7 @@ const music = (id: string): fc.Arbitrary<Asked> =>
     lyrics: setting("La la"),
     style_instructions: setting("airy"),
     instrumental: setting(true, false),
+    seed: setting(7),
   });
 
 const EVERY_MODEL: [string, string, fc.Arbitrary<Asked>][] = [
@@ -179,6 +181,67 @@ describe("a call that will not be sent has no settings to show", () => {
   });
 });
 
+// An Allow charges for the call, so nothing asked of it may be left out after it: a model that cannot give what was asked
+// refuses the call, before the person is asked (agent/loop.ts).
+describe("a seed or vocals a model cannot give are refused, never left out", () => {
+  const refusal = (tool: string, asked: Asked): string => {
+    const call = runs(tool, asked, WIDE);
+    const error = "error" in call ? call.error : "";
+    expect(refusedCall(tool, asked, WIDE) ?? "", "what the question is skipped for").toBe(error);
+    if (error) expect(settledCall(tool, asked, WIDE)).toBeNull();
+    return error;
+  };
+
+  it.each<[string, GenModel]>(
+    [...IMAGE_MODELS, ...VIDEO_MODELS].map((m): [string, GenModel] => [m.id, m]),
+  )("%s takes a seed, or refuses it and names the models that do", (_id, m) => {
+    const tool = m.kind === "image" ? "generate_image" : "generate_video";
+    const error = refusal(tool, { model: m.id, prompt: "a kite", seed: 7 });
+    expect(error === "").toBe(m.supports_seed);
+    if (!error) return;
+    const seeded = (m.kind === "image" ? IMAGE_MODELS : VIDEO_MODELS).filter(
+      (o) => o.supports_seed,
+    );
+    expect(error.split("takes one: ")[1]?.split(", ").sort()).toEqual(
+      seeded.map((o) => o.id).sort(),
+    );
+  });
+
+  it("a seed with no model is refused on a default that takes none, and runs where it is taken", () => {
+    expect(refusal("generate_image", { prompt: "a blue square", seed: 42 })).toMatch(
+      /takes no seed: .*nano-banana/,
+    );
+    expect(refusal("generate_video", { prompt: "a kite", seed: 42 })).toBe("");
+    for (const seed of ["", "auto", null])
+      expect(refusal("generate_image", { prompt: "a kite", seed }), String(seed)).toBe("");
+  });
+
+  it("offers no model that would refuse something else the call asks", () => {
+    const error = refusal("generate_image", { prompt: "a kite", quality: "high", seed: 7 });
+    expect(error).toContain("takes no seed: leave seed out");
+    expect(error).not.toContain("takes one:");
+  });
+
+  it.each(MUSIC_MODELS)("$id takes a seed and vocals, or refuses them", (m) => {
+    const seed = refusal("generate_music", { model: m.id, prompt: "slow piano", seed: 7 });
+    expect(seed === "").toBe(Boolean(m.supports_seed));
+    if (seed) expect(seed).toContain("takes no seed: use a model that takes one (lyria)");
+    const sung = refusal("generate_music", { model: m.id, prompt: "a song", instrumental: false });
+    expect(sung === "").toBe(Boolean(m.supports_lyrics));
+    if (sung) expect(sung).toContain("takes no vocals: use a model that takes them (lyria-3-clip,");
+  });
+
+  it("says to leave the seed out when no music model takes it with the rest", () => {
+    const lyrics = { prompt: "a song", lyrics: "La la", seed: 7 };
+    expect(refusal("generate_music", lyrics)).toContain(
+      "takes no lyrics, and no music model takes a seed with lyrics: leave seed out and use lyria-3-clip,",
+    );
+    expect(refusal("generate_music", { model: "lyria-3-clip", ...lyrics })).toBe(
+      "lyria-3-clip takes no seed, and no music model takes a seed with lyrics: leave seed out",
+    );
+  });
+});
+
 // A refusal tells the model what to change; the card of the failed tool tells the person what is wrong and none of that
 // (lib/forThePerson.ts). Every model is asked for what it does not do, so each refusal is read here with its real values;
 // components/toolCardWords.test.tsx holds the same of every string the source has.
@@ -193,6 +256,8 @@ describe("the card of a refused call says what is wrong, and nothing the model i
       { prompt: "a kite", reference_images: ["a"], count: 3 },
       { prompt: "a kite", reference_images: ["a"], resolution: "1K" },
       { prompt: "a kite", reference_images: ["a"], aspect_ratio: "16:9" },
+      { prompt: "a kite", seed: 7 },
+      { prompt: "a kite", seed: 7, quality: "high" },
     ],
     generate_video: [
       { prompt: "a kite", reference_images: MANY },
@@ -208,6 +273,9 @@ describe("the card of a refused call says what is wrong, and nothing the model i
       { prompt: "slow piano", lyrics: "La la" },
       { prompt: "slow piano", style_instructions: "airy" },
       { prompt: "slow piano", lyrics: "La la", style_instructions: "airy" },
+      { prompt: "slow piano", seed: 7 },
+      { prompt: "slow piano", instrumental: false },
+      { prompt: "slow piano", lyrics: "La la", seed: 7 },
     ],
   };
   const ORDER = /\b(?:leave|use|choose|call|put|don't) /i;

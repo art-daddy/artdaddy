@@ -10,6 +10,8 @@ import { platform } from "../platform";
 import { SessionExpiredError } from "./sessionErrors";
 import {
   accountFetch,
+  buildCheckFetch,
+  checkingSession,
   isSomeoneElses,
   owned,
   sessionConfirmed,
@@ -78,11 +80,18 @@ export async function authedFetch(
   return (await sendNoting(url, owned(workOf(init) ?? workNow(), init), send, true)).res;
 }
 
+/** The build check asked beside a sign-in (src/update/compatibility.ts), which may leave before the server has
+ *  confirmed the session (./sessionGate.ts). One try, and a 401 on it renews and ends nothing: the check of the session
+ *  decides that. */
+export async function fetchBesideSignIn(url: string, init: RequestInit): Promise<Response> {
+  return (await sendRenewing(url, init, buildCheckFetch, false, true)).res;
+}
+
 /** An answer, and the token the request that got it carried. */
 type Answered = { token: string | null; res: Response };
 
 /** `held`: the request waits until the server has confirmed the session (./sessionGate.ts). Only the confirmation itself
- *  (verifyAccess) goes without waiting. */
+ *  (verifyAccess) and the question beside a sign-in (fetchBesideSignIn) go without waiting. */
 async function sendNoting(
   url: string,
   init: RequestInit,
@@ -105,6 +114,7 @@ async function sendRenewing(
   init: RequestInit,
   send: Send,
   held: boolean,
+  once = false,
 ): Promise<Answered> {
   const work = workOf(init);
   const attempt = async (): Promise<Answered> => {
@@ -137,7 +147,7 @@ async function sendRenewing(
     return { token, res: await send(url, { ...init, headers }) };
   };
   let answered = await attempt();
-  if (answered.res.status !== 401) return answered;
+  if (answered.res.status !== 401 || once) return answered;
   const renewed =
     sessionRenewer !== null &&
     !isSomeoneElses(work) &&
@@ -167,6 +177,7 @@ const VERIFY_TIMEOUT_MS = 90_000;
  *  or a 200 that is not its answer, comes from something in front of it, confirms nobody and throws too. */
 export async function verifyAccess(): Promise<boolean> {
   const work = workNow();
+  const checked = work && checkingSession(work);
   const giveUp = new AbortController();
   const timer = setTimeout(() => giveUp.abort(), VERIFY_TIMEOUT_MS);
   try {
@@ -192,6 +203,7 @@ export async function verifyAccess(): Promise<boolean> {
     return true;
   } finally {
     clearTimeout(timer);
+    checked?.();
   }
 }
 

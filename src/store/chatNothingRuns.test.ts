@@ -320,6 +320,30 @@ describe("a reply that is really working", () => {
   });
 });
 
+describe("a paid call its tool would refuse", () => {
+  // An Allow charges, so the person is not asked about a call that will not be made as it was asked: here a seed, which the
+  // default picture model does not take.
+  it("shows no card; the next request carries the refusal", async () => {
+    const call = { call_id: "call_seed", name: "generate_image" };
+    script.push(
+      reply({
+        kind: "tool_calls",
+        finish_reason: "tool_calls",
+        pending_calls: [{ ...call, arguments: { prompt: "a blue square", seed: 42 } }],
+      }),
+      answer("I will leave the seed out."),
+    );
+    await chat().send("a blue square, seed 42");
+    await settle();
+    expect(chat().pending ?? []).toEqual([]);
+    expect(host.ran).toEqual([]);
+    expect(requests[1]?.round_input.tool_results).toEqual([
+      { ...call, result: { ok: false, error: expect.stringContaining("takes no seed") } },
+    ]);
+    expect(statuses()).toEqual(["done"]);
+  });
+});
+
 describe("answers that come while a call the person allowed runs", () => {
   it("run each call once, never ask again about one that ran, and keep the reply working until the last answers", async () => {
     script.push(

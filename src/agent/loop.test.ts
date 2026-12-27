@@ -9,7 +9,7 @@ import {
 } from "./loop";
 import type { InferenceAttachment, RoundInput, RoundResultDTO } from "./types";
 import { agentEventContext, type ToolTrace } from "../api/agentEvents";
-import { settledCall } from "../tools/genCalls";
+import { refusedCall, settledCall } from "../tools/genCalls";
 
 function rr(over: Partial<RoundResultDTO>): RoundResultDTO {
   return {
@@ -38,6 +38,7 @@ function harness(
     mode?: ApprovalMode;
     noteForRound?: LoopDeps["noteForRound"];
     settle?: LoopDeps["settle"];
+    refusal?: LoopDeps["refusal"];
   } = {},
 ) {
   const events: { event: string; data: Record<string, unknown> }[] = [];
@@ -66,6 +67,7 @@ function harness(
     infer,
     runTool,
     settle: opts.settle,
+    refusal: opts.refusal,
     collectAttachments,
     emit: (event, data) => events.push({ event, data }),
     mode: () => mode,
@@ -505,6 +507,55 @@ describe("a paid call is worked out before the question, and that call is the on
     await h.runner.start("one for this scene");
     expect(h.settle).not.toHaveBeenCalled();
     expect(h.runTool.mock.calls[0][1]).toEqual(asked);
+  });
+});
+
+describe("a paid call its tool would refuse is not asked about", () => {
+  const paid = (...calls: [string, Record<string, unknown>][]) =>
+    rr({
+      kind: "tool_calls",
+      pending_calls: calls.map(([call_id, args]) => ({
+        call_id,
+        name: "generate_image",
+        arguments: args,
+      })),
+    });
+  const refusal = async (name: string, args: Record<string, unknown>) =>
+    refusedCall(name, args, null);
+  const seeded = { prompt: "a blue square", seed: 42 };
+
+  it("gets no card and no run, only the refusal; the call beside it is still asked about", async () => {
+    const h = harness([paid(["c1", seeded], ["c2", { prompt: "a red kite" }])], { refusal });
+    await h.runner.start("two pictures");
+    const asked = h.events.find((e) => e.event === "awaiting_approval")?.data.calls;
+    expect((asked as { call_id: string }[]).map((c) => c.call_id)).toEqual(["c2"]);
+    await h.runner.approve("c1"); // it has no card: there is nothing to allow
+    expect(h.runTool).not.toHaveBeenCalled();
+    await h.runner.approve();
+    expect(h.runTool.mock.calls.map((c) => c[1])).toEqual([{ prompt: "a red kite" }]);
+    const sent = (h.infer.mock.calls[1][0] as RoundInput).tool_results!;
+    expect(sent.map((r) => r.call_id)).toEqual(["c1", "c2"]);
+    expect(sent[0].result).toEqual({
+      ok: false,
+      error: refusedCall("generate_image", seeded, null),
+    });
+  });
+
+  it("asks nothing when every call of the round is refused", async () => {
+    const h = harness([paid(["c1", seeded])], { refusal });
+    await h.runner.start("one");
+    expect(h.names()).toEqual(["turn_start", "tool_call", "tool_result", "text", "turn_done"]);
+    expect(h.runTool).not.toHaveBeenCalled();
+  });
+
+  it("a model that keeps repeating it still reaches the Continue check", async () => {
+    const h = harness(
+      Array.from({ length: CONTINUE_CAPS.default + 5 }, (_, i) => paid([`c${i}`, seeded])),
+      { refusal },
+    );
+    await h.runner.start("one");
+    expect(h.events.at(-1)?.data.can_continue).toBe(true);
+    expect(h.infer).toHaveBeenCalledTimes(CONTINUE_CAPS.default);
   });
 });
 
