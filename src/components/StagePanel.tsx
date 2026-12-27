@@ -187,15 +187,15 @@ export default function StagePanel({ projectId }: { projectId: string }) {
         audio?.seek(cur);
         gate.reset(cur);
       }
-      const { runMs, hold } = gate.tick(dt);
+      const next = cur + dt / 1000;
+      const hold = gate.hold(dt, next >= duration);
       if (hold !== holding) {
         holding = hold;
         // Audio has its own clock, so it must wait too or it drifts ahead of the picture.
         if (hold) audio?.pause();
         else audio?.play(cur);
       }
-      if (runMs > 0) {
-        const next = cur + runMs / 1000;
+      if (dt && !hold) {
         if (next >= duration) {
           setPlayhead(duration);
           setPlaying(false);

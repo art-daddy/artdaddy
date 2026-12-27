@@ -46,24 +46,27 @@ export class StallGate {
     if (atSec >= this.fromSec && atSec <= nowSec) this.drawn = true;
   }
 
-  /** Call exactly once per display frame, `dtMs` long: how much of it the clock may run, and whether
-   *  it holds for the rest. */
-  tick(dtMs: number): { runMs: number; hold: boolean } {
+  /** Call exactly once per display frame, `dtMs` long: whether the clock holds through it. `ends`: running it would
+   *  take the playhead to the end. */
+  hold(dtMs: number, ends = false): boolean {
     const dt = dtMs > 0 ? dtMs : 0;
     if (!this.starved) {
       if (this.drawn) {
         this.graceMs = Math.min(this.hiccupMs, this.graceMs + dt);
         this.armed ||= this.graceMs >= this.hiccupMs;
       }
-      return { runMs: dt, hold: false };
+      return false;
     }
-    // Only the grace left runs, so a delayed tick goes no further than a late picture may.
-    const passed = this.armed ? Math.min(dt, this.graceMs) : 0;
-    const covered = this.armed && this.graceMs > 0 && passed === dt;
-    this.graceMs -= passed;
-    if (covered || this.waitedMs >= this.ceilingMs) return { runMs: dt, hold: false };
-    this.waitedMs += dt - passed;
-    return { runMs: passed, hold: true };
+    // A late picture is let pass a whole tick at a time, never more than the grace left, and never a tick that would
+    // end playback: the last pictures would never be asked for.
+    if (this.armed && this.graceMs > 0 && dt <= this.graceMs && !ends) {
+      this.graceMs -= dt;
+      return false;
+    }
+    this.graceMs = 0;
+    if (this.waitedMs >= this.ceilingMs) return false;
+    this.waitedMs += dt;
+    return true;
   }
 
   /** A press of Play, or a jump while playing, to `fromSec`: a full wait budget, and no grace until a

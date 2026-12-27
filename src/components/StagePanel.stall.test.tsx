@@ -1,7 +1,7 @@
 // art-daddy/backlog#1152: the preview's sound dropped out for about 40 ms while playing. A picture frame a few
 // milliseconds late held the clock, which stopped the sound and started it again 30 ms later. A late picture is
 // let pass instead only once one has been drawn and kept up, only briefly, and never across a jump.
-import { act, render } from "@testing-library/react";
+import { act, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 /** What the page hears from the preview worker. */
@@ -152,6 +152,22 @@ describe("StagePanel: sound while the picture is late", () => {
     frames(1, 280);
     expect(h.playhead - before).toBeLessThanOrEqual(0.1001);
     expect(pause).toHaveBeenCalled();
+  });
+
+  // A short last shot: the picture before it runs out a little before the end of the 5 s timeline.
+  it.each([
+    ["a late display tick", [280]],
+    ["ticks the grace covers", [40, 60]],
+  ])("does not end playback while it waits for a late picture: %s", (_, ticks) => {
+    h.playhead = 143 / 30;
+    playing();
+    starve(true);
+    for (const ms of ticks) frames(1, ms);
+    expect(screen.getByRole("button", { name: "pause" })).toBeInTheDocument();
+    starve(false);
+    frames(1, 30);
+    expect(h.playhead).toBeGreaterThanOrEqual(148 / 30);
+    expect(h.playhead).toBeLessThan(5);
   });
 
   it("waits for the new picture after a jump, on the very tick that sees the jump", () => {
