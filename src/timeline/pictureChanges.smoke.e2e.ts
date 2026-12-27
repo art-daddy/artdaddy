@@ -481,7 +481,8 @@ describe("art-daddy/backlog#1100: an export of a video whose picture changes siz
       const [ten, eight] = [10, 8].map((bits) => joinPath(ROOT, `${bits}-bit.${second}.mkv`));
       const cut = ["-y", ...source("wide"), "-ss", String(second), "-t", "1"];
       await ff([...cut, ...x264("yuv420p10le"), ten]);
-      await ff(["-y", "-i", ten, ...x264(), "-qp", "0", eight]);
+      // Nearly lossless, not lossless: ffmpeg misreads a lossless piece joined after the first one.
+      await ff(["-y", "-i", ten, ...x264(), "-crf", "1", eight]);
       later.push([ten, 1]);
       flat.push([eight, 1]);
     }
