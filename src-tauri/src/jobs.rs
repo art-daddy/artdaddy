@@ -6761,6 +6761,22 @@ mod export_delivery_tests {
     assert_eq!(std::fs::read(&film).unwrap(), b"the file the person chose to replace");
   }
 
+  // A Save As chosen while the restart renders holds that name, though nothing is there yet: the restart goes beside it.
+  #[test]
+  fn a_restart_goes_beside_a_name_a_newer_save_as_has_claimed() {
+    let dir = tempfile::tempdir().unwrap();
+    let jobs = owner(&dir.path().join("journal"));
+    film_intent(&jobs, dir.path(), "first", None).unwrap();
+    jobs.fail_delivery("first").unwrap();
+    let again = film_intent(&jobs, dir.path(), "again", Some("first")).unwrap();
+    render_bytes(&jobs, &again, b"restarted export");
+    jobs.claim_export_name("claim-film".into(), again.dest_path.clone()).unwrap();
+    jobs.verify_delivery("again").unwrap();
+    let published = jobs.publish_delivery("again").unwrap();
+    assert_eq!(Path::new(&published.dest_path).file_name().unwrap(), "film 2.mp4");
+    assert!(!dir.path().join("film.mp4").exists());
+  }
+
   // Review round 1 of #356: the restart rendered a linked video that changed after the export was asked for. It reads what the
   // failed export read (each attempt's own scratch aside), whether that export's follow-ups ran first or not.
   #[test]
