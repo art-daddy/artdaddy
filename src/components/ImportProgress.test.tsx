@@ -22,6 +22,18 @@ afterEach(() => {
   setModelNextAttemptAt(null);
 });
 
+describe("ImportProgress — an importing file", () => {
+  it("writes the file's path on hover the way the person's system does (art-daddy/backlog#752)", () => {
+    useImportJobs.getState().begin("D:/Footage/clip.mp4", "clip.mp4");
+    try {
+      render(<ImportProgress />);
+      expect(screen.getByText("clip.mp4")).toHaveAttribute("title", "D:\\Footage\\clip.mp4");
+    } finally {
+      useImportJobs.getState().finish("D:/Footage/clip.mp4");
+    }
+  });
+});
+
 describe("ImportProgress — speech model", () => {
   it("shows nothing while no download is in flight", () => {
     render(<ImportProgress />);

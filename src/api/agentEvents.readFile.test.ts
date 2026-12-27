@@ -186,6 +186,7 @@ async function inApp(args: Record<string, unknown>): Promise<Seen> {
         surface: "app",
         signal: new AbortController().signal,
         trace,
+        work: undefined,
       }),
     emit: () => undefined,
     mode: () => "autopilot",

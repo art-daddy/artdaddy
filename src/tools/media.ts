@@ -34,6 +34,7 @@ interface FfStream {
   avg_frame_rate?: string;
   codec_name?: string;
   codec_tag_string?: string;
+  duration?: string;
   profile?: string;
   pix_fmt?: string;
   field_order?: string;
@@ -70,7 +71,8 @@ export function quarterTurn(rotation: number | null): boolean {
 export interface ProbeOptions {
   /** Add ffprobe's `profile`, `field_order`, `color_range`, `color_transfer`, `color_primaries` and the sample entry's
    *  tag (`codec_tag`, from codec_tag_string) to `video`: the facts the preview's decode approval reads
-   *  (preview/decodeKinds.ts). Off for the tools, whose returns the tool catalog documents. */
+   *  (preview/decodeKinds.ts); and the picture's own length (`duration_s`), which the file's can exceed by its sound
+   *  (preview/lighterMaker.ts). Off for the tools, whose returns the tool catalog documents. */
   decodeFacts?: boolean;
   /** Stops both of the probe's processes, the stream's and a still's first frame (`turnByFrame`), when it aborts: an
    *  export's read of its sources gives this its deadline and its Cancel. */
@@ -134,6 +136,7 @@ export function parseProbe(path: string, raw: string, options: ProbeOptions = {}
             color_transfer: v.color_transfer ?? null,
             color_primaries: v.color_primaries ?? null,
             codec_tag: v.codec_tag_string ?? null,
+            duration_s: numOrNull(v.duration),
           }
         : {}),
     };

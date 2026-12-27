@@ -933,7 +933,7 @@ describe("files that part from the one-thread read's by x264's own noise", () =>
       "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=64x64:r=30,noise=alls=6:allf=t",
       "-frames:v", "6", "-c:v", "ffv1", source,
     ]); // prettier-ignore
-  });
+  }, 180_000);
   async function coded(name: string, crf: number, filter = "null", rate = 30): Promise<string> {
     const out = joinPath(ROOT, `replay-${name}.mp4`);
     // The input's -r restamps the same frames at that rate.

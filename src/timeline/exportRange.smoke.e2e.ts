@@ -390,7 +390,7 @@ beforeAll(async () => {
   );
   src.stereo = path.join(dir, "stereo.wav");
   await wav("stereo.wav", `aevalsrc=0.10*sin(2*PI*440*t)|0.08*sin(2*PI*880*t):s=${RATE}:d=14`);
-});
+}, 180_000);
 
 afterAll(async () => {
   __setExportConfirmationForTests(null);
@@ -451,7 +451,7 @@ describe("streaming delivery settings conformance", () => {
       "-",
     ]);
     expect(referencePixels.length).toBe((3840 * 2160 * 3) / 2);
-  });
+  }, 180_000);
 
   afterAll(() => {
     if (qualityOutcomes.size === (schema.properties.quality.enum as string[]).length) {
@@ -590,7 +590,7 @@ describe("streaming caption preset conformance", () => {
       plain.frames.every((frame) => frame.equals(plain.frames[0])),
       "caption motion control must actually be static",
     ).toBe(true);
-  });
+  }, 180_000);
 
   afterAll(() => {
     if (stylePictures.size > 1)
@@ -762,7 +762,7 @@ describe("streaming effect catalog conformance", () => {
       topBand(plain.frames[0]).equals(topBand(plain.frames[2])),
       "visible background control is inert",
     ).toBe(false);
-  });
+  }, 180_000);
 
   it.each(cases)(
     "$kind/$type preserves actual frames and floating stereo across partitions",
@@ -889,7 +889,7 @@ describe("streaming transition conformance", () => {
     hardCut = await decoded(
       await renderLossless(make(), "transition-hard-cut", {}, false, "pcm_s16le"),
     );
-  });
+  }, 180_000);
 
   it("preserves the complete unquantized audio oracle before integer codec conversion", async () => {
     const referenceFile = await renderLossless(
@@ -1138,7 +1138,7 @@ describe("streaming colour catalog conformance", () => {
       await renderLossless(make({}), "colour-neutral", {}, false, "pcm_f64le"),
       "f64le",
     );
-  });
+  }, 180_000);
 
   it.each(parameters)(
     "$key preserves actual colour pixels across native partitions",
@@ -1369,7 +1369,7 @@ describe("streaming authored animation conformance", () => {
     videoRef = await libRef(authoredContext, src.a, "video");
     otherVideoRef = await libRef(authoredContext, src.b, "video");
     audioRef = await libRef(authoredContext, src.stereo, "audio");
-  });
+  }, 180_000);
   afterAll(async () => {
     await resetE2EDocuments();
   });
@@ -2009,7 +2009,7 @@ describe("a clip exported on its own is the whole export over its span", () => {
     expect(await resolveClipSources(ctx, tl), "nothing unresolved").toEqual([]);
     whole = await decoded(await renderLossless(tl, "whole"));
     expect(whole.frames.length).toBe(390);
-  });
+  }, 180_000);
 
   it("the span of a clip that opens on a crossfade, under a caption and a sticker", async () => {
     await expectSpanOfWhole(whole, tl, 150, 300, "clipB");

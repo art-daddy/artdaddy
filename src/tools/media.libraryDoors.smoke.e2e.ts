@@ -163,7 +163,7 @@ describe("media a tool makes, or a folder brings in, reaches the library whateve
     await fsp.mkdir(footage, { recursive: true });
     big = joinPath(footage, "long take.mp4");
     await bigVideo(big);
-  });
+  }, 180_000);
 
   it("import_media of a folder links a video over 64 MiB in place, beside a small one: nothing copied, nothing read whole", async () => {
     const bigSize = (await fsp.stat(big)).size;

@@ -8,7 +8,13 @@
 // is not switched Off, else the processor's faster setting (that part is `chooseEncoder`'s `quick` request, not here). It never overrides a
 // size, a rate or a quality that was set, never enlarges, and is on offer whenever its switch is on: nothing here looks at how long an export
 // would take. Every function answers "no Quick" or leaves the settings alone on input it cannot read, and none of them throws.
-import { outputFps, outputSize, type ExportQuality, type ExportResolution } from "./exportOptions";
+import {
+  compositeSize,
+  outputFps,
+  outputSize,
+  type ExportQuality,
+  type ExportResolution,
+} from "./exportOptions";
 import type { ExplicitSettings, PcClass, QuickOffer, RouteKind } from "./exportTypes3c";
 
 /** A size preset that names a size: every `ExportResolution` except "same as the project". */
@@ -91,9 +97,6 @@ const isNumber = (value: unknown): value is number =>
   typeof value === "number" && Number.isFinite(value);
 const isPositive = (value: unknown): value is number => isNumber(value) && value > 0;
 
-/** The size the render composites at: the authored side cut to a whole number and made even (`canvasPx` in render.ts; a test holds the two equal). */
-const compositeSide = (side: number): number => Math.max(2, Math.round(Math.trunc(side) / 2) * 2);
-
 /** A PC whose class makes Quick the preselected way and caps Quick's picture at 720p: weak, or one whose check could not finish. Kept for the wording
  *  of the estimate design (routeWords.ts); no rule of the Fast choice reads a PC class. */
 export function isWeakPc(pcClass: PcClass): boolean {
@@ -105,8 +108,7 @@ function sizeOf(
   canvas: { width: number; height: number },
   resolution: ExportResolution,
 ): { width: number; height: number } {
-  const width = compositeSide(canvas.width);
-  const height = compositeSide(canvas.height);
+  const { width, height } = compositeSize(canvas);
   const sized = outputSize(width, height, resolution);
   return { width: sized?.w ?? width, height: sized?.h ?? height };
 }
@@ -123,10 +125,7 @@ export function quickDefaultSize(
 ): SizePreset | null {
   try {
     if (!isPositive(canvas.width) || !isPositive(canvas.height)) return null;
-    const short = shortOf({
-      width: compositeSide(canvas.width),
-      height: compositeSide(canvas.height),
-    });
+    const short = shortOf(compositeSize(canvas));
     let best: SizePreset | null = null;
     for (const rung of bundle.ladder)
       if (
@@ -146,10 +145,7 @@ export function quickDefaultSize(
 export function quickSizeChoices(canvas: { width: number; height: number }): ExportResolution[] {
   try {
     if (!isPositive(canvas.width) || !isPositive(canvas.height)) return ["source"];
-    const short = shortOf({
-      width: compositeSide(canvas.width),
-      height: compositeSide(canvas.height),
-    });
+    const short = shortOf(compositeSize(canvas));
     return ["source", ...SIZE_PRESETS.filter((preset) => SHORT_SIDE[preset] < short)];
   } catch {
     return ["source"];
@@ -322,7 +318,7 @@ function factsOf(
     return null;
   if (!isNumber(facts.durationSeconds) || facts.durationSeconds < 0) return null;
   return {
-    shortSide: shortOf({ width: compositeSide(facts.width), height: compositeSide(facts.height) }),
+    shortSide: shortOf(compositeSize(facts)),
     fps: Math.trunc(facts.fps),
     durationSeconds: facts.durationSeconds,
   };

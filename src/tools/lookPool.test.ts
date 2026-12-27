@@ -11,6 +11,7 @@ import {
   type LookRunTimes,
 } from "./lookPool";
 import { LookStats } from "./lookReport";
+import { __resetWorkGate, backgroundTurn } from "./workGate";
 
 /** A runner whose processes end when the test says, and that records what ran and how many ran at once. */
 function heldRunner() {
@@ -304,6 +305,27 @@ describe("looks running together", () => {
     const heard: number[] = [];
     pool.begin(6, (n) => heard.push(n)).end();
     expect(heard).toEqual([]);
+  });
+
+  it("no lighter copy of a video is made from the first look's beginning to the last one's end", async () => {
+    __resetWorkGate();
+    const pool = new LookPool();
+    const [a, b] = [pool.begin(4), pool.begin(1)];
+    let given = false;
+    const turn = backgroundTurn("lighter").then((release) => {
+      given = true;
+      return release!;
+    });
+    await settle();
+    expect(given).toBe(false);
+    a.end();
+    a.end(); // said twice, counted once
+    await settle();
+    expect(given, "while another look runs").toBe(false);
+    b.end();
+    await settle();
+    expect(given).toBe(true);
+    (await turn)();
   });
 
   it("a listener that throws costs the look nothing", () => {

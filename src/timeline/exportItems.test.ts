@@ -25,7 +25,7 @@ import {
   ExportRequestError,
 } from "./exportQueue";
 import { describeExpected } from "./exportWords";
-import { totalExpectation, type Expectation } from "./exportOptions";
+import { FEW_EXPORTS, totalExpectation, type Expectation } from "./exportOptions";
 import { ExportStory } from "./exportTrace";
 import { exportTool, MAX_EXPORT_MOVES, runWithMoves } from "./exportItems";
 import { addClipsTool, addTextClipsTool } from "./placement";
@@ -33,6 +33,8 @@ import { ProjectStoreAccess, joinPath } from "../tools/store";
 import { __resetJobNotes, pendingJobNotes } from "../store/jobNotes";
 import { setClerkTokenProvider } from "../api/auth";
 import { __setHeldOffByBuild } from "../api/exportFlags";
+import { __testing as gate, workNow } from "../api/sessionGate";
+import { signInAs } from "../test/signInKit";
 import { useAuth } from "../store/auth";
 import { useBrandingSwitches } from "../store/brandingSwitches";
 import { __setExportConfirmationForTests } from "../lib/confirm";
@@ -272,8 +274,9 @@ async function project(
  *  `elapsedSeconds` of 0). The fake encode here finishes that fast, so an earlier export is held for this long in real time, which is many times a millisecond. */
 const EARLIER_EXPORT_TAKES_MS = 30;
 
-/** This PC has exported something like `args` once before. What it measured is made a time of one and a half times each export's own length: a time that
- *  asks no heads-up of any door (nothing is slow, nothing is long), and which every export of the same shape is then expected to take in proportion. */
+/** This PC has exported something like `args` before, as often as makes its time sure (exportOptions.ts `FEW_EXPORTS`; once is a rough guess,
+ *  art-daddy/backlog#366). What it measured is made a time of one and a half times each export's own length: a time that asks no heads-up of
+ *  any door (nothing is slow, nothing is long), and which every export of the same shape is then expected to take in proportion. */
 async function exportedBefore(p: Setup, args: Record<string, unknown>): Promise<void> {
   useExportJob.setState({ calibrations: [] });
   const gate = p.hold.gate;
@@ -287,10 +290,12 @@ async function exportedBefore(p: Setup, args: Record<string, unknown>): Promise<
     "the earlier export left a measurement",
   ).toBeGreaterThan(0);
   useExportJob.setState((state) => ({
-    calibrations: state.calibrations.map((c) => ({
-      ...c,
-      elapsedSeconds: c.workload.durationSeconds * 1.5,
-    })),
+    calibrations: state.calibrations.flatMap((c) =>
+      Array.from({ length: FEW_EXPORTS }, () => ({
+        ...c,
+        elapsedSeconds: c.workload.durationSeconds * 1.5,
+      })),
+    ),
   }));
 }
 
@@ -1097,6 +1102,61 @@ describe("export delivers separate files into a folder", () => {
       status: "done",
       owner: "user_alice",
     });
+  });
+});
+
+// An export waits before it starts (for its project, for the person's answer, for its plan), and another account can sign in meanwhile
+// (art-daddy/backlog#224). It stays the export of whoever asked for it.
+describe("an export asked for before another account signed in", () => {
+  const bSignsIn = async () => {
+    await signInAs("user_b");
+    useAuth.setState({
+      status: "unlocked",
+      profile: { user_id: "user_b", email: "", display_name: "", image_url: "", metered: true },
+    });
+  };
+  /** Every report sent of an export: how it ended, and whose it is said to be. */
+  const reports = () => exportBeacon.mock.calls.map(([report]) => [report.status, report.owner]);
+  afterEach(() => gate.reset());
+
+  it.each([
+    ["a library file", (_: Setup) => ({ media_refs: ["media_aaa"] })],
+    ["a timeline clip", (p: Setup) => ({ clip_ids: [p.clips.a] })],
+  ])(
+    "is reported and told to the chat as theirs, and nothing is asked about the other account's plan: %s",
+    async (_, args) => {
+      const server = vi.fn(async (_url: string) => new Response("{}", { status: 200 }));
+      vi.stubGlobal("fetch", server);
+      const p = await project({ origin: true });
+      await signInAs("user_a");
+      const work = workNow();
+      await bSignsIn();
+      const r = (await exportTool(args(p), { ...p.ctx, work })) as Any;
+      expect(r.ok, r.error).toBe(true);
+      await whenExportsSettle();
+      await whenExportTelemetrySettles();
+      expect(reports()).toEqual([["done", "user_a"]]);
+      expect(pendingJobNotes(DIR).map((note) => [note.status, note.work?.account])).toEqual([
+        ["done", "user_a"],
+      ]);
+      expect(server.mock.calls.filter(([url]) => url.includes("/exports/policy"))).toEqual([]);
+    },
+  );
+
+  it("is reported as theirs when it is refused", async () => {
+    const p = await project();
+    await signInAs("user_a");
+    const labels = agentEventContext();
+    const registry = new ClientToolRegistry();
+    registry.register("export", async (input) => {
+      await bSignsIn();
+      return exportTool(input, p.ctx);
+    });
+    const args = { media_refs: ["not-in-the-library"] };
+    const trace = createToolTrace("export", args, labels, "call_refused");
+    expect(((await registry.run("export", args, trace.context, trace)) as Any).ok).toBe(false);
+    await whenExportTelemetrySettles();
+    expect(reports()).toEqual([["blocked", "user_a"]]);
   });
 });
 

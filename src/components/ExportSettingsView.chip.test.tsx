@@ -6,7 +6,7 @@
 //  - the orderings of the chip row's first look and the app's look (either first, either never, no chip at all): what Export sends equals what the old dialog sends at every press, null at each.
 // Mutants this file must kill: the chip row rendered only while the door is open; the chip row unmounted and mounted again by the door; `mode` read from a chip row that is not mounted; Off changing the object; the 0.28.0
 // "passed" note shown; a chip row drawn without a chip or without a project.
-import { act, cleanup, configure, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -43,10 +43,6 @@ vi.mock("../tools/tauri", () => ({
     async remove(): Promise<void> {}
   },
 }));
-
-// The row's first look runs the real chip test, whose modules load on first use: where every test file runs at once that can take longer than the one second `waitFor` allows by default. A wait ends as
-// soon as the note says what it should; this bounds only a note that never does.
-configure({ asyncUtilTimeout: 10_000 });
 
 const FLAGS: readonly ExportFlagName[] = [
   "chip_amd",

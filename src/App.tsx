@@ -2,6 +2,7 @@ import { useEffect, useRef, useSyncExternalStore } from "react";
 import { Route, Routes, useLocation, useNavigate, useParams } from "react-router-dom";
 
 import AuthProvider from "./components/AuthProvider";
+import KeptUnderSignIn from "./components/KeptUnderSignIn";
 import ProfilePage from "./components/ProfilePage";
 import SettingsPage from "./components/SettingsPage";
 import BillingNavigator from "./billing/BillingNavigator";
@@ -224,23 +225,25 @@ export default function App() {
 
   return (
     <AuthProvider>
-      <CompatibilityGate>
-        <div className="flex h-full flex-col">
-          <MenuBar />
-          <UpdateBanner />
-          <div className="min-h-0 flex-1">
-            <Routes location={editingLocation.current}>
-              <Route path="/" element={<Shell projectId={null} />} />
-              <Route path="/profile" element={<ProfilePage />} />
-              <Route path="/settings" element={<SettingsPage />} />
-              {billing && <Route path="/billing" element={<BillingPage />} />}
-              <Route path="/p/:projectId" element={<ShellRoute />} />
-            </Routes>
+      <KeptUnderSignIn>
+        <CompatibilityGate>
+          <div className="flex h-full flex-col">
+            <MenuBar />
+            <UpdateBanner />
+            <div className="min-h-0 flex-1">
+              <Routes location={editingLocation.current}>
+                <Route path="/" element={<Shell projectId={null} />} />
+                <Route path="/profile" element={<ProfilePage />} />
+                <Route path="/settings" element={<SettingsPage />} />
+                {billing && <Route path="/billing" element={<BillingPage />} />}
+                <Route path="/p/:projectId" element={<ShellRoute />} />
+              </Routes>
+            </div>
+            <StatusBar />
           </div>
-          <StatusBar />
-        </div>
-        {billing && <BillingNavigator />}
-      </CompatibilityGate>
+          {billing && <BillingNavigator />}
+        </CompatibilityGate>
+      </KeptUnderSignIn>
       <CloseFailedDialog />
       <ExportQuestionDialog />
     </AuthProvider>

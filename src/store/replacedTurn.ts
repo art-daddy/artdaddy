@@ -2,8 +2,8 @@
 // never ran is answered as not run (the model sees the call and that it did not run, as it sees a refused one), and the
 // reply says so once, in a note. A call that had been handed to its tool and never answered (Stop does not end a tool
 // that ignores it) is answered as one that may have run, never as not run. The words the reply said before its calls
-// stay with it. A turn a Restore Checkpoint or an undo takes back ends the same way, its note and its answers to the
-// model saying why.
+// stay with it. A turn a Restore Checkpoint or an undo takes back ends the same way, and so does one whose person is not
+// the one signed in any more, its note and its answers to the model saying why.
 import type { TranscriptPart } from "../api/types";
 import { notRunAnswer, startedAnswer, type NotRunCause } from "../lib/stopped";
 import type { Turn } from "./chatTranscript";
@@ -25,20 +25,33 @@ export function rewoundNotice(count: number): string {
     : "You went back to an earlier point in the chat, so I did not run these.";
 }
 
+/** The note on a reply whose calls waited for one account's OK when another account signed in. */
+export function otherAccountNotice(count: number): string {
+  return count === 1
+    ? "Another account signed in, so I did not run this."
+    : "Another account signed in, so I did not run these.";
+}
+
+const NOTICE: Record<NotRunCause, (count: number) => string> = {
+  new_message: notRunNotice,
+  rewind: rewoundNotice,
+  other_account: otherAccountNotice,
+};
+
 /** End a replaced turn: "done", with every call of `unrun` (the runner's tool_call parts of the calls that have not
  *  run) answered as not run and one note when any was, and every call of `started` (those handed to their tool that
  *  never answered) answered as one that may have run, without a note. A call the turn already answered is left as it
  *  is, and so is everything else the turn showed. A call the turn does not show yet comes after the words its round
  *  said before it (its `rationale`), as a text part: the person read them while the card waited, and the model is
- *  shown them once, never again on the call. `cause` is what ended the turn, a new message or a rewind: the note and the
- *  model's answers both say it. Returns the call ids it answered as not run. */
+ *  shown them once, never again on the call. `cause` is what ended the turn (a new message, a rewind, another account): the
+ *  note and the model's answers both say it. Returns the call ids it answered as not run. */
 export function closeReplaced(
   turn: Turn,
   unrun: readonly Record<string, unknown>[],
   started: readonly Record<string, unknown>[] = [],
   cause: NotRunCause = "new_message",
 ): { turn: Turn; notRun: string[] } {
-  const notice = cause === "rewind" ? rewoundNotice : notRunNotice;
+  const notice = NOTICE[cause];
   const answered = new Set(
     turn.parts.filter((p) => p.kind === "tool_result").map((p) => String(p.call_id ?? "")),
   );

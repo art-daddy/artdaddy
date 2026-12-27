@@ -467,14 +467,16 @@ export function markIfNewer(detail: unknown, heardUnder: number): void {
 
 /** Drop the balance when the identity goes away — a signed-out or revoked session
  *  must never keep showing the previous account's credits. Billing and the server's answer about the device hash go
- *  with it: they belong to that account (src/api/identity.ts tells everything that holds one). */
-export function clearUsage(): void {
+ *  with it: they belong to that account (src/api/identity.ts tells everything that holds one). `signInOver` is false
+ *  only where another account has signed in already and the server has just confirmed it: its sign-in began before, and
+ *  ending it here would take back that yes and end what was held for it. */
+export function clearUsage(signInOver = true): void {
   touched = ++clock;
   shownAccount = null;
   shownPause = null;
   accountOver = false;
   billingHeard = false;
-  identityChanged();
+  if (signInOver) identityChanged();
   set({
     metered: false,
     used: 0,

@@ -7,6 +7,7 @@
 // Carries NO identity: the server takes that from the authenticated request.
 import { apiBase } from "./config";
 import { authedFetch, hasSession } from "./auth";
+import { accountFetch, owned, workNow } from "./sessionGate";
 import { platform } from "../platform";
 import { hostInfo, resolveHostInfo } from "../platform/host";
 import { useAuth } from "../store/auth";
@@ -19,6 +20,7 @@ import {
 import type { WhisperRunFacts } from "../tools/whisperFacts";
 import { speechFactTokens, type SpeechRunNotes } from "../tools/speechFacts";
 import { closedWord, IMPORT_DOORS, IMPORT_REASONS } from "./editorEvents";
+import { scrubPrivateText } from "./privateText";
 
 /** The start-up readings as the launch marker carries them, each a whole number inside what the server accepts (a number
  *  outside its range refuses the whole report, so the launch itself would be lost). */
@@ -95,6 +97,7 @@ export async function reportAppEvent(
   if (detail.ownerId && submitted.profile?.user_id && detail.ownerId !== submitted.profile.user_id)
     return "discarded";
   const snapshot = { ...detail };
+  const work = workNow();
   const controller = new AbortController();
   let discarded = false;
   let owner = detail.ownerId ?? submitted.profile?.user_id ?? "";
@@ -141,11 +144,11 @@ export async function reportAppEvent(
     if (snapshot.ownerId) {
       const verification = await authedFetch(
         `${apiBase()}/me`,
-        { signal: controller.signal },
+        owned(work, { signal: controller.signal }),
         (url, init) => {
           if (controller.signal.aborted) throw new Error("event session ended before verification");
           verifiedAuthorization = new Headers(init.headers).get("Authorization");
-          return fetch(url, init);
+          return accountFetch(url, init);
         },
       );
       if (!verification.ok || !verifiedAuthorization) return "unavailable";
@@ -157,7 +160,7 @@ export async function reportAppEvent(
     }
     const response = await authedFetch(
       `${apiBase()}/telemetry/app`,
-      {
+      owned(work, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -168,8 +171,8 @@ export async function reportAppEvent(
           shell: platform.name,
           project_id: snapshot.projectId ?? "",
           ...(snapshot.ok === undefined ? {} : { ok: snapshot.ok }),
-          ...(snapshot.reason ? { reason: snapshot.reason.slice(0, 300) } : {}),
-          ...(snapshot.via ? { via: snapshot.via.slice(0, 30) } : {}),
+          ...(snapshot.reason ? { reason: scrubPrivateText(snapshot.reason).slice(0, 300) } : {}),
+          ...(snapshot.via ? { via: scrubPrivateText(snapshot.via).slice(0, 30) } : {}),
           ...(snapshot.errorCode ? { error_code: snapshot.errorCode } : {}),
           ...(snapshot.requestId ? { request_id: snapshot.requestId } : {}),
           ...(snapshot.startup ? startupFields(snapshot.startup) : {}),
@@ -177,7 +180,7 @@ export async function reportAppEvent(
           ...(snapshot.occurredAt === undefined ? {} : { occurred_at: snapshot.occurredAt }),
         }),
         signal: controller.signal,
-      },
+      }),
       (url, init) => {
         if (controller.signal.aborted) throw new Error("event session ended before delivery");
         const currentUser = useAuth.getState().profile?.user_id;
@@ -193,7 +196,7 @@ export async function reportAppEvent(
           snapshot.onVerifiedSend?.();
         } catch {}
         if (controller.signal.aborted) throw new Error("event session ended before delivery");
-        return fetch(url, init);
+        return accountFetch(url, init);
       },
     );
     if (!response.ok) return "unavailable";

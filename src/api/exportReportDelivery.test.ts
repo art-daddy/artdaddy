@@ -7,6 +7,7 @@ import fc from "fast-check";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { setClerkTokenProvider } from "./auth";
+import { apiBase } from "./config";
 import {
   MAX_PENDING_REPORTS,
   clearOutbox,
@@ -25,6 +26,8 @@ import {
 } from "./exportEvents";
 import { useAuth } from "../store/auth";
 import { setSessionUserReader } from "./exportOwner";
+import { identityChanged, identityEpoch } from "./identity";
+import { __testing as gate, holdUntilVerified, sessionConfirmed } from "./sessionGate";
 
 const host = vi.hoisted(() => ({ os: "windows", arch: "x86_64" }));
 vi.mock("../platform/host", async (importOriginal) => ({
@@ -174,6 +177,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  gate.reset();
   setSessionUserReader(null);
   __resetExportReports();
   clearOutbox();
@@ -398,6 +402,24 @@ describe("a report that cannot be sent when the export ends", () => {
     await reportExport(done({ project_id: "now" }));
     expect(w.requests.at(-1)?.body).not.toHaveProperty("owner_id"); // the session alone attributes it
     expect(w.rowsOf("user_alice").map((r) => r.project_id)).toEqual(["now"]);
+  });
+
+  it("is not sent under a sign-in made while its token was fetched, when nobody is known to have run the export", async () => {
+    const w = world();
+    const signIn = (name: string) => {
+      identityChanged();
+      w.regainToken(name);
+      sessionConfirmed({ server: apiBase(), epoch: identityEpoch(), account: null });
+    };
+    holdUntilVerified();
+    signIn("alice");
+    let fetched = 0;
+    setClerkTokenProvider(async () => {
+      if (++fetched === 1) signIn("bob");
+      return `tok_${w.signedIn}`;
+    });
+    await reportExport(done());
+    expect(w.requests).toHaveLength(0);
   });
 
   it.each<[Reply, string]>([

@@ -133,8 +133,12 @@ describe("the other lines", () => {
 
   it("with the new estimate off, says 0.27.0's line and nothing else", () => {
     __setExportFlag("estimate_v2", false);
-    const got = dialogEstimate(input({ openTimeline: undefined }));
+    // Three earlier exports of this very project: enough of its kind for a sure time (exportOptions.ts `FEW_EXPORTS`); one alone is a rough guess.
+    const got = dialogEstimate(
+      input({ openTimeline: undefined, history: [earlier, earlier, earlier] }),
+    );
     expect(got.line.length).toBeGreaterThan(0);
+    expect(got.line).toContain(FROM_HISTORY);
     expect(got.line).not.toContain(GUESS);
     expect(got.muchLonger).toBeNull();
     expect(got.pcClass).toBe("unknown");

@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { MAX_RECORDING_BYTES } from "../media/recorder";
 import { useProjectNotice } from "../store/projectNotice";
+import { __resetWorkGate, backgroundTurn } from "../tools/workGate";
 
 const h = vi.hoisted(() => ({ saved: [] as number[] }));
 
@@ -190,6 +191,24 @@ describe("RecordDialog", () => {
     await act(async () => {});
     expect(recorder.stopCalls).toBe(1);
     expect(h.saved).toEqual([]);
+  });
+
+  it("no lighter copy of a video is made while it is open", async () => {
+    __resetWorkGate();
+    const dialog = (open: boolean) => (
+      <RecordDialog open={open} projectDir="C:/p" onClose={vi.fn()} />
+    );
+    const view = render(dialog(true));
+    let made = false;
+    void backgroundTurn("lighter").then((release) => {
+      made = true;
+      release?.();
+    });
+    await act(async () => {});
+    expect(made).toBe(false);
+    view.rerender(dialog(false));
+    await act(async () => {});
+    expect(made).toBe(true);
   });
 
   it("releases the camera when unmounted without saving", async () => {

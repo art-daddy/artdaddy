@@ -17,7 +17,7 @@ import {
 import { coldStartFailure } from "./exporterColdStart.mjs";
 import { freeLoopbackPort, qaServerOptionsForRun } from "./exporterVite.mjs";
 import { startRecovery } from "./exporterRecovery.mjs";
-import { BLACK_TAIL_PHOTO_PICTURES, REAL_ALLOWANCE_BYTES, REAL_CAPTION_SAMPLES, REAL_COLD_MESSAGE, REAL_MEASURED_MESSAGE, REAL_PHONE_PICTURES, REAL_PHOTO_PICTURES,
+import { BLACK_TAIL_PHOTO_PICTURES, REAL_ALLOWANCE_BYTES, REAL_CAPTION_SAMPLES, REAL_COLD_MESSAGE, REAL_FEW_MESSAGE, REAL_MEASURED_MESSAGE, REAL_PHONE_PICTURES, REAL_PHOTO_PICTURES,
   REAL_WEB_PICTURES, STILL_PHOTO_PICTURES } from "./exporterQualification.fixtures.mjs";
 
 const library = JSON.parse(await readFile(new URL("./exporterPromiseCases.json", import.meta.url), "utf8"));
@@ -427,6 +427,9 @@ test("the estimate parser follows the text the product prints", () => {
   assert.ok(REAL_COLD_MESSAGE.includes(`Estimated time: ${RECORDED_TIME} (a rough guess from the size of the video`), "the recorded cold confirmation no longer states its time this way");
   assert.deepEqual(estimateFacts([{ message: REAL_MEASURED_MESSAGE }]), { provided: true, minutes: 25, guessStated: false });
   assert.deepEqual(estimateFacts([{ message: REAL_COLD_MESSAGE }]), { provided: false, minutes: null, guessStated: true });
+  // A time from only one or two exports like it is this PC's own history said as a rough guess: stated, and not the cold guess.
+  assert.ok(REAL_FEW_MESSAGE.includes(`Estimated time: ${RECORDED_TIME} (a rough guess from earlier exports on this PC:`), "the recorded few-exports confirmation no longer states its time this way");
+  assert.deepEqual(estimateFacts([{ message: REAL_FEW_MESSAGE }]), { provided: true, minutes: 25, guessStated: false });
   assert.deepEqual(estimateFacts([{ message: measured("under a minute") }]), { provided: true, minutes: 0, guessStated: false });
   assert.deepEqual(estimateFacts([{ message: measured("about 1 h 20 min") }]), { provided: true, minutes: 80, guessStated: false });
   assert.deepEqual(estimateFacts([{ message: measured("about 2 h") }]), { provided: true, minutes: 120, guessStated: false });
@@ -452,6 +455,12 @@ const estimates = (estimate = silent(), first = cold()) => ({ version: 1, cold: 
 test("an honest cold export followed by a repeated export with a measured estimate qualifies, silent or prompted", () => {
   for (const first of [cold(), coldSilent()])
     for (const second of [silent(), prompted()]) assert.deepEqual(estimateFailures(estimates(second, first)), []);
+  // After one earlier export the product calls its time a rough guess from this PC's exports: it said the estimate it had.
+  const fromOne = { ...prompted(), preflight: [{ message: REAL_FEW_MESSAGE, warning: false }] };
+  assert.deepEqual(estimateFailures(estimates(fromOne)), []);
+  // A cold export that claims this PC's history, even as a rough guess, still claims what it has not got.
+  const claimedFew = { ...cold(), preflight: [{ message: REAL_FEW_MESSAGE, warning: false }] };
+  assert.ok(estimateFailures(estimates(silent(), claimedFew)).includes("cold: a measured estimate was claimed without comparable local history"));
 });
 
 test("a repeated export that raised a confirmation must have said the estimate it had", () => {

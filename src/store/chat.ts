@@ -62,6 +62,7 @@ import { AUTO_RETRIES, autoRetryWait, type RoundFailure } from "../agent/autoRet
 import { noteTurnError, requestIdOf, turnErrorCode } from "../agent/turnError";
 import { buildReportContext } from "../observability/reportContext";
 import { submitFeedback, type FeedbackKind } from "../api/feedback";
+import { onSessionConfirmed, resumedWork, workNow, type Work } from "../api/sessionGate";
 import { agentEventContext, setAgentContext, type TurnOutcome } from "../api/agentEvents";
 import { askForAttention } from "../lib/attention";
 import { TurnTelemetry } from "./turnTelemetry";
@@ -97,6 +98,7 @@ import {
   type RestoreRecord,
   mapRequests,
   buildRequests,
+  forModel,
   inputReadNow,
   lastKeptTimeline,
   leavesRestoreOpen,
@@ -121,8 +123,14 @@ import { DEFAULT_EFFORT, DEFAULT_MODEL } from "./chatControls";
 import { undoFlags, localSession } from "./chatSession";
 import { chatDraft, dropChatDraft, editChatDraft, switchChatDraft } from "./composer";
 import { projectConfig } from "./projectConfig";
-import { JOB_WAKE_LEAD, registerJobSink, unregisterJobSink, type SettledJob } from "./jobNotes";
-import { takeNotArrived } from "./notArrived";
+import {
+  JOB_WAKE_CARRY_ON,
+  JOB_WAKE_LEAD,
+  registerJobSink,
+  unregisterJobSink,
+  type SettledJob,
+} from "./jobNotes";
+import { noteNotArrived, takeNotArrived } from "./notArrived";
 import type { ChatKey } from "./speechWake";
 import {
   admitWordsWake,
@@ -146,6 +154,9 @@ export function resetHistoryModeSupport(): void {
 
 /** Shown when a chat could not be written to disk before it was replaced: the chat is left as it was. */
 const PUT_AWAY_FAILED = "This chat could not be saved, so it was left as it is.";
+/** A reply that waited for one account ended when another one signed in, and no call of it is there to say so. */
+const OTHER_ACCOUNT =
+  "Another account signed in, so this reply was ended. Nothing more was sent for it.";
 const OPEN_CHAT_FAILED = "That chat could not be opened.";
 /** Said when a compaction is asked of a server that cannot take one: an older server is sent the chat as it is. */
 export const COMPACT_UNAVAILABLE =
@@ -176,6 +187,9 @@ interface ChatState {
    *  running. Surfaced from the closure so the document's origin fence (isChatExecutionCurrent) can
    *  reject a commit from a superseded execution at the mutation gate. */
   execToken: number | null;
+  /** Whose the live turn is (src/api/sessionGate.ts): what the screen asks the server about it (what a waiting call may
+   *  cost) is asked for them. Undefined with no live turn, and where nothing is held. */
+  execWork: Work | undefined;
   turns: Turn[];
   session: SessionState | null;
   /** Provider continuity (Azure previous_response_id) the client owns + passes. */
@@ -334,13 +348,19 @@ function docReading(projectId: string): DocReading | null {
   return doc ? { docSession: doc.sessionId, epoch: doc.externalTimelineEdits() } : null;
 }
 
-/** Is the timeline now different from the one the model last saw: the one the last kept turn
+/** A turn that put the project before the model: it has a reply, or carries the state the app read for it. Never a
+ *  message Stop ended before it was sent, which may still hold a compaction's part. */
+function showedProject(turn: Turn): boolean {
+  return !turn.unsent && (turn.parts.length > 0 || Boolean(turn.stateBlock));
+}
+
+/** Is the timeline now different from the one the model last saw: the one the last kept turn that showed it the project
  *  ended on (or began on, if it never recorded an end)? False when there is no such turn. */
 async function changedSinceLastTurn(
   prior: Turn[],
   store: ProjectStoreAccess | null,
 ): Promise<boolean> {
-  const seen = lastKeptTimeline(prior);
+  const seen = lastKeptTimeline(prior.filter(showedProject));
   if (!seen || !store) return false;
   try {
     return !sameTimeline(seen, await loadTimeline(store));
@@ -371,17 +391,12 @@ function wakeText(jobs: readonly SettledJob[]): string {
     return `- ${j.label} ${j.kind === "words" ? "are" : "is"} ready${suffix}`;
   });
   if (jobs.every((j) => j.kind === "words" && j.status === "done"))
-    return [
-      JOB_WAKE_LEAD,
-      ...lines,
-      "",
-      "Continue what you were doing if there is more to do.",
-    ].join("\n");
+    return [JOB_WAKE_LEAD, ...lines, "", JOB_WAKE_CARRY_ON].join("\n");
   return [
     JOB_WAKE_LEAD,
     ...lines,
     "",
-    "Continue what you were doing if there is more to do. If a job failed, say so and offer a",
+    `${JOB_WAKE_CARRY_ON} If a job failed, say so and offer a`,
     "way forward instead of silently retrying anything that costs money.",
   ].join("\n");
 }
@@ -412,6 +427,9 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     controller: AbortController;
     readonly host: ToolHost;
     stopped: boolean;
+    /** Whose turn it is: its rounds and its tools' requests go out for that sign-in, or not at all. Taken when the turn
+     *  begins; a press later on can renew the sign-in, never change the account (takeUp). */
+    work: Work | undefined;
     /** Actions of this turn still running (the start, each approval answer, Continue). */
     inflight: number;
     /** What is reported about this turn: its start and end, where its time went, the person's answers. A
@@ -425,9 +443,15 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       request: { trigger: "manual" | "retry"; focus?: string } | null;
       autoOff: boolean;
     };
+    /** Whether the turn's message has yet to reach the model: Stop keeps one that never did out of what it reads next. */
+    unsent: boolean;
+    /** Gives back what the message counted as told, for Stop to run when it never reached the model. */
+    takeBack: (() => void) | null;
   }
   let currentRunner: ClientTurnRunner | null = null;
   let currentExec: TurnExecution | null = null;
+  // Listens, for as long as the current turn lives, for another account being confirmed (newExec, supersede).
+  let stopWatchingOwner: (() => void) | null = null;
   // The calls whose entry in the waiting card's note may still be in the chat's saved file. An allowed call runs only
   // once its entry is confirmed off the disk (clearNote, awaited by approve and runTool), so a crash cannot leave a note
   // saying a call did not run when it did. Only the chat that asked fills it: a note read from disk is never saved again.
@@ -487,18 +511,30 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
 
   /** Begin a fresh execution for a NEW turn (a new user message). */
   function newExec(host: ToolHost, telemetry: TurnTelemetry): TurnExecution {
-    currentExec = {
+    const exec: TurnExecution = {
       token: ++execSeq,
       controller: new AbortController(),
       host,
       stopped: false,
+      work: workNow(),
       inflight: 0,
       telemetry,
       wake: wakeChatKey(),
       compaction: { request: null, autoOff: false },
+      unsent: true,
+      takeBack: null,
     };
-    set({ execToken: currentExec.token }); // surface the live execution for the origin fence
-    return currentExec;
+    currentExec = exec;
+    stopWatchingOwner?.();
+    // A turn that waits for its person (a card, Continue, Try again) ends the moment someone else is the one signed in:
+    // the new account is never asked to approve, or to pay for, what the one before wanted.
+    stopWatchingOwner = onSessionConfirmed(() => {
+      const { pending, canContinue, canRetry } = get();
+      const waits = Boolean(pending?.length) || canContinue || canRetry;
+      if (exec === currentExec && waits && resumedWork(exec.work) === null) endForOtherAccount();
+    });
+    set({ execToken: exec.token, execWork: exec.work }); // surface the live execution for the origin fence
+    return exec;
   }
   /** Re-arm the CURRENT turn for a resume (approve/deny/continue, or after Stop):
    *  a fresh controller + cleared stop flag, SAME identity. Not while an action of the turn still runs (an answer to a
@@ -512,6 +548,20 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     // A turn that ended by Stop or an error was dropped by the wake for words; taken up again, it is live once more.
     wakeResumeTurn(exec.wake, exec.token);
   }
+  /** The person pressed something that takes the current turn up again (a card's answer, Continue, Try again): it goes on
+   *  for the account it was asked for, under the sign-in of now when that account has signed in again. When another one
+   *  has, the turn is not theirs to go on with: it ends here, before anything is counted, run or sent. Returns whether it
+   *  goes on. */
+  function takeUp(exec: TurnExecution): boolean {
+    const work = resumedWork(exec.work);
+    if (work === null) {
+      endForOtherAccount();
+      return false;
+    }
+    exec.work = work;
+    set({ execWork: work });
+    return true;
+  }
   /** Hard-abort + retire the current turn (project switch, or a new message sent
    *  before approving): its in-flight call + sidecar die and it can run nothing
    *  more. The retired exec stays referenced by its orphaned runner's deps, which
@@ -520,6 +570,8 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     // A retry waiting to go dies with its turn (a new message, another project, the window closing).
     cancelAutoRetry();
     autoRetry = null;
+    stopWatchingOwner?.();
+    stopWatchingOwner = null;
     if (currentExec) {
       // A turn left behind (a new message, another project, the window closing) ends here, if it has not already.
       currentExec.telemetry.end("abandoned");
@@ -537,7 +589,13 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     useLiveWait.getState().clear();
     // No live execution -> its origin is no longer current; and an attempt it was making of a round no longer keeps the
     // paid answer it was replacing out of view (a new message sent while that attempt waited for an approval).
-    set({ execToken: null, canRetry: false, compacting: null, setAside: null });
+    set({
+      execToken: null,
+      execWork: undefined,
+      canRetry: false,
+      compacting: null,
+      setAside: null,
+    });
   }
   /** Quiesce transcript producers: retire the in-flight turn (its `emit()` halts, so no more
    *  persistSessionSoon fires) AND retire any pending load (so a stale loadClientSession can't
@@ -979,6 +1037,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     host: ToolHost | null,
     isCurrent: () => boolean,
     project: Record<string, unknown> | null,
+    work: Work | undefined,
   ): CompactorDeps {
     return {
       turns: () => get().turns,
@@ -1001,9 +1060,9 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         noteBreakdown("compaction", part.after_tokens);
         return true;
       },
-      send: (body, signal) => compactConversation(body, signal),
+      send: (body, signal) => compactConversation(body, signal, work),
       stateBlock: (signal) =>
-        host && canReadState(host) ? readStateBlock(host, signal) : Promise.resolve(null),
+        host && canReadState(host) ? readStateBlock(host, work, signal) : Promise.resolve(null),
       frames: (turns) => historyAttachments(turns, host?.store() ?? null),
       calibration: () => get().contextEstimate,
       // The loop's list of paid tools; read defensively, a read never known to be free is never cleared.
@@ -1048,11 +1107,12 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
 
   /** A compaction asked for while no turn runs ("Compact now", or "Compact and retry" on the "Too long for this chat"
    *  card), on the idle chat: Stop and a project switch end it, nothing starts or resumes a turn while it runs, and it
-   *  writes into the chat only while it is still current. Its outcome, or null when it could not start or was stopped
-   *  (then nothing was written, and nothing is said). */
+   *  writes into the chat only while it is still current. `work` is whose it is: the summary is paid for. Its outcome,
+   *  or null when it could not start or was stopped (then nothing was written, and nothing is said). */
   async function compactIdle(
     trigger: "manual" | "retry",
     focus: string | undefined,
+    work: Work | undefined,
   ): Promise<CompactionOutcome | null> {
     const s = get();
     if (!s.projectId || s.closing || s.switching || s.compacting || compactOp) return null;
@@ -1081,7 +1141,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       if (host) await host.ready.catch(() => (host = null));
       const project = (clientOwned && ed.store ? await projectConfig(ed.store) : undefined) ?? null;
       if (!isCurrent()) return null;
-      const outcome = await compactOnce(compactorDeps(host, isCurrent, project), {
+      const outcome = await compactOnce(compactorDeps(host, isCurrent, project, work), {
         trigger,
         ...(focus ? { focus } : {}),
         force: true,
@@ -1219,6 +1279,14 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         stopped.name = "AbortError";
         throw stopped;
       }
+      // Until a round of the turn reaches the model, its message has not: the request says how far it got, and Stop reads
+      // it to keep a message that never got there out of what the model is given next.
+      let carrying = exec.unsent;
+      const reached = (did: boolean) => {
+        if (carrying && !exec.controller.signal.aborted) exec.unsent = !did;
+      };
+      reached(true);
+      let streamed = false;
       if (!superseded()) useLiveWait.getState().roundSent();
       // The pictures this request carries: this round's own (until the server has said it rebuilds the model's
       // input from the transcript) and the history's.
@@ -1230,6 +1298,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         // Deltas are live presentation only. They go through the SAME supersede
         // guard as every other event, so a stale turn cannot paint into the new one.
         (d) => {
+          streamed = true;
           exec.telemetry.timer.roundDelta();
           if (superseded()) return;
           useLiveWait.getState().roundWriting();
@@ -1252,8 +1321,18 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
             exec.telemetry.timer.roundHead();
           },
           timing: (timing) => exec.telemetry.noteServerTiming(timing),
+          reached,
+          // The server may have that try: no refusal of a later one takes the message back.
+          lost: () => {
+            carrying = false;
+          },
         },
+        exec.work,
       );
+      // A refusal made before any model call, known to cost nothing, never gave the model the message. A reply that
+      // had begun did.
+      const cost = refusalCost(dto);
+      if (!streamed && dto.kind === "error" && !cost.ran && cost.credits === 0) reached(false);
       // Learn the mode from a real answer only: an error round may come from a path that
       // never got as far as choosing one, and must not demote this model to the chain.
       const modelKey = String(body.model ?? "");
@@ -1282,12 +1361,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         // What a round that ran cost: about what a summary of the chat costs. A refusal before any model call cost
         // nothing and says nothing about that.
         const credits = (dto.usage as { credits?: unknown } | undefined)?.credits;
-        if (
-          typeof credits === "number" &&
-          Number.isFinite(credits) &&
-          credits >= 0 &&
-          refusalCost(dto).ran
-        )
+        if (typeof credits === "number" && Number.isFinite(credits) && credits >= 0 && cost.ran)
           set({ roundCredits: credits });
       }
       return dto;
@@ -1313,7 +1387,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
           const cfg = projectEd.store ? await projectConfig(projectEd.store) : undefined;
           let trigger: CompactionTrigger = "auto";
           return sendRound(
-            compactorDeps(exec.host, () => !halted(), cfg ?? null),
+            compactorDeps(exec.host, () => !halted(), cfg ?? null, exec.work),
             {
               window: () => windowNow() ?? assumedWindow(get().model),
               build: () => buildRound(roundInput, attachments, cfg ?? null),
@@ -1373,6 +1447,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
             exec.host.run(name, args, {
               surface: "app",
               signal,
+              work: exec.work,
               model: traceLabels.model,
               transcriptId: traceLabels.transcript_id,
               trace,
@@ -1684,6 +1759,37 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     if (currentExec || currentRunner) supersede();
   }
 
+  /** The turn waits for its person and another account is signed in: it ends, and nothing of it runs any more. Each call
+   *  that waited for an OK is answered as not approved, with the reason, the reply's note says so, and Continue and Try
+   *  again go. What no note can say (a round with no calls) the chat says in its line for errors. */
+  function endForOtherAccount(): void {
+    const last = get().turns.at(-1);
+    const live = last?.status === "streaming" || last?.status === "awaiting";
+    const started = currentRunner?.startedCalls ?? [];
+    const unrun = live ? (currentRunner?.unrunCalls ?? []) : [];
+    let notRun: string[] = [];
+    finishTurn(
+      (s) => ({
+        streaming: false,
+        pending: null,
+        canContinue: false,
+        canRetry: false,
+        providerSnapshot: null,
+        turns:
+          live || started.length
+            ? withLast(s.turns, (t) => {
+                const out = closeReplaced(t, unrun, started, "other_account");
+                notRun = out.notRun;
+                return out.turn;
+              })
+            : s.turns,
+      }),
+      { outcome: "stopped" },
+    );
+    if (!notRun.length) set({ error: OTHER_ACCOUNT });
+    supersede();
+  }
+
   /** Whether a failed round of the current turn may go again by itself now: Auto, and the turn the open chat is running
    *  with nothing else to do but that round (no approval waiting, the turn not paused for one), and a round to send.
    *  Read when a retry is held back and again when it would go (art-daddy/backlog#899). */
@@ -1820,6 +1926,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     projectId: null,
     transcriptId: null,
     execToken: null,
+    execWork: undefined,
     turns: [],
     session: null,
     providerSnapshot: null,
@@ -2098,6 +2205,9 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       // the turn would run against the abandoned project's still-bound host.
       const telemetry = new TurnTelemetry(turn.id, turnLabels(projectId));
       const exec = newExec(host, telemetry);
+      // Stop, or a newer message, ends this turn while it is still being made ready: asked after every wait below, so
+      // that such a turn sends nothing.
+      const halted = () => exec.stopped || exec !== currentExec;
       // The wake for words learns which turn is live now: only its answers can be waited for.
       wakeBeginTurn(exec.wake, exec.token, opts?.system === true);
       // The turn's clock starts here, at the person's Send, so the warm-up below is part of what they waited.
@@ -2135,14 +2245,15 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         }
         return;
       }
-      if (exec !== currentExec) return; // superseded during warm-up -> run nothing
+      if (halted()) return;
       // Has something other than the agent changed the timeline since the model last saw it?
       // Decided here, right before the first round, and kept on the turn: every later round
       // rebuilds this message from the transcript and must show the model the same words.
-      const timelineChanged = await awareness.atTurnStart(docReading(projectId), () =>
+      const startDoc = docReading(projectId);
+      const timelineChanged = await awareness.atTurnStart(startDoc, () =>
         changedSinceLastTurn(turns, clientOwned ? ed.store : null),
       );
-      if (exec !== currentExec) return;
+      if (halted()) return;
       // The model's first round used to be a read of the project (21 of 22 first turns in the field). The app
       // reads it now, with its own code and no model, and sends it with the message: once per look, so for the
       // first message of a conversation (or one whose history no longer holds a look) and for a message after
@@ -2152,18 +2263,18 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       // lands or starts around that moment must be in the block or in the note, never in neither.
       const importingBefore = opts?.system ? [] : importingFor(host.store());
       let stateBlock: string | null = null;
+      // Where the state read began: it shows every outside edit made until then, and none after.
+      let readAt: DocReading | null = null;
       if (
         !opts?.system &&
         canReadState(host) &&
-        (timelineChanged || !turns.some((t) => !t.undone))
+        (timelineChanged || !turns.some((t) => !t.undone && showedProject(t)))
       ) {
-        const before = docReading(projectId);
-        stateBlock = await readStateBlock(host, exec.controller.signal);
-        if (exec !== currentExec) return;
+        readAt = docReading(projectId);
+        stateBlock = await readStateBlock(host, exec.work, exec.controller.signal);
+        if (halted()) return;
         // Said with the turn's end, so a read that quietly failed shows in the field, not only a block that was sent.
         exec.telemetry.noteStateRead(stateBlock ? stateBlockForm(stateBlock) : "failed");
-        // The read began at `before`: it shows every outside edit made until then, and none after.
-        if (stateBlock && before) awareness.sawWholeTimeline(before);
       }
       // A mention names a clip, never a frame range (art-daddy/backlog#1044): its frames are where the clip was when it was mentioned, and the person may have
       // moved, trimmed or deleted it before sending. So the mentions are read against the timeline as it is now and kept on the turn, like the state block: every
@@ -2174,7 +2285,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         const timelineNow = projectStore
           ? await loadTimeline(projectStore).catch(() => null)
           : null;
-        if (exec !== currentExec) return;
+        if (halted()) return;
         sentMentions = mentionsNow(mentions, timelineNow);
       }
       // The model is told which of them are still coming in, so it never says the library is empty while they do. Read ONCE more here, after the last await before
@@ -2185,7 +2296,8 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         : importNote(mergeImporting(importingBefore, importingFor(host.store())));
       // And which files the person tried to attach or import since their last message did not come through, by name, so the agent never takes one already in the
       // library for "the clip I just attached" (art-daddy/backlog#1043). Taken once, by the person's message, and kept on the turn the same way.
-      const notArrived = opts?.system ? null : notArrivedNote(takeNotArrived(projectId));
+      const missed = opts?.system ? [] : takeNotArrived(projectId);
+      const notArrived = notArrivedNote(missed);
       const mentionsMoved = sentMentions !== mentions;
       if (timelineChanged || stateBlock || importingNote || notArrived || mentionsMoved) {
         set((s) => ({
@@ -2204,7 +2316,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         }));
         persistCurrentSession();
       }
-      const base = { requests: buildRequests(turns) as unknown[] };
+      const base = { requests: buildRequests(forModel(turns)) as unknown[] };
       // A previous turn that was stopped mid-batch still owes the provider an output for
       // every call it issued; hand that debt to this turn or the request is refused. The
       // runner only knows about THIS session, so the transcript covers the crash case.
@@ -2212,6 +2324,12 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       carriedDebt = [];
       const seen = new Set(owed.map((o) => o.call_id));
       const carried = [...owed, ...unansweredCalls(turns).filter((o) => !seen.has(o.call_id))];
+      // The message goes now: what it tells the model counts as seen, until Stop finds it never got there.
+      const unshow = awareness.shown(startDoc, stateBlock ? readAt : null);
+      exec.takeBack = () => {
+        unshow();
+        noteNotArrived(projectId, missed);
+      };
       currentRunner = new ClientTurnRunner(buildLoopDeps(base, exec));
       await runTurn(exec, () =>
         currentRunner!.start(
@@ -2254,6 +2372,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       if (!asked) return;
       const exec = currentExec;
       const runner = currentRunner;
+      if (!takeUp(exec)) return;
       const noteBefore = get().approvalNote;
       // Only THIS call leaves the bar; the rest stay up until they are answered too.
       const rest = pending.filter((p) => p.call_id !== id);
@@ -2291,6 +2410,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       const id = callId ?? pending[0].call_id;
       // Only a call whose card is up takes a Deny: one that is running already (its card went) cannot be refused.
       if (!pending.some((p) => p.call_id === id)) return;
+      if (!takeUp(currentExec)) return;
       const rest = pending.filter((p) => p.call_id !== id);
       currentExec.telemetry.approvalDecided(id, "declined");
       // A refused call never runs, so what the note says of it stays true: it leaves with the next write, not before.
@@ -2685,7 +2805,8 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       // Stop stops everything: a compaction asked for by hand, and the turn, running or waiting for an answer.
       const op = compactOp;
       op?.controller.abort();
-      if (!currentRunner || !currentExec) return;
+      // A turn shown as running has no runner until its first request is made ready (send): Stop ends it all the same.
+      if (!currentExec || (!currentRunner && !get().streaming)) return;
       // Only the compaction was running (the turn before it had ended): the chat is left exactly as it was, with its
       // Continue or Try again still on offer.
       if (op && !get().pending?.length && !currentExec.inflight) return;
@@ -2696,6 +2817,14 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       // (Azure previous_response_id) expecting tool outputs, so the NEXT message
       // must rebuild context from the transcript instead of resuming a broken
       // chain (otherwise the model restarts and loses the conversation).
+      // A message that never reached the model leaves it nothing but the chat's record: the words are left out of what
+      // it reads next (forModel), what the app read for it is dropped, and what it counted as told is told again.
+      const status = get().turns.at(-1)?.status;
+      const unsent = currentExec.unsent && (status === "streaming" || status === "awaiting");
+      if (unsent) {
+        currentExec.takeBack?.();
+        currentExec.takeBack = null;
+      }
       finishTurn(
         (s) => ({
           streaming: false,
@@ -2703,9 +2832,18 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
           canContinue: false,
           canRetry: false,
           providerSnapshot: null,
-          turns: withLast(s.turns, (t) =>
-            t.status === "streaming" || t.status === "awaiting" ? { ...t, status: "done" } : t,
-          ),
+          turns: withLast(s.turns, (t) => {
+            if (t.status !== "streaming" && t.status !== "awaiting") return t;
+            if (!unsent) return { ...t, status: "done" };
+            const {
+              stateBlock: _s,
+              timelineChanged: _t,
+              importNote: _i,
+              notArrivedNote: _n,
+              ...kept
+            } = t;
+            return { ...kept, status: "done", unsent: true };
+          }),
         }),
         { outcome: "stopped" },
       );
@@ -2715,6 +2853,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       if (undoRestoreWaits) return; // as approve
       const { projectId, streaming, closing, switching } = get();
       if (!projectId || streaming || closing || switching || !currentRunner || !currentExec) return;
+      if (!takeUp(currentExec)) return;
       currentExec.telemetry.resumed();
       set((s) => ({
         canContinue: false,
@@ -2730,6 +2869,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       if (!projectId || streaming || closing || switching || !canRetry) return;
       if (!currentRunner || !currentExec) return;
       if (!currentRunner.canRetry) return;
+      if (!takeUp(currentExec)) return;
       await sendRoundAgain(currentExec, projectId);
     },
 
@@ -2755,7 +2895,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         };
         return true;
       }
-      return (await compactIdle("manual", wanted))?.kind === "compacted";
+      return (await compactIdle("manual", wanted, workNow()))?.kind === "compacted";
     },
 
     undoCompaction: async () => {
@@ -2799,8 +2939,10 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       }
       // The compaction first, on the idle chat, as "Compact now" makes it (Stop ends it). The round that was refused goes
       // out again only once the chat is smaller: a compaction that was refused, found nothing or failed leaves the chat
-      // as it was, which the round's refusal stands for, so nothing is sent and the card stays, its note beside it.
-      const outcome = await compactIdle("retry", undefined);
+      // as it was, which the round's refusal stands for, so nothing is sent and the card stays, its note beside it. It is
+      // paid for too, so whose round it is comes first; `retry` asks again for whoever signed in while it was made.
+      if (!takeUp(currentExec)) return;
+      const outcome = await compactIdle("retry", undefined, currentExec.work);
       if (outcome?.kind === "compacted") {
         // A fresh go at the round, on the smaller chat: it may compact by itself again if it must.
         const exec = currentExec;
@@ -2834,16 +2976,20 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       if (!projectId) return false;
       const ed = useEditor.getState();
       const store = ed.store && ed.projectId === projectId ? ed.store : null;
+      const work = workNow();
       const bundle = await buildFeedbackBundle(store, buildRequests(turns), ed.timeline ?? null);
-      return submitFeedback({
-        kind,
-        transcript_id: transcriptId ?? undefined,
-        project_id: projectId,
-        note: opts.note,
-        request_id: opts.requestId,
-        bundle,
-        context: buildReportContext({ model: get().model }),
-      });
+      return submitFeedback(
+        {
+          kind,
+          transcript_id: transcriptId ?? undefined,
+          project_id: projectId,
+          note: opts.note,
+          request_id: opts.requestId,
+          bundle,
+          context: buildReportContext({ model: get().model }),
+        },
+        work,
+      );
     },
   };
 };

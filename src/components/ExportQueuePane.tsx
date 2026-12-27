@@ -17,6 +17,7 @@ import {
   type ExportRecord,
 } from "../timeline/exportQueue";
 import { useExportJob } from "../store/exportJob";
+import { displayFolder } from "../timeline/exportQuestions";
 import { describeFailureHere } from "../timeline/exportWords";
 import { cn } from "./ui";
 
@@ -92,8 +93,8 @@ export default function ExportQueuePane(): JSX.Element | null {
             className="flex items-center gap-2 rounded px-1.5 py-1 text-[11px] hover:bg-neutral-900"
             title={
               r.error
-                ? `${r.destPath}\n${r.error}${r.stderrTail ? `\n\n${r.stderrTail}` : ""}`
-                : r.destPath
+                ? `${displayFolder(r.destPath)}\n${r.error}${r.stderrTail ? `\n\n${r.stderrTail}` : ""}`
+                : displayFolder(r.destPath)
             }
           >
             <span className={cn("h-1.5 w-1.5 shrink-0 rounded-full", DOT[r.state])} aria-hidden />

@@ -343,7 +343,7 @@ describe("MenuBar", () => {
       whenExportEnds.mockResolvedValue({ state: "done", destPath: "D:/films/alpha.mp4" });
       await startExport();
 
-      await waitFor(() => expect(useExportJob.getState().savedTo).toBe("D:/films/alpha.mp4"));
+      await waitFor(() => expect(useExportJob.getState().savedTo).toBe("D:\\films\\alpha.mp4"));
     });
 
     // Between the Save As and the tool's answer the queue holds nothing, yet the export is under way: a quit asks first, and its Quit stops the
@@ -562,6 +562,17 @@ describe("MenuBar", () => {
     expect(screen.getByText(/AI video editor/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
     expect(screen.queryByText(/AI video editor/)).not.toBeInTheDocument();
+  });
+
+  it("Help → About → Open-source licenses shows the licenses in place of About, and Close leaves both", () => {
+    renderBar();
+    fireEvent.click(screen.getByRole("button", { name: "Help" }));
+    fireEvent.click(screen.getByText(`About ${BRAND.displayName}`));
+    fireEvent.click(screen.getByRole("button", { name: "Open-source licenses" }));
+    expect(screen.getByRole("heading", { name: "Open-source licenses" })).toBeInTheDocument();
+    expect(screen.queryByText(/AI video editor/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(screen.queryByRole("heading", { name: "Open-source licenses" })).not.toBeInTheDocument();
   });
 
   // The MCP panel's own Close used to clear another dialog's flag and do nothing: only Esc or a click outside closed it.
