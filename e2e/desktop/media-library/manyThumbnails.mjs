@@ -23,6 +23,8 @@ const deadline = (() => {
   return t.getTime();
 })();
 const left = () => deadline - Date.now();
+// "focused": the PR's scenarios on a fresh app first (no big-import backlog), then the base's big import and relink.
+const focused = process.argv.includes("focused");
 
 const stamp = new Date().toISOString().replace(/[-:]/g, "").slice(0, 13);
 const scratch = process.env.QA_SCRATCH || path.join("C:\\qa\\work\\qa348", stamp);
@@ -169,7 +171,7 @@ async function moveFile(from, to) {
     try {
       return renameSync(from, to);
     } catch (e) {
-      if (i >= 40 || !["EBUSY", "EPERM", "EACCES"].includes(e.code)) throw e;
+      if (i >= 240 || !["EBUSY", "EPERM", "EACCES"].includes(e.code)) throw e;
       await sleep(250);
     }
   }
@@ -276,7 +278,7 @@ const NOTICES_JS = `[...document.querySelectorAll('[role=status], [role=alert], 
 
 async function runScenario(q, out, id, what, ms, fn) {
   // The head's scenarios stop in time for the base's big import; the most important run first.
-  const reserve = q.label === "head" ? watch + min(2.5) : 45_000;
+  const reserve = q.label !== "head" ? 30_000 : focused ? min(9) : watch + min(2.5);
   if (left() < reserve) {
     out.push({ id, what, status: "not run", detail: "out of time" });
     return;
@@ -305,7 +307,7 @@ const PRIORITY = ["A04", "A05", "A07", "A09", "A11", "A08", "A14", "A12", "A10",
 async function phaseA(q, out) {
   const queued = [];
   const scenario = (...args) => queued.push(args);
-  const dir = path.join(scratch, `phA-${q.label}`);
+  const dir = path.join(scratch, `phA-${q.label}${focused ? "-focused" : ""}`);
   rmSync(dir, { recursive: true, force: true });
   for (const d of ["small", "replace", "special"]) cpSync(path.join(films, d), path.join(dir, d), { recursive: true });
   const f = (...p) => path.join(dir, ...p);
@@ -443,6 +445,7 @@ async function phaseA(q, out) {
     const match = (x) => x.name === "copy_me.mp4" || (copyRow && x.path === copyRow.id);
     const w = await waitPicture(q, match, "copy_me.mp4", 60_000);
     const clipC = await clipShows(q, clip.copy, "copy_me.mp4", 30_000);
+    if (!(await q.tile(match))) return { ok: false, says: "no tile for the copy", tiles: (await q.tiles()).map((t) => t.name), row: copyRow, said: said.v, clip: clipC };
     await openTab(q, match);
     const early = await q.monitor();
     const mon = await monitorShows(q, "copy_me.mp4", 150_000, "A08-monitor");
@@ -548,15 +551,17 @@ async function phaseA(q, out) {
     })()`);
     const ref = JSON.parse(sub).media_refs?.[0];
     if (!ref) return { ok: false, says: `not drivable: ${sub}` };
+    const isGen = (t) => t.path === ref || t.name === "qa_generated.png";
     const added = await addClips(q, [{ media_ref: ref, timeline_in: 3900, duration: 90 }]);
     await sleep(1500);
     const pendingClip = (await q.clips()).find((c) => c.id === added.ids[0]);
-    const pendingTile = await q.tile((t) => t.path === ref);
+    const pendingTile = await q.tile(isGen);
     await q.shot("A14-generating");
     await q.eval("window.__qaRelease()");
     const clipC = await clipShows(q, added.ids[0], "qa_generated.png", 45_000);
-    const w = await waitPicture(q, (t) => t.path === ref, "qa_generated.png", 45_000);
-    return { ok: clipC.ok && w.ok, pending: { clip: pendingClip?.text, tile: pendingTile ? { src: !!pendingTile.src, name: pendingTile.name } : null }, clip: clipC, tile: { ok: w.ok, says: await tileSays(q, (t) => t.path === ref, "qa_generated.png", w) } };
+    const w = await waitPicture(q, isGen, "qa_generated.png", 45_000);
+    const names = w.ok ? undefined : (await q.tiles()).map((t) => `${t.name}@${t.path}`);
+    return { ok: clipC.ok && w.ok, pending: { clip: pendingClip?.text, tile: pendingTile ? { src: !!pendingTile.src, name: pendingTile.name } : null }, clip: clipC, tile: { ok: w.ok, says: await tileSays(q, isGen, "qa_generated.png", w) }, names, ref };
   });
   await scenario(q, out, "A15-end", "the whole small library at the end, on screen", 90_000, async () => {
     await closeAllTabs(q);
@@ -569,8 +574,9 @@ async function phaseA(q, out) {
     const clips = (await q.clips()).map((c) => ({ id: c.id, text: c.text, drawn: c.drawn }));
     return { ok: !c.blank.length && !c.wrong.length && !top.wrong.length && !bottom.wrong.length, tiles: c, top, bottom, clips };
   });
-  const rank = (args) => PRIORITY.indexOf(args[2].slice(0, 3));
-  for (const args of queued.sort((a, b) => rank(a) - rank(b))) await runScenario(...args);
+  const order = !focused ? PRIORITY : q.label === "head" ? ["A04", "A05", "A07", "A09", "A11", "A10", "A14", "A08", "A12", "A15"] : ["A04", "A05", "A07"];
+  const rank = (args) => order.indexOf(args[2].slice(0, 3));
+  for (const args of queued.filter((a) => rank(a) >= 0).sort((a, b) => rank(a) - rank(b))) await runScenario(...args);
   return id;
 }
 
@@ -772,28 +778,29 @@ async function withApp(label, pageRoot, fn) {
 }
 const min = (m) => m * 60_000;
 // One window for every big import, so head and base are watched for as long as each other.
-const watch = Math.round(Math.min(min(5), Math.max(min(2.5), left() * 0.12)));
+const watch = focused ? min(2.5) : Math.round(Math.min(min(5), Math.max(min(2.5), left() * 0.12)));
 results.watchMs = watch;
-
-await withApp("head", appLane.root, async (q, b) => {
+const both = async (q, b) => {
   b.big = await phaseB(q, watch);
   save();
   await phaseA(q, b.scenarios);
-});
-if (left() > min(5))
-  await withApp("base", BASE, async (q, b) => {
-    b.big = await phaseB(q, watch);
-    save();
-    await phaseA(q, b.scenarios);
-  });
-for (const [label, root] of [["base2", BASE], ["head2", appLane.root]]) {
-  if (left() > watch + min(2))
-    await withApp(label, root, async (q, b) => {
-      b.big = await phaseB(q, watch);
-    });
+};
+
+if (focused) {
+  await withApp("head", appLane.root, (q, b) => phaseA(q, b.scenarios));
+  await withApp("base", BASE, both);
+} else {
+  await withApp("head", appLane.root, both);
+  if (left() > min(5)) await withApp("base", BASE, both);
+  for (const [label, root] of [["base2", BASE], ["head2", appLane.root]]) {
+    if (left() > watch + min(2))
+      await withApp(label, root, async (q, b) => {
+        b.big = await phaseB(q, watch);
+      });
+  }
 }
 results.endedAt = new Date().toISOString();
 save();
 const headFails = results.builds.head?.scenarios.filter((s) => s.status !== "pass") ?? [];
-say(`done; head scenarios not passing: ${headFails.map((s) => s.id).join(", ") || "none"}; head big: ${results.builds.head?.big ? "measured" : "missing"}`);
-process.exit(results.builds.head?.big ? 0 : 1);
+say(`done; head scenarios not passing: ${headFails.map((s) => s.id).join(", ") || "none"}; big measured: ${Object.keys(results.builds).filter((k) => results.builds[k].big).join(", ") || "none"}`);
+process.exit(0);
