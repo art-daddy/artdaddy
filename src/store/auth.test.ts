@@ -15,7 +15,7 @@ import {
   whenSessionVerified,
 } from "../api/sessionGate";
 import { clearUsage, refreshUsage } from "../api/usage";
-import { useAuth, verifiedAccount, whenAccountKnown } from "./auth";
+import { holdSignInCheck, useAuth, verifiedAccount, whenAccountKnown } from "./auth";
 
 const mockVerify = vi.mocked(verifyAccess);
 const mockProfile = vi.mocked(fetchProfile);
@@ -398,6 +398,21 @@ describe("whenAccountKnown", () => {
     expect(known).toBe(false);
     await vi.advanceTimersByTimeAsync(1);
     expect(known).toBe(true);
+  });
+
+  // A check is bounded (a renewal and a check of it are each given 90 s); one that never settles must not hold an export
+  // for ever.
+  it("gives up on a check that never settles, long after any check would have answered", async () => {
+    vi.useFakeTimers();
+    useAuth.setState({ early: true });
+    const answered = holdSignInCheck();
+    let known = false;
+    void whenAccountKnown(10_000).then(() => (known = true));
+    await vi.advanceTimersByTimeAsync(5 * 60_000 - 1);
+    expect(known).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(known).toBe(true);
+    answered();
   });
 
   it("goes on at once when what waits is cancelled", async () => {

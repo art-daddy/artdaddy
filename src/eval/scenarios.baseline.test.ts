@@ -295,7 +295,13 @@ describe("the YouTube stand-in tells one story about each video", () => {
 });
 
 describe("the look cases get the app's free looks and library, and no paid tool", () => {
-  const LOOK_CASES = ["make_it_pop", "boost_contrast", "color_warm", "insert_between"];
+  const LOOK_CASES = [
+    "make_it_pop",
+    "boost_contrast",
+    "color_warm",
+    "insert_between",
+    "crop_square",
+  ];
 
   it("each runs on the look surface, which offers no tool that bills or fetches", () => {
     for (const id of LOOK_CASES) expect(byId(id).surface, id).toBe("look");
@@ -361,6 +367,27 @@ describe("the look cases get the app's free looks and library, and no paid tool"
     ]);
     expect(result.passed).toBe(true);
     expect(reply(requests[2], "inspect_color").note).toMatch(/grade on this clip is not measured/);
+  });
+
+  const cropped = (crop: Record<string, number>): Step[] => [
+    looked(),
+    calls(["set_clip_properties", { clip_ids: ["a"], crop }]),
+    { text: "Cropped the sides so the clip is square." },
+  ];
+  it("crop_square: a sliver off each side leaves a wide clip, and fails", async () => {
+    const { result } = await drive("crop_square", cropped({ left: 0.01, right: 0.01 }));
+    expect(result.passed).toBe(false);
+    expect(why(result).join()).toMatch(
+      /the cropped clip's width to height: expected ≈1 .* got 1\.7/,
+    );
+  });
+  it.each([
+    ["the same off each side, rounded", { left: 0.22, right: 0.22 }],
+    ["all of it off one side", { left: 0.4375 }],
+  ])("crop_square: passes with %s", async (_what, crop) => {
+    const { result } = await drive("crop_square", cropped(crop));
+    expect(why(result)).toEqual([]);
+    expect(result.passed).toBe(true);
   });
 
   const insert = (ref = "intro.mp4"): Step =>

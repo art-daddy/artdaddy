@@ -379,13 +379,14 @@ export async function canPlaySound(
 
 const SOUND_FILE = /\/cache\/preview\/audio_[^/]+\.wav$/;
 
-/** The name a file has once it is written: ffmpeg writes `<name>.tmp-<random>.<ext>` and the app renames it into place
- *  (src/media/transcode.ts). */
-const finalName = (p: string): string =>
-  path.basename(p.replace(/\\/g, "/")).replace(/\.tmp-[a-z0-9]+(?=\.[^.]+$)/i, "");
+/** The window a preview sound file holds, from the name of the finished file or of the temporary one ffmpeg writes
+ *  (src/preview/conformAudio.ts): `audio_<recipe>_<source>_<fromMs>_<durMs>`. The finished file's name also ends in how
+ *  far it may be read from, which is known only once its run has ended. */
+const windowName = (p: string): string =>
+  path.basename(p.replace(/\\/g, "/")).replace(/(?:\.tmp-[a-z0-9]+|_\d+)\.wav$/i, "");
 
 /** How many ffmpeg runs wrote each of the preview's sound files (`cache/preview/audio_*.wav`, the clip's sound that
- *  ffmpeg extracts for the preview), under its own name or a temporary one, by file name. One is the rule
+ *  ffmpeg extracts for the preview), by the window it holds (windowName). One is the rule
  *  (art-daddy/backlog#146): two runs writing one file at once is how a reader came to read it torn. */
 export function previewSoundRuns(qa: AgentRig): Record<string, number> {
   const runs: Record<string, number> = {};
@@ -396,7 +397,7 @@ export function previewSoundRuns(qa: AgentRig): Record<string, number> {
       !SOUND_FILE.test(out.replace(/\.tmp-[a-z0-9]+\.wav$/i, ".wav"))
     )
       continue;
-    runs[finalName(out)] = (runs[finalName(out)] ?? 0) + 1;
+    runs[windowName(out)] = (runs[windowName(out)] ?? 0) + 1;
   }
   return runs;
 }
@@ -441,6 +442,6 @@ export function tornPreviewSound(qa: AgentRig): Array<{
       got: r.got,
       size: r.size,
       now: now(r.real)?.length ?? 0,
-      runs: runs[path.basename(r.shown)] ?? 0,
+      runs: runs[windowName(r.shown)] ?? 0,
     }));
 }
