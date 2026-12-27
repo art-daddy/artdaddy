@@ -13,6 +13,7 @@ import { decodesCleanly, endCardSeconds, ffmpeg, ffprobe, partialsIn, probe, sha
 import { mcpClient } from "../mcp.mjs";
 import { near, outDir } from "./01-dialog.mjs";
 import { encoderGone, waitForPercent } from "./02-cancel.mjs";
+import { waitNotice } from "./12-slow-pc.mjs";
 
 const fixturesDir = path.join(root, "reports", "qa", "export", "fixtures");
 const BASE = [200, 110, 60];
@@ -131,6 +132,12 @@ async function addVideoTracks(t, mcp, project, count) {
 async function exportByButton(t, file, ms) {
   await openExportDialog(t.d);
   const { savedAt } = await startExport(t.d, t.pid, file, { overwrite: existsSync(file) });
+  // A project bigger than the tested size asks before it starts.
+  const notice = await waitNotice(t.d, 8_000);
+  if (notice) {
+    t.note(`the app asked first: ${notice}`);
+    await t.d.clickText("Continue", { sel: "button" });
+  }
   let end;
   try {
     end = await waitForEnd(t.d, { ms });
