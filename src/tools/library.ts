@@ -26,6 +26,7 @@ import {
   type Mutate,
 } from "../timeline/engine";
 import type { Timeline } from "../timeline/model";
+import { newMainTrackGaps } from "../timeline/gaps";
 import { settleTransitions } from "../timeline/settleTransitions";
 import type { ProjectDocument } from "../project/ProjectDocument";
 import { VIDEO_EXTS } from "../media/formats";
@@ -213,7 +214,7 @@ async function cascadeDelete(
         await writeCatalog(store, c);
       },
     });
-    // What the clips' removal did to the transitions left behind them (dropped or shortened), for the reply.
+    // What the clips' removal left behind them (transitions dropped or shortened, black on the main track).
     const settled = Array.isArray(applied.receipt.notes) ? applied.receipt.notes : [];
     return {
       ok: true,
@@ -229,11 +230,12 @@ async function cascadeDelete(
   }
 
   // Bare store WITH references (no session/undo): cascade on disk so no dangling ref survives. It writes without the
-  // edit pipeline, so it settles the transitions the removal leaves behind itself (art-daddy/backlog#748).
+  // edit pipeline, so it says what the removal left behind itself: transitions (art-daddy/backlog#748) and gaps (#1109).
   let notes: string[] = [];
   if (usingClips > 0 && timeline) {
+    const before = structuredClone(timeline);
     removeUsing(timeline);
-    notes = settleTransitions(timeline);
+    notes = [...settleTransitions(timeline), ...newMainTrackGaps(before, timeline)];
     await overwriteTimeline(store, timeline);
   }
 

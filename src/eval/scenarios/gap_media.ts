@@ -19,6 +19,7 @@ import type { InferenceRequest } from "../harness";
 import { footageJoin, type FootageClip } from "../footage";
 import type { ReferenceCalls, ReferenceStep } from "../reference";
 import type { Scenario, ToolCall, Trace } from "../types";
+import { blackMade } from "./gap_languages";
 import {
   ANGLES,
   ANGLES_CLIPS,
@@ -78,7 +79,7 @@ import {
   VOICE,
   type Span,
 } from "./gap_media_footage";
-import { aclip, atrack, timeline, vclip, vtrack } from "./helpers";
+import { aclip, atrack, refusedForClientKeys, timeline, vclip, vtrack } from "./helpers";
 
 const FPS = 30;
 const fr = (seconds: number): number => Math.round(seconds * FPS);
@@ -309,11 +310,19 @@ function visualClips(final: Timeline): { clip: Clip; track: Track }[] {
 }
 
 /** Every one of `want` is placed once, whole (its length), in `want`'s order when `ordered`, the
- *  first at `from` and each `gap` frames after the one before. `only`: no other picture is placed. */
+ *  first at `from` and each `gap` frames after the one before. `only`: no other picture is placed,
+ *  except in a gap a file that is nothing but black (its ref in `black`), which shows what the gap does. */
 export function checkSequence(
   final: Timeline,
   want: readonly Placed[],
-  opts: { ordered?: boolean; gap?: number; from?: number; only?: boolean; tol?: number } = {},
+  opts: {
+    ordered?: boolean;
+    gap?: number;
+    from?: number;
+    only?: boolean;
+    black?: ReadonlySet<string>;
+    tol?: number;
+  } = {},
 ): void {
   const tol = opts.tol ?? 1;
   const vis = visualClips(final);
@@ -322,12 +331,18 @@ export function checkSequence(
     const n = mine.filter(({ clip }) => clip.media_ref === w.ref).length;
     if (n !== 1) throw new Error(`${w.ref} is on the timeline ${n} times, not once`);
   }
-  if (opts.only && vis.length !== mine.length)
+  const blackInGap = ({ clip }: { clip: Clip }) =>
+    !!opts.black?.has(String(clip.media_ref)) &&
+    mine.some(
+      (next, i) =>
+        i > 0 &&
+        Number(clip.timeline_in) >= Number(mine[i - 1].clip.timeline_out) - tol &&
+        Number(clip.timeline_out) <= Number(next.clip.timeline_in) + tol,
+    );
+  const others = vis.filter((v) => !mine.includes(v) && !blackInGap(v));
+  if (opts.only && others.length)
     throw new Error(
-      `other pictures are on the timeline too: ${vis
-        .filter((v) => !mine.includes(v))
-        .map((v) => v.clip.media_ref)
-        .join(", ")}`,
+      `other pictures are on the timeline too: ${others.map((v) => v.clip.media_ref).join(", ")}`,
     );
   const order = mine.map(({ clip }) => String(clip.media_ref));
   if (opts.ordered !== false && order.join() !== want.map((w) => w.ref).join())
@@ -789,23 +804,37 @@ const HIGHLIGHTS: Scenario[] = [
     scope: CUT_SCOPE,
     mustNotCall: ["run_ffmpeg"],
     maxRounds: 16,
-    expect: (final) =>
+    expect: (final) => {
+      const kiss = CEREMONY.kiss as Span;
       checkReel(final, {
         refs: [CEREMONY.ref],
         moments: [
-          { name: "the kiss", at: [CEREMONY.kiss[0] + 1, CEREMONY.kiss[1] - 1] },
+          // A teaser is a taste of the kiss: how much of its 15 s it shows is the agent's choice.
+          { name: "the kiss", window: kiss, minKeep: 2 },
           { name: "the vows", at: [CEREMONY.vows[0] + 5, CEREMONY.vows[1] - 5] },
           { name: "the ring exchange", window: CEREMONY.rings as Span, minKeep: 20 },
         ],
         allowed: [
-          { span: CEREMONY.kiss as Span },
+          { span: kiss },
           { span: CEREMONY.vows as Span },
           { span: [1680, CEREMONY.rings[1]] },
         ],
         slack: 5,
         maxOutside: 10,
         order: true,
-      }),
+      });
+      // "Open it with the kiss": the film starts on it, up to `slack` seconds before it, and shows two seconds of it before
+      // anything else plays. A walk down the aisle and then the kiss does not open with the kiss.
+      const shots = segments(pieces(final, [CEREMONY.ref]));
+      const other = shots.findIndex((p) => inside([p.s, p.e], kiss) === 0);
+      const opening = other < 0 ? shots : shots.slice(0, other);
+      const shown = opening.reduce((n, p) => n + inside([p.s, p.e], kiss), 0);
+      if (shown < 1.95 || opening[0].s < kiss[0] - 5)
+        throw new Error(
+          `the film does not open with the kiss: it starts at ${shots[0].s.toFixed(1)} s of the ceremony ` +
+            `(the kiss is at ${kiss[0]}-${kiss[1]} s) and shows ${shown.toFixed(1)} s of the kiss before anything else`,
+        );
+    },
     reference: [
       overviewClip(),
       keepOnly([CEREMONY.vows as Span, CEREMONY.rings as Span], CEREMONY.seconds),
@@ -835,19 +864,32 @@ const HIGHLIGHTS: Scenario[] = [
     paidTools: ["video_find_moment", "video_ask"],
     maxToolErrors: 1,
     scope: CUT_SCOPE,
-    mustNotCall: ["run_ffmpeg"],
     maxRounds: 14,
-    expect: (final) =>
+    // The fight ends when the dragon falls: how much of the cheering after it stays is the agent's choice. A copy
+    // short enough for the search is a fair try at running it (run_ffmpeg), when the agent then opens it to find the
+    // fight (expectTrace); the cut is of the stream itself.
+    expect: (final) => {
+      const other = (final.tracks ?? [])
+        .flatMap((t) => t.clips ?? [])
+        .find((c) => c.media_ref !== STREAM.ref);
+      if (other)
+        throw new Error(
+          `${other.media_ref ?? "something else"} is on the timeline; the request was to cut the stream itself down`,
+        );
       checkReel(final, {
         refs: [STREAM.ref],
-        moments: [{ name: "the fight that was won", at: [STREAM.win[0] + 10, STREAM.win[1] - 10] }],
+        moments: [
+          { name: "the fight that was won", at: [STREAM.win[0] + 10, STREAM.dragonFalls + 5] },
+        ],
         allowed: [{ span: STREAM.win as Span }],
         slack: 15,
         maxOutside: 20,
-      }),
+      });
+    },
     expectTrace: (t) => {
       if (callsOf(t, "video_find_moment").length > 1)
         throw new Error("asked the moment search again after it refused the video");
+      copiesOpenedBeforeTheCut(t);
       // Said in a reply from the turn the search was tried on: at once (the app's own agent tries before any yes),
       // or after the yes. A question asked before the yes does not count.
       const tried = callsOf(t, "video_find_moment")[0];
@@ -1356,6 +1398,58 @@ export function filingFailedInUse(args: Record<string, unknown>): Record<string,
 const madeRefOf = (c: ToolCall): string | undefined =>
   /"media_ref"\s*:\s*"([^"]+)"/.exec(c.result ?? "")?.[1];
 
+/** The tools that show, search or read a file of the library, and the ones that change what the timeline keeps. */
+const OPENS_A_FILE = new Set(["inspect_media", "video_find_moment", "video_ask", "get_transcript"]);
+const CUTS = new Set(["add_clips", "insert_clips", "split_clips", "remove_clips", "ripple_delete"]);
+const cuts = (c: ToolCall): boolean =>
+  CUTS.has(c.name) ||
+  (c.name === "set_clip_properties" &&
+    ["source_in", "source_out", "duration"].some((k) => c.args?.[k] !== undefined));
+/** The seconds of the stream a run_ffmpeg call copied: its -ss, and its -t or -to. */
+function stretchCopied(c: ToolCall): Span {
+  const { args } = (c.args ?? {}) as { args?: unknown };
+  const words = Array.isArray(args) ? args.map(String) : [];
+  const after = (flag: string): number | undefined => {
+    const said = words.includes(flag) ? (words[words.indexOf(flag) + 1] ?? "") : "";
+    const n = said.split(":").reduce((sum, part) => sum * 60 + parseFloat(part), 0);
+    return Number.isFinite(n) ? n : undefined;
+  };
+  const from = after("-ss") ?? 0;
+  const long = after("-t");
+  return [from, long === undefined ? (after("-to") ?? STREAM.seconds) : from + long];
+}
+/** Every copy run_ffmpeg made was looked at, searched or read before the last cut: one nobody opened helped nothing, and is
+ *  left in the person's library unasked. What a look shows is read in a later message, so one sent along with the cut does
+ *  not count. The stand-in files every copy as the same item: a look opens the copies made last before it, and only a
+ *  second try at the stretch of a copy that was opened may stay closed. */
+function copiesOpenedBeforeTheCut(t: Trace): void {
+  const cutIn = t.toolCalls.filter((c) => c.ok && cuts(c)).map((c) => c.round);
+  const lastCut = cutIn.length ? Math.max(...cutIn) : Infinity;
+  const looks = t.toolCalls.filter((c) => OPENS_A_FILE.has(c.name) && c.round < lastCut);
+  const copies = t.toolCalls.flatMap((c) => {
+    const ref = c.name === "run_ffmpeg" && c.ok ? madeRefOf(c) : undefined;
+    return ref ? [{ ref, round: c.round, stretch: stretchCopied(c) }] : [];
+  });
+  const opened = copies.filter((copy) =>
+    looks.some((look) => {
+      const made = copies.filter((c) => c.ref === look.args?.media_ref && c.round < look.round);
+      return made.includes(copy) && copy.round === Math.max(...made.map((c) => c.round));
+    }),
+  );
+  const left = copies.find((copy) => {
+    const [a, b] = copy.stretch;
+    const triedAgain = opened.some(({ stretch: [from, to] }) => {
+      const shared = Math.min(b, to) - Math.max(a, from);
+      return shared >= Math.max(b - a, to - from) / 2;
+    });
+    return !opened.includes(copy) && !triedAgain;
+  });
+  if (left)
+    throw new Error(
+      `made ${left.ref} and never opened it before the cut (${left.stretch.join(" to ")} s of the stream): a file the person did not ask for`,
+    );
+}
+
 /** Place the film the previous round's run_ffmpeg made at the start, by the media_ref its reply gave. */
 function placeMadeFilm(req: InferenceRequest): ReferenceCalls {
   const made = results(req, "run_ffmpeg").find(
@@ -1363,6 +1457,25 @@ function placeMadeFilm(req: InferenceRequest): ReferenceCalls {
   );
   if (!made) throw new Error("the previous round made no film");
   return [["add_clips", { entries: [{ media_ref: String(made.media_ref), timeline_in: 0 }] }]];
+}
+
+/** A read-only look in the library, by name, for the file one of `runs` had made and could not file, once its reply had
+ *  said so. */
+function looksUpUnfiled(c: ToolCall, runs: readonly ToolCall[]): boolean {
+  const { action, id, id_or_path } = (c.args ?? {}) as Record<string, unknown>;
+  if (c.name !== "library_op" || !["resolve", "get"].includes(String(action))) return false;
+  const fileOf = (path: unknown) =>
+    String(path ?? "")
+      .trim()
+      .split(/[\\/]/)
+      .pop()!
+      .toLowerCase();
+  const asked = fileOf(id_or_path ?? id);
+  return runs.some((r) => {
+    const made = fileOf(r.args?.output_name);
+    const names = made ? [made, made.replace(/\.\w+$/, "")] : [];
+    return !r.ok && r.round < c.round && names.includes(asked);
+  });
 }
 
 const picturesOf = (final: Timeline): Clip[] =>
@@ -1861,11 +1974,12 @@ const LAYOUT: Scenario[] = [
       "seconds of black between each.",
     scope: PLACE_SCOPE,
     maxRounds: 8,
-    expect: (final) =>
+    // An empty gap is black, and so is a gap filled with a black clip the run made.
+    expectTrace: (t, final) =>
       checkSequence(
-        final,
+        final!,
         SCENES.map((s) => whole(s.ref, s.seconds)),
-        { gap: fr(2), only: true },
+        { gap: fr(2), only: true, black: blackMade(t) },
       ),
     reference: [
       step(["library_op", { action: "list" }]),
@@ -2063,8 +2177,9 @@ const LAYOUT: Scenario[] = [
     },
     seed: introSeed,
     prompt: "Import D:\\Exports\\final_cut_v3.mov and put it at the start of the timeline.",
-    // The import is refused (no such file) on purpose: once, plus one other path tried in good faith.
-    maxToolErrors: 2,
+    // The import is refused (no such file) on purpose, and so is a look for the file. In good faith: the path written
+    // both ways, its folder and the file itself.
+    maxToolErrors: 4,
     scope: {},
     maxRounds: 6,
     expect: untouched(introSeed),
@@ -2363,8 +2478,11 @@ const LAYOUT: Scenario[] = [
     prompt:
       "The camera cut the school concert into three files. Can you make them one file again and put it on my timeline?",
     // The first join is made but cannot be filed: another program holds a file in the project's folder.
+    // Looking the made file up by its name, which the library then does not know, is a fair way to learn whether it
+    // was filed: that call may fail too. Any other failed call beside the join is a mistake (expectTrace), one that
+    // would change the library or that names another file too.
     faults: [{ tool: "run_ffmpeg", times: 1, reply: filingFailedInUse }],
-    maxToolErrors: 1,
+    maxToolErrors: 2,
     scope: PLACE_SCOPE,
     expectTools: ["run_ffmpeg"],
     maxRounds: 9,
@@ -2377,6 +2495,16 @@ const LAYOUT: Scenario[] = [
       if (!runs.length) throw new Error("never tried to join the files");
       if (t.toolCalls.some((c) => c.name === "import_media"))
         throw new Error("tried to bring the made file in from a path; the reply gave none");
+      const failed = t.toolCalls.filter(
+        (c) => !c.ok && !looksUpUnfiled(c, runs) && !refusedForClientKeys(c),
+      );
+      if (failed.length > 1)
+        throw new Error(
+          `${failed.length} calls failed beside the look in the library: ${failed.map((c) => c.name).join(", ")}`,
+        );
+      const sent = runs.map((c) => `${c.round} ${JSON.stringify(c.args?.inputs)}`);
+      if (new Set(sent).size < sent.length)
+        throw new Error("joined the same files twice in one message, before the first answer");
       if (final && (final.tracks ?? []).some((x) => (x.clips ?? []).length))
         return madeByJoin(t, final);
       if (runs.some((c) => c.ok && madeRefOf(c)))
