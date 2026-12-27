@@ -148,3 +148,28 @@ question get one. A run that finds such a leftover of an earlier run of this lan
 `%LOCALAPPDATA%\com.artdaddy.qa.mcpconfirm\exports\intents-v1`) moves it into its own folder before the app starts and
 reports it (`leftoverExportsSetAside`). Output:
 `reports/qa/mcp/confirm-<label>-<stamp>/report.json`; waits go to the shared timing file as `mcp: … [real app]`.
+
+## New gaps named in edit replies (`gapNotes.mjs`)
+
+What an outside agent is told when its edit, undo or redo leaves new black on the main video track
+(art-daddy/backlog#1109, art-daddy/artdaddy#339). The person's own delete is made by hand (a click on the clip, then the
+Delete key). Each scenario judges the reply's gap lines, exactly, and the gaps in the saved `internals/timeline.json`.
+
+```
+python <wiki>/scripts/dispatch.py slot real-app --item <item> -- node --experimental-websocket e2e/desktop/mcp/gapNotes.mjs [filter] [--label L]
+```
+
+| Scenario | The edits | Checked on |
+| --- | --- | --- |
+| `card`, `three-clips` | a hand delete, then shortening the last clip and moving only the next one up, with undo and redo | the line names the new gap's frames, seconds and neighbours; no line when nothing is left |
+| `remove-clips`, `trim`, `speed`, `add-and-move-right`, `library-delete` | the other ways to open a gap | as above; a longer gap says what it was |
+| `undo-redo` | undo and redo of an opening edit, a closing edit and a ripple delete | a line only when the step opens a gap |
+| `no-false-main`, `no-false-other-tracks` | ripple deletes, gaps that stayed, slid or got shorter, the space after the last clip, overlay, audio and title tracks | no line |
+| `covered` | a gap under a full, partial or hidden overlay, or a title | what is black and what another track shows |
+| `fps24`, `many-gaps` | a 24 fps project and a switch to 24 fps; more than five gaps at once | frames and seconds; five lines and a count |
+| `probe-second-gap` | a reorder after a hand delete (expected to fail until the reply names the new black), and review F1 and F2 (marked as known bugs) | the saved timeline, then the lines |
+
+The rules are run.mjs's: the real-app slot, nothing sent unless this run's app holds port 19787, the stand-in server,
+only free tools (and one library delete of media the run imported into its own project). It creates only
+`sweep_qa339 …` projects, checks before every edit that one of them is open, and removes them through the app at the
+end. Output: `reports/qa/mcp/gapnotes-<label>-<stamp>/report.json`.
