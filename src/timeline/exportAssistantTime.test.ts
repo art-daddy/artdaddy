@@ -103,12 +103,14 @@ describe("the places that say how long an export is expected to take are pinned"
 
   it("puts a time into words only in the files whose words are the person's own", () => {
     // The dialog's line and the card's (estimateWords), the definition (exportOptions), the questions asked before an export starts (exportQuestions), the words of the
-    // time left and of what was expected (exportWords), and the question and banners about the route (routeWords). A new place that says a time fails here until it is
-    // classified: an assistant is told a time only through the rule of exportWords.ts.
+    // time left and of what was expected (exportWords), the question and banners about the route (routeWords), and the Export window's line of both times and a plain
+    // call's 'choose' reply (exportStart: a question, the one place a guessed time is handed to an assistant, marked `guessed`). A new place that says a time fails here
+    // until it is classified: an assistant is told a time only through the rules of exportWords.ts and exportStart.ts.
     expect(filesNaming(/\bdescribeExportTime\s*\(/)).toEqual([
       "timeline/estimateWords.ts",
       "timeline/exportOptions.ts",
       "timeline/exportQuestions.ts",
+      "timeline/exportStart.ts",
       "timeline/exportWords.ts",
       "timeline/routeWords.ts",
     ]);

@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { callAiProxy } from "../api/ai";
 import { creditWallFromBody } from "../api/creditWall";
 import { rateLimitConfig } from "../api/http";
+import { identityEpoch } from "../api/identity";
 import { clearUsage, CreditLimitError, getUsage, refreshUsage } from "../api/usage";
 import { __resetBillingRequests, takeBillingRequest } from "../billing/returnLink";
 import { useBilling } from "../billing/store";
@@ -710,6 +711,7 @@ describe("a call refused for credits while paid plans are open", () => {
     const reg = new ClientToolRegistry().register("generate_image", () => {
       throw creditWallFromBody(
         JSON.stringify(samples.refused_402_no_free_credits_device_claimed.body),
+        identityEpoch(),
       );
     });
     const card = call(

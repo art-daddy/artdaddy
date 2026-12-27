@@ -3,6 +3,7 @@
 // explicit user action (thumbs up/down or "report a problem").
 import { authedFetch, notifyAuthFailure } from "./auth";
 import { apiBase } from "./config";
+import { owned, type Work } from "./sessionGate";
 import type { ReportContext } from "../observability/reportContext";
 
 export type FeedbackKind = "up" | "down" | "report";
@@ -25,15 +26,18 @@ export interface FeedbackPayload {
   context?: ReportContext;
 }
 
-/** Send one feedback item. Returns whether the server stored it (best-effort;
- *  never throws — a failed report must not disrupt editing). */
-export async function submitFeedback(payload: FeedbackPayload): Promise<boolean> {
+/** Send one feedback item, for whoever asked for it (`work`: it holds their chat). Returns whether the server stored
+ *  it (best-effort; never throws — a failed report must not disrupt editing). */
+export async function submitFeedback(payload: FeedbackPayload, work?: Work): Promise<boolean> {
   try {
-    const res = await authedFetch(`${apiBase()}/telemetry/feedback`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
+    const res = await authedFetch(
+      `${apiBase()}/telemetry/feedback`,
+      owned(work, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      }),
+    );
     if (res.status === 401) notifyAuthFailure();
     if (!res.ok) return false;
     const j = (await res.json().catch(() => ({}))) as { ok?: boolean };

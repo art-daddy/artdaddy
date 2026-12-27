@@ -33,7 +33,7 @@ import { __resetSeekIndex } from "./seekIndex";
 import { emulatePass, type PacketFile } from "../test/lookPassEmulator";
 import { TranscriptionFailure } from "./speechFailure";
 import { peekTranscript, runWhisper, transcriptRunning } from "./transcribe";
-import { backgroundLoudness, prioritizeTranscript } from "./transcriptQueue";
+import { backgroundLoudness, prioritizeTranscript, transcriptQueueStatus } from "./transcriptQueue";
 import {
   __resetWakeHost,
   registerPendingWords,
@@ -51,6 +51,7 @@ vi.mock("../api/appEvents", async (orig) => ({
 }));
 vi.mock("./transcriptQueue", () => ({
   prioritizeTranscript: vi.fn(() => true),
+  transcriptQueueStatus: vi.fn(() => null),
   backgroundLoudness: vi.fn(() => null),
 }));
 vi.mock("./storyboard", () => ({
@@ -60,6 +61,7 @@ vi.mock("./storyboard", () => ({
   })),
 }));
 vi.mock("./transcribe", () => ({
+  askedNow: (ctx: unknown) => ctx,
   normLanguage: (l: unknown) => {
     const s = String(l ?? "")
       .trim()
@@ -1148,6 +1150,31 @@ describe("inspectMediaTool looks at what it returns (UJ-012)", () => {
           joinPath(DIR, "vid.mp4"),
           "es",
         );
+      });
+
+      it("says where the file stands in the queue: not 'next' when files are before it (art-daddy/backlog#1081)", async () => {
+        const { fs } = setup();
+        __setExportFlag("speech_cpu_cap", false);
+        const look = async () =>
+          (
+            (await inspectMediaTool(
+              { media_ref: "vid.mp4", max_frames: 1, language: "es" },
+              ctxWith(mediaRunner(fs, { probe: LONG_PROBE }), fs),
+            )) as Any
+          ).transcript;
+        vi.mocked(transcriptQueueStatus).mockReturnValueOnce({ state: "queued", ahead: 2 });
+        const behind = await look();
+        expect(behind.status).toBe("in_progress");
+        expect(behind.note).toMatch(/background \(one file at a time, 2 before it\)/);
+        expect(vi.mocked(transcriptQueueStatus)).toHaveBeenCalledWith(
+          DIR,
+          joinPath(DIR, "vid.mp4"),
+          "es",
+        );
+        vi.mocked(transcriptQueueStatus).mockReturnValueOnce({ state: "running" });
+        expect((await look()).note).toMatch(/background \(it has started\)/);
+        vi.mocked(transcriptQueueStatus).mockReturnValueOnce({ state: "queued", ahead: 0 });
+        expect((await look()).note).toMatch(/background \(one file at a time, this one next\)/);
       });
 
       it("sends a window of 601 s to the background too, and runs one of 600 s now, on any PC", async () => {

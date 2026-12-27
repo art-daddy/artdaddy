@@ -9,6 +9,7 @@
 // would act, whether a wake may start (flag, credits, cap, draft). Nothing in here starts anything.
 //
 // Pure on purpose: no timers, no storage, no stores and no clock of its own; every call is given `now`.
+import type { Work } from "../api/sessionGate";
 import type { TranscriptFailureReason } from "../tools/speechFailure";
 
 /** A backstop only: a batch whose files all settle is released at that moment. */
@@ -62,6 +63,8 @@ export interface RegisterInput extends ChatKey {
   window?: SpanWindow | null;
   /** The file's absolute path, when the tool knows it: how a speech job that transcribes it is found. */
   path?: string | null;
+  /** Whose turn asked (api/sessionGate.ts): the wake for its batch is for them. */
+  work?: Work;
 }
 
 export interface Entry {
@@ -87,6 +90,7 @@ export interface Release {
   readonly cancelled: number;
   /** Every file the batch held: landed, read, failed, cancelled or expired. */
   readonly size: number;
+  readonly work?: Work;
 }
 
 export interface RegistryView {
@@ -124,6 +128,7 @@ interface BatchRec {
   lastProgressAt: number;
   /** Entry ids in the order the files were registered. */
   members: string[];
+  work?: Work;
 }
 
 const SEP = "\u0000";
@@ -197,6 +202,7 @@ export class WakeRegistry {
         phase: "open",
         lastProgressAt: now,
         members: [],
+        work: input.work,
       };
       this.batches.set(batchId, batch);
     }
@@ -407,6 +413,7 @@ export class WakeRegistry {
         expired: members.filter((e) => e.state === "expired").length,
         cancelled: members.filter((e) => e.state === "cancelled").length,
         size: members.length,
+        work: batch.work,
       },
     ];
   }

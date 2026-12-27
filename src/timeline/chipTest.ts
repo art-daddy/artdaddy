@@ -531,11 +531,12 @@ function untilAborted<T>(
   });
 }
 
-/** The state of one chip at one size class: remembered, or tested now (`allowRun`). Records every outcome in `events`. */
+/** The state of one chip at one size class: remembered, or tested now (`allowRun`). Records every outcome in `events`. `onWait` is told when the
+ *  answer has to wait for a test that runs now (one already under way, or one started here), before the wait. */
 async function verdictFor(
   adapter: GraphicsAdapter,
   sizeClass: SizeClass,
-  options: { allowRun: boolean; signal?: AbortSignal },
+  options: { allowRun: boolean; signal?: AbortSignal; onWait?: () => void },
   deps: ChipDeps,
   events: ChipTestEvent[],
 ): Promise<ChipVerdict | null> {
@@ -570,7 +571,15 @@ async function verdictFor(
   }
   if (!options.allowRun) return null;
   const pending = inflight.get(key);
-  if (pending) return untilAborted(pending, options.signal, null);
+  // A caller that has stopped waiting is not told it waits.
+  const waits = () => {
+    if (!options.signal?.aborted) options.onWait?.();
+  };
+  if (pending) {
+    waits();
+    return untilAborted(pending, options.signal, null);
+  }
+  waits();
   const task = (async (): Promise<ChipVerdict | null> => {
     // The person's Off is read where a test would start (a turn in the PC check's slot may have been waited for) and again where its answer would be kept:
     // a chip turned off is not tested, offered or used, so a test that finishes after the click is dropped, with no stored result and no event for the next report.
@@ -615,10 +624,11 @@ const FLAG_OF: Record<ChipMaker, ExportFlagName> = {
 /** A chip that may be used for an export at `sizeClass`: the first, in order of preference, that is switched on, not under
  *  suspicion and proven (remembered, or tested now when `allowRun`). Never throws; "no chip" is the processor's encode.
  *  The person's own switch is read first and here only: Off is never tested, offered or used, whatever the server says
- *  (Quick export included: a choice the person made is theirs, and the Export dialog draws the row that undoes it whenever it is Off). */
+ *  (Quick export included: a choice the person made is theirs, and the Export dialog draws the row that undoes it whenever it is Off). `onWait` is told each time
+ *  the answer waits for a test that runs now, never for a remembered one. */
 export async function findChip(
   sizeClass: SizeClass,
-  options: { allowRun: boolean; signal?: AbortSignal },
+  options: { allowRun: boolean; signal?: AbortSignal; onWait?: () => void },
   given?: ChipDeps,
 ): Promise<ChipLookup> {
   const events: ChipTestEvent[] = [];

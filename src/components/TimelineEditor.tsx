@@ -44,6 +44,7 @@ import { ClipThumbnail, CreditRefusedClip, creditRefusal, usePlansOpen } from ".
 import { ClipWaveform } from "./ClipWaveform";
 import { AudioMeter } from "./AudioMeter";
 import { cn } from "./ui";
+import { useRefusalWording } from "./useRefusalWording";
 import { VZoom } from "./timeline/VZoom";
 import {
   idsInBox,
@@ -325,6 +326,8 @@ export default function TimelineEditor() {
   const mediaErrors = useEditor((s) => s.mediaErrors);
   const mediaOffline = useEditor((s) => s.mediaOffline);
   const plansOpen = usePlansOpen();
+  // A clip refused for credits keeps its tooltip in the words of the billing state now, as each part of it arrives.
+  useRefusalWording();
   // A Set because this is read once per drawn clip; `?? []` because a partially-built store
   // (tests, a project mid-load) has no offline list yet and a missing one is not "everything
   // is offline".

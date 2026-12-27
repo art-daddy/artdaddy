@@ -8,6 +8,7 @@ import NotEnoughCreditsLink from "./NotEnoughCreditsLink";
 import { useNow } from "./liveClock";
 import { rowSummary, type SummaryContext, type ToolCallView } from "./toolSummary";
 import { Spinner } from "./ui";
+import { useRefusalWording } from "./useRefusalWording";
 import { clockText, rowClock } from "./waitStatus";
 
 const NOTHING_LIVE: readonly LiveCall[] = [];
@@ -28,6 +29,9 @@ export default function ToolCalls({ calls, ctx }: { calls: ToolCallView[]; ctx: 
   // and only it reads the clock (the same clock as the line under the turn, so the two never disagree).
   const live = useLiveWait((s) => (running ? s.calls : NOTHING_LIVE));
   const now = useNow(running);
+  // A failure's words for the person are a refusal read now (forThePerson): the card says them again as the billing state
+  // arrives.
+  useRefusalWording();
   if (calls.length === 0) return null;
 
   const clock = running ? rowClock(runningIds, live, now) : null;
@@ -88,7 +92,7 @@ export default function ToolCalls({ calls, ctx }: { calls: ToolCallView[]; ctx: 
         <div className="mt-0.5 pl-5 text-red-300/80">
           {outOfCredits ? (
             <>
-              {outOfCreditsHeadline(failure?.error)} <DiscordCreditsCta />
+              {outOfCreditsHeadline(failure?.error)} <DiscordCreditsCta refusal={failure?.error} />
             </>
           ) : (
             <>
@@ -116,7 +120,10 @@ export default function ToolCalls({ calls, ctx }: { calls: ToolCallView[]; ctx: 
                 )}
                 {said && <div className="mt-1 text-[11px] text-red-300">{said}</div>}
                 {isOutOfCredits(c.error) && (
-                  <DiscordCreditsCta className="mt-1 block text-[11px] text-red-300" />
+                  <DiscordCreditsCta
+                    refusal={c.error}
+                    className="mt-1 block text-[11px] text-red-300"
+                  />
                 )}
                 <NotEnoughCreditsLink
                   text={c.error}

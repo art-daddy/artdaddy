@@ -865,15 +865,24 @@ export function endedTooLong(parts: readonly TranscriptPart[]): boolean {
   return false;
 }
 
-/** The turn's parts with the text its round's stream showed so far kept as one finished text part, marked `cut` (where
- *  the first of it stood), or null when the stream showed no text. What else the stream showed (the reasoning) stays a
- *  preview, which the turn's end clears. */
-export function keepStreamedText(parts: readonly TranscriptPart[]): TranscriptPart[] | null {
+/** The turn's parts with the text its round showed so far kept as one finished text part, marked `cut` (where the first
+ *  of it stood, or last when none of it reached the app), or null when the round showed no text. The server's copy of
+ *  that text (`server`: the `final_text` of the frame that ended the round) is kept instead when it goes on from what
+ *  reached the app: some of what it streamed never arrived. A copy that says something else is not kept, as the person
+ *  read what the app showed. An older server's copy is "", and the app keeps its own. What else the stream showed (the
+ *  reasoning) stays a preview, which the turn's end clears. */
+export function keepStreamedText(
+  parts: readonly TranscriptPart[],
+  server?: unknown,
+): TranscriptPart[] | null {
   const streamed = (p: TranscriptPart) => p.kind === "text" && Boolean(p.partial);
-  const text = parts
+  const own = parts
     .filter(streamed)
     .map((p) => String(p.text ?? ""))
     .join("");
+  const theirs = typeof server === "string" ? server.trim() : "";
+  const shown = own.trim();
+  const text = theirs.length > shown.length && theirs.startsWith(shown) ? theirs : own;
   if (!text.trim()) return null;
   const out: TranscriptPart[] = [];
   let placed = false;
@@ -884,6 +893,7 @@ export function keepStreamedText(parts: readonly TranscriptPart[]): TranscriptPa
       placed = true;
     }
   }
+  if (!placed) out.push({ kind: "text", text, cut: true });
   return out;
 }
 

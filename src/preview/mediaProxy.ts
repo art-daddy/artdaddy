@@ -22,6 +22,7 @@ import { decodeAnswers, decodesHere } from "./nativeDecode";
 import type { StreamFacts } from "./decodeKinds";
 import { fragmentedMp4 } from "./mp4Fragments";
 import { announceMediaDerived } from "./mediaDerived";
+import { COPY_PICTURE } from "./copyRecipe";
 import { makeStillFramePack } from "./stillFramePack";
 
 import { extAlternation, kindOf, needsPreviewProxy } from "../media/formats";
@@ -73,6 +74,8 @@ const WEB_CONTAINER_OK = /(?:^|,)(?:mov|mp4|m4a|3gp|3g2|mj2)(?:,|$)/i;
 
 /** What a caller can watch while one source's artifacts are made. */
 export interface DeriveHooks {
+  /** The library ids that name the source, asked when what was made is announced: a view may hold only the id. */
+  refs?: () => readonly string[];
   /** Finished artifacts (the poster) are on disk and a long preview copy follows: refresh what is on screen NOW, not when the copy is done. */
   onArtifacts?: () => void;
   /** A preview copy of a VIDEO is about to be made (minutes), as opposed to a still's stand-in (a moment, which also calls `onTranscode`). */
@@ -93,7 +96,7 @@ export async function processImportedMedia(
   const changed = await deriveArtifacts(store, runner, source, onTranscode, signal, hooks);
   // Anything already on screen looked for these BEFORE they existed. Nothing else tells it
   // they arrived, and it will not look again on its own.
-  if (changed) announceMediaDerived(source);
+  if (changed) announceMediaDerived(source, hooks?.refs?.());
   return changed;
 }
 
@@ -203,7 +206,7 @@ async function deriveArtifacts(
       // finished picture off the screen for as long as the slowest artifact of the same job took:
       // 162 of 168 seconds in the 12-minute 4K HEVC replay.
       if (changed) {
-        announceMediaDerived(source);
+        announceMediaDerived(source, hooks?.refs?.());
         hooks?.onArtifacts?.();
       }
       onTranscode?.();
@@ -220,18 +223,7 @@ async function deriveArtifacts(
           abs,
           "-vf",
           "scale=-2:'max(2,trunc(min(720,ih)/2)*2)'",
-          "-c:v",
-          "libx264",
-          "-profile:v",
-          "baseline",
-          "-preset",
-          "veryfast",
-          "-crf",
-          "24",
-          "-pix_fmt",
-          "yuv420p",
-          "-g",
-          "15", // ~0.5s keyframe interval so a seek/play only decodes a few frames (x264 default is ~250)
+          ...COPY_PICTURE,
           "-c:a",
           "aac",
           "-b:a",

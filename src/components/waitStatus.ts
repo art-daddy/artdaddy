@@ -5,7 +5,7 @@
 // shows how long it has lasted once that is worth showing, and after half a minute says the one thing
 // that matters then: it is still going, and Stop is there. The row of a running tool call says the same
 // of that call, beside its own words: how long it has run, and how far it says it is (`rowClock`).
-import type { LiveCall, LiveRequest, LiveRound } from "../store/liveWait";
+import type { LiveCall, LiveRequest, LiveRetry, LiveRound } from "../store/liveWait";
 import { modelDownloadNote } from "../store/modelDownload";
 import { runningPhrase } from "./toolSummary";
 
@@ -48,6 +48,8 @@ export interface WaitInput {
   serverQuietMs?: number | null;
   calls: readonly LiveCall[];
   approvalSince: number | null;
+  /** Auto is trying a failed round again (art-daddy/backlog#899): waiting to, or the retry has not answered yet. */
+  retry?: LiveRetry | null;
   now: number;
   /** Names of the tools waiting for speech to be transcribed right now. */
   speechTools?: readonly string[];
@@ -85,6 +87,8 @@ const WAKING_NOTE = {
   hint: "The server was asleep after a pause, so this first request takes up to 30 seconds. You can press Stop at any time.",
   explainAtOnce: true,
 } as const;
+/** What a slow model wait says, a retry's too. */
+const MODEL_SLOW_HINT = "The AI is taking longer than usual. You can press Stop at any time.";
 /** A request the server has not begun to answer after this long, once the server has been quiet toward the app for WAKING_QUIET_MS, is a server waking. */
 export const WAKING_AFTER_REQUEST_S = 3;
 /** A replica with no traffic is taken down after about five minutes. */
@@ -94,7 +98,7 @@ const finite = (n: number, fallback: number): number => (Number.isFinite(n) ? n 
 
 /** The wait the person should be shown, or null when the turn is not waiting on anything we know of.
  *  The person's own answer comes first, then a tool that is running (the one running longest), then
- *  the model. */
+ *  Auto's retry of a failed round, then the model. */
 export function waitStatus(input: WaitInput): WaitStatus | null {
   const now = finite(input.now, 0);
   const make = (
@@ -147,6 +151,17 @@ export function waitStatus(input: WaitInput): WaitStatus | null {
     );
   }
 
+  // Auto is trying a failed round again: from the wait before the retry until its answer begins to arrive, unless the
+  // request says why it waits (reconnecting, the last request still finishing). Its clock runs from the wait's start.
+  const retry = input.retry;
+  if (retry && !input.round?.note && input.round?.phase !== "writing")
+    return make(
+      "model",
+      `Retrying (${retry.attempt} of ${retry.of})`,
+      retry.since,
+      MODEL_SLOW_HINT,
+    );
+
   if (input.round) {
     // The request's own note wins; failing that, a request the server has not begun to answer for 3 s, after a long silence from it, is a server waking.
     const request = input.request;
@@ -163,7 +178,7 @@ export function waitStatus(input: WaitInput): WaitStatus | null {
       "model",
       note?.label ?? ROUND_LABEL[input.round.phase],
       input.round.startedAt,
-      note?.hint ?? "The AI is taking longer than usual. You can press Stop at any time.",
+      note?.hint ?? MODEL_SLOW_HINT,
       note?.explainAtOnce ?? false,
     );
   }

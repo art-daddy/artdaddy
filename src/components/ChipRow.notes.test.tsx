@@ -2,7 +2,16 @@
 // `notes`) draws the row's own words. Drawn from the real chip lookup over a scripted PC and a scripted ffmpeg, with the same boundary mocked as ChipRow.test.tsx. The words are written out here, never read
 // from the row's own table, so a change to them is a change this file sees. Four of the five notes are 0.28.0's; the note for a chip that passed changed on purpose (the chip is used whenever it passed), and
 // the last block holds it against the sentence 0.28.0 drew.
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  configure,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { __setExportFlag, type ExportFlagName } from "../api/exportFlags";
@@ -30,6 +39,10 @@ vi.mock("../tools/tauri", () => ({
     async remove(): Promise<void> {}
   },
 }));
+
+// The row's first answer waits for the real chip lookup, whose modules load on first use: on a loaded PC that has taken longer than the one second `waitFor` allows by default. A wait still ends as soon
+// as the note says what it should; this bounds only a note that never does.
+configure({ asyncUtilTimeout: 10_000 });
 
 const FLAGS: readonly ExportFlagName[] = [
   "chip_amd",

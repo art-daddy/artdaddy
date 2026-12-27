@@ -348,7 +348,8 @@ describe("the estimate an export is admitted with", () => {
   it("is 0.27.0's own number, and nothing richer, with the new estimate off", async () => {
     __setExportFlag("estimate_v2", false);
     const { fs, store } = await fresh();
-    const calibrations = [earlier({ elapsedSeconds: 333 })];
+    // Three earlier exports like it: enough of its kind for the sure time 0.27.0 said of one (exportOptions.ts `FEW_EXPORTS`).
+    const calibrations = [333, 333, 333].map((elapsedSeconds) => earlier({ elapsedSeconds }));
     useExportJob.setState({ calibrations });
     const history = await submitWithDependencies(described(store, { run: quickRun(fs) }));
     await whenExportsSettle();

@@ -149,7 +149,7 @@ export default function ExportSettingsView({
     const canvas = useEditor.getState().timeline?.canvas;
     const now = factsOf(canvas?.width, canvas?.height, canvas?.fps, workload);
     const sent = resolveChoice(chosen, set, now, undefined, fastChoice);
-    onStart(payloadFor(chosen, sent.shown, sent.kept, workload && look.offered ? null : "quality"));
+    onStart(payloadFor(chosen, sent.shown, sent.kept, null));
   };
 
   const sizes = sizeEntries(facts);

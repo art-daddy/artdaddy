@@ -44,11 +44,19 @@ declare module "mp4box" {
     hdr_size: number;
     size: number;
   }
+  /** How much of the stored picture is meant to be seen, each side as a fraction. */
+  export interface MP4CleanAperture {
+    cleanApertureWidthN: number;
+    cleanApertureWidthD: number;
+    cleanApertureHeightN: number;
+    cleanApertureHeightD: number;
+  }
   export interface StsdEntry {
     avcC?: CodecBox;
     hvcC?: CodecBox;
     vpcC?: CodecBox;
     av1C?: CodecBox;
+    clap?: MP4CleanAperture;
   }
   /** An entry of the sample table mp4box builds from the moov, BEFORE any media bytes are
    *  appended: where the sample lives in the file rather than its contents. */
@@ -70,8 +78,17 @@ declare module "mp4box" {
       truns: Array<{ flags: number; sample_count: number; data_offset: number }>;
     }>;
   }
+  /** One entry of a track's edit list: a stretch of the track that is shown (`media_time` in the track's ticks, its
+   *  length in the movie's), or with `media_time` -1 a stretch of nothing. */
+  export interface MP4Edit {
+    segment_duration: number;
+    media_time: number;
+    media_rate_integer: number;
+    media_rate_fraction: number;
+  }
   export interface MP4Track {
     mdia: { minf: { stbl: { stsd: { entries: StsdEntry[] } } } };
+    edts?: { elst?: { entries: MP4Edit[] } };
     samples: MP4SampleInfo[];
   }
   export interface MP4File {

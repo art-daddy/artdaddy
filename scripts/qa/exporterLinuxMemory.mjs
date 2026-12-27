@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import { readFile, readdir, stat, writeFile, mkdir } from "node:fs/promises";
+import { readFile, readdir, readlink, stat, writeFile, mkdir } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -102,6 +102,58 @@ export async function cgroupEncoderPids(directory, procDirectory) {
     if (name === "artdaddy-ffmpeg\n") encoders.push(pid);
   }
   return encoders;
+}
+
+/** Whether `pid` runs in the process tree of `root`. */
+async function runsUnder(root, pid, procDirectory) {
+  let current = pid;
+  while (current !== root && current > 1) {
+    const status = await readFile(path.join(procDirectory, String(current), "status"), "utf8");
+    current = Number(/^PPid:\s+(\d+)$/m.exec(status)?.[1]);
+  }
+  return current === root;
+}
+
+/** The encoder a job was armed with, running inside the cap right now: in the process tree of the app (process `app`), with the arguments the
+ *  page submitted (`command`), and proved to be the staged worker. Throws when there is none. The job's next step is the same program under
+ *  the same app, so only the arguments tell the two apart. */
+export async function observeCappedEncoders({ cgroupDirectory, procDirectory = "/proc", expected, stagedWorker, hash, app, command,
+  readExecutable = (pid) => readlink(path.join(procDirectory, String(pid), "exe")), readCgroup = readLinuxMemoryCgroup }) {
+  // The app gives a captured command another progress and output (jobs.rs `captured_output_args`), so what stands before them is compared.
+  const armed = command?.slice(0, command.indexOf("-progress")) ?? [];
+  assert.ok(Number.isSafeInteger(app) && armed.includes("-i"), "The look needs the app's process and the command its job was armed with");
+  const workers = [], refused = [];
+  for (const pid of await cgroupEncoderPids(cgroupDirectory, procDirectory)) {
+    let executablePath, args, own;
+    try {
+      executablePath = await readExecutable(pid);
+      args = (await readFile(path.join(procDirectory, String(pid), "cmdline"), "utf8")).split("\0").slice(1, -1);
+      own = await runsUnder(app, pid, procDirectory);
+    } catch (error) { if (["ENOENT", "ESRCH"].includes(error.code)) continue; throw error; }
+    if (!/^artdaddy-ffmpeg(?:-|$)/.test(path.basename(executablePath))) continue;
+    if (!own || armed.some((value, index) => args[index] !== value)) {
+      refused.push(`${pid}${own ? "" : ` outside the app ${app}`} running ${args.join(" ")}`);
+      continue;
+    }
+    const cgroup = await readCgroup(pid);
+    assert.ok(sameCgroup(expected, cgroup), "Actual encoder escaped the kernel cap");
+    const sha256 = await hash(executablePath);
+    assert.equal(sha256, await hash(stagedWorker), "Observed capped encoder is not the staged worker");
+    workers.push({ cgroup, sha256 });
+  }
+  if (!workers.length)
+    assert.fail(`No actual encoder was observed inside the memory cgroup, which held: ${await memberNames(cgroupDirectory, procDirectory)}` +
+      `${refused.length ? `; not the armed one: ${refused.join(", ")}` : ""}`);
+  return workers;
+}
+
+async function memberNames(directory, procDirectory) {
+  const members = (await readFile(path.join(directory, "cgroup.procs"), "utf8")).split("\n").filter(Boolean);
+  const names = await Promise.all(members.map(async (pid) => {
+    const name = await readFile(path.join(procDirectory, pid, "comm"), "utf8").catch((error) => error.code);
+    return `${pid} ${String(name).trim()}`;
+  }));
+  return names.join(", ") || "no process";
 }
 
 export function discriminatorVerified(receipt) {

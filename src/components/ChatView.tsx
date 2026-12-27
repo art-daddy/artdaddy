@@ -21,6 +21,7 @@ import {
   uploadFiles as importFiles,
   importFootage,
   importPaths,
+  leaveOutAppleDouble,
   MEDIA_RE,
 } from "../lib/upload";
 import { useChat } from "../store/chat";
@@ -78,6 +79,7 @@ import {
   undoableCompaction,
 } from "../agent/compaction";
 import MessagePart from "./MessagePart";
+import { CONTINUED_NOTE, isContinuePrompt, turnToContinue } from "../agent/cutReply";
 import ModelPicker from "./ModelPicker";
 import { Pane } from "./Pane";
 import PermissionModeMenu from "./PermissionModeMenu";
@@ -92,6 +94,7 @@ import { STARTER_PROMPTS } from "./starterPrompts";
 import { jobNoteSummary } from "./jobNoteSummary";
 import NotEnoughCreditsLink, { saysNotEnoughCredits } from "./NotEnoughCreditsLink";
 import { Button, cn } from "./ui";
+import { useRefusalWording } from "./useRefusalWording";
 import McpChip from "./McpChip";
 import { useProjectNotice } from "../store/projectNotice";
 import { attachmentsFromUploads, mediaKindFromName } from "./chatMedia";
@@ -190,6 +193,7 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
     closing,
     streaming,
     pending,
+    execWork,
     waitedNote,
     notePrice,
     session,
@@ -205,6 +209,7 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
     stop,
     canContinue,
     continueRun,
+    continueReply,
     canRetry,
     retry,
     pendingMentions,
@@ -223,6 +228,9 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
     cancelRewind,
   } = useChat();
   const aiStatus = useAuth((s) => s.status);
+  // A job note and the offer under a reply refused for credits read saved refusals as made now (jobNoteSummary,
+  // saysNotEnoughCredits): the chat draws them again as the billing state arrives.
+  useRefusalWording();
   // The context window (art-daddy/backlog#229): a compaction running, what to say about one asked for, and its actions.
   const windowChat = useChat();
   const { compacting, compactionNote, undoCompaction, compactAndRetry, roundCredits, setAside } =
@@ -538,7 +546,12 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
       documents = picked
         .filter((p) => isDocumentPath(p))
         .map((path) => ({ path, land: land.alongside(documentName(path)) }));
-      const media = picked.filter((p) => !isDocumentPath(p));
+      // A Mac's hidden `._` files picked with the clips are left out, and the person is told once.
+      const media = leaveOutAppleDouble(
+        picked.filter((p) => !isDocumentPath(p)),
+        projectId,
+        "reference",
+      );
       if (media.length) land(attachmentsFromUploads(await importPaths(projectId, media)));
     } catch (e) {
       useProjectNotice
@@ -568,7 +581,9 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
 
   const onSend = () => {
     if (!aiReady) {
-      openSignIn();
+      // While a saved session is still being confirmed (an editor opened before it, src/api/earlyStart.ts) there is
+      // nothing to sign in to yet: the text stays in the box until the check answers.
+      if (aiStatus !== "checking") openSignIn();
       return;
     }
     if (!text.trim() || streaming || switching || uploading || readingDocs.length) return;
@@ -675,6 +690,8 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
       turnLines[n] === "working",
     ),
   );
+  // The turn whose cut reply "Continue" carries on: only ever the chat's newest.
+  const continuableId = turnToContinue(turns)?.id;
 
   // "Start a new chat" on the "Too long for this chat" card: the message that did not fit goes to the new chat's
   // composer, so nothing has to be typed again. It is not a restore: no Undo restore takes it back out.
@@ -767,8 +784,12 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
                 // reads as if they typed it.
                 <div className="flex justify-center">
                   <div className="max-w-[90%] rounded-md border border-neutral-800 bg-neutral-900/60 px-3 py-1.5 text-center text-[11px] text-neutral-400">
-                    {jobNoteSummary(turn.userText)}
-                    {isOutOfCredits(turn.userText) && <DiscordCreditsCta className="block" />}
+                    {isContinuePrompt(turn.userText)
+                      ? CONTINUED_NOTE
+                      : jobNoteSummary(turn.userText)}
+                    {isOutOfCredits(turn.userText) && (
+                      <DiscordCreditsCta refusal={turn.userText} className="block" />
+                    )}
                     <NotEnoughCreditsLink text={turn.userText} className="block" />
                   </div>
                 </div>
@@ -822,6 +843,19 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
                     return <MessagePart key={row.key} part={row.part} />;
                   })}
                   {answersCreditRefusal(turn, turnRows[n]) && <GetMoreCreditsButton />}
+                  {turn.id === continuableId && (
+                    // Under the cut line of the chat's newest reply: the app asks the agent to carry on (store/chat.ts
+                    // continueReply). Gone once anything else is sent; idle while a turn or a compaction runs.
+                    <div>
+                      <Button
+                        variant="primary"
+                        onClick={() => void continueReply()}
+                        disabled={busy || !aiReady}
+                      >
+                        Continue
+                      </Button>
+                    </div>
+                  )}
                   {compacting && turn.id === lastVisibleId ? (
                     <CompactingLine since={compacting.startedAt} />
                   ) : (
@@ -928,6 +962,7 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
         <ApprovalBar
           key={p.call_id}
           pending={p}
+          work={execWork}
           onApprove={() => approve(p.call_id)}
           onDeny={() => deny(undefined, p.call_id)}
           onPrice={notePrice}
@@ -937,7 +972,7 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
       {error && (
         <div className="border-t border-red-500/30 bg-red-500/10 px-5 py-2 text-xs text-red-300">
           {error}
-          {isOutOfCredits(error) && <DiscordCreditsCta className="mt-1 block" />}
+          {isOutOfCredits(error) && <DiscordCreditsCta refusal={error} className="mt-1 block" />}
         </div>
       )}
 
@@ -1018,19 +1053,23 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
             <span>
               {aiStatus === "offline"
                 ? "Can't reach the server — editing works offline; reconnect to use AI."
-                : // MCP is no longer an alternative to signing in: that door is gated too, so
-                  // offering it here would promise something the bridge refuses.
-                  "Sign in to use AI. Editing works without it."}
+                : aiStatus === "checking"
+                  ? "Checking your sign-in…"
+                  : // MCP is no longer an alternative to signing in: that door is gated too, so
+                    // offering it here would promise something the bridge refuses.
+                    "Sign in to use AI. Editing works without it."}
             </span>
-            <Button
-              variant="ghost"
-              onClick={() => {
-                if (aiStatus === "offline") void verifyAuth();
-                else openSignIn();
-              }}
-            >
-              {aiStatus === "offline" ? "Retry" : "Sign in"}
-            </Button>
+            {aiStatus !== "checking" && (
+              <Button
+                variant="ghost"
+                onClick={() => {
+                  if (aiStatus === "offline") void verifyAuth();
+                  else openSignIn();
+                }}
+              >
+                {aiStatus === "offline" ? "Retry" : "Sign in"}
+              </Button>
+            )}
           </div>
         )}
         <input

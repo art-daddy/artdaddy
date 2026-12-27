@@ -6,6 +6,9 @@
 // the model to switch model or ask the user.
 import { ArtDaddyError } from "../lib/errors";
 import { assertCompatibleClient, fetchCompatibleClient } from "../update/compatibility";
+import { SessionExpiredError, SessionRenewalUnavailableError } from "./sessionErrors";
+
+export { SessionExpiredError, SessionRenewalUnavailableError };
 
 function envInt(v: unknown, dflt: number, lo: number, hi: number): number {
   const n = Math.trunc(Number(v));
@@ -33,33 +36,6 @@ export class RateLimitError extends ArtDaddyError {
   ) {
     super(message);
     this.name = "RateLimitError";
-  }
-}
-
-/** A 401 from a live call. Expected, not a crash: the session is renewed before each request,
- *  so reaching this means the session was revoked or the refresh token is spent — the sign-in
- *  gate is already coming up (notifyAuthFailure), and the user needs a sentence, not an
- *  apology. Untyped, this read as "Something went wrong. Please try again." and was reported
- *  to Sentry as an error on every routine token rotation. */
-export class SessionExpiredError extends ArtDaddyError {
-  readonly code = "session_expired";
-  readonly expected = true;
-  constructor(message = "Your session expired. Sign in again and retry.") {
-    super(message);
-    this.name = "SessionExpiredError";
-  }
-}
-
-/** The token ran out and the server could not be reached to renew it. Not a sign-out: the stored
- *  session is fine, the request just cannot go yet (UJ-010). */
-export class SessionRenewalUnavailableError extends ArtDaddyError {
-  readonly code = "session_renewal_unavailable";
-  readonly expected = true;
-  constructor(
-    message = "Couldn't reach ArtDaddy to renew your session. Check your connection and try again.",
-  ) {
-    super(message);
-    this.name = "SessionRenewalUnavailableError";
   }
 }
 
@@ -125,8 +101,11 @@ export async function fetchWithRetry(
     try {
       res = await fetchCompatibleClient(url, { ...init, signal });
     } catch (e) {
-      // Dropped / timed-out connection. A user Stop is an abort, not a transient.
-      if (signal?.aborted || transient >= transientCap) throw e;
+      // Dropped / timed-out connection. A user Stop is an abort, not a transient, and a request held back for want of
+      // a confirmed session was never sent (./sessionGate.ts): asking again here would not send it either.
+      const unsent =
+        e instanceof SessionExpiredError || e instanceof SessionRenewalUnavailableError;
+      if (signal?.aborted || unsent || transient >= transientCap) throw e;
       transient += 1;
       await sleep(rateLimitConfig.transientBackoffS * 1000, signal);
       continue;
@@ -172,17 +151,21 @@ async function busyAnswer(res: Response): Promise<{ delayMs: number | null } | n
 /** `fetch` for the streaming chat route: waits out the server's typed busy answers (bounded by the same retry budget and
  *  ceiling as {@link fetchWithRetry}, honouring `Retry-After`) and hands every other answer back at once. A user Stop
  *  ends the wait immediately. Safe to repeat: a busy answer means nothing ran. `onWait` hears "busy" from the first busy
- *  answer until the call settles, whichever way. */
+ *  answer until the call settles, whichever way. `onReach` hears true as each attempt goes out and false when the answer
+ *  is a 4xx, a refusal that ran nothing. */
 export async function fetchRetryingBusy(
   url: string,
   init: RequestInit,
   signal?: AbortSignal,
   onWait?: (wait: RoundWait | null) => void,
+  onReach?: (reached: boolean) => void,
 ): Promise<Response> {
   let waiting = false;
   try {
     for (let attempt = 0; ; attempt += 1) {
+      onReach?.(true);
       const res = await fetchCompatibleClient(url, { ...init, signal });
+      if (res.status >= 400 && res.status < 500) onReach?.(false);
       if (res.status !== 429 || attempt >= rateLimitConfig.retries) return res;
       const busy = await busyAnswer(res);
       if (!busy) return res;
@@ -212,25 +195,29 @@ const GATEWAY_FAILURES = new Set([502, 503, 504]);
  *  the round's answer, so nothing has been shown to the person; after it, nothing here ever repeats a request. The retry
  *  sends the same request: a round that had in fact started on the server is asked for again, which is the exposure the
  *  owner accepted for not making the person retype. A Stop is never retried. The second answer is handed back whatever
- *  it is. `onWait` hears "reconnecting" from the pause until that answer arrives. */
+ *  it is. `onWait` hears "reconnecting" from the pause until that answer arrives. `onLost` hears, before that pause, that
+ *  the server may have the first try, whatever it answers to the next. */
 export async function fetchRound(
   url: string,
   init: RequestInit,
   signal?: AbortSignal,
   onWait?: (wait: RoundWait | null) => void,
+  onReach?: (reached: boolean) => void,
+  onLost?: () => void,
 ): Promise<Response> {
   try {
-    const res = await fetchRetryingBusy(url, init, signal, onWait);
+    const res = await fetchRetryingBusy(url, init, signal, onWait, onReach);
     if (!GATEWAY_FAILURES.has(res.status) || signal?.aborted) return res;
     await res.body?.cancel().catch(() => undefined);
   } catch (e) {
     // `fetch` reports every network failure as a TypeError; an abort is a DOMException, and is not one.
     if (signal?.aborted || !(e instanceof TypeError)) throw e;
   }
+  onLost?.();
   onWait?.("reconnecting");
   try {
     await sleep(RECONNECT_DELAY_MS, signal);
-    return await fetchRetryingBusy(url, init, signal, onWait);
+    return await fetchRetryingBusy(url, init, signal, onWait, onReach);
   } finally {
     onWait?.(null);
   }

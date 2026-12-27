@@ -15,6 +15,7 @@ export default function StatusLine({ waiting = false }: { waiting?: boolean }) {
   const request = useLiveWait((s) => s.request);
   const calls = useLiveWait((s) => s.calls);
   const approvalSince = useLiveWait((s) => s.approvalSince);
+  const retry = useLiveWait((s) => s.retry);
   const speechWaits = useLiveWait((s) => s.speechWaits);
   const downloadingModel = useModelDownload((s) => s.total > 0);
   const downloadingAnother = useModelDownload((s) => s.total > 0 && s.again);
@@ -26,6 +27,7 @@ export default function StatusLine({ waiting = false }: { waiting?: boolean }) {
     serverQuietMs: serverQuietMs(now),
     calls,
     approvalSince: waiting ? (approvalSince ?? now) : approvalSince,
+    retry,
     now,
     speechTools,
     downloadingModel,

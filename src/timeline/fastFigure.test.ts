@@ -72,7 +72,7 @@ function learned(
   const output = deliveredPicture(project, settings);
   const drawn = options.drawn ? (drawnSize(project, settings.resolution) ?? undefined) : undefined;
   const workload = calibrationWorkloadOf({ workload: project, drawn });
-  const engine = dialogCalibrationEngine(workload, output, "quality");
+  const engine = dialogCalibrationEngine(workload, output, "quality", {}, "medium");
   const { encoder } = finalEncoderPolicy(output, executionEngineOf(engine), "quality", {
     faster: options.faster,
   });

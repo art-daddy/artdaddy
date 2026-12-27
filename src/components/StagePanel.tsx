@@ -12,10 +12,13 @@ import { StallGate } from "../preview/stallGate";
 import { useChat } from "../store/chat";
 import { useEditor } from "../store/editor";
 import { useProjects } from "../store/projects";
-import { frameAtSeconds } from "../timeline/frames";
+import { canvasFps, frameAtSeconds } from "../timeline/frames";
 import { totalFrames } from "../timeline/geometry";
+import { clipKind } from "../timeline/helpers";
 import type { Timeline as SceneTimeline } from "../timeline/model";
+import { clipPlays, visibleTracks } from "../timeline/visibility";
 import { AudioMeter } from "./AudioMeter";
+import { useSignInCovers } from "./KeptUnderSignIn";
 import PreparingPill from "./PreparingPill";
 import PreviewCanvas from "./PreviewCanvas";
 import PreviewTabs from "./PreviewTabs";
@@ -26,6 +29,19 @@ import { cn } from "./ui";
 
 // Premiere's Program Monitor ladder.
 const ZOOM_LEVELS: (number | "fit")[] = ["fit", 0.1, 0.25, 0.5, 0.75, 1, 1.5, 2, 4];
+
+/** Whether a video shot starts after the frame shown at `a` seconds and by the one shown at `b`. */
+function startsShot(timeline: SceneTimeline, a: number, b: number): boolean {
+  const fps = canvasFps(timeline);
+  const after = frameAtSeconds(a, fps);
+  const by = frameAtSeconds(b, fps);
+  return visibleTracks(timeline).some((t) =>
+    t.clips!.some(
+      (c) =>
+        clipPlays(c) && clipKind(c) === "video" && c.timeline_in > after && c.timeline_in <= by,
+    ),
+  );
+}
 
 // Middle pane: a tab strip (live preview, then any library clips opened from the
 // library) over the preview monitor (rendered video, else the live WebGL composite)
@@ -97,6 +113,12 @@ export default function StagePanel({ projectId }: { projectId: string }) {
   useEffect(() => {
     if (onSource) setPlaying(false);
   }, [onSource]);
+  // So does the sign-in screen taking the editor's place: it keeps the editor underneath, where nothing should go on
+  // playing (KeptUnderSignIn).
+  const signInCovers = useSignInCovers();
+  useEffect(() => {
+    if (signInCovers) setPlaying(false);
+  }, [signInCovers]);
   // Space bar (from the timeline keyboard handler) toggles play/pause.
   useEffect(() => {
     if (onSource) return; // a source tab has its own transport
@@ -156,14 +178,15 @@ export default function StagePanel({ projectId }: { projectId: string }) {
   // the playhead is moved externally (a scrub) while playing.
   //
   // While the compositor has nothing decoded for a visible clip, the clock HOLDS
-  // (see stallGate): otherwise the playhead and the audio run on through footage
-  // the user never sees, which reads as "stuck on one frame, then it jumps".
+  // (see stallGate, which lets a few late frames pass while playing): otherwise the
+  // playhead and the audio run on through footage the user never sees, which reads as
+  // "stuck on one frame, then it jumps".
   useEffect(() => {
     if (showRendered || !playing || duration <= 0) return;
     const audio = audioRef.current;
-    const gate = stallRef.current;
-    gate?.reset();
+    const gate = stallRef.current!;
     let expected = useEditor.getState().playhead;
+    gate.reset(expected);
     audio?.play(expected);
     let raf = 0;
     let last = 0;
@@ -172,19 +195,22 @@ export default function StagePanel({ projectId }: { projectId: string }) {
       const cur = useEditor.getState().playhead;
       const dt = last ? ts - last : 0;
       last = ts;
-      const hold = gate?.hold(dt) ?? false;
+      // Moved from elsewhere (a scrub, an arrow key), however little: the sound goes there too, and the picture there
+      // is waited for as after Play. First, or this tick would run on the grace of the picture left behind.
+      if (cur !== expected) {
+        expected = cur;
+        audio?.seek(cur);
+        gate.reset(cur);
+      }
+      const next = cur + dt / 1000;
+      const hold = gate.hold(dt, next >= duration);
       if (hold !== holding) {
         holding = hold;
         // Audio has its own clock, so it must wait too or it drifts ahead of the picture.
         if (hold) audio?.pause();
-        else {
-          audio?.play(cur);
-          expected = cur;
-        }
+        else audio?.play(cur);
       }
       if (dt && !hold) {
-        if (Math.abs(cur - expected) > 0.12) audio?.seek(cur); // external scrub while playing
-        const next = cur + dt / 1000;
         if (next >= duration) {
           setPlayhead(duration);
           setPlaying(false);
@@ -192,6 +218,9 @@ export default function StagePanel({ projectId }: { projectId: string }) {
         }
         setPlayhead(next);
         expected = next;
+        // The new shot has not been drawn yet: it is waited for as after a jump, never run through on the grace.
+        const doc = useEditor.getState().timeline as unknown as SceneTimeline | null;
+        if (doc && startsShot(doc, cur, next)) gate.reset(next);
       }
       raf = requestAnimationFrame(loop);
     };
@@ -318,6 +347,7 @@ export default function StagePanel({ projectId }: { projectId: string }) {
             time={playhead}
             zoom={zoom}
             onStalled={(s) => stallRef.current?.setStarved(s)}
+            onDrawn={(at) => stallRef.current?.drew(at, useEditor.getState().playhead)}
           >
             <StageOverlay cropMode={cropMode} />
             {offlineHere.length > 0 && (

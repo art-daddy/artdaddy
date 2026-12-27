@@ -16,10 +16,13 @@ import {
   cancelExport,
   endExportLane,
   exportLaneFiles,
+  exportsInFlight,
   keepWaitingOnExport,
   listExportRecords,
+  listExports,
   manageExportsTool,
   openExportLane,
+  stopExportsForQuit,
   submitExports,
   whenExportsSettle,
   whenExportTelemetrySettles,
@@ -202,5 +205,26 @@ describe("an export asked for over MCP and the questions an export asks while it
     await whenExportsSettle();
     expect(stateOf(mcp.id)).toBe("done");
     expect(await questionsTold()).toEqual(["dialog_shown:confirm", "dialog_choice:continue"]);
+  });
+
+  // Review round 1 of art-daddy/artdaddy#295: the queue does not list an export whose question waits on the person, yet the person asked for it. Quitting
+  // asks first (App.tsx), and its Quit cancels it, as it does a queued one.
+  it("one whose question waits on the person counts for a quit, and the quit's stop cancels it before it starts", async () => {
+    const kit = await fresh();
+    mountQuestionHost();
+    const mcp = await askedOverMcp(kit);
+    expect(listExports()).toEqual([]);
+    expect(exportsInFlight()).toBe(true);
+    await stopExportsForQuit();
+    expect(mcp.lane.signal.aborted).toBe(true);
+    const admitted = await mcp.request.then(
+      (specs) => specs.map((s) => s.job_id),
+      () => [],
+    );
+    expect(admitted).toEqual([]);
+    // Its call ends the lane once the request has ended (exportItems.ts `exportToolCall`).
+    endExportLane(mcp.lane, null);
+    expect(exportsInFlight()).toBe(false);
+    expect(kit.jobs.started).not.toContain(mcp.id);
   });
 });

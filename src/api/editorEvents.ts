@@ -17,6 +17,7 @@
 // sent under another: a sign-out or a different account discards what is held.
 import { apiBase } from "./config";
 import { authedFetch, hasSession } from "./auth";
+import { accountFetch, isSomeoneElses, owned, workNow, type Work } from "./sessionGate";
 import { hostInfo } from "../platform/host";
 import { useAuth } from "../store/auth";
 
@@ -256,6 +257,8 @@ let budgetStart = 0;
 let budgetUsed = 0;
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
 let offAuth: (() => void) | null = null;
+/** Whose the held events are: the sign-in they were recorded under. */
+let heldFor: Work | undefined;
 const deliveries = new Set<AbortController>();
 const inFlight = new Set<Promise<void>>();
 
@@ -272,6 +275,7 @@ function discardSessionEvents(): void {
   dropped = 0;
   budgetStart = 0;
   budgetUsed = 0;
+  heldFor = undefined;
   if (flushTimer) clearTimeout(flushTimer);
   flushTimer = null;
   for (const controller of deliveries) controller.abort();
@@ -279,6 +283,9 @@ function discardSessionEvents(): void {
 
 /** What was held under one account is gone the moment the account changes or the person signs out. */
 function watchSession(): void {
+  // A sign-in over a session still held names its account only once its profile is read; its number has moved by then.
+  if (isSomeoneElses(heldFor)) discardSessionEvents();
+  heldFor ??= workNow();
   if (offAuth) return;
   const initial = useAuth.getState();
   let owner = initial.profile?.user_id ?? "";
@@ -466,7 +473,7 @@ export async function flushEditorEvents(now = Date.now()): Promise<void> {
   // A burst that outran the minute says so even when nothing else was held to carry the number.
   if (requests.length === 0) requests.push({ projectId: "", events: [], dropped: lost });
   else requests[0].dropped = lost;
-  const delivery = deliver(requests);
+  const delivery = deliver(requests, heldFor);
   inFlight.add(delivery);
   try {
     await delivery;
@@ -477,6 +484,7 @@ export async function flushEditorEvents(now = Date.now()): Promise<void> {
 
 async function deliver(
   requests: { projectId: string; events: EditorItem[]; dropped: number }[],
+  work: Work | undefined,
 ): Promise<void> {
   const controller = new AbortController();
   deliveries.add(controller);
@@ -490,7 +498,7 @@ async function deliver(
     for (const request of requests)
       await authedFetch(
         `${apiBase()}/telemetry/editor`,
-        {
+        owned(work, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -502,13 +510,13 @@ async function deliver(
             app_version: __ARTDADDY_RELEASE__,
           }),
           signal: controller.signal,
-        },
+        }),
         (url, init) => {
           // Checked after the last await, at the moment it would leave: a different account may have signed in since,
           // and that aborts every request on its way (discardSessionEvents).
           if (controller.signal.aborted) throw new Error("editor session ended before delivery");
           const body = JSON.parse(init.body as string) as Record<string, unknown>;
-          return fetch(url, {
+          return accountFetch(url, {
             ...init,
             body: JSON.stringify({ ...body, sent_at: Date.now() / 1000 }),
           });

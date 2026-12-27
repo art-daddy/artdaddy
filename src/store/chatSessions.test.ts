@@ -10,11 +10,15 @@ const h = vi.hoisted(() => ({
   runnerRetry: vi.fn(async () => {}),
   runnerCarried: vi.fn((_carried: unknown) => {}),
   runnerUnsent: [] as unknown[],
+  /** The calls the runner has not run: those a turn waiting for the person's OK holds. */
+  runnerUnrun: [] as Record<string, unknown>[],
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   deps: { current: null as any },
 }));
 
-vi.mock("../agent/loop", () => ({
+// The rest of the module is its own: the approval card's wording reads its gate (components/approvalCopy.ts).
+vi.mock("../agent/loop", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../agent/loop")>()),
   ClientTurnRunner: class {
     pending: unknown = null;
     canRetry = true;
@@ -27,6 +31,9 @@ vi.mock("../agent/loop", () => ({
       return h.runnerStart(t);
     };
     takeUnsentResults = () => h.runnerUnsent.splice(0);
+    get unrunCalls() {
+      return h.runnerUnrun;
+    }
     approve = async () => {};
     deny = async () => {};
     continueRun = () => h.runnerContinue();
@@ -61,9 +68,11 @@ vi.mock("../timeline/engine", async (importOriginal) => ({
 }));
 
 import { inferRoundStreaming } from "../agent/api";
+import { CONTINUE_PROMPT, turnToContinue } from "../agent/cutReply";
 import { storeForProject } from "../lib/desktop";
 import { replaceTimeline } from "../timeline/engine";
 import { buildPlayheadMention } from "../timeline/mentions";
+import { emptyTimeline, type Timeline } from "../timeline/model";
 import { chatDisk, CHAT_DIR } from "../test/chatDisk";
 import { joinPath } from "../tools/store";
 import {
@@ -71,6 +80,7 @@ import {
   deactivateChatProject,
   disposeChatStore,
   getChatStore,
+  isChatExecutionCurrent,
   resetHistoryModeSupport,
   useChat,
 } from "./chat";
@@ -148,16 +158,58 @@ async function say(text: string, edit?: Any): Promise<void> {
 const turnIds = () => chatState().turns.map((t) => t.id);
 const snapshotFiles = () => new Map(disk.fs.files);
 
+/** A background job the chat started finishes while nothing runs: the app's own turn about it starts, leaves the editor
+ *  on `edit` when given one, and ends. Returns that turn's id. */
+async function jobFinishes(job: string, edit?: Any): Promise<string> {
+  const id = await jobTurn(job, () => {
+    if (edit) useEditor.setState({ timeline: edit });
+    emit("text", { text: `${job} is ready` });
+    emit("turn_done", sessionState());
+  });
+  expect(chatState().turns.at(-1)).toMatchObject({ status: "done" });
+  return id;
+}
+
+/** A background job the chat started finishes while nothing runs, and the app's own turn about it starts: `run` is the
+ *  runner's side of it. Returns that turn's id. */
+async function jobTurn(job: string, run: () => unknown): Promise<string> {
+  h.runnerStart.mockImplementationOnce(async () => {
+    await run();
+  });
+  vi.useFakeTimers();
+  try {
+    notifyJobSettled(CHAT_DIR, {
+      id: job,
+      tool: "generate_image",
+      label: "a still",
+      status: "done",
+      startedBy: "chat",
+      media_refs: [`media_${job}`],
+    });
+    await vi.advanceTimersByTimeAsync(2000);
+  } finally {
+    vi.useRealTimers();
+  }
+  await flush();
+  const turn = chatState().turns.at(-1)!;
+  expect(turn).toMatchObject({ system: true, undone: false });
+  return turn.id;
+}
+
 beforeEach(async () => {
   vi.clearAllMocks();
   resetHistoryModeSupport();
   h.runnerUnsent.length = 0;
+  h.runnerUnrun.length = 0;
   h.deps.current = null;
   vi.mocked(replaceTimeline).mockImplementation(async (_store, timeline) => {
     useEditor.setState({ timeline });
     return true;
   });
   __resetJobNotes();
+  // Every test starts in Ask, the store's starting mode. The controls outlive a chat, and a test below switches to Auto,
+  // which sends a failed round again by itself instead of showing the failure (art-daddy/backlog#899).
+  useChat.setState({ mode: "default" });
   await openProject();
 });
 
@@ -667,8 +719,125 @@ describe.each<Rewind>(["restore", "undo", "redo", "undo_restore"])(
       expect(replaceTimeline).not.toHaveBeenCalled();
       expect(liveTimeline()).toEqual(tl("hand-edit"));
     });
+
+    // The turns a rewind read when it began are written back when it ends, so a job's turn started in between would be
+    // dropped: a finished job waits for it, as it waits for a swap of chats.
+    it("holds a background job that finishes meanwhile, then delivers it into the chat it leaves", async () => {
+      const { act } = await arrange(kind);
+      let release!: () => void;
+      const held = new Promise<void>((r) => (release = r));
+      vi.mocked(replaceTimeline).mockImplementationOnce(async (_store, timeline) => {
+        await held; // the timeline swap has been asked for and has not answered
+        useEditor.setState({ timeline });
+        return true;
+      });
+      vi.useFakeTimers();
+      h.runnerStart.mockClear();
+      const going = act();
+      try {
+        await vi.advanceTimersByTimeAsync(0);
+        notifyJobSettled(CHAT_DIR, {
+          id: "j1",
+          tool: "generate_image",
+          label: "a still",
+          status: "done",
+          startedBy: "chat",
+          media_refs: ["media_gen_1"],
+        });
+        await vi.advanceTimersByTimeAsync(2000);
+        expect(h.runnerStart).not.toHaveBeenCalled(); // not into turns about to be written over
+        expect(pendingJobNotes(CHAT_DIR)).toHaveLength(1); // and not dropped
+      } finally {
+        release(); // even when it fails: a rewind left under way would refuse the next tests' chats
+        await vi.advanceTimersByTimeAsync(0);
+        await going;
+      }
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(h.runnerStart).toHaveBeenCalledTimes(1);
+      expect(h.runnerStart.mock.calls[0][0]).toContain("media_gen_1");
+      expect(chatState().turns.at(-1)).toMatchObject({ system: true, undone: false });
+    });
   },
 );
+
+// ── A rewind lets go of the turn it takes back ────────────────────────────────────────────────
+// Restore Checkpoint and undo hide the chat's last turn, so nothing of it may run or land again: not its Continue, not
+// the card it waits on, not an edit its execution commits late. One table, both rewinds that hide a turn.
+describe.each<[string, () => Promise<unknown>]>([
+  ["Restore Checkpoint", () => chatState().restoreTo(turnIds()[1])],
+  ["undo", () => chatState().undo()],
+])("a turn %s takes back", (_name, rewind) => {
+  /** "one" is done; "two", which edited nothing, stopped the way `stop` leaves it, the chat's to go on with. */
+  async function twoTurns(stop: () => void): Promise<void> {
+    await say("one", tl("t1"));
+    await chatState().send("two");
+    stop();
+  }
+  const paused = () => emit("turn_paused", { can_continue: true });
+
+  it("paused at Continue: Continue goes, and runs nothing", async () => {
+    await twoTurns(paused);
+    expect(chatState().canContinue).toBe(true);
+    await rewind();
+    expect(chatState().turns.map((t) => Boolean(t.undone))).toEqual([false, true]);
+    expect(chatState().canContinue).toBe(false);
+    h.runnerContinue.mockClear();
+    await chatState().continueRun();
+    expect(h.runnerContinue).not.toHaveBeenCalled();
+  });
+
+  it("waiting for an OK: the card goes, the turn ends, and its execution can commit nothing more", async () => {
+    try {
+      await activateChatProject("p1");
+      await twoTurns(() =>
+        emit("awaiting_approval", {
+          calls: [{ call_id: "c1", name: "generate_image", arguments: { prompt: "a cup" } }],
+        }),
+      );
+      const origin = {
+        chatSessionId: chatState().transcriptId!,
+        branchId: 0,
+        executionId: chatState().execToken!,
+      };
+      expect(isChatExecutionCurrent("p1", origin)).toBe(true);
+      await rewind();
+      expect(chatState().pending).toBeNull();
+      expect(chatState().turns.at(-1)).toMatchObject({ undone: true, status: "done" });
+      expect(isChatExecutionCurrent("p1", origin)).toBe(false); // a tool still running for it lands nothing
+    } finally {
+      deactivateChatProject("p1");
+    }
+  });
+
+  // Review round 1 of art-daddy/artdaddy#288, F3: the model read that the person sent a new message, which never came.
+  it("waiting for an OK: the model is told its call did not run because the person went back, not that a message came", async () => {
+    const call = { call_id: "c1", name: "generate_image", arguments: { prompt: "a cup" } };
+    h.runnerUnrun.push(call);
+    await twoTurns(() => emit("awaiting_approval", { calls: [call] }));
+    await rewind();
+    const parts = chatState().turns[1].parts as Any[];
+    const answer = parts.find((p) => p.kind === "tool_result" && p.call_id === "c1");
+    expect(answer?.model_result).toMatchObject({ ok: false, not_run: true });
+    expect(answer.model_result.reason).toMatch(/went back/);
+    expect(answer.model_result.reason).not.toMatch(/new message/);
+    // The person reads the same: one note, in the reply.
+    expect(parts.filter((p) => p.kind === "notice")).toEqual([
+      expect.objectContaining({ text: expect.stringMatching(/went back/) }),
+    ]);
+  });
+
+  it("asked first and told no, lets go of nothing: Continue is still on offer, and runs", async () => {
+    await twoTurns(paused);
+    useEditor.setState({ timeline: tl("hand-edit") });
+    await rewind();
+    expect(chatState().rewind).not.toBeNull();
+    chatState().cancelRewind();
+    expect(chatState().canContinue).toBe(true);
+    h.runnerContinue.mockClear();
+    await chatState().continueRun();
+    expect(h.runnerContinue).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe("Restore Checkpoint in a chat that is not the one that last edited the project", () => {
   it("asks before it throws away what another chat did, then restores this chat's own state", async () => {
@@ -986,7 +1155,11 @@ describe("Undo restore", () => {
 
   it("never rides along to the model", async () => {
     await restored();
-    const body = JSON.stringify(await lastRequestBody("x"));
+    // The turn the restore hid sends nothing more (its runner is retired), so the next request is the next message's.
+    await chatState().send("and now this");
+    const sent = await lastRequestBody("and now this");
+    expect(sent.transcript.requests.at(-1).message.text).toContain("and now this");
+    const body = JSON.stringify(sent);
     expect(body).not.toContain('"restore"');
     expect(body).not.toContain("media_t3"); // the snapshot it holds
   });
@@ -998,6 +1171,458 @@ describe("Undo restore", () => {
     useChat.setState({ streaming: false, switching: true });
     expect(await chatState().undoRestore()).toBe(false);
     expect(chatState().restored).not.toBeNull();
+  });
+
+  // Review round 1 of art-daddy/artdaddy#288, F1. Only the person's own next message moves the chat past a restore: the
+  // app's own turn (a background job that finished) never takes Undo restore away, and Undo restore brings the hidden
+  // turns back before it.
+  describe("after the app's own turn about a finished job", () => {
+    // The review's replay, as it wrote it: the job finishes while the restore is under way.
+    it("can undo Restore Checkpoint after only a background job finished", async () => {
+      const before = emptyTimeline();
+      useEditor.setState({ timeline: before });
+      await say("Start a reel", before);
+      const attachment = { path: "library/street.png", kind: "image" };
+      const withTitle: Timeline = {
+        ...before,
+        tracks: [
+          {
+            id: "titles",
+            kind: "text",
+            z: 0,
+            clips: [
+              {
+                id: "my-title",
+                kind: "text",
+                content: "Opening",
+                timeline_in: 0,
+                timeline_out: 90,
+              },
+            ],
+          },
+        ],
+      } as Timeline;
+      await chatState().send("Put a title on this", [attachment]);
+      useEditor.setState({ timeline: withTitle });
+      emit("text", { text: "Your title is on the timeline." });
+      emit("turn_done", sessionState());
+      await flush();
+      const { id } = chatState().turns.at(-1)!;
+
+      vi.useFakeTimers();
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => (release = resolve));
+      vi.mocked(replaceTimeline).mockImplementationOnce(async (_store, timeline) => {
+        await held;
+        useEditor.setState({ timeline });
+        return true;
+      });
+      h.runnerStart.mockClear().mockImplementationOnce(async () => {
+        emit("text", { text: "The earlier generation finished." });
+        emit("turn_done", sessionState());
+      });
+      notifyJobSettled(CHAT_DIR, {
+        id: "earlier-job",
+        tool: "generate_image",
+        label: "a still",
+        status: "done",
+        startedBy: "chat",
+        media_refs: ["media_finished"],
+      });
+      // Let almost all of the batching window pass, then let its timer fire during the rewind.
+      await vi.advanceTimersByTimeAsync(1400);
+      const rewinding = chatState().restoreTo(id);
+      try {
+        await vi.advanceTimersByTimeAsync(100);
+      } finally {
+        release();
+      }
+      expect(await rewinding).toEqual({ text: "Put a title on this", attachments: [attachment] });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(h.runnerStart).toHaveBeenCalledTimes(1);
+      expect(h.runnerStart.mock.calls[0][0]).toContain("media_finished");
+      expect(liveTimeline()).toEqual(before);
+
+      const undone = await chatState().undoRestore();
+      const turn = chatState().turns.find((t) => t.id === id);
+      expect({
+        undoRestored: undone,
+        titleOnTimeline: liveTimeline().tracks[0]?.clips[0]?.id ?? null,
+        replyVisible: turn?.undone === false ? turn.parts[0]?.text : null,
+        attachmentVisible: turn?.undone === false ? turn.attachments[0]?.path : null,
+      }).toEqual({
+        undoRestored: true,
+        titleOnTimeline: "my-title",
+        replyVisible: "Your title is on the timeline.",
+        attachmentVisible: attachment.path,
+      });
+    });
+
+    it("stays on offer, saved with the chat, and brings the hidden turns back before the job's turn", async () => {
+      const ids = await restored();
+      const job = await jobFinishes("j1");
+      const record = { turnId: ids[1], before: tl("t3"), hid: [ids[1], ids[2]] };
+      expect(chatState().restored).toEqual(record);
+      expect(openFile().restore).toEqual(record);
+
+      expect(await chatState().undoRestore()).toBe(true);
+      expect(liveTimeline()).toEqual(tl("t3"));
+      expect(turnIds()).toEqual([...ids, job]);
+      expect(chatState().turns.map((t) => Boolean(t.undone))).toEqual([false, false, false, false]);
+      expect(chatState().restored).toBeNull();
+      await flush();
+      expect(openFile().restore).toBeUndefined();
+      expect(openFile().requests.map((r: Any) => r.undone)).toEqual([false, false, false, false]);
+    });
+
+    // The job's turn may have placed what it made: Undo restore would replace that, so it asks first, as it does for a
+    // hand edit, and changes nothing until told to.
+    it("asks first when the job's turn changed the timeline, and never replaces that edit unasked", async () => {
+      const ids = await restored();
+      const job = await jobFinishes("j1", tl("j1-placed"));
+      vi.mocked(replaceTimeline).mockClear();
+
+      expect(await chatState().undoRestore()).toBe(false);
+      expect(chatState().rewind).toMatchObject({ action: "undo_restore" });
+      expect(replaceTimeline).not.toHaveBeenCalled();
+      expect(liveTimeline()).toEqual(tl("j1-placed"));
+
+      chatState().cancelRewind();
+      expect(liveTimeline()).toEqual(tl("j1-placed")); // told no: the job's edit stays
+      expect(chatState().restored).toMatchObject({ turnId: ids[1] }); // and the way back is still there
+
+      expect(await chatState().undoRestore()).toBe(false);
+      await chatState().confirmRewind();
+      expect(liveTimeline()).toEqual(tl("t3"));
+      expect(turnIds()).toEqual([...ids, job]);
+      expect(chatState().turns.map((t) => Boolean(t.undone))).toEqual([false, false, false, false]);
+    });
+
+    // What the model reads after it: every turn in the order the chat shows them, each call paired with its answer, and
+    // the call the restore took back answered as not run because the person went back.
+    it("sends the model the turns in order, each call with its answer, and the call the restore took back as not run", async () => {
+      await say("one", tl("t1"));
+      await say("two", tl("t2"));
+      const call = { call_id: "c1", name: "generate_image", arguments: { prompt: "a cup" } };
+      h.runnerUnrun.push(call);
+      await chatState().send("three");
+      emit("awaiting_approval", { calls: [call] });
+      await flush();
+      const ids = turnIds();
+      await chatState().restoreTo(ids[1]);
+      h.runnerUnrun.length = 0;
+      const job = await jobFinishes("j1");
+      expect(await chatState().undoRestore()).toBe(true);
+
+      await chatState().send("and now this");
+      const requests = (await lastRequestBody("and now this")).transcript.requests as Any[];
+      expect(requests.map((r) => r.id)).toEqual([...ids, job, turnIds().at(-1)]);
+      expect(requests.map((r) => Boolean(r.undone))).toEqual([false, false, false, false, false]);
+      for (const r of requests) {
+        const parts = (r.response ?? []) as Any[];
+        const callIds = (kind: string) =>
+          parts.filter((p) => p.kind === kind).map((p) => p.call_id);
+        expect(callIds("tool_result")).toEqual(callIds("tool_call"));
+      }
+      const answer = (requests[2].response as Any[]).find(
+        (p) => p.kind === "tool_result" && p.call_id === "c1",
+      );
+      expect(answer.model_result).toMatchObject({ not_run: true });
+      expect(answer.model_result.reason).toMatch(/went back/);
+      expect(answer.model_result.reason).not.toMatch(/new message/);
+    });
+
+    it.each<[string, () => Promise<void>]>([
+      [
+        "the project is closed and opened again",
+        async () => {
+          await flush();
+          await chatState().load("p1");
+        },
+      ],
+      [
+        "the chat is put away and opened again",
+        async () => {
+          const id = chatState().transcriptId!;
+          await chatState().newChat();
+          expect(chatState().restored).toBeNull(); // the new chat has none
+          await chatState().openChat(id);
+        },
+      ],
+    ])("is still on offer when %s", async (_name, reopen) => {
+      const ids = await restored();
+      const job = await jobFinishes("j1");
+      await reopen();
+      expect(chatState().turns.at(-1)).toMatchObject({ id: job, system: true });
+      expect(chatState().restored).toEqual({
+        turnId: ids[1],
+        before: tl("t3"),
+        hid: [ids[1], ids[2]],
+      });
+      expect(await chatState().undoRestore()).toBe(true);
+      expect(liveTimeline()).toEqual(tl("t3"));
+      expect(turnIds()).toEqual([...ids, job]);
+      expect(chatState().turns.map((t) => Boolean(t.undone))).toEqual([false, false, false, false]);
+    });
+
+    it("a second restore made after it keeps the first under it: undoing them in turn returns to where each began", async () => {
+      await say("one", tl("t1"));
+      await say("two", tl("t2"));
+      await say("three", tl("t3"));
+      const ids = turnIds();
+      await chatState().restoreTo(ids[2]); // back before three: the timeline t2
+      const job = await jobFinishes("j1");
+      await chatState().restoreTo(ids[1]); // further back, before two: it hides two and the job's turn
+      const first = { turnId: ids[2], before: tl("t3"), hid: [ids[2]] };
+      expect(chatState().restored).toEqual({
+        turnId: ids[1],
+        before: tl("t2"),
+        hid: [ids[1], job],
+        prev: first,
+      });
+      expect(liveTimeline()).toEqual(tl("t1"));
+
+      expect(await chatState().undoRestore()).toBe(true);
+      expect(liveTimeline()).toEqual(tl("t2"));
+      expect(chatState().turns.map((t) => Boolean(t.undone))).toEqual([false, false, true, false]);
+      expect(chatState().restored).toEqual(first);
+
+      expect(await chatState().undoRestore()).toBe(true);
+      expect(liveTimeline()).toEqual(tl("t3"));
+      expect(turnIds()).toEqual([...ids, job]);
+      expect(chatState().turns.map((t) => Boolean(t.undone))).toEqual([false, false, false, false]);
+      expect(chatState().restored).toBeNull();
+    });
+
+    it("is gone once the person sends a message after it: the hidden turns are then gone for good", async () => {
+      await restored();
+      await jobFinishes("j1");
+      await say("something else", tl("t9"));
+      expect(chatState().restored).toBeNull();
+      expect(openFile().restore).toBeUndefined();
+      expect(await chatState().undoRestore()).toBe(false);
+    });
+
+    // Review round 2 of art-daddy/artdaddy#288, F1. The job's turn may be waiting for the person when Undo restore is
+    // pressed, and putting the timeline back can wait behind another write to the project. Nothing of that turn runs
+    // during the wait: an answer is not taken (its card, Continue or Try again stays up, to be answered after), and what
+    // Undo restore writes after the wait is the chat as it is then.
+    describe("while Undo restore waits to put the timeline back", () => {
+      const call = { call_id: "c1", name: "generate_image", arguments: { prompt: "a cup" } };
+      const asks = () => emit("awaiting_approval", { calls: [call] });
+      const pauses = () => emit("turn_paused", { can_continue: true });
+      const fails = () => emit("error", { error: "The service is busy." });
+      // What a test left waiting is let go after it, pass or fail, so a failure cannot leave the next test's chat busy.
+      const letGo: Array<() => unknown> = [];
+      afterEach(async () => {
+        for (const go of letGo.splice(0)) await go();
+      });
+
+      /** Restore before "two"; the job's turn stops the way `stop` leaves it; Undo restore starts, and waits until
+       *  `putBack` says how putting the timeline back ended: written, not written, or an error. */
+      async function waiting(stop: () => void) {
+        const ids = await restored();
+        const job = await jobTurn("j1", stop);
+        let putBack!: (outcome: boolean | Error) => void;
+        const outcome = new Promise<boolean | Error>((resolve) => (putBack = resolve));
+        vi.mocked(replaceTimeline).mockImplementationOnce(async (_store, timeline) => {
+          const written = await outcome;
+          if (written instanceof Error) throw written;
+          if (written) useEditor.setState({ timeline });
+          return written;
+        });
+        const undoing = chatState().undoRestore();
+        letGo.push(async () => {
+          putBack(false);
+          await undoing.catch(() => undefined);
+        });
+        expect(vi.mocked(replaceTimeline).mock.lastCall?.[1]).toEqual(tl("t3")); // it is waiting
+        return { ids, job, undoing, putBack };
+      }
+
+      it.each<[string, () => void, () => Promise<void>, () => boolean]>([
+        [
+          "Allow",
+          asks,
+          () => chatState().approve("c1"),
+          () => Boolean(chatState().pending?.length),
+        ],
+        [
+          "Deny",
+          asks,
+          () => chatState().deny(undefined, "c1"),
+          () => Boolean(chatState().pending?.length),
+        ],
+        ["Continue", pauses, () => chatState().continueRun(), () => chatState().canContinue],
+        ["Try again", fails, () => chatState().retry(), () => chatState().canRetry],
+      ])(
+        "%s is not taken during the wait; it is still on offer after it, and taken then",
+        async (_name, stop, answer, offered) => {
+          const { ids, job, undoing, putBack } = await waiting(stop);
+          const status = chatState().turns.at(-1)!.status;
+          expect(offered()).toBe(true);
+
+          await answer();
+          expect(offered()).toBe(true);
+          expect(chatState().turns.at(-1)!.status).toBe(status);
+
+          putBack(true);
+          expect(await undoing).toBe(true);
+          expect(liveTimeline()).toEqual(tl("t3"));
+          expect(turnIds()).toEqual([...ids, job]);
+          expect(chatState().turns.map((t) => Boolean(t.undone))).toEqual([
+            false,
+            false,
+            false,
+            false,
+          ]);
+          expect(offered()).toBe(true);
+          expect(chatState().turns.at(-1)!.status).toBe(status);
+
+          await answer();
+          expect(offered()).toBe(false);
+        },
+      );
+
+      // Stop is never held. What Undo restore writes after the wait is the chat as it is then, so the end Stop gave the
+      // turn stays: the turn is not put back to waiting with no card to answer.
+      it("Stop still ends the job's turn during the wait, and that end is what is written and saved", async () => {
+        const { job, undoing, putBack } = await waiting(asks);
+        await chatState().stop();
+        expect(chatState().pending).toBeNull();
+
+        putBack(true);
+        expect(await undoing).toBe(true);
+        expect(chatState().turns.at(-1)).toMatchObject({ id: job, status: "done", undone: false });
+        expect(chatState().pending).toBeNull();
+        await flush();
+        expect(openFile().requests.at(-1)).toMatchObject({ id: job });
+        expect(openFile().requests.at(-1).unfinished).toBeUndefined();
+      });
+
+      it.each<[string, boolean | Error]>([
+        ["is not written (the project began closing)", false],
+        ["fails", new Error("the disk is full")],
+      ])(
+        "when putting the timeline back %s, the card answers again and Undo restore is still on offer",
+        async (_name, outcome) => {
+          const { ids, undoing, putBack } = await waiting(asks);
+          putBack(outcome);
+          if (outcome instanceof Error) await expect(undoing).rejects.toThrow(outcome.message);
+          else expect(await undoing).toBe(false);
+          expect(liveTimeline()).toEqual(tl("t1"));
+          expect(chatState().turns.map((t) => Boolean(t.undone))).toEqual([
+            false,
+            true,
+            true,
+            false,
+          ]);
+          expect(chatState().restored).toMatchObject({ turnId: ids[1] });
+
+          await chatState().approve("c1");
+          expect(chatState().pending).toEqual([]);
+        },
+      );
+
+      // A call that ignores Stop keeps running after the turn has ended, and may still edit the timeline: Undo restore
+      // does not start under it, as a rewind never does (a rewind lets go of the turn first, and this one leaves it be).
+      it("does not start while a call of the job's turn still runs after Stop, and starts once it is over", async () => {
+        const ids = await restored();
+        let over!: () => void;
+        const running = new Promise<void>((resolve) => (over = resolve));
+        letGo.push(() => over());
+        const job = await jobTurn("j1", () => running);
+        await chatState().stop();
+        expect(chatState().streaming).toBe(false);
+        vi.mocked(replaceTimeline).mockClear();
+
+        expect(await chatState().undoRestore()).toBe(false);
+        expect(replaceTimeline).not.toHaveBeenCalled();
+        expect(chatState().restored).toMatchObject({ turnId: ids[1] });
+
+        over();
+        await tick();
+        expect(await chatState().undoRestore()).toBe(true);
+        expect(liveTimeline()).toEqual(tl("t3"));
+        expect(turnIds()).toEqual([...ids, job]);
+      });
+
+      // "Continue" under a reply cut at its length limit (art-daddy/artdaddy#247) is held the same way. It was pressed for
+      // the reply the restore left last; once Undo restore has brought the hidden turns back that reply is not the last
+      // any more, and a press taken during the wait would have put the rest of it after them.
+      describe("Continue under a reply cut at its length limit", () => {
+        /** "one" is cut at its length limit, "two" and "three" follow, the chat goes back to before "two", and Undo
+         *  restore starts and waits; Continue, pressed during the wait, is not taken. */
+        async function pressedDuringTheWait() {
+          await chatState().send("one");
+          useEditor.setState({ timeline: tl("t1") });
+          emit("text", { text: "The plan: the hook, then", finish_reason: "max_output_tokens" });
+          emit("turn_done", sessionState());
+          await flush();
+          await say("two", tl("t2"));
+          await say("three", tl("t3"));
+          const ids = turnIds();
+          await chatState().restoreTo(ids[1]);
+          expect(turnToContinue(chatState().turns)?.id).toBe(ids[0]);
+          let putBack!: (written: boolean) => void;
+          const outcome = new Promise<boolean>((resolve) => (putBack = resolve));
+          vi.mocked(replaceTimeline).mockImplementationOnce(async (_store, timeline) => {
+            const written = await outcome;
+            if (written) useEditor.setState({ timeline });
+            return written;
+          });
+          const undoing = chatState().undoRestore();
+          letGo.push(async () => {
+            putBack(false);
+            await undoing.catch(() => undefined);
+          });
+          expect(vi.mocked(replaceTimeline).mock.lastCall?.[1]).toEqual(tl("t3")); // it is waiting
+          h.runnerStart.mockClear();
+
+          await chatState().continueReply();
+          expect(h.runnerStart).not.toHaveBeenCalled();
+          expect(turnIds()).toEqual(ids);
+          return { ids, putBack, undoing };
+        }
+
+        it("is not taken during the wait; once the hidden turns are back it is not on offer", async () => {
+          const { ids, putBack, undoing } = await pressedDuringTheWait();
+          putBack(true);
+          expect(await undoing).toBe(true);
+          expect(liveTimeline()).toEqual(tl("t3"));
+          expect(turnIds()).toEqual(ids);
+          expect(chatState().turns.map((t) => Boolean(t.undone))).toEqual([false, false, false]);
+          // The cut reply is not the last any more: Continue is not on offer, and a press now sends nothing.
+          expect(turnToContinue(chatState().turns)).toBeNull();
+          await chatState().continueReply();
+          expect(h.runnerStart).not.toHaveBeenCalled();
+        });
+
+        it("is taken when pressed again after a wait that did not put the timeline back, and moves the chat on", async () => {
+          const { ids, putBack, undoing } = await pressedDuringTheWait();
+          putBack(false);
+          expect(await undoing).toBe(false);
+          expect(chatState().restored).toMatchObject({ turnId: ids[1] });
+          expect(turnToContinue(chatState().turns)?.id).toBe(ids[0]);
+
+          await chatState().continueReply();
+          expect(h.runnerStart).toHaveBeenCalledTimes(1);
+          expect(chatState().turns.at(-1)).toMatchObject({
+            system: true,
+            userText: CONTINUE_PROMPT,
+          });
+          emit("text", { text: "the music last." });
+          emit("turn_done", sessionState());
+          await flush();
+          // Pressed, it is the person's: the way back is gone, on screen and on disk.
+          expect(chatState().restored).toBeNull();
+          expect(openFile().restore).toBeUndefined();
+          expect(await chatState().undoRestore()).toBe(false);
+          const hidden = chatState().turns.filter((t) => t.undone);
+          expect(hidden.map((t) => t.id)).toEqual(ids.slice(1));
+        });
+      });
+    });
   });
 });
 

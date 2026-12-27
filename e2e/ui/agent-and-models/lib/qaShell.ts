@@ -346,6 +346,11 @@ export class QaShell {
         return new Uint8Array(
           await readRange(p(), String(a.path), Number(a.offset) || 0, Number(a.maxBytes) || 0),
         );
+      case "file_record": {
+        const s = await fsp.stat(p(), { bigint: true }).catch(() => null);
+        if (!s?.isFile()) throw new Error(`${String(a.path)}: not a file (os error 2)`);
+        return `${s.size}:${s.mtimeNs}:${s.ctimeNs}:${s.dev}:${s.ino}`;
+      }
       case "probe_media_file": {
         const bytes = await readOrExplain(p(), String(a.path));
         const sha256 = createHash("sha256").update(bytes).digest("hex");

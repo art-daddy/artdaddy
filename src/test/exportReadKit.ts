@@ -7,6 +7,7 @@ import type { ClientToolContext } from "../tools/context";
 import { joinPath } from "../tools/store";
 import { brandRatio, endcardFile, watermarkFile } from "../timeline/branding";
 import { ctxApplyOp } from "../timeline/engine";
+import { AS_STORED_ENTRIES } from "../timeline/decodedFrames";
 import { MAKE_DEADLINE_MS, READ_DEADLINE_MS } from "../timeline/exportReads";
 import type { MemFs } from "./timelineKit";
 
@@ -56,7 +57,7 @@ export function readKindOf(
   }
   if (program !== "ffprobe") return null;
   if (has("stream_group=")) return "heif";
-  if (has("stream=width,height,pix_fmt")) return "frames";
+  if (has("stream=width,height,pix_fmt") || args.includes(AS_STORED_ENTRIES)) return "frames";
   if (has("format=nb_streams")) return "loop";
   if (has("format=duration") && has("csv=p=0")) return "endcard";
   const select = args.indexOf("-select_streams");
@@ -115,7 +116,10 @@ export async function answerRead(
     case "frames":
       return {
         code: 0,
-        stdout: JSON.stringify({ streams: [{ width: 1920, height: 1080, pix_fmt: "yuv420p" }] }),
+        stdout: JSON.stringify({
+          streams: [{ width: 1920, height: 1080, pix_fmt: "yuv420p" }],
+          frames: [{ width: 1920 }],
+        }),
         stderr: "",
       };
     case "audio":

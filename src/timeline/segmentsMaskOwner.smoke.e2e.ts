@@ -157,12 +157,13 @@ function graphs(p: RenderPlan): string[] {
 }
 /** What a command's graph does with its zooms: the masks it merges, the boxes their streams draw, the zooms it leaves on the geq. */
 const decisions = (graph: string) => ({
-  masks: graph.match(/\[leanpic\d+\]\[leanmask\d+\]alphamerge/g)?.length ?? 0,
+  masks: graph.match(/\[leanpic\d+\]\[leanfit\d+\]alphamerge/g)?.length ?? 0,
   boxes: graph
     .split(";")
     .filter((chain) => /\[leanmask\d+\]\s*$/.test(chain))
     .reduce((sum, chain) => sum + (chain.match(/drawbox=/g)?.length ?? 0), 0),
-  geq: graph.match(/gte\(X,\(W-/g)?.length ?? 0,
+  // a masked zoom keeps today's aperture geq too, off while the picture is the size its mask was drawn for (art-daddy/backlog#965): not counted here
+  geq: graph.match(/gte\(X,\(W-[^']*'(?!:enable='not\(eq\(w,)/g)?.length ?? 0,
 });
 
 const sequence = (args: readonly string[], seq: readonly string[], from = 0): number => {

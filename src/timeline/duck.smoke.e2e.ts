@@ -125,7 +125,7 @@ beforeAll(async () => {
   ]);
   // Music: one constant tone across the whole span.
   await ff(["-y", "-f", "lavfi", "-i", `sine=frequency=900:duration=${DUR}`, music]);
-});
+}, 180_000);
 
 afterAll(async () => {
   if (dir) await fsp.rm(dir, { recursive: true, force: true }).catch(() => undefined);

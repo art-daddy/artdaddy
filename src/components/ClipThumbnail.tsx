@@ -10,7 +10,7 @@ import {
   type ReactNode,
 } from "react";
 
-import { getUsage, subscribeUsage } from "../api/usage";
+import { getUsage, subscribeUsage, wordedNow } from "../api/usage";
 import { requestBillingScreen } from "../billing/returnLink";
 import {
   FREE_AI_PAUSED,
@@ -21,14 +21,15 @@ import {
   wordsToSay,
 } from "../lib/outOfCredits";
 import { resolveSourceUrl } from "../preview/resolve";
-import { onMediaDerived } from "../preview/mediaDerived";
-import { imageProxyRel, posterRel } from "../preview/proxyPaths";
+import { onMediaDerived, type MediaDerived } from "../preview/mediaDerived";
+import { imageProxyRel, posterRel, proxyKey, sourceFile } from "../preview/proxyPaths";
 import { kindOf, needsPreviewProxy } from "../media/formats";
 import type { Clip } from "../timeline/model";
 import { joinWords } from "../timeline/wordJoin";
-import { INTERNAL_DIR, type ProjectStoreAccess } from "../tools/store";
+import { INTERNAL_DIR, joinPath, type ProjectStoreAccess } from "../tools/store";
 import { wordsForThePerson } from "./jobNoteSummary";
 import { saysNotEnoughCredits } from "./NotEnoughCreditsLink";
+import { useRefusalWording } from "./useRefusalWording";
 
 /** library/<id>.<ext> -> internals/cache/thumbnails/<id>.jpg (or null if the source
  *  isn't a library clip). Falls back to the generated poster when absent. */
@@ -36,6 +37,23 @@ function thumbPath(source: string): string | null {
   const m = /(?:^|[\\/])library[\\/]([^\\/]+)\.[^.\\/]+$/i.exec(source);
   if (!m) return null;
   return `${INTERNAL_DIR}/cache/thumbnails/${m[1]}.jpg`;
+}
+
+/** The picture of a clip whose file is `resolved`, or null while there is none. What the app makes is asked for by its
+ *  whole path: a relative one that is not there yet is looked up in the library too, which reads all of it. */
+async function pictureOf(store: ProjectStoreAccess, resolved: string): Promise<string | null> {
+  const made = (rel: string) => resolveSourceUrl(store, joinPath(store.projectDir, rel));
+  const thumb = thumbPath(resolved);
+  let u = thumb ? await made(thumb) : null;
+  // Imported clips have no library thumbnail — use the generated poster.
+  if (!u) u = await made(posterRel(resolved));
+  // A still the browser can draw is its own thumbnail; one it cannot (TIFF/HEIC), or an SVG,
+  // falls back to the generated PNG rather than showing nothing.
+  if (!u && kindOf(resolved) === "image")
+    u = await (needsPreviewProxy(resolved)
+      ? made(imageProxyRel(resolved))
+      : resolveSourceUrl(store, resolved));
+  return u;
 }
 
 function clipText(clip: Clip): string {
@@ -74,7 +92,8 @@ export function usePlansOpen(): boolean {
 /** What a clip whose generation failed for `reason` says of a refusal for credits, where paid plans are open: the case in
  *  the words the other surfaces use (`headline`), and the whole of what the person is told (`told`). The case is the one
  *  the refusal was written for, as the job note and the tool card say it (credit limit reached, free AI paused for
- *  everyone, out of credits), never the case of the moment; or not enough credits for this request. Null for any other
+ *  everyone, out of credits), never the case of the moment; or not enough credits for this request. What the person is
+ *  told is what a refusal made now says, with the way to get more for now (art-daddy/backlog#1001). Null for any other
  *  failure, or where paid plans are closed. */
 export function creditRefusal(
   reason: string | undefined,
@@ -87,7 +106,7 @@ export function creditRefusal(
   const said = notEnough ? NOT_ENOUGH_HEADLINE : (outOfCreditsHeadline(reason) ?? OUT_OF_CREDITS);
   return {
     headline: said === FREE_AI_PAUSED ? PAUSED_HEADLINE : said,
-    told: notEnough ? words : (wordsToSay(reason) ?? said),
+    told: notEnough ? words : (wordsToSay(wordedNow(reason)) ?? said),
   };
 }
 
@@ -109,6 +128,8 @@ export function CreditRefusedClip({
   /** The controls the clip keeps, given what the refusal says (null when it says nothing) to draw over themselves. */
   children?: (said: ReactElement | null) => ReactNode;
 }) {
+  // What the person is told is worded for the billing state now, so the clip says it again as that arrives.
+  useRefusalWording();
   const refusal = creditRefusal(reason, usePlansOpen());
   if (!refusal)
     return (
@@ -166,16 +187,6 @@ export function ClipThumbnail({
   const source = typeof clip.media_ref === "string" ? clip.media_ref : "";
   const isText = kind === "text" || clip.kind === "text";
   const [url, setUrl] = useState<string | null>(null);
-  const [attempt, setAttempt] = useState(0);
-
-  // The poster is generated in the background, so a clip placed (or a library tile shown)
-  // before it finishes resolves to nothing and would keep its placeholder forever. Listen
-  // only while there is nothing to show: once resolved, this unsubscribes and a burst of
-  // other assets finishing costs it nothing.
-  useEffect(() => {
-    if (url) return;
-    return onMediaDerived(() => setAttempt((n) => n + 1));
-  }, [url]);
 
   useEffect(() => {
     if (!store || isText || !source) {
@@ -183,28 +194,45 @@ export function ClipThumbnail({
       return;
     }
     let alive = true;
-    void (async () => {
-      // A clip stores a bare library id: it has no extension for the thumbnail /
-      // image regexes, and hashes to a poster key no generator wrote. Resolve it to
-      // the real path first so all three lookups see `…/library/<id>.<ext>`.
-      const resolved = (await store.resolveRef(source)) ?? source;
-      const thumb = thumbPath(resolved);
-      let u = thumb ? await resolveSourceUrl(store, thumb) : null;
-      // Imported clips have no library thumbnail — use the generated poster.
-      if (!u) u = await resolveSourceUrl(store, posterRel(resolved));
-      // A still the browser can draw is its own thumbnail; one it cannot (TIFF/HEIC), or an SVG,
-      // falls back to the generated PNG rather than showing nothing.
-      if (!u && kindOf(resolved) === "image")
-        u = await resolveSourceUrl(
-          store,
-          needsPreviewProxy(resolved) ? imageProxyRel(resolved) : source,
-        );
-      if (alive) setUrl(u);
-    })();
+    let looking = false;
+    let file = sourceFile(source); // the file the clip names, as the last look found it
+    let shown = ""; // the file whose picture is on screen, by its artifacts' key
+    let heard: MediaDerived[] = []; // news that came during a look: whose it is, that look tells
+    const mine = (news: MediaDerived): boolean =>
+      (news.file === file || news.refs.includes(source)) && proxyKey(news.source) !== shown;
+    const look = async (): Promise<void> => {
+      looking = true;
+      heard = [];
+      try {
+        // A clip stores a bare library id: it has no extension for the thumbnail /
+        // image regexes, and hashes to a poster key no generator wrote. Resolve it to
+        // the real path first so all three lookups see `…/library/<id>.<ext>`.
+        const resolved = (await store.resolveRef(source)) ?? source;
+        file = sourceFile(resolved);
+        const found = await pictureOf(store, resolved);
+        // A clip whose file was moved keeps the picture it has until the moved file has one.
+        if (alive && (found || !shown)) {
+          shown = found ? proxyKey(resolved) : "";
+          setUrl(found);
+        }
+      } finally {
+        looking = false;
+        if (alive && heard.some(mine)) void look();
+      }
+    };
+    // The poster is generated in the background, so a clip placed (or a library tile shown)
+    // before it finishes resolves to nothing and would keep its placeholder forever. It looks
+    // again at news of its OWN file only: a burst of other assets finishing costs it nothing.
+    const off = onMediaDerived((news) => {
+      if (looking) heard.push(news);
+      else if (mine(news)) void look();
+    });
+    void look();
     return () => {
       alive = false;
+      off();
     };
-  }, [store, source, isText, attempt]);
+  }, [store, source, isText]);
 
   // Media that does not exist yet still occupies the timeline, so the clip has to SAY so —
   // otherwise it reads as an ordinary clip that renders black.

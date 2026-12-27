@@ -25,6 +25,7 @@ import {
   estimateExport,
   estimateForDialog,
   extraMemoryPeaks,
+  FEW_EXPORTS,
   type ExportCalibration,
 } from "./exportOptions";
 import {
@@ -161,7 +162,8 @@ async function project(
 type Rig = Awaited<ReturnType<typeof project>>;
 
 /** Exports the project once, to the end, and learns its run as the queue learns a finished run it watched: what the job says it was, a time, a
- *  file and a peak. */
+ *  file and a peak. Learned as FEW_EXPORTS such runs would be, so the time a person reads is sure too (art-daddy/backlog#366): one run is
+ *  a rough guess to the person, exportOptions.test.ts and estimatePace.test.ts. */
 async function exportAndLearn(
   t: Rig,
   name: string,
@@ -175,14 +177,15 @@ async function exportAndLearn(
   expect((await whenExportEnds(started.job_id))?.state).toBe("done");
   await whenExportsSettle();
   await whenExportTelemetrySettles();
-  useExportJob.getState().rememberCalibration({
-    ...descriptor,
-    elapsedSeconds: 600,
-    finalBytes: 50_000_000,
-    memoryBytes: 1_500_000_000,
-    temporaryBytes: 0,
-    timing: "watched",
-  });
+  for (let run = 0; run < FEW_EXPORTS; run++)
+    useExportJob.getState().rememberCalibration({
+      ...descriptor,
+      elapsedSeconds: 600,
+      finalBytes: 50_000_000,
+      memoryBytes: 1_500_000_000,
+      temporaryBytes: 0,
+      timing: "watched",
+    });
   return { spec, descriptor };
 }
 
@@ -311,7 +314,7 @@ describe("a long slideshow below 4 frames a second is today's streamed export", 
     const { workload, output } = descriptor;
     const history = useExportJob.getState().calibrations;
     expect(descriptor.engine, "the door's export: the streamed engine").toBe("partition-pipes-v1");
-    expect(dialogCalibrationEngine(workload, output, "fast", { chip: "amd" })).toBe(
+    expect(dialogCalibrationEngine(workload, output, "fast", { chip: "amd" }, FAST.quality)).toBe(
       descriptor.engine,
     );
     expect(estimateForDialog(workload, FAST, history, { chip: "amd" })).toMatchObject({
