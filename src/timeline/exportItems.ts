@@ -58,6 +58,7 @@ import {
   retryOf,
   safeName,
   stagingPathFor,
+  type AsAdmitted,
   type RenderPlan,
 } from "./render";
 
@@ -299,8 +300,8 @@ export interface ClipAgain {
 
 /** How a failed export is started again (render.ts retryOf): the rung it failed at and the one to start at, the processor
  *  after the graphics chip failed it, 0.27.0's recipe, without segments (an export that was drawn in them, exportQueue.ts
- *  `startsUnsegmented`), the frugal command, the attempt it continues, and for one clip of a call, that clip. Never a tool
- *  argument. */
+ *  `startsUnsegmented`), the frugal command, the attempt it continues, for one clip of a call, that clip, and what the
+ *  whole timeline's export was admitted with. Never a tool argument. */
 export interface Retrying {
   from: Rung;
   minRung: Rung;
@@ -312,6 +313,7 @@ export interface Retrying {
   clip?: ClipAgain;
   /** A Try again the person asked for, or the app's own restart of one: a file already at its destination is never replaced. */
   noReplace?: true;
+  held?: AsAdmitted;
 }
 
 /** What one call's timeline was loaded as, for its clips' renders. */

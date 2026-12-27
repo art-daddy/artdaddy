@@ -313,6 +313,11 @@ const NOT_THE_PERSONS: Readonly<Record<string, readonly string[]>> = {
     "on the memory-light route",
     "the export was moved to another folder too many times; choose a folder and export again",
   ],
+  "why the app did not start a failed export again: the card keeps that export's own failure": [
+    "restart sources changed: a file this export reads is not what its first attempt read",
+    "the branding this export would carry changed after it began, so it was not started again by itself",
+    "the file at the chosen name changed after this export began, so it was not started again by itself",
+  ],
 };
 
 interface Said {
