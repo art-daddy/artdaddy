@@ -970,8 +970,8 @@ async function inspectMedia(
 /** The loudness a clip is heard at, beside the source's. A clip's sound is the audio clip itself,
  *  or for a video clip the audio clip placement split from it (same link group and media). A
  *  constant volume moves every figure by the same dB; a keyframed one is reported, not applied.
- *  Audio effects and track mixing are not included. */
-function withClipGain(l: Loudness, timeline: Timeline | null, clip: Clip | null): Result {
+ *  Audio effects and track mixing are not included. The eval's stand-in applies it too (eval/loudness.ts). */
+export function withClipGain(l: Loudness, timeline: Timeline | null, clip: Clip | null): Result {
   if (!timeline || !clip) return { ...l };
   let sound: Clip | null = clip.kind === "audio" ? clip : null;
   if (!sound && clip.link_group)

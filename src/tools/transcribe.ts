@@ -132,6 +132,7 @@ import {
 } from "./whisperFacts";
 import { adoptTurn, lookWhisper, WordsWait } from "./workGate";
 import { reportAppError, reportTranscription } from "../api/appEvents";
+import { scrubPrivateText } from "../api/privateText";
 import { beginSessionActivity } from "../observability/crashWatch";
 import { recordFact, type ModelFact } from "../lib/localFacts";
 import { settledWithin } from "../lib/settledWithin";
@@ -1084,10 +1085,11 @@ class AttemptFailure extends Error {
 /** One app_error per kind of failure per session; only the reason leaves the machine. */
 const reportedDownloadFailures = new Set<string>();
 function reportModelDownloadFailure(reason: string): void {
-  const kind = reason.replace(/\d+/g, "N").slice(0, 100);
+  const why = scrubPrivateText(reason);
+  const kind = why.replace(/\d+/g, "N").slice(0, 100);
   if (reportedDownloadFailures.has(kind)) return;
   reportedDownloadFailures.add(kind);
-  reportAppError(`speech_model_download_failed: ${reason.slice(0, 160)}`);
+  reportAppError(`speech_model_download_failed: ${why.slice(0, 160)}`);
 }
 
 /** Wait `ms`, or end at once with `message()` when the install is cancelled. */

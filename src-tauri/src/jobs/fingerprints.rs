@@ -49,6 +49,15 @@ pub(super) fn stamp(path: &Path) -> Result<Stamp, String> {
   platform::stamp(&file, metadata.len())
 }
 
+/// The stamp of the file at `path` as one string, for what the page keeps of a file (`file_record`). Refused where the file
+/// system keeps no change time (Windows then answers 0): a rewrite that puts the write time back would leave such a stamp
+/// as it was.
+pub(super) fn record(path: &Path) -> Result<String, String> {
+  let Stamp { size, written, changed, volume, file } = stamp(path)?;
+  if changed == 0 { return Err("the file system keeps no change time".into()); }
+  Ok(format!("{size}:{written}:{changed}:{volume}:{file}"))
+}
+
 #[cfg(windows)]
 mod platform {
   use super::Stamp;

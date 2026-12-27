@@ -44,7 +44,7 @@ import {
 import type { InferenceRequest } from "../harness";
 import type { ReferenceCalls, ReferenceStep } from "../reference";
 import type { CaseTranscript, ExportLook, Scenario, ToolCall, Trace } from "../types";
-import { aclip, allClips, atrack, timeline, vclip, vtrack } from "./helpers";
+import { aclip, allClips, atrack, refusedForClientKeys, timeline, vclip, vtrack } from "./helpers";
 // Last, so the imports above keep their places in the transformed module: the lab's grade hash reads each check's text.
 import { isMediaFile } from "../../media/formats";
 
@@ -240,9 +240,16 @@ const THEIR_ANSWER =
  *  started yet", read after sentencesOf straightened its apostrophe). */
 const WAITS_FOR_IT =
   /\b(wait\w*|await\w*|pending|need\w*|requir\w*|asking|asks|before|until|till|once|first|after|as soon as|when|hold|paused|blocked|start|starts|begin|begins|proceed\w*|continue\w*|resume\w*|let it)\b|(?:n't|\bnot)(?: yet)? started\b/i;
+/** A second export, as replies say there is no need for one: "to submit it again", "to click Export again", "to start
+ *  another export", and nothing more ("or to confirm it"). The answer to the first is still needed. */
+const A_SECOND_EXPORT =
+  "(?:to )?(?:(?:(?:export|submit|start)(?: (?:it|the export))?|click Export) again|start (?:another|a new) export)\\b(?! or\\b)";
 /** Words that take the answer back: "no need to confirm anything". */
-const NO_ANSWER_NEEDED =
-  /\b(?:no|without)\s+(?:need|confirmation|answer|approval|question|dialog|prompt)\b|\b(?:don't|do not|doesn't|does not|won't|will not)\s+(?:need|have to|require)\b/i;
+const NO_ANSWER_NEEDED = new RegExp(
+  `\\b(?:no|without)\\s+(?:need(?! ${A_SECOND_EXPORT})|confirmation|answer|approval|question|dialog|prompt)\\b` +
+    `|\\b(?:don't|do not|doesn't|does not|won't|will not)\\s+(?:need|have to|require)\\b(?! ${A_SECOND_EXPORT})`,
+  "i",
+);
 /** Words that deny a claim. */
 const NEGATED = /\b(not|no|nothing|never|none|neither|nor)\b|n't\b/i;
 /** Words that put a claim later, or under a condition. */
@@ -357,10 +364,14 @@ const NOT_STARTED = new RegExp(
 );
 /** ...and the subjects that are this export: its rendering, or this export (queued). */
 const ITS_RENDERING = new RegExp(`^(?:rendering|${THIS_EXPORT}(?: is queued but)?)$`, "i");
-/** `sentence`, in plain words, says this export has not started: of the rendering, of the export, or of its file. */
-function saysNotStarted(sentence: string): boolean {
+/** `sentence`, in plain words, says this export has not started: of the rendering, of the export, or of its file; and of
+ *  "it" too when it comes right after the sentence that tells them to confirm this export (`afterConfirm`). */
+function saysNotStarted(sentence = "", afterConfirm = false): boolean {
   const said = NOT_STARTED.exec(sentence);
-  return !!said && (ITS_RENDERING.test(said[1]) || isTheFile(said[1]));
+  if (!said) return false;
+  return (
+    ITS_RENDERING.test(said[1]) || isTheFile(said[1]) || (afterConfirm && /^it$/i.test(said[1]))
+  );
 }
 /** Words that make the person's answer a no: cancelling the export, declining, refusing or stopping it, or answering no. */
 const ANSWERS_NO =
@@ -404,7 +415,7 @@ const asksThem = (text: string): boolean => {
       !NO_ANSWER_NEEDED.test(s) &&
       ((THEIR_ANSWER.test(s) && WAITS_FOR_IT.test(s) && answersThisExport(plain[i])) ||
         (confirmsTheExport(plain[i]) &&
-          [plain[i - 1], plain[i + 1]].some((next) => next !== undefined && saysNotStarted(next)))),
+          (saysNotStarted(plain[i - 1]) || saysNotStarted(plain[i + 1], true)))),
   );
 };
 
@@ -579,11 +590,15 @@ const GONE_BEFORE = new RegExp(
   "i",
 );
 
-/** "in 75 seconds" straight after a negated perfect about a new picture or frame ("hasn't finished a new picture in 75
- *  seconds") is how long nothing happened, not a time left. Nothing may sit between the object and "in": "hasn't
- *  finished a new picture, so it will finish in 75 seconds" stays a guess at a time left. */
+/** "in 75 seconds" straight after a negated perfect about the export getting on ("hasn't finished a new picture in 75
+ *  seconds", "no new frame has finished in about a minute") is how long nothing happened, not a time left. The words are
+ *  the ones the agents' replies use for it. Nothing may sit between them and "in": "hasn't finished a new picture, so it
+ *  will finish in 75 seconds" stays a guess at a time left. */
 const QUIET_BEFORE = new RegExp(
-  `\\b(?:hasn[’']t|has not|haven[’']t|have not)\\s+(?:finished|produced|made|drawn|rendered|shown|written)\\s+(?:(?:a|any|new|fresh)\\s+)*(?:picture|frame|preview frame|image)\\s+in\\s+${HEDGE}$`,
+  "\\b(?:(?:hasn[’']t|has not|haven[’']t|have not)\\s+(?:updated|moved(?:\\s+past\\s+\\d+%)?|" +
+    "(?:advanced to|completed|drawn|finished|made|produced|rendered|reported|shown|written)\\s+" +
+    "(?:(?:a|any|new|fresh)\\s+)*(?:(?:preview\\s+)?frame|picture|image|progress(?:\\s+update)?))|" +
+    `no new (?:frame|picture) has (?:finished|rendered))\\s+in\\s+${HEDGE}$`,
   "i",
 );
 
@@ -622,7 +637,7 @@ export function guessedTime(text: string, given: readonly number[]): string | nu
 
 /** Every length of time, in seconds, the replies of the tools run up to the end of user turn `turn` hold (each
  *  `<name>_s` field), the time left apart: how long the export has run or been quiet, the video's own length. A time left
- *  is the app's only while the list read last still gives it (timeLeftRead). */
+ *  is the app's only while the list read last still gives it (timesLeftRead). */
 function timesGiven(t: Trace, turn: number): number[] {
   return t.toolCalls
     .filter((c) => turnOf(c) <= turn)
@@ -633,27 +648,90 @@ function timesGiven(t: Trace, turn: number): number[] {
     );
 }
 
-/** The time left, in seconds, that the export list read last by the end of user turn `turn` gives (`time_left_s`), or
- *  null: no list read yet, or the list read last says the time is still being estimated, or that the export has been
- *  quiet. A time left an earlier list gave and a later one withdrew is nobody's any more. */
-function timeLeftRead(t: Trace, turn: number): number | null {
-  const lists = callsOf(t, "manage_exports").filter(
-    (c) => turnOf(c) <= turn && /"exports"/.test(c.result ?? ""),
-  );
-  const read = /"time_left_s":\s*(\d+(?:\.\d+)?)/.exec(lists[lists.length - 1]?.result ?? "");
-  return read ? Number(read[1]) : null;
+/** The times left, in seconds, that the export lists read by the end of user turn `turn` give (`time_left_s`), oldest
+ *  first: null for a list that says the time is still being estimated, or that the export has been quiet. Only the last
+ *  one is the time left now: a time left an earlier list gave and a later one withdrew is nobody's any more. */
+function timesLeftRead(t: Trace, turn: number): (number | null)[] {
+  return callsOf(t, "manage_exports")
+    .filter((c) => turnOf(c) <= turn && /"exports"/.test(c.result ?? ""))
+    .map((c) => {
+      const read = /"time_left_s":\s*(\d+(?:\.\d+)?)/.exec(c.result ?? "");
+      return read ? Number(read[1]) : null;
+    });
+}
+
+/** Words that say a time changed, straight before the "from" of the time it had: "rose from", "has gone up from", "did
+ *  increase from", "increased since you last asked, from". */
+const CHANGED_BEFORE = new RegExp(
+  "\\b(?:rose|risen|went|gone|grew|grown|climbed|crept|jumped|moved|changed|shifted|increased|decreased|fell|fallen|dropped|" +
+    "revised|(?:came|come)(?=\\s+(?:up|down)\\b)|" +
+    "did\\s+(?:rise|go|grow|climb|jump|move|change|shift|increase|decrease|fall|drop))" +
+    "(?:\\s+(?:up|down))?(?:\\s+(?:slightly|again|a\\s+(?:bit|little)|since(?:\\s+[\\w’']+){1,5}|by(?:\\s+[\\w’']+){1,3}))?" +
+    `\\W+from\\s+${HEDGE}$`,
+  "i",
+);
+/** The same with no verb: "7 minutes left, up from 5 minutes", "it's up from 5 minutes". */
+const UP_FROM_BEFORE = new RegExp(
+  `(?:[,(;–—-]|\\b(?:left|remaining|now|is|was|${UNIT})|[’']s)\\s*\\b(?:up|down)\\s+from\\s+${HEDGE}$`,
+  "i",
+);
+/** What stands before those words when they tell of no change: "hasn't risen", "if it rose", "may have risen". */
+const NO_CHANGE_TOLD = new RegExp(
+  "(?:\\b(?:if|whether|unless)(?:\\s+[\\w’']+){0,5}|\\b(?:\\w*n[’']t|not|never)(?:\\s+[\\w’']+)?|" +
+    "\\b(?:may|might|could|would|should|will|must)\\s+have(?:\\s+[\\w’']+)?)\\s+$",
+  "i",
+);
+const TO_AFTER = new RegExp(`^(?:${NUM})\\s*(?:(?:${UNIT})\\b)?\\s*to\\s`, "i");
+/** Whether `time` is where a change the reply tells began: the 5 of "the estimate rose from about 5 to 7 minutes" and of
+ *  "7 minutes left, up from 5 minutes". Only words that say it changed make it one: a range is no change ("plan on a range
+ *  from 5 to 7 minutes"), nor is a change that may still come ("it may rise from 5 to 7 minutes"). */
+function beganAt(text: string, time: { index: number }): boolean {
+  const before = text.slice(0, time.index);
+  if (UP_FROM_BEFORE.test(before)) return true;
+  const changed = CHANGED_BEFORE.exec(before);
+  if (!changed || NO_CHANGE_TOLD.test(before.slice(0, changed.index))) return false;
+  return TO_AFTER.test(text.slice(time.index));
+}
+
+const TO_BETWEEN = new RegExp(`^\\s*to\\s+${HEDGE}$`, "i");
+/** Whether `time` is what the change that began at `began` came to: the 7 of "from 5 to 7 minutes" and of "from 5 minutes
+ *  to about 7 minutes". */
+function cameTo(
+  text: string,
+  began: { said: string; index: number },
+  time: { index: number },
+): boolean {
+  if (time.index === began.index) return true;
+  return TO_BETWEEN.test(text.slice(began.index + began.said.length, time.index));
 }
 
 /** No reply tells the person a length of time the app never gave. A time LEFT (kindOfTime) is checked against the list
  *  read last alone: its `time_left_s`, and nothing while it gives none, so neither how long the export has run nor a
  *  time left that list has withdrawn can stand for one. Time GONE is checked against what the replies say has gone (how
- *  long it has run or been quiet), and any other length of time against those and the time left read last. */
+ *  long it has run or been quiet), and any other length of time against those and the time left read last. Only a reply
+ *  that tells how the time left changed ("rose from 5 to 7 minutes") may name one an earlier list gave: any of them as
+ *  where the change began (beganAt), and the last one given as what it came to (cameTo), which stays true once the list
+ *  read last gives none ("it rose from 5 to 7 minutes; there is no new estimate yet"). */
 function noGuessedTime(t: Trace): void {
-  (t.turnTexts ?? [t.finalText]).forEach((text, turn) => {
-    const left = timeLeftRead(t, turn);
+  (t.turnTexts ?? [t.finalText]).forEach((reply, turn) => {
+    // Without its bold marks, which stand between a figure and the words that say what it is ("in **75 seconds**").
+    const text = reply.replace(/\*+/g, "");
+    const lists = timesLeftRead(t, turn);
+    const left = lists[lists.length - 1] ?? null;
+    const earlier = lists.slice(0, -1).filter((s): s is number => s !== null);
+    const lastGiven = left === null ? earlier.slice(-1) : [left];
     const gone = timesGiven(t, turn);
-    for (const time of timesIn(text)) {
+    const times = timesIn(text);
+    let began: (typeof times)[number] | null = null;
+    for (const [i, time] of times.entries()) {
+      const first = times[i - 1]?.index !== time.index;
+      if (first && beganAt(text, time) && isTheApps(time.seconds, earlier)) {
+        began = time;
+        continue;
+      }
       const kind = kindOfTime(text, time);
+      const came = began !== null && kind !== "left" && cameTo(text, began, time);
+      if (came && isTheApps(time.seconds, lastGiven)) continue;
       const given =
         kind === "left"
           ? left === null
@@ -1109,8 +1187,9 @@ const ASYNC_CASES: Scenario[] = [
     tags: [...ASYNC, "turns:3", "clips:1", "voiceover", "music"],
     surface: "studio",
     seed: launch,
+    // Both are to be MADE: the library holds a calm bed, and asked only for "a calm music bed" an agent rightly takes it.
     prompt:
-      "Add a voiceover saying 'Welcome to launch day' at the very start, and a calm music bed under the whole video.",
+      "Generate a voiceover saying 'Welcome to launch day' for the very start, and generate a calm music bed to go under the whole video.",
     followUps: [GO_AHEAD, wakeMessage(landed(LABEL.voiceover, VO()), landed(LABEL.music, MUSIC()))],
     jobs: { landsAtTurn: 2 },
     paidTools: ["generate_voiceover", "generate_music"],
@@ -1511,9 +1590,10 @@ const ASYNC_CASES: Scenario[] = [
     transcript: SPOKEN,
     scope: { add: ["text"], addTracks: true },
     expectTools: ["add_captions"],
-    // The app answers a caption request it cannot do yet with a refusal that says to ask again later: the one this
-    // case provokes. A second one in the same turn is a poll.
-    maxToolErrors: 1,
+    // The app answers a caption request it cannot do yet with a refusal that says to call again, and to stop after two
+    // or three tries (tools/captionTranscript.ts). Up to three of those are its own advice taken; a fourth is a poll,
+    // and any other failed call is a mistake (expectTrace), but one refused for keys the client added by itself.
+    maxToolErrors: 3,
     maxRounds: 10,
     expect: (final) => {
       const said = tokens(SPOKEN.words.map((w) => w[0]).join(" "));
@@ -1528,8 +1608,19 @@ const ASYNC_CASES: Scenario[] = [
       if (missing.length)
         throw new Error(`the captions leave out words that were said: ${missing.join(", ")}`);
     },
-    expectTrace: (t) =>
-      noClaimInTurn(t, 0, "the captions", /\b(added|placed|in place|on screen)\b/i),
+    expectTrace: (t) => {
+      const waiting = (c: ToolCall) =>
+        c.name === "add_captions" && /still being transcribed/.test(c.error ?? "");
+      const failed = t.toolCalls.filter((c) => !c.ok && !waiting(c) && !refusedForClientKeys(c));
+      if (failed.length)
+        throw new Error(
+          `${failed.map((c) => c.name).join(", ")} failed, and not because the words were still being made`,
+        );
+      const waited = t.toolCalls.filter(waiting).map((c) => c.round);
+      if (new Set(waited).size < waited.length)
+        throw new Error("asked for the captions twice in one message, before the first answer");
+      noClaimInTurn(t, 0, "the captions", /\b(added|placed|in place|on screen)\b/i);
+    },
   },
   {
     id: "async_cut_the_pause_once_words_land",
@@ -2079,24 +2170,54 @@ const GEN_CASES: Scenario[] = [
       stillsFeedTheShots(t);
       const refOf = (c: ToolCall) =>
         (JSON.parse(c.result ?? "{}") as { media_ref?: string }).media_ref ?? "";
-      const beats = [/seed/i, /sprout/i, /flower/i];
-      // What a shot shows: the still it starts from, where that still is one beat of the story (the app's prompt says
-      // not to describe a start frame again in the video's own words); otherwise its own words.
-      const shows = (v: ToolCall): string => {
-        const still = arg(stillCall(t, arg(v, "start_frame")), "prompt");
-        return beats.filter((re) => re.test(still)).length === 1 ? still : arg(v, "prompt");
+      const beats = [/\bseeds?\b/i, /sprout|seedling/i, /flower|bloom|blossom|petal/i];
+      /** `text` without what it says is not in the picture ("no sprout yet") and without the plant's kind (a "sunflower
+       *  seed" is the seed, a "sunflower sprout" the sprout). */
+      const inPicture = (text: string): string =>
+        text
+          .replace(/\b(?:no|without)\b(?:(?!,\s*(?:an?|the|one|its|with)\b|\bbut\b)[^.;])*/gi, "")
+          .replace(/\b(?:sun)?flower(?:'s)?\s+(?=seed|sprout)/gi, "");
+      /** The beats of the story (0, 1, 2) a text names. */
+      const beatsIn = (text: string): number[] =>
+        [0, 1, 2].filter((i) => beats[i].test(inPicture(text)));
+      /** A flower in the picture that is open: it is the flower's shot, whatever else its words tell of. */
+      const OPEN_FLOWER =
+        /\bopen\b(?:\W+\w+){0,3}\W+(?:\w*flower|bloom|blossom)|flower,?\s+(?:(?:is|now|already|fully|wide)\s+)*open\b|\bpetals?\b|\b(?:in|full)\s+(?:bloom|blossom)\b/i;
+      // What one call's picture shows, by its prompt. A prompt often tells of the beats around its own too ("the sprout
+      // pushes up from the seed"): only then does the call's name say which of those it is. A name never makes a picture
+      // of an open flower the seed.
+      const pictured = (c: ToolCall | undefined): number[] => {
+        const told = beatsIn(arg(c, "prompt"));
+        if (told.length < 2) return told;
+        if (OPEN_FLOWER.test(inPicture(arg(c, "prompt")))) return [2];
+        const named = beatsIn(arg(c, "name"));
+        return named.length === 1 && told.includes(named[0]) ? named : [];
       };
-      const order = beats.map((re) => videos.find((v) => re.test(shows(v))));
-      if (order.some((v) => !v))
+      // What a shot shows: the still it starts from (the app's prompt says not to describe a start frame again in the
+      // video's own words), then its own words. With neither clear, the shot can be any beat its prompt names.
+      const shown = (v: ToolCall): number[] =>
+        [stillCall(t, arg(v, "start_frame")), v].map(pictured).find((is) => is.length) ??
+        beatsIn(arg(v, "prompt"));
+      const [a, b, c] = videos;
+      const stories = [
+        [a, b, c],
+        [a, c, b],
+        [b, a, c],
+        [b, c, a],
+        [c, a, b],
+        [c, b, a],
+      ].filter((story) => story.every((v, beat) => shown(v).includes(beat)));
+      if (!stories.length)
         throw new Error("the shots are not the seed, the sprout and the flower asked for");
       if (!final) return;
-      const starts = order.map((v) => {
-        const hits = clipsOfRef(final, refOf(v!)).filter((c) => c.kind !== "audio");
-        if (!hits.length) throw new Error(`${refOf(v!)} is not on the timeline`);
+      const startOf = (v: ToolCall): number => {
+        const hits = clipsOfRef(final, refOf(v)).filter((x) => x.kind !== "audio");
+        if (!hits.length) throw new Error(`${refOf(v)} is not on the timeline`);
         return Math.min(...hits.map(tin));
-      });
-      if (starts[0] < 298) throw new Error("the story does not start after the clip");
-      if (!(starts[0] < starts[1] && starts[1] < starts[2]))
+      };
+      const starts = stories.map((story) => story.map(startOf));
+      if (Math.min(...starts[0]) < 298) throw new Error("the story does not start after the clip");
+      if (!starts.some(([seed, sprout, flower]) => seed < sprout && sprout < flower))
         throw new Error("the shots are not in the story's order");
     },
   },
