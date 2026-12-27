@@ -161,13 +161,15 @@ python <wiki>/scripts/dispatch.py slot real-app --item <item> -- node --experime
 
 | Scenario | The edits | Checked on |
 | --- | --- | --- |
+| `probe-second-gap` | a reorder after a hand delete, a new gap behind one that grew, every picture moved to an empty main track | every new gap is named, exactly |
+| `probe-left-main` | a clip moved to an overlay track while a neighbour is pulled up in the same call, and the undo of it | the black it leaves is named |
+| `probe-slid` | a ripple delete, or an insert, before two gaps that only slide | no line |
 | `card`, `three-clips` | a hand delete, then shortening the last clip and moving only the next one up, with undo and redo | the line names the new gap's frames, seconds and neighbours; no line when nothing is left |
 | `remove-clips`, `trim`, `speed`, `add-and-move-right`, `library-delete` | the other ways to open a gap | as above; a longer gap says what it was |
 | `undo-redo` | undo and redo of an opening edit, a closing edit and a ripple delete | a line only when the step opens a gap |
 | `no-false-main`, `no-false-other-tracks` | ripple deletes, gaps that stayed, slid or got shorter, the space after the last clip, overlay, audio and title tracks | no line |
 | `covered` | a gap under a full, partial or hidden overlay, or a title | what is black and what another track shows |
 | `fps24`, `many-gaps` | a 24 fps project and a switch to 24 fps; more than five gaps at once | frames and seconds; five lines and a count |
-| `probe-second-gap` | a reorder after a hand delete (expected to fail until the reply names the new black), and review F1 and F2 (marked as known bugs) | the saved timeline, then the lines |
 
 The rules are run.mjs's: the real-app slot, nothing sent unless this run's app holds port 19787, the stand-in server,
 only free tools (and one library delete of media the run imported into its own project). It creates only

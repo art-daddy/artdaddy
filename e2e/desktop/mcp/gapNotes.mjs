@@ -13,7 +13,7 @@
 // projects named `sweep_qa339 …` only, checks before every edit that one of them is the open project, and removes what it
 // made through the app at the end (and what an interrupted earlier run left). The projects folder is the owner's.
 //
-// Output: reports/qa/mcp/gapnotes-<label>-<stamp>/report.json. Exit code 1 when a check failed that is not a known bug.
+// Output: reports/qa/mcp/gapnotes-<label>-<stamp>/report.json. Exit code 1 when a check failed.
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
@@ -54,11 +54,6 @@ const mediaDir = path.join(runDir, "media");
 mkdirSync(mediaDir, { recursive: true });
 const API_PORT = Number(process.env.ARTDADDY_QA_GAPS_API_PORT || 8393);
 const OURS = /^sweep_qa339_/;
-
-const REVIEW_F1 =
-  "review F1: a gap that grows lets the one-neighbour match absorb a second new gap, so the reply leaves it out";
-const REVIEW_F2 =
-  "review F2: moving every picture to a new main track leaves its gap unreported";
 
 const report = {
   lane: "e2e/desktop/mcp/gapNotes.mjs",
@@ -195,12 +190,6 @@ function context(s, app, client, state, files) {
       result.checks.push({ label: what, ok: !!ok, detail: String(detail ?? "") });
       console.log(`  ${ok ? "ok  " : "FAIL"} ${what}${detail !== "" ? ` — ${detail}` : ""}`);
       return !!ok;
-    },
-    knownBug(title, what, ok, detail = "") {
-      result.checks.push({ label: what, ok: !!ok, detail: String(detail ?? ""), knownBug: title });
-      console.log(
-        `  ${ok ? "PASS (known bug fixed? remove the mark)" : "xfail"} ${what}${detail ? ` — ${detail}` : ""} [${title}]`,
-      );
     },
     note(text) {
       result.notes.push(text);
@@ -357,6 +346,82 @@ const four = async (t) =>
 
 const scenarios = [
   {
+    name: "probe-second-gap",
+    what: "Black the first QA round found unnamed: a reorder after a hand delete, a second gap behind a grown one (review F1), every picture moved to an empty main track (review F2)",
+    async run(t) {
+      await t.project("probe reorder");
+      const [o, k, g, e] = await four(t);
+      await t.handDelete(k);
+      await t.edit("move the garden to the start and the opening after it", "move_clips", move([g, 0], [o, 150]), [t.line(300, 450, "5", [o, e])], [[300, 450]]);
+      await t.project("probe F1");
+      const [o2, k2, g2, e2] = await four(t);
+      await t.handDelete(k2);
+      await t.edit("move the garden past the end with a 1 s pause", "move_clips", move([g2, 630]), [t.line(150, 450, "10", [o2, e2], { was: 150 }), t.line(600, 630, "1", [e2, g2])], [[150, 450], [600, 630]]);
+      await t.project("probe F2"); // a new project has v1 (main, empty) and a1
+      await t.ok("add_track", { id: "v2", kind: "video", z: 1 });
+      const [p, q] = await t.place(
+        [
+          ["opening", 0, 30],
+          ["kitchen", 30, 30],
+        ],
+        "v2",
+      );
+      const out = await t.ok("move_clips", { moves: [{ clip_id: p, to_timeline_in: 0, to_track: "v1" }, { clip_id: q, to_timeline_in: 60, to_track: "v1" }] });
+      const spans = emptySpans(await t.saved(), "v1");
+      t.check("F2: the saved v1 has the gap 30-60", sameList(spans, [[30, 60]]), JSON.stringify(spans));
+      t.check("F2: the reply names it, exactly", sameList(gapLines(out), [t.line(30, 60, "1", [p, q], { track: "v1" })]), gapLines(out).join(" | ") || "(no gap line)");
+    },
+  },
+  {
+    name: "probe-left-main",
+    what: "Black left by a clip that moves off the main track while a neighbour is pulled up, in one move_clips call",
+    async run(t) {
+      await t.project("probe pull up");
+      const [o, k, g, e] = await four(t);
+      await t.handDelete(g);
+      await t.ok("add_track", { id: "v2", kind: "video", z: 1 });
+      await t.edit(
+        "kitchen to the overlay track, ending pulled up to 300",
+        "move_clips",
+        { moves: [{ clip_id: k, to_timeline_in: 900, to_track: "v2" }, { clip_id: e, to_timeline_in: 300 }] },
+        [t.line(150, 300, "5", [o, e])],
+        [[150, 300]],
+      );
+      await t.project("probe first clip");
+      const [a, b, c] = await three(t);
+      await t.handDelete(b);
+      await t.ok("add_track", { id: "v2", kind: "video", z: 1 });
+      await t.edit(
+        "opening to the overlay track, garden pulled up to 150",
+        "move_clips",
+        { moves: [{ clip_id: a, to_timeline_in: 900, to_track: "v2" }, { clip_id: c, to_timeline_in: 150 }] },
+        [t.line(0, 150, "5", [null, c])],
+        [[0, 150]],
+      );
+      await t.edit("undo that move (5 s of black where the garden was)", "undo", {}, [t.line(150, 300, "5", [a, c])], [[150, 300]]);
+    },
+  },
+  {
+    name: "probe-slid",
+    what: "No note when two gaps only slide (a ripple delete or an insert before both)",
+    async run(t) {
+      await t.project("probe ripple two gaps");
+      await t.place([
+        ["opening", 0, 100],
+        ["kitchen", 200, 50],
+        ["garden", 300, 100],
+      ]);
+      await t.edit("ripple delete the first clip", "ripple_delete", { track_id: t.track, start: 0, end: 100 }, [], [[0, 100], [150, 200]]);
+      await t.project("probe insert two gaps");
+      await t.place([
+        ["opening", 0, 100],
+        ["kitchen", 150, 100],
+        ["garden", 350, 100],
+      ]);
+      await t.edit("insert 5 s at the start", "insert_clips", { at: 0, entries: [{ media_ref: await t.media("ending"), duration: 150 }] }, [], [[250, 300], [400, 500]]);
+    },
+  },
+  {
     name: "card",
     what: "The card's case (eval seed): opening, kitchen, garden, ending; the person deletes the kitchen clip by hand; the agent shortens the ending, then moves only the garden clip up",
     async run(t, app) {
@@ -452,7 +517,7 @@ const scenarios = [
       await t.edit("redo the closing move (closes)", "redo", {}, [], []);
       await t.project("undo ripple");
       const [, r] = await three(t);
-      await t.edit("ripple delete the middle clip", "ripple_delete", { clip_id: r }, [], []);
+      await t.edit("ripple delete the middle clip", "ripple_delete", { clip_id: r, ranges: [{ start: 150, end: 300 }] }, [], []);
       await t.edit("undo the ripple delete", "undo", {}, [], []);
       await t.edit("redo the ripple delete", "redo", {}, [], []);
     },
@@ -477,7 +542,7 @@ const scenarios = [
     async run(t) {
       await t.project("ripple");
       const [, k] = await four(t);
-      await t.edit("ripple delete a middle clip", "ripple_delete", { clip_id: k }, [], []);
+      await t.edit("ripple delete a middle clip", "ripple_delete", { clip_id: k, ranges: [{ start: 150, end: 300 }] }, [], []);
       await t.project("stayed");
       const [o, k2, g, e] = await four(t);
       await t.edit("make the gap", "remove_clips", { clip_ids: [k2] }, [t.line(150, 300, "5", [o, g])], [[150, 300]]);
@@ -489,7 +554,7 @@ const scenarios = [
       await t.project("slid");
       const [a, b, c, d] = await four(t);
       await t.edit("make a later gap", "remove_clips", { clip_ids: [c] }, [t.line(300, 450, "5", [b, d])], [[300, 450]]);
-      await t.edit("ripple delete before it (the gap slides)", "ripple_delete", { clip_id: a }, [], [[150, 300]]);
+      await t.edit("ripple delete before it (the gap slides)", "ripple_delete", { clip_id: a, ranges: [{ start: 0, end: 150 }] }, [], [[150, 300]]);
       await t.project("after last");
       const [, b2, c2] = await three(t);
       await t.edit("remove the last clip", "remove_clips", { clip_ids: [c2] }, [], []);
@@ -599,43 +664,6 @@ const scenarios = [
       await t.edit("shorten five", "set_clip_properties", { clip_ids: ids.slice(0, 5), duration: 30 }, first(ids, 5), spans(5));
     },
   },
-  {
-    name: "probe-second-gap",
-    what: "Beyond the brief: edits that leave a gap the reply may not name (review F1, F2; a reorder after a hand delete)",
-    async run(t) {
-      await t.project("probe reorder");
-      const [o, k, g, e] = await four(t);
-      await t.handDelete(k);
-      const out = await t.ok("move_clips", move([g, 0], [o, 150]));
-      const spans = emptySpans(await t.saved(), t.track);
-      t.note(`move garden to the start: saved main-track gaps ${JSON.stringify(spans)}; reply gap lines: ${gapLines(out).join(" | ") || "(none)"}`);
-      t.check("reorder: the saved timeline has 5 s of black before the ending", sameList(spans, [[300, 450]]), JSON.stringify(spans));
-      // Frames 300-450 showed the garden before this move; the one-neighbour match reads them as the old gap slid.
-      t.check("reorder: the reply names the new black at 300-450", gapLines(out).some((l) => l.includes("frames 300-450")), gapLines(out).join(" | ") || "(no gap line)");
-      await t.project("probe F1");
-      const [o2, k2, g2, e2] = await four(t);
-      await t.handDelete(k2);
-      const out2 = await t.ok("move_clips", move([g2, 630]));
-      const spans2 = emptySpans(await t.saved(), t.track);
-      t.note(`move garden past the end with a 1 s pause: saved gaps ${JSON.stringify(spans2)}; reply: ${gapLines(out2).join(" | ") || "(none)"}`);
-      t.check("F1: the saved timeline has both gaps 150-450 and 600-630", sameList(spans2, [[150, 450], [600, 630]]), JSON.stringify(spans2));
-      t.check("F1: the longer gap is named", gapLines(out2).includes(t.line(150, 450, "10", [o2, e2], { was: 150 })), gapLines(out2).join(" | "));
-      t.knownBug(REVIEW_F1, "F1: the new 1 s gap 600-630 is named too", gapLines(out2).some((l) => l.includes("frames 600-630")), gapLines(out2).join(" | "));
-      await t.project("probe F2"); // a new project has v1 (main, empty) and a1
-      await t.ok("add_track", { id: "v2", kind: "video", z: 1 });
-      const [p, q] = await t.place(
-        [
-          ["opening", 0, 30],
-          ["kitchen", 30, 30],
-        ],
-        "v2",
-      );
-      const out3 = await t.ok("move_clips", { moves: [{ clip_id: p, to_timeline_in: 0, to_track: "v1" }, { clip_id: q, to_timeline_in: 60, to_track: "v1" }] });
-      const spans3 = emptySpans(await t.saved(), "v1");
-      t.check("F2: the saved v1 has the gap 30-60", sameList(spans3, [[30, 60]]), JSON.stringify(spans3));
-      t.knownBug(REVIEW_F2, "F2: the reply names it", gapLines(out3).some((l) => l.includes("frames 30-60")), gapLines(out3).join(" | ") || "(no gap line)");
-    },
-  },
 ];
 
 let portVerifiedFor = null;
@@ -664,11 +692,9 @@ async function runScenario(s, app, client, state, files) {
   record(`mcp gapnotes: ${s.name}`, t.result.ms);
   t.result.status = t.result.notRun
     ? "not run"
-    : t.result.error || t.result.checks.some((c) => !c.ok && !c.knownBug)
+    : t.result.error || t.result.checks.some((c) => !c.ok)
       ? "fail"
-      : t.result.checks.some((c) => !c.ok && c.knownBug)
-        ? "expected failure"
-        : "pass";
+      : "pass";
   report.scenarios.push(t.result);
   console.log(`  ${t.result.status.toUpperCase()} (${(t.result.ms / 1000).toFixed(1)} s)`);
 }
