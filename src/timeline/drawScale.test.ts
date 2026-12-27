@@ -22,6 +22,7 @@ import {
 } from "./drawScale";
 import { drawnWorkload } from "./exportRoute";
 import type { Clip, Timeline } from "./model";
+import { summarizeEstimateWorkload } from "./renderPlan";
 import {
   buildRenderCommand,
   calibrationWorkloadOf,
@@ -520,7 +521,7 @@ describe("each rule is what the export draws: the 4K timeline drawn small agains
   describe.each(ANIM_PROPS.map((p) => [p.path, ANIM_DRAW_RULES[p.path], p] as const))(
     "the animated %s (%s)",
     (path, rule, prop) => {
-      it("the twin's command, word for word, and the keyframes reach it", () => {
+      it("the twin's command, word for word (a moving zoom's: Quality's, at the canvas), and the keyframes reach it", () => {
         expect(rule).not.toBe("pixels");
         const from = prop.fallback * 0.5 + (prop.path === "rotate" ? 10 : 0.1);
         const to = prop.max !== undefined ? Math.min(prop.max, from + 0.3) : from + 0.3;
@@ -531,8 +532,8 @@ describe("each rule is what the export draws: the 4K timeline drawn small agains
         const base = prop.group === "audio" ? audio() : video();
         const animated = { ...base, ...writeAnim(base as Clip, path, keyframes as Any) };
         const others = prop.group === "audio" ? [video()] : [];
-        const { a, b } = three([...others, animated]);
-        expect(a.args).toEqual(b.args);
+        const { a, b, c } = three([...others, animated]);
+        expect(a.args).toEqual(path.startsWith("transform.scale") ? c.args : b.args);
         expect(a.args).not.toEqual(three([...others, base]).a.args);
       });
     },
@@ -555,6 +556,61 @@ describe("each rule is what the export draws: the 4K timeline drawn small agains
       });
     },
   );
+});
+
+describe("a moving zoom is drawn at the canvas (art-daddy/backlog#609: drawn small, a slow zoom stands still and then jumps)", () => {
+  const ramp = [
+    { t: 0, v: 1 },
+    { t: 4, v: 1.3 },
+  ];
+  const zoomed = (transform: Record<string, unknown>, extra: Record<string, unknown> = {}) =>
+    video({ transform, ...extra });
+
+  it.each([
+    ["scale", [zoomed({ scale: ramp })]],
+    ["scale_x alone", [zoomed({ scale_x: ramp })]],
+    ["scale_y alone", [zoomed({ scale_y: ramp })]],
+    ["a photo's", [zoomed({ scale: ramp }, { kind: "image", media_ref: "/photo.jpg" })]],
+    ["one ramp after a jump", [zoomed({ scale: [{ t: 0, v: 1, ease: "hold" }, ...ramp] })]],
+  ])("%s zoom: the whole export is drawn at the canvas", (_, clips) => {
+    expect(drawsAtCanvas(timeline(UHD, clips))).toBe(true);
+    expect(drawnComposite(timeline(UHD, clips), DRAWN_SMALL)).toBeNull();
+  });
+
+  it.each([
+    ["keyframes holding one size", [zoomed({ scale: ramp.map((k) => ({ ...k, v: 1.3 })) })], []],
+    [
+      "a jump cut's hold keyframe",
+      [zoomed({ scale: [{ ...ramp[0], ease: "hold" }, ramp[1]] })],
+      [],
+    ],
+    ["a pan", [zoomed({ position: { x: ramp, y: 0.5 }, scale: 0.5 })], []],
+    [
+      "a ramp that a fixed width and height replace",
+      [zoomed({ scale: ramp, scale_x: 1, scale_y: 1 })],
+      [],
+    ],
+    ["a text's zoom", [video(), text({ transform: { scale: ramp } })], []],
+    ["a disabled clip's", [video(), zoomed({ scale: ramp }, { disabled: true })], []],
+    [
+      "a hidden track's",
+      [video()],
+      [{ id: "v9", kind: "video", z: 9, hidden: true, clips: [zoomed({ scale: ramp })] }],
+    ],
+  ])("%s does not: drawn small", (_, clips, tracks) => {
+    expect(drawsAtCanvas(timeline(UHD, clips, tracks))).toBe(false);
+  });
+
+  it("Fast exports it as Quality does at the canvas, and the dialog prices and learns it there", () => {
+    const { a, c } = three([zoomed({ scale: ramp })]);
+    expect(a.drawn).toBeUndefined();
+    expect(a.args).toEqual(c.args);
+    expect(calibrationWorkloadOf(a)).toMatchObject({ width: 3840, height: 2160 });
+    const asked = summarizeEstimateWorkload(timeline(UHD, [zoomed({ scale: ramp })]));
+    expect(drawnWorkload(asked, "1080p")).toMatchObject({ width: 3840, height: 2160 });
+    const still = summarizeEstimateWorkload(timeline(UHD, [video()]));
+    expect(still).not.toHaveProperty("drawsAtCanvas");
+  });
 });
 
 describe("the size a plan drew at is the size this PC's measurements of it are kept under (calibrationWorkloadOf)", () => {

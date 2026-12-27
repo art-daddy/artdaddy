@@ -116,9 +116,9 @@ const shortOf = (size: { width: number; height: number }): number =>
 
 /** The size a Fast export draws its whole timeline at (art-daddy/backlog#609): the picture it delivers under `resolution`, when that is smaller both
  *  ways than the picture the render composites at, else null (the project's size, as every export drew before). The ONE rule of that size: the
- *  render draws at it (render.ts `drawnComposite`, which keeps the project's size for a timeline with a hand-written ffmpeg effect) and the Export
- *  dialog prices Fast at it (`drawnWorkload`), so the two cannot read different sizes. Its short side is the preset's own, so nothing is scaled
- *  after it is drawn. */
+ *  render draws at it (render.ts `drawnComposite`, which keeps the project's size for a timeline drawScale.ts `drawsAtCanvas` says must be drawn
+ *  there) and the Export dialog prices Fast at it (`drawnWorkload`), so the two cannot read different sizes. Its short side is the preset's own,
+ *  so nothing is scaled after it is drawn. */
 export function drawnSize(
   canvas: { width: number; height: number },
   resolution: ExportResolution | undefined,
@@ -137,13 +137,13 @@ export function drawnSize(
 }
 
 /** A project's facts as a Fast export at `resolution` is drawn and measured (render.ts `calibrationWorkloadOf`): its own, at the size it draws
- *  (`drawnSize`) where that is smaller. The Export dialog reads Fast's estimate with it, so the estimate is read where Fast's runs are learned. The
- *  dialog cannot see a hand-written ffmpeg effect, which the export draws at the project's size: for such a project it prices the export drawn small. */
-export function drawnWorkload<W extends { width: number; height: number }>(
+ *  (`drawnSize`) where that is smaller and the facts do not mark it as drawn at its canvas (renderPlan.ts `summarizeEstimateWorkload`). The
+ *  Export dialog reads Fast's estimate with it, so the estimate is read where Fast's runs are learned. */
+export function drawnWorkload<W extends { width: number; height: number; drawsAtCanvas?: true }>(
   workload: W,
   resolution: ExportResolution | undefined,
 ): W {
-  const size = drawnSize(workload, resolution);
+  const size = workload.drawsAtCanvas ? null : drawnSize(workload, resolution);
   return size ? { ...workload, width: size.width, height: size.height } : workload;
 }
 

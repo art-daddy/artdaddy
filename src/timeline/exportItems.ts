@@ -49,7 +49,7 @@ import { canvasFps } from "./frames";
 import { readLeanFlags } from "./leanOptions";
 import type { Timeline } from "./model";
 import { missingClip } from "./operations";
-import { summarizeRenderWorkload } from "./renderPlan";
+import { summarizeEstimateWorkload } from "./renderPlan";
 import {
   buildRenderCommand,
   encoderOptions,
@@ -191,7 +191,7 @@ async function plainCallStart(
     return { call };
   }
   try {
-    const workload = summarizeRenderWorkload(await loadTimeline(ctx.store));
+    const workload = summarizeEstimateWorkload(await loadTimeline(ctx.store));
     const facts = projectFacts(workload, workload.durationSeconds);
     const estimates = await choiceEstimates(workload, useExportJob.getState().calibrations).catch(
       () => null,

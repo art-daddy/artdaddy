@@ -3,9 +3,10 @@
 // smaller, so every setting the timeline can carry has one rule here. drawScale.test.ts walks the registries the timeline is written
 // in (the effect registry of the contract, the clip's schema, the animatable properties and the transition kinds) and records every field
 // of a clip, a track and the canvas the export reads, fails on one without a rule, and checks each rule against the command the export
-// builds: a 4K timeline drawn small must draw what its 1080p twin draws, except where a rule says the canvas's pixels are scaled. Pure
-// data and one pure reader; nothing here runs ffmpeg.
-import type { Timeline } from "./model";
+// builds: a 4K timeline drawn small must draw what its 1080p twin draws, except where a rule says the canvas's pixels are scaled, or
+// a moving zoom keeps the whole timeline at the canvas (`drawsAtCanvas`). Pure data and one pure reader; nothing here runs ffmpeg.
+import type { Clip, Timeline } from "./model";
+import { clipPlays, outputGate } from "./visibility";
 
 export type DrawRule =
   /** A length in canvas pixels: drawn times the factor (render.ts `pxScale`): a blur's radius, a glow's size, denoise's spatial strength. */
@@ -183,9 +184,33 @@ const CANVAS_EFFECTS: ReadonlySet<string> = new Set(
     .map(([key]) => key.slice("video:".length)),
 );
 
-/** Whether a timeline must be drawn at its canvas: a clip carries an enabled effect whose pixels cannot be scaled, with text in it (the
- *  hand-written filter `effectFilters` injects as written; `filter` is its older name). */
+/** Whether a clip's picture zooms as it plays: the box the render draws it in (`transform.scale_x ?? scale`, `scale_y ?? scale`,
+ *  render.ts `transformAnims`) changes size from one keyframe to the next (a `hold` keyframe jumps instead of moving). The per-frame
+ *  zoom rounds that box to even pixels of the picture it draws, so drawn small a slow zoom stands still for frames and then jumps
+ *  (art-daddy/backlog#609). Audio has no picture, and libass scales text smoothly. */
+function zooms(clip: Clip): boolean {
+  if (clip.kind === "audio" || clip.kind === "text") return false;
+  const t = clip.transform;
+  return [t?.scale_x ?? t?.scale, t?.scale_y ?? t?.scale].some(
+    (size) =>
+      Array.isArray(size) &&
+      size.some((k, i) => k.ease !== "hold" && i + 1 < size.length && size[i + 1].v !== k.v),
+  );
+}
+
+/** Whether a timeline must be drawn at its canvas: a picture it draws zooms as it plays (`zooms`), or a clip carries an enabled effect
+ *  whose pixels cannot be scaled, with text in it (the hand-written filter `effectFilters` injects as written; `filter` is its older
+ *  name). */
 export function drawsAtCanvas(timeline: Timeline): boolean {
+  const gate = outputGate(timeline);
+  if (
+    gate.tracks.some((track) =>
+      (track.clips ?? []).some(
+        (clip) => clipPlays(clip) && gate.admits(track, String(clip.kind)) && zooms(clip),
+      ),
+    )
+  )
+    return true;
   for (const track of timeline.tracks ?? [])
     for (const clip of track.clips ?? []) {
       if (!Array.isArray(clip.effects)) continue;

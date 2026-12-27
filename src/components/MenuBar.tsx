@@ -35,7 +35,7 @@ import {
 import { D2_WORDS } from "../timeline/exportChoiceWords";
 import { callOfSettings } from "../timeline/exportToolArgs";
 import { fastSpeedRatio } from "../timeline/fastFigure";
-import { summarizeRenderWorkload, type RenderWorkload } from "../timeline/renderPlan";
+import { summarizeEstimateWorkload, type RenderWorkload } from "../timeline/renderPlan";
 import ExportDialog, { type ExportSettings } from "./ExportDialog";
 import { DiscordIcon } from "./DiscordIcon";
 import { TopBarGetMoreCredits } from "./GetMoreCreditsButton";
@@ -74,7 +74,7 @@ export default function MenuBar() {
   const workloadNow = (): RenderWorkload | null => {
     try {
       const timeline = useEditor.getState().timeline;
-      return timeline ? summarizeRenderWorkload(timeline) : null;
+      return timeline ? summarizeEstimateWorkload(timeline) : null;
     } catch {
       return null;
     }

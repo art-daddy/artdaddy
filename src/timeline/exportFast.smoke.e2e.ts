@@ -42,13 +42,13 @@ import { __resetJobSupervisor, __setJobSupervisor, type JobSpec } from "../tools
 import { joinPath } from "../tools/store";
 import { CHIP_PREF_KEY } from "./chipPref";
 import { findChip, type ChipDeps } from "./chipTest";
-import { ensureTimeline } from "./engine";
+import { ensureTimeline, loadTimeline } from "./engine";
 import { CHIP_MAKERS, type ChipMaker, type SizeClass } from "./exportEncoder";
 import { exportTool } from "./exportItems";
 import { localDeliveryPort, whenExportEnds, whenExportsSettle } from "./exportQueue";
 import { setCanvasTool } from "./ops";
 import { addClipsTool, addTextClipsTool } from "./placement";
-import { setTransitionTool } from "./props";
+import { setKeyframesTool, setTransitionTool } from "./props";
 
 type Rec = Record<string, unknown>;
 
@@ -537,6 +537,84 @@ const quality60 = once(async () =>
 );
 const slotOnly60 = once(async () => fastBoth(await p720at60(), "fast-slot-only", QUALITY));
 
+/** A 1920x1080 project at 30 fps: two seconds of a small white square off the centre of a dark picture, zoomed slowly from 1 to 1.06. */
+async function zoomProject(): Promise<Project> {
+  const dir = joinPath(ROOT, `p${++projects}-zoom`);
+  await nodeFs.mkdir(dir);
+  await openE2EDoc(dir);
+  const ctx = mkCtx(dir);
+  await ensureTimeline(ctx.store);
+  const set = (await setCanvasTool({ width: 1920, height: 1080, fps: 30 }, ctx)) as Rec;
+  expect(set.ok, JSON.stringify(set)).toBe(true);
+  const src = joinPath(dir, "square.mp4");
+  await ff([
+    "-y", "-v", "error",
+    "-f", "lavfi", "-i", "color=c=0x202020:s=1920x1080:r=30:d=2,drawbox=x=1500:y=260:w=48:h=48:color=white:t=fill",
+    "-c:v", "libx264", "-preset", "ultrafast", "-crf", "12", "-pix_fmt", "yuv420p",
+    src,
+  ]); // prettier-ignore
+  const ref = await libRef(ctx, src, "video");
+  const placed = (await addClipsTool(
+    { entries: [{ media_ref: ref, timeline_in: 0, timeline_out: 60 }] },
+    ctx,
+  )) as Rec;
+  expect(placed.ok, JSON.stringify(placed)).toBe(true);
+  const clipId = (await loadTimeline(ctx.store)).tracks.flatMap((t) => t.clips ?? [])[0].id;
+  const zoomed = (await setKeyframesTool(
+    {
+      clip_id: clipId,
+      property: "scale",
+      keyframes: [
+        { t: 0, v: 1 },
+        { t: 59, v: 1.06 },
+      ],
+    },
+    ctx,
+  )) as Rec;
+  expect(zoomed.ok, JSON.stringify(zoomed)).toBe(true);
+  return { ctx, names: new Set() };
+}
+
+/** The window of a 1280x720 picture that holds `zoomProject`'s square through its zoom. */
+const MARK = { x: 970, y: 140, w: 120, h: 100 };
+/** The centre of the square in every frame of `file` brought to 1280x720: the square's brightness-weighted centroid, to a fraction of a pixel. */
+function markCentres(file: string): Promise<{ x: number; y: number }[]> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(
+      FF!,
+      [
+        "-v", "error", "-i", file,
+        "-vf", `scale=1280:720:flags=lanczos,format=gray,crop=${MARK.w}:${MARK.h}:${MARK.x}:${MARK.y}`,
+        "-f", "rawvideo", "-",
+      ], // prettier-ignore
+      { windowsHide: true },
+    );
+    const out: Buffer[] = [];
+    let err = "";
+    child.stdout.on("data", (chunk: Buffer) => out.push(chunk));
+    child.stderr.on("data", (chunk) => (err += String(chunk)));
+    child.on("error", reject);
+    child.on("close", (code) => {
+      if (code !== 0) return reject(new Error(`ffmpeg ${code}: ${err.slice(-300)}`));
+      const bytes = Buffer.concat(out);
+      const size = MARK.w * MARK.h;
+      const centres = Array.from({ length: bytes.length / size }, (_, n) => {
+        let sum = 0;
+        let sx = 0;
+        let sy = 0;
+        for (let i = 0; i < size; i++) {
+          const ink = Math.max(0, bytes[n * size + i] - 60);
+          sum += ink;
+          sx += ink * (i % MARK.w);
+          sy += ink * Math.floor(i / MARK.w);
+        }
+        return { x: MARK.x + sx / sum, y: MARK.y + sy / sum };
+      });
+      resolve(centres);
+    });
+  });
+}
+
 describe.skipIf(!FF || !FP)("Fast and Quality, on the files the real export tool delivers", () => {
   it("A. 1280x720 at 30 fps with sound: Fast is 854x480 at 30, as long as Quality's, with the same streams and picture", async () => {
     // The two artifacts: Quality's delivered file and Fast's, each read back with ffprobe, against the owner's table; and Fast's picture against Quality's.
@@ -761,6 +839,29 @@ describe.skipIf(!FF || !FP)("Fast and Quality, on the files the real export tool
     near(fast.facts.frames, want.rate * SECONDS, 2, "frames");
     near(fast.facts.videoS, SECONDS, 0.1, "video length in seconds");
     expect(fast.facts.streams).toEqual({ video: 1, audio: 1 });
+    await expectEncoder(fast, { fast: true });
+  });
+
+  it("I. a slow zoom: Fast moves as Quality does in every frame, with no steps (art-daddy/backlog#609)", async () => {
+    // The two artifacts: Quality's delivered file and Fast's, both at Fast's 1280x720, and in each frame the centre of a small white square the zoom moves. Drawn at
+    // 720p, the zoom's size and place round to 720p's even pixels: the square stands still, then jumps, up to about a pixel off Quality's.
+    const p = await zoomProject();
+    const quality = await exportOf(p, "quality", QUALITY, { mode: "quality" });
+    const fast = await exportOf(p, "fast", QUALITY, { slot: FAST });
+    expect(picture(fast)).toEqual({ width: 1280, height: 720, rate: 30 });
+    const [q, f] = await Promise.all([markCentres(quality.file), markCentres(fast.file)]);
+    expect([q.length, f.length]).toEqual([60, 60]);
+    expect(q[59].x - q[0].x, "the zoom moves the square").toBeGreaterThan(15);
+    const off = f.map((c, i) => ({ x: c.x - q[i].x, y: c.y - q[i].y }));
+    const far = Math.max(...off.map((o) => Math.hypot(o.x, o.y)));
+    const jump = Math.max(
+      ...off.slice(1).map((o, i) => Math.hypot(o.x - off[i].x, o.y - off[i].y)),
+    );
+    log(
+      `zoom: Fast's square is at most ${far.toFixed(2)} px from Quality's, and that gap changes at most ${jump.toFixed(2)} px a frame`,
+    );
+    expect(far, "px from Quality's place").toBeLessThan(0.25);
+    expect(jump, "px of step a frame").toBeLessThan(0.25);
     await expectEncoder(fast, { fast: true });
   });
 });

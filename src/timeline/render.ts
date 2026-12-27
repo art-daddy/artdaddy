@@ -1344,8 +1344,8 @@ function smallerComposite(
 
 /** The size a whole export draws its timeline at (ExportOptions `drawSmall`, art-daddy/backlog#609): Fast's drawn size (exportRoute.ts
  *  `drawnSize`: the delivered size `outputSize(canvas, resolution)` when that is smaller than the canvas both ways) when the export asks to draw
- *  small, else null (the canvas, as every export drew before). A timeline with a setting whose pixels cannot be scaled (drawScale.ts
- *  `drawsAtCanvas`: a hand-written ffmpeg effect) is drawn at the canvas too. The ONE reading of the drawn size in the render: the graph
+ *  small, else null (the canvas, as every export drew before). A timeline drawScale.ts `drawsAtCanvas` names (a moving zoom, or a setting whose
+ *  pixels cannot be scaled: a hand-written ffmpeg effect) is drawn at the canvas too. The ONE reading of the drawn size in the render: the graph
  *  (`buildSingleRenderCommand`), the producers of a streamed export (`segmentedRenderPlan`) and the planner's picture (`planRenderCommand`)
  *  all take it from here. The delivered size's short side is the preset's exactly, so the graph adds no delivery scale after it. */
 export function drawnComposite(
