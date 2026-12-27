@@ -17,6 +17,7 @@ import { timelineSources } from "./protocol";
 import { lighterCopiesOn, onLighterCopiesChanged } from "./lighterSwitch";
 import {
   checkLighterPictures,
+  knownFile,
   lighterPictureFailed,
   resolveLighterPicture,
   resolvePosterUrl,
@@ -300,6 +301,13 @@ export function createPreviewClient(
 
   let captureSeq = 0;
   let store: ProjectStoreAccess | null = null;
+  /** The file `src` names, or null: what the look-up of its URL found, else asked now. The timeline is drawn again at every
+   *  finished picture and copy, whichever film's it is, and asking the disk then about every source still waiting for its
+   *  copy read the whole library once for each (art-daddy/backlog#740). */
+  const fileOf = async (s: ProjectStoreAccess, src: string): Promise<string | null> => {
+    const known = knownFile(s, src);
+    return known === undefined ? s.resolveRef(src) : known;
+  };
   /** A source with no URL is a failure only when its FILE is not there. Otherwise the preview is waiting for the smaller copy it
    *  needs (made right after an import, and the timeline is drawn again when it lands), and that wait is already part of the
    *  first picture's time. A copy that cannot be made is told by the media fact (`proxy: failed`), apart from a missing file.
@@ -308,7 +316,7 @@ export function createPreviewClient(
     if (failuresSaid.has(`${src}\u0000unresolved`)) return;
     let gone = false;
     try {
-      gone = (await s.resolveRef(src)) === null;
+      gone = (await fileOf(s, src)) === null;
     } catch {
       gone = false;
     }
@@ -326,7 +334,7 @@ export function createPreviewClient(
     if (fileKinds.has(key)) return fileKinds.get(key)!;
     let abs: string | null = null;
     try {
-      abs = await s.resolveRef(src);
+      abs = await fileOf(s, src);
     } catch {
       abs = null; // best-effort: the stored kind stands
     }

@@ -77,6 +77,7 @@ import { reportAppError } from "../api/appEvents";
 import { scrubPrivateText } from "../api/privateText";
 import { lookedLike } from "../preview/lighterCopy";
 import type { LighterResult } from "../preview/lighterMaker";
+import { announceMediaDerived } from "../preview/mediaDerived";
 import { useSpeechJobs } from "./speechJobs";
 import {
   ENGINE_FAILURE_ID,
@@ -493,6 +494,11 @@ export class IndexCoordinator {
     if (!path) return;
     const abs = clipAbs(this.store.projectDir, c).replace(/\\/g, "/");
     if (!this.rowByAbs.has(abs)) this.rowByAbs.set(abs, c);
+  }
+
+  /** The library ids whose row holds `source`, as the library last told this indexer. */
+  private idsOf(source: string): string[] {
+    return [...this.pathById].filter(([, p]) => p === source).map(([id]) => id);
   }
 
   /** The row a job's source names, as the library last told this indexer. */
@@ -941,23 +947,24 @@ export class IndexCoordinator {
       if (this.disposed || this.rows.has(source)) return;
       this.lighter.stop(); // somebody waits for this copy, and nobody for that one
       this.rows.add(source);
-      const refs = [...this.pathById].filter(([, p]) => p === source).map(([id]) => id);
       const name = this.nameByPath.get(source) || source.split(/[\\/]/).pop() || source;
-      useProxyJobs.getState().begin(source, name, refs);
+      useProxyJobs.getState().begin(source, name, this.idsOf(source));
     };
+    let changed = false;
     try {
-      const changed = await mods.processImportedMedia(
+      changed = await mods.processImportedMedia(
         this.store,
         runner,
         source,
         markImporting,
         this.ac.signal,
         {
+          refs: () => this.idsOf(source),
           onCopy: begin,
           // The poster is on disk and the copy is minutes away: show the picture now.
           onArtifacts: () => {
             if (this.disposed) return;
-            mods.clearSourceUrlCache();
+            mods.clearSourceUrlCache(source, this.idsOf(source));
             this.onProxyReady();
           },
           onProgress: (p) => {
@@ -966,10 +973,14 @@ export class IndexCoordinator {
         },
       );
       if (changed && !this.disposed) {
-        mods.clearSourceUrlCache();
+        mods.clearSourceUrlCache(source, this.idsOf(source));
         this.onProxyReady();
       }
     } finally {
+      // A view that looked before this file's picture was there shows nothing until it hears of the file. The picture
+      // can be there although this job announced none: another window of the project made it, or the job failed after
+      // writing it. A view that shows it already does nothing.
+      if (!changed && !this.disposed) announceMediaDerived(source, this.idsOf(source));
       if (this.rows.delete(source)) useProxyJobs.getState().finish(source);
     }
   }

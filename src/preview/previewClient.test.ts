@@ -1,12 +1,27 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { announceMediaDerived } from "./mediaDerived";
 import { createPreviewClient } from "./previewClient";
+import { posterRel } from "./proxyPaths";
+import {
+  clearSourceUrlCache,
+  resolvePreviewUrl,
+  setAssetAccessGrant,
+  setAssetUrlConverter,
+} from "./resolve";
+import { DIR, MemFs } from "../test/timelineKit";
 import { emptyTimeline, type Timeline } from "../timeline/model";
 import { useProjectNotice } from "../store/projectNotice";
-import type { ProjectStoreAccess } from "../tools/store";
+import { joinPath, ProjectStoreAccess } from "../tools/store";
 
 vi.mock("./fonts", () => ({ loadBundledFonts: vi.fn(async () => undefined) }));
 vi.mock("./text", () => ({ rasterizeText: vi.fn(() => mockBitmap) }));
+// A web view whose H.264 check failed: every film waits for its copy.
+vi.mock("./h264Support", () => ({ highH264DecodesCorrectly: async () => false }));
+vi.mock("./hevcSupport", () => ({
+  hevcDecodesCorrectly: async () => false,
+  hevcRefused: async () => true,
+}));
 let mockBitmap: unknown = { close: () => undefined };
 
 type Msg = Record<string, unknown>;
@@ -390,6 +405,51 @@ describe("createPreviewClient", () => {
     const renders = worker.ofType("render");
     expect(renders).toHaveLength(1);
     expect(renders[0].timeline).toBe(b);
+  });
+
+  // Each finished picture has the timeline drawn again. What the disk is asked then is about that film, not about every
+  // film still waiting for its copy: each such question read the whole library file (art-daddy/backlog#740).
+  it("asks the disk only about the film whose picture was made, however many wait for their copies", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined); // one line per film without an address, by design
+    const LIBRARY = joinPath(DIR, "internals", "library.json");
+    class ReadCountingFs extends MemFs {
+      libraryReads = 0;
+      override async readTextFile(path: string): Promise<string> {
+        if (joinPath(path) === LIBRARY) this.libraryReads += 1;
+        return super.readTextFile(path);
+      }
+    }
+    const films = Array.from({ length: 40 }, (_, i) => ({
+      id: `media_${i}`,
+      path: `library/media_${i}.mp4`,
+    }));
+    const fs = new ReadCountingFs();
+    for (const film of films) await fs.writeTextFile(joinPath(DIR, film.path), "film");
+    await fs.writeTextFile(LIBRARY, JSON.stringify({ version: 1, clips: films }));
+    clearSourceUrlCache();
+    setAssetAccessGrant(async () => undefined);
+    setAssetUrlConverter((path) => `asset://${path}`);
+
+    const { worker, client } = setup(resolvePreviewUrl);
+    client.setStore(new ProjectStoreAccess(DIR, fs));
+    const timeline = tl(films.map((film) => ({ media_ref: film.id, kind: "video" })));
+    client.render(timeline, 0);
+    await flush();
+    for (const film of films) {
+      await fs.writeTextFile(joinPath(DIR, posterRel(film.path)), "picture");
+      announceMediaDerived(film.path);
+      client.render({ ...timeline }, 0);
+      await flush();
+    }
+    // One read per finished picture, for the film it was made for (and the first look-up of all of them).
+    expect(fs.libraryReads).toBeLessThanOrEqual(1.5 * films.length);
+    const last = worker.ofType("render").at(-1)!;
+    expect(last.urls).toEqual({});
+    expect(last.posters).toEqual(
+      Object.fromEntries(
+        films.map((film) => [film.id, `asset://${joinPath(DIR, posterRel(film.path))}`]),
+      ),
+    );
   });
 
   // Captions are rasterized HERE, not in the worker: a FontFace added to a worker
