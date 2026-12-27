@@ -1275,15 +1275,16 @@ interface Input {
   frameBytes?: number;
   /** A video whose fresh read showed no display matrix, rotation or crop: ffmpeg adds no filter of its own, sized at the first frame. */
   asStored?: true;
-  /** A video whose file changes its picture where the clip reads it (pictureChanges.ts); `ends`: the second of the clip's source span its
-   *  file has pictures up to, when the span goes on past it, else null. */
-  change?: { ends: number | null };
+  /** A video whose file changes its picture where the clip reads it (pictureChanges.ts). `ends`: the second of the clip's source span its file has
+   *  pictures up to, when the span goes on past it, else null. `resizes`: the clip plays across a change of the picture's size. */
+  change?: { ends: number | null; resizes: boolean };
 }
 /** What the load noted of a change in the clip's file (pictureChanges.ts), as its input carries it. */
 function changeIn(clip: Clip, si: number, so: number): Pick<Input, "change"> {
   const noted = pictureChangeOf(clip[PICTURE_CHANGE_FIELD]);
   if (!noted || so <= si) return {};
-  return { change: { ends: noted.ends !== null && noted.ends < so ? noted.ends - si : null } };
+  const ends = noted.ends !== null && noted.ends < so ? noted.ends - si : null;
+  return { change: { ends, resizes: noted.resizes } };
 }
 /** How far a frame window moves one clip's stream: K of its output frames are never produced. */
 interface Shift {
@@ -2831,17 +2832,21 @@ function buildSingleRenderCommandOnce(
     // takes the clip's length, or its pictures up to the file's last. The first graph of the command stays the main one. A look (one frame) keeps its
     // one graph.
     const own = win === null ? (inp.change ?? null) : null;
+    // Its own graph does the work only where the clip plays across a change of size. A change of format or colour alone, or a new size just outside the
+    // clip, that graph passes on as it is, and the clip's chain stays as in one graph: moved work would change its pictures for nothing.
+    const sized = own?.resizes ? own : null;
     // That graph also runs the grade and the effects that work on one picture alone, `ownStack` of them, then the glow when none is left after them,
     // each where it runs today, before the bars. What remembers or counts pictures would start again with it, so it runs in the main one, on the box.
-    const ownStack = own ? worksOnOnePicture(r.preAlpha, r.customs) : 0;
-    const ownAll = own !== null && ownStack === r.preAlpha.length;
+    const ownStack = sized ? worksOnOnePicture(r.preAlpha, r.customs) : 0;
+    const ownAll = sized !== null && ownStack === r.preAlpha.length;
     // The source's decoded pictures, as the decoder gives them (or as its own graph does); a layer asked for its first picture also feeds one branch
     // that takes it. `scale` first, where the pictures of a clip's own graph come in: it converts their colour to the main graph's, as each clip's
     // own scale does in one graph. Without it ffmpeg converted every other clip to an untagged file's colour, so all of them came out shifted.
-    // `eval=frame`: it follows their size where that changes (into a zoom), instead of holding the first one.
+    // `eval=frame`: it follows their size where that changes (into a zoom), instead of holding the first one. They are cut at the clip's end, or at the
+    // file's last picture, after which the graph only repeats it.
     const source = own
       ? `[own${i}]scale=eval=frame,trim=duration=${fmtUs(usOf(inp.so) - usOf(inp.si))},` +
-        (own.ends === null ? "" : `trim=end=${fmtUs(usOf(own.ends))},`)
+        `trim=end=${fmtUs(usOf(own.ends ?? inp.so - inp.si))},`
       : `[${r.inputIdx}:v]`;
     const decoded = askFirst?.[i] ? `${source}split=2[jin${i}][jpf${i}];[jin${i}]` : source;
     // Screen recorders (especially macOS) may advertise 120 fps while emitting no samples for
@@ -2860,7 +2865,7 @@ function buildSingleRenderCommandOnce(
     // An export, and a still, keep their order.
     const windowVideo = win !== null && !inp.isImage;
     // The fps filter comes first in a look's window, and where the work on the pixels is in the clip's own graph.
-    const fpsFirst = windowVideo || own !== null;
+    const fpsFirst = windowVideo || sized !== null;
     const parts = [
       fpsFirst
         ? `${decoded}${margin > 0 ? `setpts=PTS-${margin}/TB,` : ""}setsar=1,${fpsFilter}`
@@ -2877,7 +2882,7 @@ function buildSingleRenderCommandOnce(
         `trim=duration=${inp.lengthArg ?? Math.max(0, inp.so - inp.si).toFixed(6)}`,
       );
     if (!inp.loop?.graphAfterFit) parts.push(...loopParts);
-    // The work on each frame's pixels up to its box: where it runs depends on `windowVideo` and `own` (above).
+    // The work on each frame's pixels up to its box: where it runs depends on `windowVideo` and `sized` (above).
     const pixels: string[] = [];
     if (r.cropExpr) pixels.push(r.cropExpr);
     if (r.flipH) pixels.push("hflip");
@@ -2899,7 +2904,7 @@ function buildSingleRenderCommandOnce(
     let barsAfterGlow: readonly string[] = [];
     // Set when a contained clip's bars go in before its glow (a custom effect's box): its bloom leaves them out (below).
     let glowOnBars = false;
-    // What brings the pictures of a clip's own graph to one size, after all that runs on them there (`own`).
+    // What brings the pictures of a clip's own graph to one size, after all that runs on them there (`sized`).
     let toOneSize: readonly string[] = [];
     // The clear box they are laid on after their zoom instead, when it has to be there (below), else null.
     let clearBox: { w: number; h: number } | null = null;
@@ -2931,10 +2936,10 @@ function buildSingleRenderCommandOnce(
       const widest = evenPx(peak(r.sizeW, w));
       const tallest = evenPx(peak(r.sizeH, h));
       pixels.push(preScale);
-      // The pictures of a clip's own graph (`own`) go to the zoom at the size each was scaled to: it takes any. Whatever else runs on them in the
+      // The pictures of a clip's own graph (`sized`) go to the zoom at the size each was scaled to: it takes any. Whatever else runs on them in the
       // main graph is made for one size, the first it sees, so for that they get the box: before the zoom, which takes it along (their overflow cut or
       // their bars added), or, where the box changes its shape as it zooms, a clear one of the largest size after it.
-      if (own && fit !== "stretch" && (fit === "cover" || !ownAll || seeThrough)) {
+      if (sized && fit !== "stretch" && (fit === "cover" || !ownAll || seeThrough)) {
         if (!keepsShape(r.sizeW, r.sizeH)) clearBox = { w: widest, h: tallest };
         else if (fit === "cover") toOneSize = [`crop=${widest}:${tallest}`];
         else {
@@ -2975,11 +2980,11 @@ function buildSingleRenderCommandOnce(
           // blacks (colorlevels in a format with alpha), given a frame it may not change in place (fps keeps each frame it
           // passes), wrote that wider frame wrongly: a third of the picture's alpha came out 0 and the frames changed from run
           // to run (measured on the bundled ffmpeg; CI run 50341033359). With `copy` the grade writes a frame of its own, and
-          // copy copies it whole into the pad's. A clip with a graph of its own (`own`) gets its bars there, and what is left to run on its picture
-          // runs on the box, as from a custom effect on.
+          // copy copies it whole into the pad's. A clip that changes its size (`sized`) gets its bars in its own graph, and what is left to run on its
+          // picture runs on the box, as from a custom effect on.
           const pad = `pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2:color=black@0${keepsGraph.has(r.inputIdx) ? ":eval=frame" : ""}`;
           const boxFrom = r.customs.length > 0 ? r.customs[0] : null;
-          if (own) {
+          if (sized) {
             const reach = reachFrom(ownStack);
             if (!ownAll)
               toOneSize = [BARS_BEFORE_CUSTOM, "copy", reach > 0 ? barsFill(w, h, reach, i) : pad];
@@ -3033,7 +3038,10 @@ function buildSingleRenderCommandOnce(
         `[g${i}a][g${i}bl]blend=c0_mode=screen:c0_opacity=${op.toFixed(4)}[g${i}o]`,
       ];
     };
-    if (own) {
+    // Where the box changes its shape as it zooms and something left to run on the pictures remembers or counts them, that runs before the zoom, as in
+    // one graph: on each picture stretched to one size, which holds it in full, then back at its own.
+    const restore = clearBox !== null && !ownAll;
+    if (sized) {
       const stack = r.preAlpha.slice(0, ownStack);
       const chain = [`[${r.inputIdx}:v]setsar=1`, ...pixels, ...stack].join(",");
       // The format, where nothing is left to run on the picture, is the one the overlay takes: the pad would otherwise paint its bars opaque. Not on
@@ -3047,9 +3055,13 @@ function buildSingleRenderCommandOnce(
       ownGraphs.push(
         ownAll && glow ? [...bloom(chain, glow), `[g${i}o]${end}`].join(";") : `${chain},${end}`,
       );
-      const onBars = !ownAll && (fit === "contain" || clearBox !== null);
+      const onBars = !ownAll && !restore && fit === "contain";
       graded = onBars ? onTheBox(r.preAlpha, r.customs, i, ownStack) : r.preAlpha.slice(ownStack);
       glowOnBars = onBars;
+    } else if (own) {
+      ownGraphs.push(
+        `[${r.inputIdx}:v]tpad=stop_mode=clone:stop=-1,setpts=PTS:strip_fps=1[own${i}]`,
+      );
     }
     if (!fpsFirst) parts.push(...pixels);
     if (inp.loop?.graphAfterFit) {
@@ -3121,13 +3133,29 @@ function buildSingleRenderCommandOnce(
         ...(win.marks ? ["showinfo=checksum=0"] : []),
         ...pixels,
       );
-    if (clearBox && zoom) {
+    // The zoomed picture laid on a clear box of the largest size (`clearBox`), for what runs after it.
+    const lay =
+      clearBox && zoom
+        ? `split=2[zb${i}][zp${i}];[zb${i}]scale=${clearBox.w}:${clearBox.h}:flags=neighbor,format=yuva420p,lutyuv=a=0[zc${i}];` +
+          `[zp${i}]${zoom}[zz${i}];[zc${i}][zz${i}]overlay=x=(W-w)/2:y=(H-h)/2:threads=1`
+        : null;
+    if (lay !== null) zoom = null;
+    // The one size the pictures are stretched to where effects run before the zoom (`restore`): a picture inside its box fits the box, one that fills it
+    // may be up to twice as wide or as tall.
+    const stretched =
+      clearBox && restore
+        ? fit === "cover"
+          ? {
+              w: evenPx(Math.max(clearBox.w, 2 * clearBox.h)),
+              h: evenPx(Math.max(clearBox.h, 2 * clearBox.w)),
+            }
+          : clearBox
+        : null;
+    if (stretched)
       parts.push(
-        `split=2[zb${i}][zp${i}];[zb${i}]scale=${clearBox.w}:${clearBox.h}:flags=neighbor,format=yuva420p,lutyuv=a=0[zc${i}];` +
-          `[zp${i}]${zoom}[zz${i}];[zc${i}][zz${i}]overlay=x=(W-w)/2:y=(H-h)/2:threads=1`,
+        `split=2[zs${i}][zr${i}];[zs${i}]scale=${stretched.w}:${stretched.h}:flags=neighbor`,
       );
-      zoom = null;
-    }
+    else if (lay !== null) parts.push(lay);
     // Colour grade + ordered effects act on the opaque, scaled clip, before a contained clip's bars (a picture held once already ran them, before its repeat).
     if (!gradeOnce) parts.push(...graded);
     // Alpha-aware transform stage: fit/crop and per-clip opacity precede rotation.
@@ -3340,6 +3368,16 @@ function buildSingleRenderCommandOnce(
       chains.push(...bloom(picture, glow));
       picture = `[g${i}o]`;
     }
+    if (stretched) {
+      // Back to each picture's own size, then the zoom, onto the box.
+      if (!bloomed) {
+        chains.push(`${picture}[zx${i}]`);
+        picture = `[zx${i}]`;
+      }
+      picture +=
+        `[zr${i}]scale=w='iw*rw/${stretched.w}+0*n':h='ih*rh/${stretched.h}':eval=frame:flags=neighbor,` +
+        lay;
+    }
     if (leanMask) {
       // The picture, then its mask stream, merged at the very START of the alpha stage: alphamerge replaces the alpha plane, so anything that touches alpha
       // (opacity, crossfade, fade) must come after it, where it multiplies the aperture exactly as it multiplied the geq's 0 or 1. A turn comes after them all.
@@ -3377,7 +3415,7 @@ function buildSingleRenderCommandOnce(
       chains.push(`${crossMask.mask}[xfmask${i}]`);
       chains.push(finish(`[xfpic${i}][xfmask${i}]${crossMask.merge}`, false, alpha.slice(1)));
     } else {
-      chains.push(finish(picture, bloomed, [...barsAfterGlow, ...alpha]));
+      chains.push(finish(picture, bloomed && !stretched, [...barsAfterGlow, ...alpha]));
     }
     // Overlay position is integer-only in ffmpeg; round the animated expression
     // (and the WebGL box) so both snap to the same pixel. When the box size

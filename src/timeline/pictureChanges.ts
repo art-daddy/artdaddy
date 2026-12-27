@@ -6,10 +6,10 @@
 // on the render's copy of each clip. It never refuses an export: a clip whose file did not answer in time is taken to meet a change.
 //
 // A picture changes only at a key frame, so only key frames are read, and only round the seconds the clips use. Where the codec writes the picture's
-// shape in a header of its own the headers are compared and nothing is decoded: ten minutes of 4K HEVC take about two seconds, and took 44 with its key
-// frames decoded. A header can change and the picture not; such a clip gets the graph of its own for nothing, with the same pictures. Not followed: a
-// file made of key frames alone (ProRes, a camera's intra modes: every frame would have to be read), one that states no frame rate, and a VP9 or AV1
-// stream that changes its size between two key frames.
+// shape in a header of its own the headers are compared, and only round a header that changed are key frames decoded: ten minutes of 4K HEVC that
+// never changes take about two seconds, and took 44 with its key frames decoded. A header can change and the picture not (a new level): that is no
+// change. Not followed: a file made of key frames alone (ProRes, a camera's intra modes: every frame would have to be read), one that states no frame
+// rate, and a VP9 or AV1 stream that changes its size between two key frames.
 import type { ClientToolContext } from "../tools/context";
 import type { CommandResult, CommandRunner } from "../tools/command";
 import { forEachVideoSource, stampOf, videoSources } from "./decodedFrames";
@@ -24,6 +24,8 @@ export interface PictureChange {
   /** The second of the file its pictures are taken up to, just before the last one's end, when the clip reads on past that; null when the file goes
    *  on, or nobody could tell. */
   ends: number | null;
+  /** False when the clip sees its picture at one size: its format or colour changes there, or the size changes only just before or after. */
+  resizes: boolean;
 }
 
 /** Seconds of a file, `from` up to `to`. */
@@ -34,8 +36,10 @@ export interface Span {
 
 /** What a file's key frames showed, in seconds of the file. */
 export interface KeyPictures {
-  /** The key frames whose picture differs from the one before. */
+  /** The key frames whose picture (from a header list: whose header) differs from the one before. */
   changes: number[];
+  /** Those that change its size; a header list tells none. */
+  resizes: number[];
   /** The key frames seen. */
   seen: number[];
 }
@@ -60,8 +64,6 @@ const ROUND_S = 1;
 const PAST_END_S = 3;
 /** The most stretches of one file a command opens; with more, the nearest are read as one. */
 const MOST_STRETCHES = 16;
-/** The most pictures listed to find the last one of a file: more than any codec's usual run between two key frames. */
-const MOST_PICTURES = 600;
 
 /** Per codec, the bitstream filters that leave of each key frame only the header with the picture's size, format and colour. */
 const SHAPE_HEADER: ReadonlyMap<string, string> = new Map([
@@ -88,8 +90,11 @@ export function __resetPictureChanges(): void {
 /** The change a render's clip copy carries, or null. */
 export function pictureChangeOf(value: unknown): PictureChange | null {
   if (!value || typeof value !== "object") return null;
-  const { ends } = value as { ends?: unknown };
-  return { ends: typeof ends === "number" && Number.isFinite(ends) ? ends : null };
+  const { ends, resizes } = value as { ends?: unknown; resizes?: unknown };
+  return {
+    ends: typeof ends === "number" && Number.isFinite(ends) ? ends : null,
+    resizes: resizes !== false,
+  };
 }
 
 /** The facts ffprobe gave of a file, or null for a file whose changes are not followed (above) or that has no picture. */
@@ -150,7 +155,7 @@ export function stretchesToRead(spans: readonly Span[]): Span[] {
 export function parseHeaderList(stdout: string, stretches: readonly Span[]): KeyPictures {
   const tick = new Map<number, number>();
   const before = new Map<number, string>();
-  const found: KeyPictures = { changes: [], seen: [] };
+  const found: KeyPictures = { changes: [], resizes: [], seen: [] };
   for (const line of stdout.split(/\r?\n/)) {
     const clock = /^#tb (\d+): (\d+)\/(\d+)/.exec(line);
     if (clock) tick.set(Number(clock[1]), Number(clock[2]) / Number(clock[3]));
@@ -169,38 +174,38 @@ export function parseHeaderList(stdout: string, stretches: readonly Span[]): Key
 }
 
 /** The key frames of `stretches` whose picture ffmpeg built its graph for: a graph counts its pictures from 0, and only its first is listed, so each
- *  after a stretch's first is a change. The filter of stretch `k` is named `showinfo@r<k>`. */
+ *  after a stretch's first is a change, and one whose `s:` (width x height) differs is a resize. The filter of stretch `k` is named `showinfo@r<k>`. */
 export function parseGraphStarts(stderr: string, stretches: readonly Span[]): KeyPictures {
-  const begun = new Set<number>();
-  const found: KeyPictures = { changes: [], seen: [] };
+  const sizes = new Map<number, string>();
+  const found: KeyPictures = { changes: [], resizes: [], seen: [] };
   for (const line of stderr.split(/\r?\n/)) {
-    const start = /^\[showinfo@r(\d+) @ [^\]]+\] n:\s*0 pts:\s*\S+\s+pts_time:(\S+)/.exec(line);
+    const start =
+      /^\[showinfo@r(\d+) @ [^\]]+\] n:\s*0 pts:\s*\S+\s+pts_time:(\S+).*?\ss:(\d+x\d+)/.exec(line);
     if (!start) continue;
     const stretch = Number(start[1]);
     const at = stretches[stretch]?.from + Number(start[2]);
     if (!Number.isFinite(at)) continue;
     found.seen.push(at);
-    if (begun.has(stretch)) found.changes.push(at);
-    begun.add(stretch);
+    const size = sizes.get(stretch);
+    if (size !== undefined) found.changes.push(at);
+    if (size !== undefined && size !== start[3]) found.resizes.push(at);
+    sizes.set(stretch, start[3]);
   }
   return found;
 }
 
-/** When the pictures of ffprobe's packet list are shown, those an edit list leaves out not counted, a picture of no stated length for one frame;
- *  `all`: how many packets it holds. */
+/** When the pictures of ffprobe's packet list are shown, those an edit list leaves out not counted, a picture of no stated length for one frame. */
 export function parsePictureTimes(
   stdout: string,
   { start, frame }: Pick<FileFacts, "start" | "frame">,
-): { shown: Shown[]; all: number } {
-  const packets = rows(parsed(stdout).packets);
-  const shown = packets
+): Shown[] {
+  return rows(parsed(stdout).packets)
     .filter((packet) => !String(packet.flags ?? "").includes("D"))
     .map((packet) => {
       const from = Number(packet.pts_time ?? packet.dts_time) - start;
       return { from, to: from + (Number(packet.duration_time) || frame) };
     })
     .filter(({ from }) => Number.isFinite(from));
-  return { shown, all: packets.length };
 }
 
 /** Whether one of the pictures at `times` is inside a clip's span. The seconds are rounded to the microsecond; the last millisecond is left out, as
@@ -270,8 +275,24 @@ async function readKeyFrames(
       stop,
     );
     const found = run && parseHeaderList(run.stdout, stretches);
-    if (found && found.seen.length > 0) return found;
+    if (found && found.seen.length > 0) {
+      if (found.changes.length === 0) return found;
+      // A header can change and the picture not (a new level): the key frames round each change are decoded.
+      const around = stretchesToRead(found.changes.map((at) => ({ from: at, to: at })));
+      const decoded = await decodeKeyFrames(runner, path, around, stop);
+      return decoded && { ...decoded, seen: found.seen };
+    }
   }
+  return decodeKeyFrames(runner, path, stretches, stop);
+}
+
+/** The key frames of `stretches` at which ffmpeg builds its graph again, decoded; null when the file did not answer. */
+async function decodeKeyFrames(
+  runner: CommandRunner,
+  path: string,
+  stretches: readonly Span[],
+  stop: ReadStop,
+): Promise<KeyPictures | null> {
   const quick = ["-skip_frame", "nokey", "-skip_loop_filter", "all", "-skip_idct", "all"];
   const run = await ask(
     runner,
@@ -326,20 +347,25 @@ async function changesIn(
       .map(({ from, to }) => `${at(from)}%${at(to + PAST_END_S)}`),
   ]);
   if (!listed) return null;
-  const times = listed.shown.map(({ from }) => from);
-  let last = latest(listed.shown);
+  const times = listed.map(({ from }) => from);
+  let last = latest(listed);
   if (last && last.to < end) {
-    // The file's last picture, or the last before a pause longer than the list went on for (a call, a still screen): read on from it.
-    const rest = await pictures([`${at(last.from)}%+#${MOST_PICTURES}`]);
+    // The file's last picture, or the last before a pause longer than the list went on for (a call, a still screen): read from it to the file's end.
+    // A count of pictures ran out first where key frames are far apart: the read starts at the key frame before it.
+    const rest = await pictures([`${at(last.from)}%`]);
     if (!rest) return null;
-    last = rest.all < MOST_PICTURES ? latest(rest.shown) : null;
+    last = latest(rest);
   }
   // A file joined byte by byte (transport streams, MPEG) starts its clock again at the join. ffmpeg plays on from there and ffprobe's list does not, so
   // its last picture comes before a key frame ffmpeg found: the file goes on, nobody knows for how long.
   if (last && Math.max(...keys.seen) > last.from + facts.frame / 2) last = null;
   return spans.map((span) =>
     meets(span) && (shows(keys.seen, span) || shows(times, span))
-      ? { ends: last && last.to < span.to ? justBeforeEnd(last) : null }
+      ? {
+          ends: last && last.to < span.to ? justBeforeEnd(last) : null,
+          // A size change the clip does not play across (its own end lands on it) leaves it one size.
+          resizes: keys.resizes.some((at) => at > span.from + 0.001 && at < span.to - 0.000002),
+        }
       : null,
   );
 }
@@ -400,5 +426,6 @@ export async function notePictureChanges(
   // A cancelled export is refused by whoever cancelled it.
   if (stop.cancel?.aborted) return;
   for (const clips of videoSources(timeline).values())
-    for (const clip of clips) if (!answered.has(clip)) clip[PICTURE_CHANGE_FIELD] = { ends: null };
+    for (const clip of clips)
+      if (!answered.has(clip)) clip[PICTURE_CHANGE_FIELD] = { ends: null, resizes: true };
 }

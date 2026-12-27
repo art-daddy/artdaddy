@@ -105,19 +105,32 @@ const fileOf = (kind: string, version: Version): string =>
 /** A clip whose picture never changes: every edit below cuts from it or to it. */
 const STEADY = joinPath(ROOT, "steady.mp4");
 
+/** One picture that moves in every frame; the square one's colours are turned, so the two differ everywhere. Soft, so a picture that sits a part of a
+ *  pixel off (`near`) stays near its twin's. */
+const source = (size: Size, rate: number = FPS, seconds: number = SECONDS) => [
+  ...["-f", "lavfi", "-i"],
+  `testsrc2=s=${size === "wide" ? "192x108" : "108x108"}:r=${rate}:d=${seconds},hue=h=${size === "wide" ? 120 : 240},gblur=sigma=4`,
+];
+
+/** `pieces`, each with its seconds, joined into `file` without encoding them again, with `sound` seconds of sound beside them. */
+async function join(file: string, pieces: [string, number][], sound?: number): Promise<void> {
+  const list = `${file}.ffconcat`;
+  const lines = pieces.map(([piece, seconds]) => `file '${piece}'\nduration ${seconds}\n`);
+  await fsp.writeFile(list, `ffconcat version 1.0\n${lines.join("")}`);
+  await ff([
+    ...["-y", "-f", "concat", "-safe", "0", "-i", list],
+    ...(sound ? ["-f", "lavfi", "-i", `sine=d=${sound}`, "-map", "0:v", "-map", "1:a"] : []),
+    ...["-c:v", "copy", "-c:a", "aac", file],
+  ]);
+}
+
 async function make(kind: string): Promise<void> {
   const { encode, rate = FPS, select, sound, bytes } = KINDS[kind];
   const piece = (size: Size, second: number) =>
     `${fileOf(kind, size)}.${second}.${bytes ? KINDS[kind].ext : "mkv"}`;
   const sizes: readonly Size[] = ["wide", "square"];
-  // One picture that moves in every frame; the square one's colours are turned, so the two differ everywhere. Soft, so a picture that sits a part of
-  // a pixel off (`near`) stays near its twin's.
-  const source = (size: string, hue: number) => [
-    ...["-f", "lavfi", "-i"],
-    `testsrc2=s=${size}:r=${rate}:d=${SECONDS},hue=h=${hue},gblur=sigma=4`,
-  ];
   await ff([
-    ...["-y", ...source("192x108", 120), ...source("108x108", 240)],
+    ...["-y", ...source("wide", rate), ...source("square", rate)],
     ...sizes.flatMap((size, k) =>
       [0, 1, 2].flatMap((second) => [
         ...["-map", `${k}:v`, "-ss", String(second), "-t", "1"],
@@ -134,14 +147,11 @@ async function make(kind: string): Promise<void> {
       await fsp.writeFile(fileOf(kind, version), Buffer.concat(read));
       continue;
     }
-    const list = `${fileOf(kind, version)}.ffconcat`;
-    const lines = pieces.map((file) => `file '${file}'\nduration 1\n`);
-    await fsp.writeFile(list, `ffconcat version 1.0\n${lines.join("")}`);
-    await ff([
-      ...["-y", "-f", "concat", "-safe", "0", "-i", list],
-      ...(sound ? ["-f", "lavfi", "-i", `sine=d=${sound}`, "-map", "0:v", "-map", "1:a"] : []),
-      ...["-c:v", "copy", "-c:a", "aac", fileOf(kind, version)],
-    ]);
+    await join(
+      fileOf(kind, version),
+      pieces.map((file) => [file, 1]),
+      sound,
+    );
   }
 }
 
@@ -171,6 +181,8 @@ interface Shot {
   look?: Rec;
   /** Its picture takes its box along: compared in the means of small blocks, wherever in so many pixels its twin's is (2: a zoom, `ZOOM_TOLERANCE`). */
   near?: 0 | 1 | 2;
+  /** Its frames from the first of these up to the second, not compared. */
+  skip?: [number, number];
 }
 type Edit = { tracks: Shot[][]; twice?: true };
 
@@ -307,6 +319,7 @@ async function expectTwins(
     const right = { wide, square }[size][frame];
     if (picture.equals(right)) return [];
     const shot = shotAt(edit, frame);
+    if (shot?.skip && frame - shot.at >= shot.skip[0] && frame - shot.at < shot.skip[1]) return [];
     const far = apart(picture, right, shot?.near);
     if (shot?.near !== undefined && within(far, shot.near === 2 ? ZOOM_TOLERANCE : TOLERANCE))
       return [];
@@ -427,6 +440,115 @@ describe("art-daddy/backlog#1100: an export of a video whose picture changes siz
       ...look,
     }));
     await expectTwins({ tracks: [[{ plays: null, at: 0, frames: 30 }, ...shots]] }, engine);
+  });
+
+  // What remembers pictures, under a box that changes its shape as it zooms: it must see them before the zoom, as in one graph.
+  const motion = { type: "motion", params: { frames: 6 } };
+  const grain = { type: "grain", params: { grain: 15 } };
+  it.each(ENGINES)("leaves a clip that ends before the change as it was (%s)", async (engine) => {
+    const looks: Partial<Shot>[] = [
+      { look: { ...narrows, effects: [motion] } },
+      { look: { ...narrows, effects: [denoise, grain, motion] } },
+      { look: { ...narrows, fit: "cover", effects: [motion] } },
+      { speed: 1.5, frames: 18, look: come("crossfade") },
+      { speed: 0.5 },
+    ];
+    let at = 30;
+    const shots = looks.map((look): Shot => {
+      const shot = { plays: "h264", at, frames: 28, ...look };
+      at += shot.frames;
+      return shot;
+    });
+    await expectTwins({ tracks: [[{ plays: null, at: 0, frames: 30 }, ...shots]] }, engine);
+  });
+
+  it("blends no picture at two sizes of its box, before the change or after it", async () => {
+    // The change is 15 frames into each shot; the motion blur of the next five blends both sizes.
+    const shots = [{}, { fit: "cover" }].map((fit, k): Shot => ({
+      ...{ plays: "h264", from: 15, frames: 30, at: 30 + 30 * k },
+      look: { ...narrows, ...fit, effects: [motion] },
+      near: 2,
+      skip: [15, 20],
+    }));
+    await expectTwins({ tracks: [[{ plays: null, at: 0, frames: 30 }, ...shots]] });
+  });
+
+  it("follows a change of format alone, with the clip's chain as in one graph", async () => {
+    // The wide picture throughout, in 10-bit from its second second on. Its twin has the same pictures in 8 bits, so it takes one graph.
+    const later: [string, number][] = [];
+    const flat: [string, number][] = [];
+    for (const second of [1, 2]) {
+      const [ten, eight] = [10, 8].map((bits) => joinPath(ROOT, `${bits}-bit.${second}.mkv`));
+      const cut = ["-y", ...source("wide"), "-ss", String(second), "-t", "1"];
+      await ff([...cut, ...x264("yuv420p10le"), ten]);
+      await ff(["-y", "-i", ten, ...x264(), "-qp", "0", eight]);
+      later.push([ten, 1]);
+      flat.push([eight, 1]);
+    }
+    const shows = async (name: string, rest: [string, number][]) => {
+      const file = joinPath(ROOT, name);
+      await join(file, [[`${fileOf("h264", "wide")}.0.mkv`, 1], ...rest]);
+      const timeline = timelineOf(CUT, "wide");
+      timeline.tracks[0]!.clips![1]!.media_ref = file;
+      return picturesOf(timeline);
+    };
+    const shown = await shows("10-bit-later.mp4", later);
+    const plain = await shows("8-bit-later.mp4", flat);
+    expect(shown.length).toBe(plain.length);
+    const wrong = shown.flatMap((picture, frame) => {
+      const far = apart(picture, plain[frame]);
+      return within(far, TOLERANCE) ? [] : [`frame ${frame}: ${told(far)}`];
+    });
+    expect(wrong).toEqual([]);
+  });
+
+  it("leaves a clip to one graph where its file's header changes and its picture does not", async () => {
+    // One picture, its second second encoded with another level: its header differs, its pictures' shape does not.
+    const file = joinPath(ROOT, "levels.mp4");
+    const pieces: [string, number][] = [];
+    for (const [second, level] of ["3.1", "4.1"].entries()) {
+      const piece = `${file}.${second}.mkv`;
+      const cut = ["-y", ...source("wide"), "-ss", String(second), "-t", "1"];
+      await ff([...cut, ...x264(), "-level:v", level, piece]);
+      pieces.push([piece, 1]);
+    }
+    await join(file, pieces);
+    const dir = joinPath(ROOT, "levels");
+    await fsp.mkdir(dir);
+    const ctx = mkCtx(dir);
+    const timeline = timelineOf(CUT, "wide");
+    timeline.tracks[0]!.clips![1]!.media_ref = file;
+    await overwriteTimeline(ctx.store, timeline);
+    const loaded = await loadForRender(ctx, "deliverable");
+    if (!loaded.ok) throw new Error(JSON.stringify(loaded.result));
+    const marks = loaded.seconds.tracks[0]!.clips!.map(
+      (clip) => (clip as unknown as Rec).picture_change,
+    );
+    expect(marks).toEqual([undefined, undefined]);
+  });
+
+  it("ends where its file's pictures end, however far past its last key frame that is", async () => {
+    // A second of one picture, then six of another at 120 frames a second under one key frame, and sound for five seconds past them. The twin's two
+    // pieces are one size, so it takes one graph.
+    const file = (version: string) => joinPath(ROOT, `long-gop-${version}.mp4`);
+    const gop = ["-g", "900", "-sc_threshold", "0", "-pix_fmt", "yuv420p"];
+    const piece = async (size: Size, rate: number, seconds: number): Promise<[string, number]> => {
+      const made = joinPath(ROOT, `long-gop-${size}-${seconds}.mkv`);
+      await ff(["-y", ...source(size, rate, seconds), "-c:v", "libx264", ...gop, made]);
+      return [made, seconds];
+    };
+    const head = await piece("wide", 30, 1);
+    await join(file("changes"), [head, await piece("square", 120, 6)], 12);
+    await join(file("plain"), [head, await piece("wide", 120, 6)], 12);
+    const blackFrom = async (version: string): Promise<boolean[]> => {
+      const timeline = timelineOf({ tracks: [[{ plays: null, at: 0, frames: 360 }]] }, "wide");
+      timeline.tracks[0]!.clips![0]!.media_ref = file(version);
+      const shown = await picturesOf(timeline);
+      return shown.map((picture) => picture.every((value) => value < 8));
+    };
+    const plain = await blackFrom("plain");
+    expect([plain.length, plain.indexOf(true)]).toEqual([360, 210]);
+    expect(await blackFrom("changes")).toEqual(plain);
   });
 
   it("is followed in each kind of file", async () => {

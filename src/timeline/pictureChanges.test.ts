@@ -22,12 +22,14 @@ afterEach(__resetPictureChanges);
 /** A read of an export's preparation that nothing ends: no deadline that comes, and no Cancel (exportReads.ts). */
 const OPEN_READ: ReadStop = { deadline: new AbortController().signal, cancel: undefined };
 
-/** One picture of a film: the seconds it is shown at and up to, and the size its last key frame stated. */
+/** One picture of a film: the seconds it is shown at and up to, the size its last key frame stated, and what that key frame's header said besides
+ *  (a level: ffmpeg does not build its graph again for it). */
 interface Picture {
   at: number;
   until: number;
   key: boolean;
   size: string;
+  header?: string;
 }
 interface Film {
   /** Where the file's own clock starts. */
@@ -38,17 +40,17 @@ interface Film {
 
 /** A film at 30 frames a second, from its runs: each a key frame and the frames after it, then a pause in which the last one stays. */
 function filmOf(
-  runs: { frames: number; size: string; pause?: number }[],
+  runs: { frames: number; size: string; pause?: number; header?: string }[],
   start = 0,
   rate = "30/1",
 ): Film {
   const pictures: Picture[] = [];
   let frame = 0;
-  for (const { frames, size, pause = 0 } of runs) {
+  for (const { frames, size, pause = 0, header } of runs) {
     for (let k = 0; k < frames; k++) {
       const [at, stays] = [frame, k === frames - 1 ? 1 + pause : 1];
       frame += stays;
-      pictures.push({ at: at / 30, until: frame / 30, key: k === 0, size });
+      pictures.push({ at: at / 30, until: frame / 30, key: k === 0, size, header });
     }
   }
   return { start, rate, pictures };
@@ -70,20 +72,44 @@ function pc(file: { film: Film; bytes: number; broken?: boolean }) {
         args.flatMap((arg, k) => (arg === name ? [args[k + 1]] : []));
       if (program === "ffmpeg") {
         const ends = option("-to");
-        const lines = option("-ss").flatMap((second, k) => [
-          `#tb ${k}: 1/90000`,
-          ...from(Number(second))
-            .filter((p) => p.key && p.at < Number(ends[k]))
-            .map((p) => [k, "NOPTS", Math.round((p.at - Number(second)) * 90000), 1, 9, p.size])
-            .map((row) => row.join(", ")),
-        ]);
-        return { code: 0, stdout: lines.join("\n"), stderr: "" };
+        const stretches = option("-ss").map((second, k) => ({
+          second: Number(second),
+          keys: from(Number(second)).filter((p) => p.key && p.at < Number(ends[k])),
+        }));
+        if (args.includes("framemd5")) {
+          const lines = stretches.flatMap(({ second, keys }, k) => [
+            `#tb ${k}: 1/90000`,
+            ...keys
+              .map((p) => [
+                k,
+                "NOPTS",
+                Math.round((p.at - second) * 90000),
+                1,
+                9,
+                p.header ?? p.size,
+              ])
+              .map((row) => row.join(", ")),
+          ]);
+          return { code: 0, stdout: lines.join("\n"), stderr: "" };
+        }
+        // Decoded: a graph is built at the first key frame and at each one of a new size, and lists its first picture.
+        const lines = stretches.flatMap(({ second, keys }, k) =>
+          keys
+            .filter((p, n) => n === 0 || p.size !== keys[n - 1].size)
+            .map((p) => {
+              const wide = parseInt(p.size, 16);
+              const at = (p.at - second).toFixed(6);
+              return `[showinfo@r${k} @ 0] n:   0 pts: 0 pts_time:${at} fmt:yuv420p s:${wide}x${wide} i:P`;
+            }),
+        );
+        return { code: 0, stdout: "", stderr: lines.join("\n") };
       }
       const packets = option("-read_intervals")[0]
         .split(",")
         .flatMap((interval) => {
           const [first, last] = interval.split("%");
           const rest = from(first === "" ? 0 : Number(first) - start);
+          if (last === "") return rest;
           return last.startsWith("+#")
             ? rest.slice(0, Number(last.slice(2)))
             : rest.filter((p) => p.at + start < Number(last));
@@ -147,6 +173,9 @@ describe("the clips an export gives a graph of their own", () => {
             if (sizesOf(shown) > 1) expect(mark, `clip ${k}`).toBeDefined();
             if (shown.length === 0 || sizesOf(film.pictures) === 1)
               expect(mark, `clip ${k}`).toBeUndefined();
+            // It plays across a change of size exactly when it shows two of them.
+            const playing = film.pictures.filter((p) => p.until > from + 0.01 && p.at < to - 0.01);
+            if (mark) expect(mark.resizes, `clip ${k}`).toBe(sizesOf(playing) > 1);
             // Just before the last picture's end: later than the picture, sooner than anything that would come after it.
             if (mark && last.until > to + 0.01) expect(mark.ends, `clip ${k}`).toBeNull();
             if (mark && last.until < to - 0.01) {
@@ -178,7 +207,7 @@ describe("the clips an export gives a graph of their own", () => {
     const file = { film: oneSize, bytes: 1, broken: true };
     const { ctx, asked } = pc(file);
     const whole = [{ from: 0, to: 2 }];
-    expect(await marks(ctx, whole)).toEqual([{ ends: null }]);
+    expect(await marks(ctx, whole)).toEqual([{ ends: null, resizes: true }]);
     file.broken = false;
     expect(await marks(ctx, whole)).toEqual([undefined]);
     const reads = asked.length;
@@ -189,14 +218,51 @@ describe("the clips an export gives a graph of their own", () => {
       { frames: 90, size: "b2" },
     ]);
     Object.assign(file, { film: changing, bytes: 2 });
-    expect(await marks(ctx, whole)).toEqual([{ ends: null }]);
+    expect(await marks(ctx, whole)).toEqual([{ ends: null, resizes: true }]);
+  });
+
+  it("see one size where the clip stops at the change or starts there, two where it plays across it", async () => {
+    const changing = filmOf([
+      { frames: 30, size: "a1" },
+      { frames: 90, size: "b2" },
+    ]);
+    const spans = [
+      { from: 0, to: 1 },
+      { from: 0, to: 1.1 },
+      { from: 1, to: 2 },
+    ];
+    const found = await marks(pc({ film: changing, bytes: 1 }).ctx, spans);
+    expect(found.map((mark) => mark?.resizes)).toEqual([false, true, false]);
+  });
+
+  it("are not those whose file's header changes and its picture does not", async () => {
+    const levels = filmOf([
+      { frames: 30, size: "a1", header: "1f" },
+      { frames: 60, size: "a1", header: "28" },
+    ]);
+    const { ctx, asked } = pc({ film: levels, bytes: 1 });
+    expect(await marks(ctx, [{ from: 0, to: 3 }])).toEqual([undefined]);
+    // The changed header is looked at: its key frames are decoded.
+    expect(asked.filter((program) => program === "ffmpeg")).toHaveLength(2);
+  });
+
+  it("know where their file ends however far before it its last key frame is", async () => {
+    const film = filmOf([
+      { frames: 30, size: "a1" },
+      { frames: 900, size: "b2" },
+    ]);
+    const [mark] = await marks(pc({ film, bytes: 1 }).ctx, [{ from: 0, to: 40 }]);
+    expect(mark?.ends).toBeCloseTo(31, 2);
   });
 
   it("are every video clip whose file the load had no time left to read, and none of a cancelled export", async () => {
     const film = filmOf([{ frames: 60, size: "a1" }]);
     const [over, open] = [AbortSignal.abort(), new AbortController().signal];
     for (const [stop, mark] of [
-      [{ deadline: over, cancel: undefined }, { ends: null }],
+      [
+        { deadline: over, cancel: undefined },
+        { ends: null, resizes: true },
+      ],
       [{ deadline: open, cancel: over }, undefined],
     ] as const) {
       const { ctx, asked } = pc({ film, bytes: 1 });
