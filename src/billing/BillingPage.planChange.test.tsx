@@ -30,6 +30,7 @@ import {
   EVERY_HAPPENING,
   FakePlanServer,
   HAPPENINGS,
+  PLAN_LIST,
   quiet,
   REFRESH,
   storeOn,
@@ -42,7 +43,7 @@ import { formatDate, formatUsd } from "./format";
 import { __resetIntents } from "./intents";
 import { messageForCode } from "./messages";
 import { UNPAID_NO_CHANGE } from "./planStatus";
-import type { SeenChange } from "./types";
+import type { PlanInfo, SeenChange } from "./types";
 
 const STALE = messageForCode("billing_change_stale")!;
 const UNRESOLVED = messageForCode("billing_change_unresolved")!;
@@ -433,6 +434,53 @@ describe("a question left open while the person is elsewhere", () => {
     await comeBack();
     expect(dialog()).toBeNull();
   });
+});
+
+it("asks a move down again as it asked it first: in the dialog, with what is lost and what happens next", async () => {
+  // The paid plans list the same lines, so the higher ones get a line of their own here for a loss to be told.
+  const OWN = "A line only the higher plans have";
+  const server = new FakePlanServer("max");
+  const { store } = storeOn(server);
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const answer = await server.fetch(input, init);
+    if (!String(input).endsWith(PLAN_LIST)) return answer;
+    const list = (await answer.json()) as { plans: PlanInfo[] };
+    const plans = list.plans.map((plan) =>
+      plan.key === "starter"
+        ? plan
+        : { ...plan, includes: [...plan.includes, { id: "own", text: OWN }] },
+    );
+    return Response.json({ ...list, plans });
+  });
+  const now = () => (server.account.renewsAt - 7 * 24 * 3600) * 1000;
+  render(
+    <MemoryRouter>
+      <BillingPage store={store} now={now} />
+    </MemoryRouter>,
+  );
+  await settle();
+  const lines = () =>
+    Array.from(dialog()!.querySelectorAll("h2, p, li"), (line) => line.textContent);
+
+  await choose("Starter");
+  server.account = { ...server.account, plan: "pro" };
+  await sayYes();
+  expect(server.made).toEqual([]);
+  expect(panel()).toBeNull();
+  expect(dialog()).toHaveAccessibleName("Downgrade to Starter?");
+  expect(dialog()).toContainElement(screen.getByRole("alert"));
+  expect(screen.getByRole("alert")).toHaveTextContent(STALE);
+  const again = lines().filter((line) => line !== STALE);
+  expect(again.join("\n")).toMatch(/Credits each month: .+ → .+/);
+  expect(again.join("\n")).toContain(OWN);
+  expect(again.join("\n")).toContain("unused plan credits don't carry over");
+
+  fireEvent.click(within(dialog()!).getByRole("button", { name: "Keep Pro" }));
+  await settle();
+  expect(dialog()).toBeNull();
+  await choose("Starter");
+  expect(lines()).toEqual(again);
+  expect(server.made).toEqual([]);
 });
 
 it("says what was done in the words of what was asked", async () => {

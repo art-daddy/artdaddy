@@ -238,6 +238,87 @@ describe("ProjectStoreAccess.resolveRef", () => {
   });
 });
 
+// A library panel looks all its tiles up at once, and each look-up by id read the whole library file
+// (art-daddy/backlog#740).
+describe("ProjectStoreAccess.resolveRef, asked for many refs at once", () => {
+  const LIBRARY = joinPath(DIR, "internals", "library.json");
+  const row = (id: string) => ({ id, path: `library/${id}.mp4` });
+  const fileOf = (id: string) => joinPath(DIR, row(id).path);
+
+  it("finds them all with one read of the library", async () => {
+    class ReadCountingFs extends MockFs {
+      libraryReads = 0;
+      override async readTextFile(path: string): Promise<string> {
+        if (joinPath(path) === LIBRARY) this.libraryReads += 1;
+        return super.readTextFile(path);
+      }
+    }
+    const fs = new ReadCountingFs();
+    const ids = Array.from({ length: 50 }, (_, i) => `media_${i}`);
+    withLibrary(fs, ids.map(row));
+    for (const id of ids) fs.touch(fileOf(id));
+    const store = new ProjectStoreAccess(DIR, fs);
+    expect(await Promise.all(ids.map((id) => store.resolveRef(id)))).toEqual(ids.map(fileOf));
+    expect(fs.libraryReads).toBe(1);
+  });
+
+  // The editor and the assistant's tools each hold a store over the one folder.
+  it.each(["the same store", "another store"])(
+    "a look-up made after %s wrote the library is not answered from a read that began before",
+    async (who) => {
+      let begun!: () => void;
+      let finish!: () => void;
+      const reading = new Promise<void>((done) => (begun = done));
+      const finished = new Promise<void>((done) => (finish = done));
+      class SlowFirstRead extends MockFs {
+        private first = true;
+        override async readTextFile(path: string): Promise<string> {
+          const text = await super.readTextFile(path);
+          if (this.first && joinPath(path) === LIBRARY) {
+            this.first = false;
+            begun();
+            await finished;
+          }
+          return text;
+        }
+      }
+      const fs = new SlowFirstRead();
+      withLibrary(fs, []);
+      fs.touch(fileOf("media_new"));
+      const store = new ProjectStoreAccess(DIR, fs);
+      const writer = who === "the same store" ? store : new ProjectStoreAccess(DIR, fs);
+      const early = store.resolveRef("media_new");
+      await reading;
+      await writer.writeTextAtomic(
+        LIBRARY,
+        JSON.stringify({ version: 1, clips: [row("media_new")] }),
+      );
+      const late = store.resolveRef("media_new");
+      finish();
+      expect(await late).toBe(fileOf("media_new"));
+      await early;
+    },
+  );
+
+  // Where the file system cannot rename, the library is written in place, and a read can meet half of it. A tile looks
+  // its film up once, so an answer of "not there" would leave it without its picture.
+  it("asks again when it met the library half-written", async () => {
+    class HalfOnce extends MockFs {
+      private half = true;
+      override async readTextFile(path: string): Promise<string> {
+        const text = await super.readTextFile(path);
+        if (!this.half || joinPath(path) !== LIBRARY) return text;
+        this.half = false;
+        return text.slice(0, text.length / 2);
+      }
+    }
+    const fs = new HalfOnce();
+    withLibrary(fs, [row("media_a")]);
+    fs.touch(fileOf("media_a"));
+    expect(await new ProjectStoreAccess(DIR, fs).resolveRef("media_a")).toBe(fileOf("media_a"));
+  });
+});
+
 describe("ProjectStoreAccess.linksFile (the library's files outside the project, UJ-027)", () => {
   const CARD = "E:/PRIVATE/M4ROOT/CLIP/C0001.MP4";
 
