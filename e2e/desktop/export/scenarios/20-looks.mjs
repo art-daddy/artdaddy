@@ -136,7 +136,8 @@ async function exportByButton(t, file, ms) {
   const notice = await waitNotice(t.d, 8_000);
   if (notice) {
     t.note(`the app asked first: ${notice}`);
-    await t.d.clickText("Continue", { sel: "button" });
+    // "Continue" or "Continue anyway", by the question.
+    await t.d.clickText("Continue", { sel: "button", exact: false });
   }
   let end;
   try {
