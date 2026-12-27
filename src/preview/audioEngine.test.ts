@@ -13,7 +13,15 @@ import { conformWindow } from "./conformAudio";
 import { resolveSourceUrl } from "./resolve";
 import { useProjectNotice } from "../store/projectNotice";
 import { HANG_TIMEOUT_MS } from "../test/busyPc";
-import { DATA_OFFSET, MemDisk, ffmpegLike, serveDisk, wavSample } from "../test/conformDisk";
+import {
+  DATA_OFFSET,
+  MemDisk,
+  ffmpegLike,
+  namedFiles,
+  readWindow,
+  serveDisk,
+  wavSample,
+} from "../test/conformDisk";
 import {
   type AssetRead,
   ignoringRanges,
@@ -498,18 +506,15 @@ describe("preview audio — conformed to the clip window", () => {
 
   /** A store whose files all exist once ffmpeg "wrote" them, over a multi-GB source. */
   const bigStore = () => {
-    const written = new Set<string>();
+    const { files, ffmpeg } = namedFiles();
     return {
       store: {
-        projectDir: "/p",
+        ...files,
         resolveRef: async (r: string) => (r.startsWith("/p/") ? r : `C:/Downloads/${r}`),
         byteSize: async () => 1_840_198_666,
-        prepareArtifact: async (rel: string) => `/p/internals/cache/${rel}`,
-        exists: async (p: string) => written.has(p),
-        remove: async (p: string) => void written.delete(p),
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
       } as any,
-      written,
+      ffmpeg,
     };
   };
 
@@ -518,18 +523,8 @@ describe("preview audio — conformed to the clip window", () => {
   });
 
   it("extracts ONLY the clip's span and plays that, for a source far too big to load", async () => {
-    const { store, written } = bigStore();
-    setPreviewAudioRunner(
-      async () =>
-        ({
-          run: async (_p: string, args: string[]) => {
-            ran.push(args);
-            written.add(args[args.length - 1]); // ffmpeg produced the wav
-            return { code: 0, stdout: "", stderr: "" };
-          },
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        }) as any,
-    );
+    const { store, ffmpeg } = bigStore();
+    setPreviewAudioRunner(async () => ffmpeg(ran));
     const reads = serveExtract(2);
     const audio = new PreviewAudio();
     audio.setStore(store);
@@ -547,23 +542,13 @@ describe("preview audio — conformed to the clip window", () => {
     expect(refs[0]).not.toContain("m.mp3");
     // ...and it asked ffmpeg for the clip's 2s window (source 60..120 frames @30fps), not the file.
     expect(ran).toHaveLength(1);
-    expect(ran[0][ran[0].indexOf("-ss") + 1]).toBe("2.000");
-    expect(ran[0][ran[0].indexOf("-t") + 1]).toBe("2.000");
+    expect(readWindow(ran[0])).toEqual({ from: 2, dur: 2 });
   });
 
   it("reuses one extract for two clips on the same window, and re-extracts for a different one", async () => {
-    const { store, written } = bigStore();
-    setPreviewAudioRunner(
-      async () =>
-        ({
-          run: async (_p: string, args: string[]) => {
-            ran.push(args);
-            written.add(args[args.length - 1]);
-            return { code: 0, stdout: "", stderr: "" };
-          },
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        }) as any,
-    );
+    const { store, ffmpeg } = bigStore();
+    setPreviewAudioRunner(async () => ffmpeg(ran));
+    const reads = serveExtract(2);
     const audio = new PreviewAudio();
     audio.setStore(store);
     audio.load(
@@ -586,7 +571,9 @@ describe("preview audio — conformed to the clip window", () => {
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
       } as any,
     );
-    await vi.waitFor(() => expect(ran.length).toBe(2)); // two DISTINCT windows, not three clips
+    await vi.waitFor(() => expect(reads.filter((r) => r.from === 0)).toHaveLength(2)); // each extract opened
+    await new Promise((r) => setTimeout(r, 50));
+    expect(ran).toHaveLength(2); // two DISTINCT windows, not three clips
   });
 
   it("a span with no audio is silent, not a retry loop", async () => {
@@ -673,28 +660,28 @@ describe("preview audio — a long clip is read a piece at a time (art-daddy/bac
     sample: (frame: number, channel: number) => number = where,
     tracks = 1,
   ) {
-    const written = new Set<string>();
+    const wav = virtualWav(LONG_SEC * RATE, sample, true);
+    const { written, files, ffmpeg } = namedFiles();
     const ran: string[][] = [];
     const store = {
-      projectDir: "/p",
+      ...files,
       resolveRef: async (r: string) => (r.startsWith("/p/") ? r : `D:/videos/${r}`),
-      prepareArtifact: async (rel: string) => `/p/internals/cache/${rel}`,
-      exists: async (p: string) => reopened || written.has(p),
+      readDir: async () =>
+        [...written].map((p) => ({ name: p.slice(p.lastIndexOf("/") + 1), isDirectory: false })),
+      byteSize: async (p: string) => (written.has(p) ? wav.size : null),
+      readHead: async (p: string, bytes: number) =>
+        written.has(p) ? wav.bytes(0, bytes - 1) : null,
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
     } as any;
-    setPreviewAudioRunner(
-      async () =>
-        ({
-          run: async (_p: string, args: string[]) => {
-            ran.push(args);
-            written.add(args[args.length - 1]);
-            return { code: 0, stdout: "", stderr: "" };
-          },
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        }) as any,
-    );
+    const runner = ffmpeg(ran);
+    setPreviewAudioRunner(async () => runner);
+    if (reopened) {
+      const [inSec, outSec] = [clip.source_in, clip.source_out].map((f) => Number(f) / FPS);
+      await conformWindow({ store, runner }, "m.mp3", inSec, outSec);
+      ran.length = 0;
+    }
     const reads: AssetRead[] = [];
-    const serve = serveLikeTauri(virtualWav(LONG_SEC * RATE, sample), reads);
+    const serve = serveLikeTauri(wav, reads);
     let opened = 0;
     vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
       const range = (init?.headers as Record<string, string> | undefined)?.Range ?? "";
@@ -1142,25 +1129,14 @@ describe("preview audio — a long clip is read a piece at a time (art-daddy/bac
     clip: Record<string, unknown>,
     size: number | null,
   ) {
-    const written = new Set<string>();
+    const { files, ffmpeg } = namedFiles();
     const store = {
-      projectDir: "/p",
+      ...files,
       resolveRef: async (r: string) => (r.startsWith("/p/") ? r : `D:/videos/${r}`),
-      prepareArtifact: async (rel: string) => `/p/internals/cache/${rel}`,
-      exists: async (p: string) => written.has(p),
       byteSize: async () => size,
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
     } as any;
-    setPreviewAudioRunner(
-      async () =>
-        ({
-          run: async (_p: string, args: string[]) => {
-            written.add(args[args.length - 1]);
-            return { code: 0, stdout: "", stderr: "" };
-          },
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        }) as any,
-    );
+    setPreviewAudioRunner(async () => ffmpeg());
     vi.stubGlobal("fetch", serve);
     const audio = new PreviewAudio();
     engines.push(audio);
@@ -1219,26 +1195,14 @@ describe("preview audio — a relinked file", () => {
 
   it("plays a window that found no file once the file is back, and decodes nothing twice", async () => {
     let linked = false;
-    const written = new Set<string>();
+    const { files, ffmpeg } = namedFiles();
     const ran: string[][] = [];
     const store = {
-      projectDir: "/p",
+      ...files,
       resolveRef: async (r: string) => (r.startsWith("/p/") ? r : linked ? `E:/moved/${r}` : null),
-      prepareArtifact: async (rel: string) => `/p/internals/cache/${rel}`,
-      exists: async (p: string) => written.has(p),
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
     } as any;
-    setPreviewAudioRunner(
-      async () =>
-        ({
-          run: async (_p: string, args: string[]) => {
-            ran.push(args);
-            written.add(args[args.length - 1]);
-            return { code: 0, stdout: "", stderr: "" };
-          },
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        }) as any,
-    );
+    setPreviewAudioRunner(async () => ffmpeg(ran));
     const audio = new PreviewAudio();
     audio.setStore(store);
     const tl = timeline(clip);
@@ -1331,7 +1295,7 @@ describe("preview audio — a clip's sound file found unfinished, torn or gone (
     disk.put(SOURCE, new Uint8Array(64));
     const store = new ProjectStoreAccess(`C:/projects/engine${++projects}`, disk);
     const ffmpeg = ffmpegLike(disk);
-    const wav = (await conformWindow({ store, runner: ffmpeg }, SOURCE, 1, 3))!;
+    const wav = (await conformWindow({ store, runner: ffmpeg }, SOURCE, 1, 3))!.wav;
     disk.put(wav, found(disk.bytes(wav)!));
     setPreviewAudioRunner(async () => ffmpeg);
     vi.mocked(resolveSourceUrl).mockImplementation(async (_s, ref) => `mem:${ref}`);
@@ -1539,6 +1503,77 @@ describe("preview audio — a window whose sound failed to load is tried again (
     }
     expect(ffmpeg.outputs).toHaveLength(1);
     expect(ctx.sources.length).toBe(0);
+    audio.dispose();
+  });
+});
+
+// art-daddy/backlog#289: each trim of a clip extracted its new window afresh, although the extract of the
+// window it was trimmed from already held that sound: on a 3-hour video, 2 GB written for every trim. The
+// rule: a trim, or its undo, inside a window already extracted runs no ffmpeg, and plays the source's own
+// sound for the clip's new window.
+describe("preview audio — a trimmed clip plays from the sound already extracted (art-daddy/backlog#289)", () => {
+  const RATE = 48_000;
+  afterEach(() => {
+    vi.mocked(resolveSourceUrl).mockImplementation(async () => "blob:fake");
+  });
+
+  /** Play from `at` s on the timeline to the clip's end at `end` s: every sample it plays must be the
+   *  source's, from `sourceAt` s into the source on. */
+  async function playsSource(audio: PreviewAudio, at: number, end: number, sourceAt: number) {
+    let first = 0;
+    await vi.waitFor(
+      () => {
+        first = ctx.sources.length;
+        audio.play(at);
+        expect(ctx.sources.length).toBeGreaterThan(first);
+      },
+      { timeout: 3000 },
+    );
+    const played = (): number[] => {
+      const out: number[] = [];
+      for (const s of ctx.sources.slice(first)) {
+        const b = s.buffer as FakeBuffer;
+        out.push(...b.getChannelData(0).subarray(Math.round((s.started[0][1] ?? 0) * RATE)));
+      }
+      return out;
+    };
+    await vi.waitFor(() => expect(played().length).toBe(Math.round((end - at) * RATE)), {
+      timeout: 3000,
+    });
+    const from = Math.round(sourceAt * RATE);
+    const wrong = played().findIndex((v, f) => Math.abs(v - wavSample(from + f, 0) / 32768) > 1e-9);
+    expect(wrong).toBe(-1);
+    audio.pause();
+  }
+
+  it("a clip trimmed in and out, then the trim undone: one ffmpeg run in all, and each plays the source's own sound", async () => {
+    const disk = new MemDisk();
+    const source = "C:/footage/interview.mp4";
+    disk.put(source, new Uint8Array(64));
+    const store = new ProjectStoreAccess("C:/projects/trim289", disk);
+    const ffmpeg = ffmpegLike(disk, { sourceFrames: 8 * RATE });
+    setPreviewAudioRunner(async () => ffmpeg);
+    vi.mocked(resolveSourceUrl).mockImplementation(async (_s, ref) => `mem:${ref}`);
+    vi.stubGlobal("fetch", serveDisk(disk));
+    const audio = new PreviewAudio();
+    audio.setStore(store);
+    /** The whole 8 s source, placed at the start of the timeline. */
+    const placed = {
+      kind: "audio",
+      media_ref: source,
+      timeline_in: 0,
+      timeline_out: 240,
+      source_in: 0,
+      source_out: 240,
+    };
+    audio.load(timeline(placed));
+    await playsSource(audio, 7.5, 8, 7.5);
+    // Trimmed in to 2 s of the source and out to 5 s: the clip is 3 s long.
+    audio.load(timeline({ ...placed, timeline_out: 90, source_in: 60, source_out: 150 }));
+    await playsSource(audio, 2.5, 3, 4.5);
+    audio.load(timeline(placed));
+    await playsSource(audio, 7.5, 8, 7.5);
+    expect(ffmpeg.outputs).toHaveLength(1);
     audio.dispose();
   });
 });
