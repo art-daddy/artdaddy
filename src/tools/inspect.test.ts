@@ -927,7 +927,9 @@ describe("inspectMediaTool looks at what it returns (UJ-012)", () => {
       );
       expect(vi.mocked(runWhisper)).toHaveBeenCalledTimes(1);
       const [, , , language, window] = vi.mocked(runWhisper).mock.calls[0];
-      expect(window).toBeNull(); // the whole file, which every later window can reuse
+      // The whole file, which every later window can reuse.
+      expect(window).not.toHaveProperty("start");
+      expect(window).not.toHaveProperty("end");
       expect(language).toBe("");
     });
 
@@ -1012,7 +1014,9 @@ describe("inspectMediaTool looks at what it returns (UJ-012)", () => {
         { media_ref: "vid.mp4", max_frames: 1 },
         ctxWith(mediaRunner(fs, { probe: LONG_PROBE }), fs),
       );
-      expect(vi.mocked(runWhisper).mock.calls[0][4]).toBeNull();
+      const window = vi.mocked(runWhisper).mock.calls[0][4];
+      expect(window).not.toHaveProperty("start");
+      expect(window).not.toHaveProperty("end");
       expect(vi.mocked(prioritizeTranscript)).not.toHaveBeenCalled();
     });
 

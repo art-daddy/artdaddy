@@ -356,7 +356,8 @@ async function lookTranscript(
     // would cache a second copy the background transcriber can never reuse.
     const whole = coversWholeFile(from, to, opts.duration);
     const window = whole ? null : { start: from, end: to };
-    let t = await peekTranscript(ctx, path, undefined, opts.language, window);
+    const asked = window ?? { length: opts.duration };
+    let t = await peekTranscript(ctx, path, undefined, opts.language, asked);
     if (!t && to !== null && to > from) {
       const refused = exportFlag("speech_cpu_cap")
         ? await refuseIfTooLong(ctx, path, opts.language, window, from, to)
@@ -369,7 +370,7 @@ async function lookTranscript(
         key: `${path}\u0000${normLanguage(opts.language)}\u0000${whole ? "whole" : `${from}-${to}`}`,
         tool: "inspect_media",
         audioSeconds: audio,
-        run: runWhisper(ctx, path, undefined, opts.language, window),
+        run: runWhisper(ctx, path, undefined, opts.language, asked),
         boundMs: opts.waitMs,
         signal: ctx.signal,
         wake: wakeTargetOf(ctx, opts.mediaRef ?? path, opts.askedAs ?? null, spanOf(window), path),
