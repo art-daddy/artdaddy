@@ -1,6 +1,6 @@
-// The reply of an edit that leaves black on the main video track says so: which frames, how long, and what is on
-// both sides (art-daddy/backlog#1109: a move that left a five second hole answered as if all was well). Each case runs
-// a real agent tool and reads the reply. The last block keeps the walk whole: every tool that edits the project is
+// The reply of an edit that leaves black on the main video track, or on screen, says so: which frames, how long, and
+// what is on both sides (art-daddy/backlog#1109: a move that left a five second hole answered as if all was well).
+// Each case runs a real agent tool and reads the reply. The last block keeps the walk whole: every tool that edits the project is
 // named here, with a case that makes a gap or with the reason it cannot make one.
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -203,6 +203,62 @@ const CASES: Case[] = [
     ],
   },
   {
+    title: "closing a gap onto an empty lower track still says the black before the ending",
+    tracks: () => [
+      video("v1", 0, []),
+      video("v2", 1, [clip("O", 0, 150), clip("G", 300, 450), clip("E", 450, 540)]),
+    ],
+    call: ["move_clips", { moves: [{ clip_id: "G", to_track: "v1", to_timeline_in: 150 }] }],
+    says: [
+      "new black on screen: frames 300-450 (150 frames of black, 5 s), between clip 'G' and clip 'E'",
+    ],
+  },
+  {
+    title: "removing a picture buried under its copy says nothing of the black that was there",
+    tracks: () => [
+      video("v1", 0, [clip("A", 0, 30)]),
+      video("v2", 1, [clip("B", 60, 90)]),
+      video("v3", 2, [clip("D", 0, 30, { media_ref: "A.mp4" })]),
+    ],
+    call: ["remove_tracks", { track_ids: ["v1"] }],
+    says: [],
+  },
+  {
+    title: "hiding the picture over a gap says the black that shows now",
+    tracks: () => [
+      video("v1", 0, [clip("O", 0, 150), clip("E", 300, 450)]),
+      video("v2", 1, [clip("R", 150, 300)]),
+    ],
+    call: ["set_track", { track_id: "v2", hidden: true }],
+    says: [
+      "new black on screen: frames 150-300 (150 frames of black, 5 s), between clip 'O' and clip 'E'",
+    ],
+  },
+  {
+    title: "hiding the main track says the black before the picture above it",
+    tracks: () => [
+      video("v1", 0, [clip("O", 0, 150), clip("E", 300, 450)]),
+      video("v2", 1, [clip("R", 150, 300)]),
+    ],
+    call: ["set_tracks", { tracks: [{ track_id: "v1", hidden: true }] }],
+    says: [
+      "new black on screen: frames 0-150 (150 frames of black, 5 s), between the start of the timeline and clip 'R'",
+    ],
+  },
+  {
+    title: "a title placed past the pictures says the black before it",
+    tracks: () => [video("v1", 0, [clip("O", 0, 150)])],
+    call: [
+      "add_text_clips",
+      { entries: [{ content: "The end", timeline_in: 300, timeline_out: 360 }] },
+    ],
+    says: [
+      expect.stringMatching(
+        /^new black on screen: frames 150-300 \(150 frames of black, 5 s\), between clip 'O' and clip '[^']+'$/,
+      ),
+    ],
+  },
+  {
     title: "a move that fills the gap again says nothing",
     tracks: () => [video("v1", 0, [clip("O", 0, 150), clip("E", 300, 450)])],
     call: ["move_clips", { moves: [{ clip_id: "E", to_timeline_in: 150 }] }],
@@ -377,16 +433,16 @@ const NEVER_MAKES_A_GAP: Record<string, string> = {
   set_keyframes: "keyframes only",
   apply_effects: "a clip's look only",
   apply_color: "a clip's look only",
-  add_text_clips: "text only, and a title does not fill or make a gap",
   update_text: "text only",
-  add_captions: "text only",
+  add_captions:
+    "captions sit under speech that is already in the video, so no black comes before one",
   add_track: "adds an empty track",
-  set_track: "track flags only",
-  set_tracks: "track flags only",
 };
 
 const gapLines = (notes: unknown): unknown[] =>
-  (Array.isArray(notes) ? notes : []).filter((n) => String(n).includes("on main track"));
+  (Array.isArray(notes) ? notes : []).filter((n) =>
+    /on main track|black on screen/.test(String(n)),
+  );
 
 async function seeded(tracks: Any[]) {
   const s = await seededCtx();

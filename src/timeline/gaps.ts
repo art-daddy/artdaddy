@@ -9,12 +9,13 @@
 // the ripple that Delete would run refuses a locked track — offering the selection would promise
 // something the commit rejects.
 //
-// The second job is telling an edit what gaps it opened on the main video track (`newMainTrackGaps`, art-daddy/
-// backlog#1109): black in the picture, unless a picture on another track is over them. A locked or hidden main
-// track counts there: that is about the picture, not about what can be selected.
+// The second job is telling an edit what black it left (`newMainTrackGaps`, art-daddy/backlog#1109): the gaps it
+// opened on the main video track, black in the picture unless a picture on another track is over them, and what no
+// track has a picture for. A locked or hidden main track counts for the first: that is about the picture, not about
+// what can be selected.
 import { clipKind } from "./helpers";
 import type { Clip, Timeline, Track } from "./model";
-import { clipPlays, visibleTracks } from "./visibility";
+import { canvasDuration, clipPlays, visibleTracks } from "./visibility";
 
 export interface Gap {
   start: number;
@@ -76,10 +77,10 @@ interface SidedGap extends Gap {
   right: string | null;
 }
 
-function sided(gap: Gap, track: Track, kept: Set<string>): SidedGap {
+function sided(gap: Gap, clips: Clip[], kept: Set<string>): SidedGap {
   let left: Clip | undefined;
   let right: Clip | undefined;
-  for (const c of picturesOn(track)) {
+  for (const c of clips) {
     if (!kept.has(String(c.id))) continue;
     if (Number(c.timeline_out) <= gap.start) {
       if (!left || Number(c.timeline_out) > Number(left.timeline_out)) left = c;
@@ -90,11 +91,29 @@ function sided(gap: Gap, track: Track, kept: Set<string>): SidedGap {
   return { ...gap, left: left ? String(left.id) : null, right: right ? String(right.id) : null };
 }
 
+/** The ids in both lists. */
+function keptIds(was: Clip[], now: Clip[]): Set<string> {
+  const there = new Set(now.map((c) => String(c.id)));
+  return new Set(was.map((c) => String(c.id)).filter((id) => there.has(id)));
+}
+
 /** The pictures that play on the video tracks that draw: what is on screen. */
 const onScreen = (timeline: Timeline): Clip[] =>
   visibleTracks(timeline)
     .filter((t) => t.kind === "video")
     .flatMap((t) => picturesOn(t).filter(clipPlays));
+
+/** The titles that show, on any track that draws. */
+const titlesOnScreen = (timeline: Timeline): Clip[] =>
+  visibleTracks(timeline)
+    .filter((t) => t.kind !== "audio")
+    .flatMap((t) => (t.clips ?? []).filter((c) => clipKind(c) === "text" && clipPlays(c)));
+
+/** The stretches from the start to `until` that none of the pictures is over. */
+const blackUpTo = (pictures: Clip[], until: number): Gap[] =>
+  gapsOn({
+    clips: [...pictures, { timeline_in: until, timeline_out: until + 1 } as Clip],
+  } as Track);
 
 /** Whether a picture that was on screen somewhere in `gap` is no longer there. */
 function lostAPicture(gap: Gap, before: Timeline, after: Timeline): boolean {
@@ -141,39 +160,19 @@ const sameSides = (a: SidedGap, b: SidedGap): boolean =>
 const frames = (n: number): string => `${n} frame${n === 1 ? "" : "s"}`;
 const MOST_GAPS_SAID = 5;
 
-/** One line for each stretch of the main track that an edit made black. A gap is left out only when its frames were
- *  black before, or when it is an old gap moved: the same sides, and no longer. A gap on any other track is not said,
- *  nor the empty time after the last clip. */
-export function newMainTrackGaps(before: Timeline, after: Timeline): string[] {
-  if ([before, after].some((t) => (t?.units ?? "frames") !== "frames")) return [];
-  const wasMain = mainVideoTrack(before);
-  const id = mainVideoTrack(after);
-  const now = tracksOf(after).find((t) => String(t.id) === id);
-  if (!now) return [];
-  // An edit can make another track the main one. The old track's gaps say nothing about it: an overlay may have been
-  // over them, and a background put under the video has holes of its own. Black there is where a picture left.
-  const switched = wasMain !== null && wasMain !== id;
-  const was = switched ? undefined : tracksOf(before).find((t) => String(t.id) === id);
+/** A stretch from before the edit, and how many of its frames are not yet found again in the new timeline. */
+type OldGap = SidedGap & { unused: number };
 
-  const fps = Number(after.canvas?.fps) || 30;
-  const rescaled = fps / (Number(before.canvas?.fps) || 30);
-  const idsNow = new Set(picturesOn(now).map((c) => String(c.id)));
-  const kept = new Set(
-    picturesOn(was)
-      .map((c) => String(c.id))
-      .filter((c) => idsNow.has(c)),
-  );
-  // `unused`: how many of an old gap's frames have not yet been found again in the new timeline.
-  const old = (was ? pictureGaps(was).map((g) => sided(g, was, kept)) : []).map((g) => {
-    // In the new frame rate, rounded outwards: an fps change must not make an old gap look new.
-    const start = Math.floor(g.start * rescaled + 1e-6);
-    const end = Math.ceil(g.end * rescaled - 1e-6);
-    return { ...g, start, end, unused: end - start };
-  });
+/** In the new frame rate, rounded outwards: an fps change must not make old black look new. */
+function inRate(gap: SidedGap, rescaled: number): OldGap {
+  const start = Math.floor(gap.start * rescaled + 1e-6);
+  const end = Math.ceil(gap.end * rescaled - 1e-6);
+  return { ...gap, start, end, unused: end - start };
+}
 
-  // First the gaps still in frames that were a gap, then the old ones that moved.
-  let fresh = pictureGaps(now)
-    .map((g) => sided(g, now, kept))
+/** What was not there before: first the stretches still in frames that were one go, then the old ones that moved. */
+function unmatched(found: SidedGap[], old: OldGap[]): SidedGap[] {
+  return found
     .filter((g) => {
       const there = old.find((o) => g.start >= o.start && g.end <= o.end);
       if (there) there.unused -= g.end - g.start;
@@ -184,9 +183,18 @@ export function newMainTrackGaps(before: Timeline, after: Timeline): string[] {
       if (from) from.unused -= g.end - g.start;
       return !from;
     });
-  if (switched) fresh = fresh.filter((g) => lostAPicture(g, before, after));
+}
 
-  const lines = fresh.slice(0, MOST_GAPS_SAID).map((g) => {
+/** A line for each of the first few stretches, then one counting the rest. */
+function report(
+  found: SidedGap[],
+  old: OldGap[],
+  clips: Clip[],
+  what: string,
+  size: (g: Gap) => string,
+  rest: (n: number) => string,
+): string[] {
+  const lines = found.slice(0, MOST_GAPS_SAID).map((g) => {
     const length = g.end - g.start;
     const grew = old.find(
       (o) =>
@@ -195,24 +203,86 @@ export function newMainTrackGaps(before: Timeline, after: Timeline): string[] {
         ((g.start < o.end && o.start < g.end) || sameSides(o, g)),
     );
     if (grew) grew.unused = 0;
-    const left = picturesOn(now).find((c) => Number(c.timeline_out) === g.start);
-    const right = picturesOn(now).find((c) => Number(c.timeline_in) === g.end);
-    const seconds = Number((length / fps).toFixed(2));
-    const { bare, over } = coverOf(g, after, String(now.id));
-    // A picture on another track may not fill the frame (a logo, an inset), so it is never said to cover the gap.
-    const only = `showing only the picture on ${over.join(", ")}`;
-    const size = !over.length
-      ? `${frames(length)} of black, ${seconds} s`
-      : `${frames(length)}, ${seconds} s; ` +
-        (bare ? `${frames(bare)} of black, the rest ${only}` : only);
+    const left = clips.find((c) => Number(c.timeline_out) === g.start);
+    const right = clips.find((c) => Number(c.timeline_in) === g.end);
     return (
-      `${grew ? "longer" : "new"} gap on main track ${id}: frames ${g.start}-${g.end} ` +
-      `(${size}${grew ? `; it was ${frames(grew.end - grew.start)}` : ""}), ` +
+      `${grew ? "longer" : "new"} ${what}: frames ${g.start}-${g.end} ` +
+      `(${size(g)}${grew ? `; it was ${frames(grew.end - grew.start)}` : ""}), ` +
       `between ${g.start === 0 ? "the start of the timeline" : `clip '${String(left?.id)}'`} ` +
       `and clip '${String(right?.id)}'`
     );
   });
-  const more = fresh.length - MOST_GAPS_SAID;
-  if (more > 0) lines.push(`and ${more} more gap${more === 1 ? "" : "s"} on main track ${id}`);
+  const more = found.length - MOST_GAPS_SAID;
+  if (more > 0) lines.push(`and ${more} more ${rest(more)}`);
   return lines;
+}
+
+/** One line for each stretch of the main track that an edit made black, then one for each stretch no track has a
+ *  picture for that those lines do not cover. A stretch is left out when its frames were black before, or when it is an
+ *  old one moved: the same sides, and no longer. A gap on any other track is not said, nor the empty time after the
+ *  last picture or title. */
+export function newMainTrackGaps(before: Timeline, after: Timeline): string[] {
+  if ([before, after].some((t) => (t?.units ?? "frames") !== "frames")) return [];
+  const wasMain = mainVideoTrack(before);
+  const id = mainVideoTrack(after);
+  const now = tracksOf(after).find((t) => String(t.id) === id);
+  // An edit can make another track the main one. The old track's gaps say nothing about it: an overlay may have been
+  // over them, and a background put under the video has holes of its own.
+  const switched = wasMain !== null && wasMain !== id;
+  const was = switched ? undefined : tracksOf(before).find((t) => String(t.id) === id);
+  const fps = Number(after.canvas?.fps) || 30;
+  const rescaled = fps / (Number(before.canvas?.fps) || 30);
+
+  // Black on screen, with no picture on any track. Before the edit it runs to the end of the export: black that only
+  // sound played over was black already. After it, to where the last picture or title starts: past that is the end.
+  const seenNow = [...onScreen(after), ...titlesOnScreen(after)];
+  const seenBefore = [...onScreen(before), ...titlesOnScreen(before)];
+  const stillSeen = keptIds(seenBefore, seenNow);
+  const lastStart = Math.max(0, ...seenNow.map((c) => Number(c.timeline_in) || 0));
+  const wasBlack = blackUpTo(onScreen(before), canvasDuration(before)).map((g) =>
+    inRate(sided(g, seenBefore, stillSeen), rescaled),
+  );
+  const black = blackUpTo(onScreen(after), lastStart).map((g) => sided(g, seenNow, stillSeen));
+  const isNew = (g: Gap) => !wasBlack.some((o) => g.start >= o.start && g.end <= o.end);
+
+  const kept = keptIds(picturesOn(was), picturesOn(now));
+  const old = was
+    ? pictureGaps(was).map((g) => inRate(sided(g, picturesOn(was), kept), rescaled))
+    : [];
+  let fresh = unmatched(
+    pictureGaps(now).map((g) => sided(g, picturesOn(now), kept)),
+    old,
+  );
+  // On a new main track, a gap with black in it is said when some of that black is new, and one wholly under other
+  // pictures when a picture left it.
+  if (switched)
+    fresh = fresh.filter((g) => {
+      const inside = black.filter((b) => b.start >= g.start && b.end <= g.end);
+      return inside.length ? inside.some(isNew) : lostAPicture(g, before, after);
+    });
+
+  const seconds = (n: number) => `${Number((n / fps).toFixed(2))} s`;
+  const allBlack = (g: Gap) => `${frames(g.end - g.start)} of black, ${seconds(g.end - g.start)}`;
+  const mainSize = (g: Gap): string => {
+    const length = g.end - g.start;
+    const { bare, over } = coverOf(g, after, String(id));
+    if (!over.length) return allBlack(g);
+    // A picture on another track may not fill the frame (a logo, an inset), so it is never said to cover the gap.
+    const only = `showing only the picture on ${over.join(", ")}`;
+    return (
+      `${frames(length)}, ${seconds(length)}; ` +
+      (bare ? `${frames(bare)} of black, the rest ${only}` : only)
+    );
+  };
+  const unsaid = unmatched(black, wasBlack).filter(
+    (b) => !fresh.some((g) => b.start >= g.start && b.end <= g.end),
+  );
+  return [
+    ...report(fresh, old, picturesOn(now), `gap on main track ${id}`, mainSize, (n) => {
+      return `gap${n === 1 ? "" : "s"} on main track ${id}`;
+    }),
+    ...report(unsaid, wasBlack, seenNow, "black on screen", allBlack, (n) => {
+      return `stretch${n === 1 ? "" : "es"} of black on screen`;
+    }),
+  ];
 }
