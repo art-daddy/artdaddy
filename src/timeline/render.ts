@@ -31,7 +31,12 @@ import { resumedWork, workNow, type Work } from "../api/sessionGate";
 import { isSignedOutGate, signedInAccount, whenAccountKnown } from "../store/auth";
 import { compileAnim, sampleAnim } from "./anim";
 import { brandRatio, endcardFile, watermarkFile, type Branding } from "./branding";
-import { brandingChoice, MARK_CORNER, markPlacement } from "./brandingChoice";
+import {
+  brandingChoice,
+  MARK_CORNER,
+  markPlacement,
+  type BrandingSwitches,
+} from "./brandingChoice";
 import { brandingSwitchesFor } from "../store/brandingSwitches";
 import { recoverBrandAsset } from "./brandRecovery";
 import { loadTimeline } from "./engine";
@@ -197,45 +202,24 @@ import {
   type MovedTo,
 } from "./exportQueue";
 import { restartSwitchedOn } from "./exportRestart";
+import { RESTART_SOURCES_CHANGED, SEGMENTS_RESTART_REASON } from "./segmentsRestart";
+import { canonical } from "./handRevert";
 import type { ClipAgain } from "./exportItems";
 import { attempts, type RestartLink } from "./exportAttempts";
 import type { ExportStory } from "./exportTrace";
 import { describeExpectedForAssistant } from "./exportWords";
 import type { ExportQuestionKind } from "./exportQuestions";
 import { sourceHasAudio } from "./placement";
-import { clipPlays, outputGate, suppressClip } from "./visibility";
+import { canvasDuration, clipPlays, outputGate, suppressClip } from "./visibility";
 import { assertNever } from "./transition";
+
+export { canvasDuration };
 
 type Result = Record<string, unknown>;
 type Args = Record<string, unknown>;
 const NOT_READY: Result = { ok: false, error: "client tool runtime not ready" };
 
 const DEFERRED_FIELDS: string[] = [];
-
-/** How long the OUTPUT is: the last frame that anything actually contributing to it occupies.
- *
- *  It used to be the last frame on ANY track. The render plan filters hidden/muted tracks, so the
- *  two disagreed and the file was padded to the length of material it did not contain: a 15.8s cut
- *  exported as a 40.8s file, 25 seconds of it black, because a hidden track still ran to 40.8s. The
- *  user's workaround was to delete the track rather than hide it.
- *
- *  Same gate the compositor uses, so hiding a lane cannot change the picture and the length by two
- *  different rules again. Deliberately does NOT consult `clipPlays`: `suppressClip` sets the same
- *  `disabled` flag for a purely technical reason (a source with no audio stream, which ffmpeg would
- *  otherwise reject), and reading it here made a normal export come out zero-length. A clip the USER
- *  disabled at the tail therefore still sets the length — a residual, and the smaller of the two. */
-export function canvasDuration(timeline: Timeline): number {
-  const gate = outputGate(timeline);
-  let end = 0;
-  for (const t of gate.tracks) {
-    for (const c of t.clips ?? []) {
-      if (!gate.admits(t, String(c.kind ?? "video"))) continue;
-      const to = Number(c.timeline_out);
-      if (!Number.isNaN(to)) end = Math.max(end, to);
-    }
-  }
-  return end;
-}
 
 interface Box {
   x: number;
@@ -983,6 +967,8 @@ export async function exportBranding(
   cancel: AbortSignal | undefined,
   work?: Work,
   onSignInWait?: (waiting: boolean) => void,
+  /** The switches to use in place of the person's current ones; the account's policy still says whether they apply. */
+  kept?: BrandingSwitches,
 ): Promise<{ branding: Branding | null; warning?: string }> {
   // An editor that opened before its saved session was confirmed does not know whose export this is until the check
   // answers: the account's choice of branding waits for that, so that a check still out never counts as the free plan.
@@ -1004,7 +990,7 @@ export async function exportBranding(
   const current = policy !== null && signedInAccount() === account && !isSignedOutGate();
   const choice = brandingChoice(
     current ? policy : null,
-    current && account ? brandingSwitchesFor(account) : null,
+    current && account ? (kept ?? brandingSwitchesFor(account)) : null,
   );
   if (!choice.watermark && !choice.endCard) return { branding: null };
   const dir = await bundledBrandDir();
@@ -1903,6 +1889,8 @@ function segmentFacts(
     width: streamed.output.width,
     height: streamed.output.height,
     sound: streamed.audio !== undefined,
+    // The quality the chip's arguments are built at (`chipVideoArgs`).
+    quality: options.quality ?? "medium",
   };
 }
 
@@ -5355,6 +5343,7 @@ async function prepareRender(
   kind: "deliverable" | "working",
   options: ExportOptions = {},
   routing?: { args: Args; processor: boolean; again?: boolean },
+  kept?: BrandingSwitches,
 ): Promise<
   | { ok: false; result: Result }
   | {
@@ -5370,6 +5359,7 @@ async function prepareRender(
     kind,
     options.mode,
     routing && !routing.again ? signInWaitSaid(ctx) : undefined,
+    kept,
   );
   if (!r.ok) return r;
   const routed = routing && kind === "deliverable" ? decideRoute(ctx, routing.args) : null;
@@ -5577,6 +5567,7 @@ export async function loadForRender(
   kind: "deliverable" | "working",
   requestedMode?: ExportMode,
   onSignInWait?: (waiting: boolean) => void,
+  kept?: BrandingSwitches,
 ): Promise<
   | { ok: false; result: Result }
   | {
@@ -5709,6 +5700,7 @@ export async function loadForRender(
       ctx.signal,
       ctx.work,
       onSignInWait,
+      kept,
     );
     branding = b.branding ?? undefined;
     if (b.warning) extraWarnings.push(b.warning);
@@ -6537,6 +6529,26 @@ function verbatimStem(path: unknown): string | null {
   return stem === "" ? null : stem;
 }
 
+/** What an export was admitted with, which the app's own restart of one drawn in segments keeps to: what stood at the
+ *  file the person named (`standingAt`; absent when the app chose a free name itself) and the brand it carried. */
+export interface AsAdmitted {
+  readonly standing?: string | null;
+  readonly brand: Branding | null;
+}
+
+/** What is at `path`, as one string: "" for nothing, a file's size and last write. Null when the platform cannot tell. */
+async function standingAt(store: ProjectStoreAccess, path: string): Promise<string | null> {
+  const seen = await store.lookAt(path);
+  if (seen === null) return (await store.exists(path).catch(() => true)) ? null : "";
+  if (seen.kind === "missing") return "";
+  return seen.kind === "file" && seen.mtimeMs !== null ? `${seen.size}:${seen.mtimeMs}` : null;
+}
+
+const drawnParts = (branding: Branding | null): BrandingSwitches => ({
+  watermark: !!branding?.watermark,
+  endCard: !!branding?.endcard,
+});
+
 /** Returns as soon as the export is QUEUED. Everything that can refuse it — validation,
  *  unresolved media, offline sources, a busy destination — still happens in this turn; only the
  *  encode is deferred, and the chat is told when it lands. `retrying` is set only by the chat card's
@@ -6557,6 +6569,7 @@ export async function exportTimelineTool(
     /** The app's own restart of an export that spent extra memory for speed and stopped for memory: built frugal (ExportOptions `frugal`). */
     frugal?: true;
     restart?: RestartLink;
+    held?: AsAdmitted;
   },
   moved?: MovedTo,
 ): Promise<Result> {
@@ -6604,6 +6617,11 @@ export async function exportTimelineTool(
     const free = await freeName(ctx.store, f.dir, stem, ".mp4", new Set(), ctx.signal);
     Object.assign(dest, { path: free.path, filename: free.filename, defaulted: false });
   }
+  // What stood at a file the person named, as they chose it: the app's restart of a segmented export replaces only that.
+  const named = !folder && !dest.defaulted;
+  const standing = named
+    ? await checkForExport(ctx.signal, () => standingAt(ctx.store, dest.path))
+    : undefined;
   // Media linked in place can be moved or deleted between import and export. Premiere renders
   // red "Media Offline" frames; shipping a deliverable with holes in it is worse than being told,
   // so name what is gone. Checked here rather than in runRenderPlan: preview shares that path and
@@ -6635,6 +6653,11 @@ export async function exportTimelineTool(
       error: "export requires atomic destination-volume staging on this platform",
     };
   const target = stagingPathFor(dest.path);
+  // The app's own restart of an export drawn in segments is the export the person started: under the branding it began
+  // with, only while what stood at the name they chose is still there, and replacing no file (exportQueue.ts publishes it
+  // beside whatever is there when it finishes).
+  const restartOfSegments =
+    retrying?.restart?.kind === "auto" && retrying.restart.meta.reason === SEGMENTS_RESTART_REASON;
   const prepared = await prepareRender(
     ctx,
     target,
@@ -6654,6 +6677,7 @@ export async function exportTimelineTool(
       ...(exportFlag("segments") && !retrying?.unsegmented ? {} : { segments: false }),
     },
     { args, processor: retrying?.processor === true, again: retrying !== undefined },
+    restartOfSegments && retrying?.held ? drawnParts(retrying.held.brand) : undefined,
   );
   if (!prepared.ok) return prepared.result;
   // An export the app starts again by itself goes on with the project the first attempt was admitted on: an export is a
@@ -6668,6 +6692,26 @@ export async function exportTimelineTool(
       error:
         "the project was edited after this export began, so it was not started again by itself",
     };
+
+  if (restartOfSegments) {
+    const held = retrying?.held;
+    const now = named
+      ? await checkForExport(ctx.signal, () => standingAt(ctx.store, dest.path))
+      : undefined;
+    if (!held || (named && (now === null || now !== held.standing)))
+      return {
+        ok: false,
+        error:
+          "the file at the chosen name changed after this export began, so it was not started again by itself",
+      };
+    // The whole brand, the size of the mark included: with no policy this time the mark is drawn full frame.
+    if (canonical(prepared.branding ?? null) !== canonical(held.brand))
+      return {
+        ok: false,
+        error:
+          "the branding this export would carry changed after it began, so it was not started again by itself",
+      };
+  }
 
   const sub = await queueRenderJob(
     ctx,
@@ -6696,7 +6740,10 @@ export async function exportTimelineTool(
       ...(prepared.route?.quick ? { route: "quick" as const } : {}),
       // If it fails, one click on the chat card starts it again, and the app's own restart starts it the same way: given with the
       // request, so the export has it from the moment it is admitted, however soon it fails.
-      startAgain: retryOf(callArgs, ctx, moved, retrying?.plain, retrying?.unsegmented),
+      startAgain: retryOf(callArgs, ctx, moved, retrying?.plain, retrying?.unsegmented, undefined, {
+        standing,
+        brand: prepared.branding ?? null,
+      }),
     },
   );
 
@@ -6768,6 +6815,7 @@ export function retryOf(
   staysPlain?: true,
   staysUnsegmented?: true,
   clip?: ClipAgain,
+  held?: AsAdmitted,
 ): ExportRetry {
   const request = { ...args };
   const later = ctx.detach?.() ?? ctx;
@@ -6806,6 +6854,7 @@ export function retryOf(
         ...(options.unsegmented || staysUnsegmented ? { unsegmented: true as const } : {}),
         ...(options.frugal ? { frugal: true as const } : {}),
         ...(clip ? { clip } : {}),
+        ...(held ? { held } : {}),
       },
       folder ? { dir: folder } : undefined,
     );
@@ -7372,6 +7421,10 @@ export async function prepareRenderSubmission(
         warnings?: string[];
       };
       if (stop.why !== null) throw refused();
+      if (!res.ok && carry?.restart && String(res.error).includes(RESTART_SOURCES_CHANGED))
+        throw new RestartRefusedError(
+          `${RESTART_SOURCES_CHANGED}: a file this export reads is not what its first attempt read`,
+        );
       if (!res.ok)
         throw new ExportRunError(
           String(res.error ?? "render failed"),

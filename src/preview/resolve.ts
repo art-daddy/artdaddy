@@ -14,6 +14,7 @@ import {
   imageProxyRel,
   posterRel,
   proxyRel,
+  sourceFile,
   webNoRel,
   webOkRel,
 } from "./proxyPaths";
@@ -26,7 +27,7 @@ import {
   lighterCopyGivenUp,
   lighterRevision,
 } from "./lighterSwitch";
-import { onMediaDerived } from "./mediaDerived";
+import { onMediaDerived, type MediaDerived } from "./mediaDerived";
 import type { LighterShown, StillAnimation } from "./protocol";
 
 export type AssetUrlConverter = (absPath: string) => string | Promise<string>;
@@ -87,25 +88,55 @@ async function openIfHeld(store: ProjectStoreAccess, abs: string): Promise<void>
 }
 
 const PASSTHROUGH = /^(https?|blob|data|asset|tauri):/i;
-const cache = new Map<string, string>();
+
+/** An answer kept for a ref, and the file it is about (`abs`, null when the ref named none; `file`, that file as news of
+ *  it is spelled), so that news of one film forgets that film's answers and no other's. */
+interface Kept<T> {
+  answer: T;
+  ref: string;
+  abs: string | null;
+  file: string;
+}
+const keep = <T>(answer: T, ref: string, abs: string | null): Kept<T> => ({
+  answer,
+  ref,
+  abs,
+  file: sourceFile(abs ?? ref),
+});
+
+const cache = new Map<string, Kept<string>>();
 // Separate from `cache` because it memoises a different question: not "what URL is this ref" but
 // "is there a proxy standing in for it". Answering that costs a resolveRef plus an `exists` over
 // Tauri IPC, and the preview client re-resolves EVERY source whenever the timeline object changes
 // -- which is every edit and every pointermove of a drag. Uncached, dragging one clip on a
 // four-source timeline meant tens of filesystem round-trips a second, with the worker unable to
 // draw the new timeline until all of them came back.
-const previewCache = new Map<string, string | null>();
+const previewCache = new Map<string, Kept<string | null>>();
 // Same reason: asked for every source on every timeline change. Cleared with the others when a
 // stand-in lands, which is when a still's frames appear.
-const animCache = new Map<string, StillAnimation | null>();
+const animCache = new Map<string, Kept<StillAnimation | null>>();
 // And for the lighter copies ({@link resolveLighterPicture}), whose answers also end with their own revision, and with
 // the version of the file they were given for.
-const lighterCache = new Map<string, LighterAnswer>();
+const lighterCache = new Map<string, Kept<LighterAnswer>>();
 let lighterCachedAt = -1;
-const sourceUrlListeners = new Set<() => void>();
-let resolutionRevision = 0;
 
-export function onSourceUrlsChanged(listener: () => void): () => void {
+/** What was forgotten: one file and the library ids that name it, or null for everything. */
+type Forgotten = Pick<MediaDerived, "file" | "refs"> | null;
+const sourceUrlListeners = new Set<(what: Forgotten) => void>();
+
+// Counted, so that a look-up that began before its own file was forgotten is made again rather than kept. By file and by
+// ref since everything was last forgotten.
+let forgettings = 0;
+let allForgottenAt = 0;
+const forgottenAt = new Map<string, number>();
+
+/** Whether `ref`, or the file it was found to be, was forgotten after `since`. */
+function outdated(since: number, ref: string, abs: string | null): boolean {
+  const at = (name: string) => forgottenAt.get(name) ?? 0;
+  return Math.max(allForgottenAt, at(ref), at(sourceFile(abs ?? ref))) > since;
+}
+
+export function onSourceUrlsChanged(listener: (what: Forgotten) => void): () => void {
   sourceUrlListeners.add(listener);
   return () => {
     sourceUrlListeners.delete(listener);
@@ -122,15 +153,15 @@ export async function resolveSourceUrl(
   if (PASSTHROUGH.test(s)) return s;
   const key = `${store.projectDir}\u0000${s}`;
   const cached = cache.get(key);
-  if (cached !== undefined) return cached;
-  const revision = resolutionRevision;
+  if (cached) return cached.answer;
+  const since = forgettings;
   const abs = await store.resolveRef(s);
-  if (revision !== resolutionRevision) return resolveSourceUrl(store, s);
+  if (outdated(since, s, abs)) return resolveSourceUrl(store, s);
   if (!abs) return null;
   await openIfHeld(store, abs);
   const url = await convertAsset(abs);
-  if (revision !== resolutionRevision) return resolveSourceUrl(store, s);
-  cache.set(key, url);
+  if (outdated(since, s, abs)) return resolveSourceUrl(store, s);
+  cache.set(key, keep(url, s, abs));
   return url;
 }
 
@@ -140,17 +171,30 @@ export async function projectThumbnailUrl(projectDir: string): Promise<string> {
   return convertAsset(joinPath(projectDir, INTERNAL_DIR, "thumbnail.jpg"));
 }
 
-/** Drop cached resolutions (e.g. after media is re-imported). */
-export function clearSourceUrlCache(): void {
-  resolutionRevision++;
-  cache.clear();
-  previewCache.clear();
-  animCache.clear();
-  lighterCache.clear();
-  for (const listener of [...sourceUrlListeners]) listener();
+/** Drop cached resolutions: with a `source`, only what is about that file, by its path or by the library ids `refs` that
+ *  name it (its picture or its copy was made). Without one everything, for a change after which any ref may name
+ *  another file or none (a relink, a removal, an undo). */
+export function clearSourceUrlCache(source?: string, refs: readonly string[] = []): void {
+  forgettings++;
+  const what: Forgotten = source === undefined ? null : { file: sourceFile(source), refs };
+  if (what) {
+    const names = new Set([what.file, ...refs]);
+    for (const name of names) forgottenAt.set(name, forgettings);
+    for (const memo of [cache, previewCache, animCache, lighterCache])
+      for (const [key, kept] of memo)
+        if (names.has(kept.file) || names.has(kept.ref)) memo.delete(key);
+  } else {
+    allForgottenAt = forgettings;
+    forgottenAt.clear();
+    cache.clear();
+    previewCache.clear();
+    animCache.clear();
+    lighterCache.clear();
+  }
+  for (const listener of [...sourceUrlListeners]) listener(what);
 }
 
-onMediaDerived(clearSourceUrlCache);
+onMediaDerived((news) => clearSourceUrlCache(news.source, news.refs));
 
 const PREVIEW_VID_RE = new RegExp(`\\.(${extAlternation("video")})$`, "i");
 
@@ -168,17 +212,26 @@ export async function resolvePreviewUrl(
   const s = (source ?? "").trim();
   const key = `${store.projectDir}\u0000${s}`;
   const memo = previewCache.get(key);
-  if (memo !== undefined) return memo;
-  const revision = resolutionRevision;
-  const url = await resolvePreviewUrlUncached(store, s);
-  if (revision !== resolutionRevision) return resolvePreviewUrl(store, s);
-  previewCache.set(key, url);
+  if (memo) return memo.answer;
+  const since = forgettings;
+  const abs = s && !PASSTHROUGH.test(s) ? await store.resolveRef(s) : null;
+  const url = await resolvePreviewUrlUncached(store, s, abs ?? s);
+  if (outdated(since, s, abs)) return resolvePreviewUrl(store, s);
+  previewCache.set(key, keep(url, s, abs));
   return url;
+}
+
+/** The file `source` was when {@link resolvePreviewUrl} gave the answer it still keeps for it (null: there was none), or
+ *  undefined when it keeps none: for a caller that has just asked that and needs the file too, without another look at
+ *  the disk. */
+export function knownFile(store: ProjectStoreAccess, source: string): string | null | undefined {
+  return previewCache.get(`${store.projectDir}\u0000${(source ?? "").trim()}`)?.abs;
 }
 
 async function resolvePreviewUrlUncached(
   store: ProjectStoreAccess,
   s: string,
+  abs: string,
 ): Promise<string | null> {
   if (s && !PASSTHROUGH.test(s)) {
     // Key off the RESOLVED path, not the ref: a clip stores a bare library id, which
@@ -186,7 +239,6 @@ async function resolvePreviewUrlUncached(
     // generator keys by the catalog path, and canonicalSource() reduces the absolute
     // form to that same `library/<id>.<ext>` — so both sides agree for an id, a
     // project-relative path, or an absolute one.
-    const abs = (await store.resolveRef(s)) ?? s;
     if (PREVIEW_VID_RE.test(abs)) {
       const proxyAbs = joinPath(store.projectDir, proxyRel(abs));
       const answers = await decodeAnswers();
@@ -255,21 +307,21 @@ export async function resolveLighterPicture(
   if (lighterCachedAt !== asked) lighterCache.clear();
   lighterCachedAt = asked;
   const key = `${store.projectDir}\u0000${s}\u0000${url}`;
-  const revision = resolutionRevision;
-  let answer = lighterCache.get(key);
-  if (!answer || !(await stillStands(store, answer)))
-    answer = await findLighterPicture(store, s, url).catch(() => NO_PICTURE);
-  if (revision !== resolutionRevision || asked !== lighterRevision())
+  const since = forgettings;
+  let kept = lighterCache.get(key);
+  if (!kept || !(await stillStands(store, kept.answer)))
+    kept = await findLighterPicture(store, s, url).catch(() => keep(NO_PICTURE, s, null));
+  if (outdated(since, s, kept.abs) || asked !== lighterRevision())
     return resolveLighterPicture(store, s, url);
-  lighterCache.set(key, answer);
-  return answer.picture;
+  lighterCache.set(key, kept);
+  return kept.answer.picture;
 }
 
 /** Looks again at the files whose copies are shown in the project of `store`, for whoever goes on showing one without
  *  asking (previewClient.ts). A file that was written since is news to every reader. Never throws. */
 export async function checkLighterPictures(store: ProjectStoreAccess): Promise<void> {
   if (!lighterCopiesOn()) return;
-  for (const [key, answer] of [...lighterCache])
+  for (const [key, { answer }] of [...lighterCache])
     if (answer.picture && key.startsWith(`${store.projectDir}\u0000`))
       if (!(await stillStands(store, answer))) return announceLighterCopies();
 }
@@ -287,22 +339,24 @@ async function findLighterPicture(
   store: ProjectStoreAccess,
   s: string,
   url: string,
-): Promise<LighterAnswer> {
+): Promise<Kept<LighterAnswer>> {
   const abs = await store.resolveRef(s);
-  if (!abs || !PREVIEW_VID_RE.test(abs)) return NO_PICTURE;
+  const nothing = keep(NO_PICTURE, s, abs);
+  if (!abs || !PREVIEW_VID_RE.test(abs)) return nothing;
   // Another address than the original's: it plays from its preview copy, which is as light.
-  if (url !== (await resolveSourceUrl(store, s))) return NO_PICTURE;
+  if (url !== (await resolveSourceUrl(store, s))) return nothing;
   const looked = await lookedLike(store, abs);
-  if (looked === null) return { picture: null, file: abs, looked, at: Date.now() };
+  if (looked === null) return keep({ picture: null, file: abs, looked, at: Date.now() }, s, abs);
   const version = await store.fileVersion(abs);
-  if (!version || lighterCopyGivenUp(version)) return NO_PICTURE;
+  if (!version || lighterCopyGivenUp(version)) return nothing;
   const copy = await finishedLighterCopy(store, version);
-  if (!copy) return NO_PICTURE;
+  if (!copy) return nothing;
   await openToPreview(copy.folder, true);
   const address = await convertAsset(copy.path);
   lighterFiles.set(address, version);
   const { w, h, clock } = copy.record;
-  return { picture: { url: address, w, h, clock }, file: abs, looked, at: Date.now() };
+  const picture = { url: address, w, h, clock };
+  return keep({ picture, file: abs, looked, at: Date.now() }, s, abs);
 }
 
 /** The lighter copy at `url` could not be read or decoded: its original is what plays from now on, in every project. */
@@ -327,13 +381,13 @@ export async function resolvePosterUrl(
   if (!s || PASSTHROUGH.test(s)) return null;
   const key = `${store.projectDir}\u0000poster\u0000${s}`;
   const memo = previewCache.get(key);
-  if (memo !== undefined) return memo;
-  const revision = resolutionRevision;
-  const abs = (await store.resolveRef(s)) ?? s;
-  const posterAbs = joinPath(store.projectDir, posterRel(abs));
+  if (memo) return memo.answer;
+  const since = forgettings;
+  const abs = await store.resolveRef(s);
+  const posterAbs = joinPath(store.projectDir, posterRel(abs ?? s));
   const url = (await store.exists(posterAbs)) ? await resolveSourceUrl(store, posterAbs) : null;
-  if (revision !== resolutionRevision) return resolvePosterUrl(store, s);
-  previewCache.set(key, url);
+  if (outdated(since, s, abs)) return resolvePosterUrl(store, s);
+  previewCache.set(key, keep(url, s, abs));
   return url;
 }
 
@@ -346,19 +400,20 @@ export async function resolveStillAnimation(
   const s = (source ?? "").trim();
   if (!s || PASSTHROUGH.test(s)) return null;
   const key = `${store.projectDir}\u0000anim\u0000${s}`;
-  if (animCache.has(key)) return animCache.get(key)!;
-  const revision = resolutionRevision;
-  const abs = (await store.resolveRef(s)) ?? s;
-  const indexAbs = joinPath(store.projectDir, animIndexRel(abs));
+  const memo = animCache.get(key);
+  if (memo) return memo.answer;
+  const since = forgettings;
+  const abs = await store.resolveRef(s);
+  const indexAbs = joinPath(store.projectDir, animIndexRel(abs ?? s));
   let found: StillAnimation | null = null;
   if (await store.exists(indexAbs)) {
     const index = parsePackIndex(await store.readText(indexAbs).catch(() => ""));
     const url = index
-      ? await resolveSourceUrl(store, joinPath(store.projectDir, animPackRel(abs)))
+      ? await resolveSourceUrl(store, joinPath(store.projectDir, animPackRel(abs ?? s)))
       : null;
     if (index && url) found = { url, timing: index.timing };
   }
-  if (revision !== resolutionRevision) return resolveStillAnimation(store, s);
-  animCache.set(key, found);
+  if (outdated(since, s, abs)) return resolveStillAnimation(store, s);
+  animCache.set(key, keep(found, s, abs));
   return found;
 }
