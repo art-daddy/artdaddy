@@ -308,7 +308,7 @@ async function expectTwins(
   edit: Edit,
   engine: (typeof ENGINES)[number] = ENGINES[0],
   graphsInFiles = false,
-): Promise<Buffer[]> {
+): Promise<void> {
   const shown = await picturesOf(timelineOf(edit, "changes"), engine, graphsInFiles);
   const wide = await twin(edit, "wide");
   const square = await twin(edit, "square");
@@ -328,22 +328,9 @@ async function expectTwins(
     ];
   });
   expect(wrong).toEqual([]);
-  return shown;
 }
 
-/** The box round what a picture lights, as [left, top, right, bottom]: the canvas round a clip is black. */
-function lit(rgb: Buffer): number[] {
-  const box = [W, H, -1, -1];
-  for (let pixel = 0; pixel < W * H; pixel++) {
-    if (Math.max(rgb[pixel * 3], rgb[pixel * 3 + 1], rgb[pixel * 3 + 2]) <= 16) continue;
-    const [x, y] = [pixel % W, Math.floor(pixel / W)];
-    box[0] = Math.min(box[0], x);
-    box[1] = Math.min(box[1], y);
-    box[2] = Math.max(box[2], x);
-    box[3] = Math.max(box[3], y);
-  }
-  return box;
-}
+/** The steady clip, then the changing one, which changes a second into itself: long after the first clip's end. */
 const CUT: Edit = {
   tracks: [
     [
@@ -476,27 +463,17 @@ describe("art-daddy/backlog#1100: an export of a video whose picture changes siz
   });
 
   it("blends no picture at two sizes of its box, before the change or after it", async () => {
-    // The change is 15 frames into each shot; the motion blur of the next five blends both sizes.
-    const shots = [{}, { fit: "cover" }].map((fit, k): Shot => ({
-      ...{ plays: "h264", from: 15, frames: 30, at: 30 + 30 * k },
-      look: { ...narrows, ...fit, effects: [motion] },
-      near: 2,
-      skip: [15, 20],
-    }));
-    const edit: Edit = { tracks: [[{ plays: null, at: 0, frames: 30 }, ...shots]] };
-    const shown = await expectTwins(edit);
-    // Blended box sizes light what is round the box, too faintly for the blocks to tell: what is lit must be where the twin's is.
-    const twinsOf = { wide: await twin(edit, "wide"), square: await twin(edit, "square") };
-    const spread = shown.flatMap((picture, frame) => {
-      const [shot, size] = [shotAt(edit, frame), sizeAt(edit, frame)];
-      if (shot?.skip && frame - shot.at >= shot.skip[0] && frame - shot.at < shot.skip[1])
-        return [];
-      const [box, right] = [lit(picture), lit(twinsOf[size][frame])];
-      return box.every((edge, k) => Math.abs(edge - right[k]) <= 2)
-        ? []
-        : [`frame ${frame}: lit ${box.join(",")}, its twin ${right.join(",")}`];
-    });
-    expect(spread).toEqual([]);
+    // The change is 15 frames into each shot; the motion blur of the next five blends both sizes. A blend of two box sizes moves what is inside the
+    // box, which a `near` of 2 lets pass: the contained shot, whose picture a file that never changes places the same, is compared as it stands.
+    const shots = [{ near: 0 as const }, { fit: "cover", near: 2 as const }].map(
+      ({ fit, near }, k): Shot => ({
+        ...{ plays: "h264", from: 15, frames: 30, at: 30 + 30 * k },
+        look: { ...narrows, ...(fit ? { fit } : {}), effects: [motion] },
+        near,
+        skip: [15, 20],
+      }),
+    );
+    await expectTwins({ tracks: [[{ plays: null, at: 0, frames: 30 }, ...shots]] });
   });
 
   it("follows a change of format alone, with the clip's chain as in one graph", async () => {
