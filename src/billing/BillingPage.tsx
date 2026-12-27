@@ -60,7 +60,8 @@ export function pollDelayMs(attempt: number): number {
   return Math.min(30_000, Math.round(4_000 * 1.5 ** Math.max(0, attempt)));
 }
 
-/** After this long the screen stops looking by itself; "Check now" still works. */
+/** After this long the screen stops looking by itself; "Check now" still works, except that a wait for a top-up known
+ *  to be paid ends then. */
 export const POLL_GIVE_UP_MS = 15 * 60 * 1000;
 
 export interface Standing {
@@ -518,14 +519,20 @@ export default function BillingPage({
   }, [store, grant]);
 
   // A payment was started: keep looking, quickly at first, until the account changes. Only while billing is open.
+  // A top-up learned to be paid is looked for afresh, and when that looking ends so does its wait: its credits can
+  // have been spent before any read showed them.
   const waitingSince = s.waiting?.since ?? null;
+  const paid = s.waiting?.paid ?? false;
   useEffect(() => {
     if (!grant || waitingSince === null) return;
     const startedAt = Date.now();
     let attempt = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const schedule = () => {
-      if (Date.now() - startedAt > POLL_GIVE_UP_MS) return;
+      if (Date.now() - startedAt > POLL_GIVE_UP_MS) {
+        if (store.getState().waiting?.paid) store.getState().stopWaiting();
+        return;
+      }
       timer = setTimeout(() => {
         void store.getState().refresh({ quiet: true, force: true });
         attempt += 1;
@@ -534,7 +541,7 @@ export default function BillingPage({
     };
     schedule();
     return () => clearTimeout(timer);
-  }, [store, grant, waitingSince, pollDelay]);
+  }, [store, grant, waitingSince, paid, pollDelay]);
 
   const back = () => (location.key === "default" ? navigate("/") : navigate(-1));
 
@@ -707,8 +714,8 @@ export default function BillingPage({
               <span className="flex flex-wrap items-center gap-3">
                 <Spinner />
                 <span>
-                  Waiting for your payment to go through. This page updates by itself; it can take a
-                  few minutes.
+                  {paid ? "Waiting for your credits." : "Waiting for your payment to go through."}{" "}
+                  This page updates by itself; it can take a few minutes.
                 </span>
                 <Button
                   variant="ghost"

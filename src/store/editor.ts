@@ -9,6 +9,7 @@ import { createStore, type StoreApi } from "zustand/vanilla";
 
 import { onTimelineChange } from "../timeline/bus";
 import { previewAudio } from "../preview/audioEngine";
+import { announceMediaDerived } from "../preview/mediaDerived";
 import { clearSourceUrlCache } from "../preview/resolve";
 import {
   closeProjectSession,
@@ -288,7 +289,10 @@ interface MediaFollow {
  *  an older read never lands over a newer one (review-230 of backlog#740, finding 2), and `live`
  *  guards each commit, so a read that a newer load superseded lands nowhere. A read that fails
  *  leaves what is shown and is made again (tools/libraryAnnounce.ts); labels fall back to the raw
- *  ref meanwhile. `after` runs each time the offline list was brought up to date. */
+ *  ref meanwhile. `after` runs each time the offline list was brought up to date.
+ *
+ *  A row whose file is another one than the read before showed (relinked, copied in, brought back) is told like a
+ *  finished picture is (preview/mediaDerived.ts): a tile looks its picture up once and then waits for news of its file. */
 function followMedia(
   store: ProjectStoreAccess,
   live: () => boolean,
@@ -307,6 +311,8 @@ function followMedia(
   };
   /** The linked rows shown, by id: what this follower last published. */
   let linked = new Map<string, LibraryClip>();
+  /** The path of every row whose file is there, "" for the others, by id, from the same read. Null before the first. */
+  let files: Map<string, string> | null = null;
   const follower = new LibraryFollower({
     live,
     full: async () => {
@@ -319,6 +325,7 @@ function followMedia(
       const errors: Record<string, string> = {};
       const offline = new Set<string>();
       const nextLinked = new Map<string, LibraryClip>();
+      const nextFiles = new Map<string, string>();
       for (const c of clips) {
         const id = String(c?.id ?? "");
         if (!id) continue;
@@ -334,8 +341,11 @@ function followMedia(
         else offline.delete(id);
         if (c.external) nextLinked.set(id, c);
         else nextLinked.delete(id);
+        nextFiles.set(id, st || gone.has(c.id) ? "" : String(c.path ?? ""));
       }
+      const before = files;
       linked = nextLinked;
+      files = nextFiles;
       set({
         mediaNames: names,
         mediaStatus: status,
@@ -343,6 +353,10 @@ function followMedia(
         mediaOffline: [...offline],
       });
       after();
+      // Not of the first read: every tile looks its picture up as it comes on.
+      if (before)
+        for (const [id, path] of nextFiles)
+          if (path && path !== before.get(id)) announceMediaDerived(path, [id]);
     },
   });
   return { follower, linked: () => [...linked.values()] };

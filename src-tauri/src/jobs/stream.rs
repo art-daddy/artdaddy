@@ -275,24 +275,30 @@ impl FinalOutput {
       None => Ok(()),
     };
     let Some(charge) = self.charge.take() else { return Ok(()) };
-    let measured = std::fs::symlink_metadata(&self.path).map_err(|error| error.to_string());
-    let metadata = match measured {
-      Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => metadata,
-      Ok(_) => { charge.retain(); return Err("native pending output is not a regular file".into()); }
-      Err(error) => { charge.retain(); return Err(error); }
-    };
+    let settled = self.settle(charge, producer_complete, boundary);
+    // However settlement ends, the writer is done: its claim must not hold the next export (backlog#1120).
+    self.workspace.settle_output_writer(&self.key);
+    settled
+  }
+
+  /// Keeps in `charge` only what is left on disk; an error before that returns the whole reservation.
+  fn settle(&self, charge: super::workspace::Charge, producer_complete: bool, boundary: Result<(), String>) -> Result<(), String> {
+    let metadata = std::fs::symlink_metadata(&self.path).map_err(|error| error.to_string())?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+      return Err("native pending output is not a regular file".into());
+    }
     let actual = metadata.len();
     let capped = actual >= self.limit;
     let discard = capped || !producer_complete || boundary.is_err();
     if discard {
       if let Err(error) = std::fs::remove_file(&self.path) {
         charge.retain();
+        self.workspace.release(&self.key, self.limit.saturating_sub(actual), 0);
         return Err(format!("native incomplete output could not be cleaned: {error}"));
       }
     }
     charge.retain();
     self.workspace.release(&self.key, self.limit.saturating_sub(if discard { 0 } else { actual }), u64::from(discard));
-    self.workspace.settle_output_writer(&self.key);
     if discard { Err(format!("native output write boundary refused completion: {}",
       serde_json::json!({ "limit": self.limit, "observed": actual, "producer_complete": producer_complete,
         "sink_error": boundary.err(), "cleaned": true }))) }
@@ -1294,6 +1300,62 @@ mod tests {
     assert!(control.finish_output(result).is_err());
     assert!(!stage.exists());
     assert_eq!(workspace.available_bytes(), cap);
+  }
+
+  /// The export of `stage` as its running encode holds it: its output claim and its temporary space.
+  fn admitted_output(workspace: &Arc<super::super::Workspace>, stage: &Path)
+    -> Result<(String, super::super::workspace::OutputClaim, FinalOutput), String> {
+    std::fs::File::create(stage).unwrap();
+    let key = super::super::Supervisor::workspace_key(stage);
+    let polls = std::cell::Cell::new(0);
+    let claim = workspace.claim_output(&key, &|| {
+      polls.set(polls.get() + 1);
+      if polls.get() > 20 { Err("it still waits for the export before it".into()) } else { Ok(()) }
+    })?;
+    let mut admitted = spec(stage.parent().unwrap());
+    admitted.meta["_native_final_stage"] = serde_json::json!(stage.to_string_lossy());
+    let mut args = vec![stage.to_string_lossy().into_owned()];
+    let final_output = FinalOutput::open(&admitted, &mut args, workspace.clone())?.ok_or("no final output")?;
+    Ok((key, claim, final_output))
+  }
+
+  // art-daddy/backlog#1120: a drive pulled while its export runs. The dead export must give back its claim and its temporary
+  // space, or every later export waits for it (or gets almost no space) until the app restarts.
+  #[test]
+  fn an_output_whose_drive_is_gone_leaves_no_claim_or_space_behind() {
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = super::super::Workspace::with_admission_headroom(16 * 1024 * 1024, 64 * 1024);
+    let export = |name: &str| admitted_output(&workspace, &directory.path().join(name));
+    let (key, claim, mut first) = export("first.mp4").unwrap();
+    let limit = first.limit;
+    first.path = directory.path().join("gone-drive").join("first.mp4");
+    assert!(first.finish(false).is_err());
+    drop(first);
+    drop(claim);
+    workspace.finish_output_claim(&key);
+    let (_, _claim, next) = export("next.mp4").unwrap_or_else(|error| panic!("the next export could not start: {error}"));
+    assert!(next.limit >= limit, "the next export got {} of the {limit} bytes of temporary space", next.limit);
+  }
+
+  // art-daddy/backlog#1120, another way settlement ends: a stage that cannot be removed stays on disk and stays counted, and
+  // the export still gives back its claim and the rest of its space.
+  #[test]
+  fn an_output_that_cannot_be_removed_leaves_no_claim_behind() {
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = super::super::Workspace::with_admission_headroom(16 * 1024 * 1024, 64 * 1024);
+    let held = directory.path().join("held");
+    std::fs::create_dir(&held).unwrap();
+    let (_, claim, mut first) = admitted_output(&workspace, &held.join("first.mp4")).unwrap();
+    let limit = first.limit;
+    first.output_limit = None; // closes the app's writer, so the test can write the stage
+    std::fs::write(&first.path, [1u8; 1000]).unwrap();
+    let _blocker = super::super::export_delivery_tests::CleanupBlocker::open(&first.path);
+    let error = first.finish(false).unwrap_err();
+    assert!(error.contains("could not be cleaned"), "{error}");
+    drop(claim);
+    let (_, _claim, next) = admitted_output(&workspace, &directory.path().join("next.mp4"))
+      .unwrap_or_else(|error| panic!("the next export could not start: {error}"));
+    assert_eq!(next.limit, limit - 1000);
   }
 
   #[test]
