@@ -562,7 +562,7 @@ describe("the extra places for the speech model", () => {
   });
 });
 
-// This build ships the estimate and the PC speed check off (the proof they were built against was not met): see the top of exportFlags.ts. No answer can switch them on. The Fast choice is NOT held (the dialog's choice is in this build): the last two
+// This build ships the estimate, the PC speed check and hearing in parts off (the proof they were built against was not met): see the top of exportFlags.ts. No answer can switch them on. The Fast choice is NOT held (the dialog's choice is in this build): the last two
 // cases of this block say what that means, with the hold on, as a shipped build has it.
 describe("what this build holds off", () => {
   beforeEach(() => __setHeldOffByBuild(true));
@@ -574,8 +574,8 @@ describe("what this build holds off", () => {
   const allOn = Object.fromEntries(EXPORT_FLAG_NAMES.map((name) => [name, true]));
   const allOff = Object.fromEntries(EXPORT_FLAG_NAMES.map((name) => [name, false]));
 
-  it("is exactly the estimate and the speed check, each a name the switches know (the decision this release is shipped on: change it only with a bar that was met)", () => {
-    expect([...OFF_IN_THIS_BUILD].sort()).toEqual(["estimate_v2", "pc_check"]);
+  it("is exactly the estimate, the speed check and hearing in parts, each a name the switches know (the decision this release is shipped on: change it only with a bar that was met)", () => {
+    expect([...OFF_IN_THIS_BUILD].sort()).toEqual(["estimate_v2", "pc_check", "speech_in_parts"]);
     for (const name of OFF_IN_THIS_BUILD) expect(EXPORT_FLAG_NAMES).toContain(name);
   });
 
@@ -660,7 +660,7 @@ describe("what this build holds off", () => {
   });
 
   // The Fast choice is not held. With the hold on (the state of a shipped build) it is on from the first moment and only the server's own answer turns it off, and back on, as for every behaviour that is not held.
-  it("does not hold the Fast choice: with the hold on it is on at once, and only the server's own answer turns it off and back on, while the other two stay off", async () => {
+  it("does not hold the Fast choice: with the hold on it is on at once, and only the server's own answer turns it off and back on, while the held ones stay off", async () => {
     expect(isOffInThisBuild("quick_route")).toBe(false);
     expect(exportFlag("quick_route")).toBe(true);
     await refreshExportFlags({
