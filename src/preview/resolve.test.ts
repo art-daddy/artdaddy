@@ -222,6 +222,87 @@ describe("every media resolution cache respects invalidation", () => {
       });
     }
   }
+
+  // A picture or a copy that was made says nothing about any other film, and each answer asked for again reads the whole
+  // library file: with some hundred films on screen that was most of a big import's time (art-daddy/backlog#740).
+  describe.each(Object.entries(resolvers))("%s, at news of another film", (name, resolve) => {
+    async function project() {
+      const source = name === "animation" ? "library/take.gif" : "library/take.mp4";
+      const fs = new MemFs();
+      await fs.writeTextFile(`/proj/${source}`, "original bytes");
+      await fs.writeTextFile(
+        "/proj/internals/library.json",
+        JSON.stringify({ clips: [{ id: "media_take", path: source }] }),
+      );
+      const asked = [vi.spyOn(fs, "exists"), vi.spyOn(fs, "readTextFile")];
+      return {
+        store: new ProjectStoreAccess("/proj", fs),
+        questions: () => asked.reduce((sum, spy) => sum + spy.mock.calls.length, 0),
+      };
+    }
+
+    it("asks nothing again of an answer it keeps", async () => {
+      const { store, questions } = await project();
+      const kept = await resolve(store, "media_take");
+      const before = questions();
+      announceMediaDerived("library/other.mp4");
+      expect(await resolve(store, "media_take")).toEqual(kept);
+      expect(questions()).toBe(before);
+    });
+
+    it("does not begin a look-up under way again", async () => {
+      const undisturbed = await project();
+      await resolve(undisturbed.store, "media_take");
+      clearSourceUrlCache();
+      const { store, questions } = await project();
+      const pending = resolve(store, "media_take");
+      announceMediaDerived("library/other.mp4");
+      await pending;
+      expect(questions()).toBe(undisturbed.questions());
+    });
+  });
+
+  describe("a film whose row in the library names another file now", () => {
+    const [before, after] = ["library/take.mp4", "library/relinked.mp4"];
+    const picture = (path: string) => `asset:///proj/${posterRel(path)}`;
+    const toldById = () => announceMediaDerived(after, ["media_take"]);
+
+    async function project() {
+      const fs = new MemFs();
+      const library = (path: string) =>
+        fs.writeTextFile(
+          "/proj/internals/library.json",
+          JSON.stringify({ clips: [{ id: "media_take", path }] }),
+        );
+      for (const path of [before, after]) {
+        await fs.writeTextFile(`/proj/${path}`, "film");
+        await fs.writeTextFile(`/proj/${posterRel(path)}`, "picture");
+      }
+      await library(before);
+      return { store: new ProjectStoreAccess("/proj", fs), relink: () => library(after) };
+    }
+
+    it("news that names it by its library id forgets the answer about the file it had", async () => {
+      const { store, relink } = await project();
+      expect(await resolvePosterUrl(store, "media_take")).toBe(picture(before));
+      await relink();
+      toldById();
+      expect(await resolvePosterUrl(store, "media_take")).toBe(picture(after));
+    });
+
+    it.each([
+      ["news that names it by its library id", toldById],
+      ["forgetting everything", () => clearSourceUrlCache()],
+    ])("%s makes a look-up under way begin again", async (_name, tell) => {
+      const { store, relink } = await project();
+      vi.spyOn(store, "exists").mockImplementationOnce(async () => {
+        await relink();
+        tell();
+        return true;
+      });
+      expect(await resolvePosterUrl(store, "media_take")).toBe(picture(after));
+    });
+  });
 });
 
 describe("resolvePreviewUrl", () => {

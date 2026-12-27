@@ -5,6 +5,7 @@ import { IndexCoordinator } from "./indexCoordinator";
 import { __resetSpeechJobs, useSpeechJobs } from "./speechJobs";
 import { __resetExportFlags, __setExportFlag } from "../api/exportFlags";
 import { useProxyJobs } from "./proxyJobs";
+import { onMediaDerived } from "../preview/mediaDerived";
 import type { Timeline } from "../timeline/model";
 import { SPEECH_PACE_KEY } from "../tools/speechPace";
 import { BATCH_LOOKAHEAD, BATCH_MAX_FILES } from "../tools/transcribeBatch";
@@ -843,6 +844,32 @@ describe("IndexCoordinator", () => {
     await settle(() => onProxy.mock.calls.length > 0);
     expect(clearSourceUrlCache).toHaveBeenCalled();
     expect(onProxy).toHaveBeenCalled();
+  });
+
+  // A view that looked before a film's picture was there looks again only when told of that film. Its job here may have
+  // nothing to announce (another window of the project made the picture) or fail after writing it (art-daddy/backlog#740).
+  it.each([
+    ["finds everything made already", async () => false],
+    [
+      "fails part way",
+      async () => {
+        throw new Error("ffprobe died");
+      },
+    ],
+  ])("a job that %s still tells the views of its own film", async (_how, job) => {
+    processImportedMedia.mockImplementation(job);
+    const told: unknown[] = [];
+    const off = onMediaDerived((news) => told.push([news.source, news.refs]));
+    const clips = [{ path: "library/a.mp4", id: "media_a" }];
+    const c = new IndexCoordinator(fakeStore(clips), makeRunner, vi.fn(), vi.fn());
+    try {
+      await c.sweep(tl([]));
+      await settle(() => told.length > 0);
+      expect(told).toEqual([["library/a.mp4", ["media_a"]]]);
+    } finally {
+      off();
+      c.dispose();
+    }
   });
 
   it("toggles the importing overlay around a proxy transcode", async () => {
@@ -2113,6 +2140,36 @@ describe("the copies being built are listed while they are built (UJ-091)", () =
     release();
     await settle(() => onProxy.mock.calls.length > 1);
     expect(onProxy).toHaveBeenCalledTimes(2); // and again when the copy lands
+    c.dispose();
+  });
+
+  // Forgetting every address at each finished picture made the preview ask the disk about all the films of the timeline
+  // (art-daddy/backlog#740).
+  it("a picture or a copy that lands has only its own film's address forgotten, by its file and its library ids", async () => {
+    const named: unknown[][] = [];
+    (processImportedMedia as Any).mockImplementation(
+      async (_s: Any, _r: Any, src: Any, _mark: Any, _sig: Any, hooks?: Any) => {
+        named.push([src, hooks.refs?.()]); // what its announcement carries (mediaProxy.ts)
+        hooks.onArtifacts();
+        return true;
+      },
+    );
+    const onProxy = vi.fn();
+    const clips = [
+      { id: "media_a", path: "library/a.mp4" },
+      { id: "media_b", path: "library/b.mp4" },
+    ];
+    const c = new IndexCoordinator(fakeStore(clips), makeRunner, onProxy, vi.fn());
+    await c.sweep(tl([{ media_ref: "media_a" }]));
+    await settle(() => onProxy.mock.calls.length > 3);
+    const films = [
+      ["library/a.mp4", ["media_a"]],
+      ["library/b.mp4", ["media_b"]],
+    ];
+    expect(named.sort()).toEqual(films);
+    expect([...clearSourceUrlCache.mock.calls].sort()).toEqual(
+      films.flatMap((film) => [film, film]),
+    );
     c.dispose();
   });
 });

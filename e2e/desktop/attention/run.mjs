@@ -51,6 +51,7 @@ import {
   nothingLeftAfterEarlyWithdrawal,
 } from "./bug373.mjs";
 import { heardBetween, windowFeed } from "./windowFeed.mjs";
+import { noFileWatcher } from "../../../scripts/qa/exporterVite.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "..", "..", "..");
@@ -270,6 +271,7 @@ async function startPage(apiBase) {
     configFile: path.join(root, "vite.config.ts"),
     mode: "development",
     logLevel: "warn",
+    plugins: [noFileWatcher()],
     server: { host: "127.0.0.1", port: PAGE_PORT, strictPort: true, hmr: false, ws: false },
   });
   await server.listen();

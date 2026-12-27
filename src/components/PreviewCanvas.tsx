@@ -15,6 +15,7 @@ export default function PreviewCanvas({
   time = 0,
   zoom = "fit",
   onStalled,
+  onDrawn,
   children,
 }: {
   timeline: Timeline | null;
@@ -24,6 +25,8 @@ export default function PreviewCanvas({
   /** Fires when the compositor has no decoded frame for a visible clip, and again on
    *  recovery, so playback can wait for the picture instead of running past it. */
   onStalled?: (stalled: boolean) => void;
+  /** Fires for each picture drawn in full, with its time (previewClient.ts). */
+  onDrawn?: (atSec: number) => void;
   children?: React.ReactNode;
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -32,9 +35,11 @@ export default function PreviewCanvas({
   const thumbTimer = useRef<number | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
   const store = useEditor((s) => s.store);
-  // The client is built once, so it must not capture this frame's callback.
+  // The client is built once, so it must not capture this frame's callbacks.
   const stalledRef = useRef(onStalled);
   stalledRef.current = onStalled;
+  const drawnRef = useRef(onDrawn);
+  drawnRef.current = onDrawn;
 
   // Create the worker-backed client once. The canvas is transferred to the
   // worker (transferControlToOffscreen), which is ONE-SHOT per <canvas> node —
@@ -55,6 +60,7 @@ export default function PreviewCanvas({
         clientRef.current = createPreviewClient(canvas, {
           onError: (m) => setFailure(m),
           onStalled: (s) => stalledRef.current?.(s),
+          onDrawn: (at) => drawnRef.current?.(at),
         });
       } catch (e) {
         setFailure(String(e));
