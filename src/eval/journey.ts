@@ -13,9 +13,21 @@
 import type { ClientToolRegistry } from "../tools/registry";
 import { clipNoSpeech } from "../tools/noSpeechReply";
 import { extOf, kindOf, unsupportedMediaMessage } from "../media/formats";
+import { COMPILED_FLAG_DEFAULTS } from "../api/exportFlags";
 import { exportDestination } from "../timeline/render";
+import { projectFacts } from "../timeline/exportChoiceView";
+import {
+  AskedOnce,
+  chooseReply,
+  isPlainCall,
+  plainCallDecision,
+  startFor,
+  type ChooseReply,
+} from "../timeline/exportStart";
 import type { Timeline } from "../timeline/model";
+import { summarizeEstimateWorkload } from "../timeline/renderPlan";
 import { readStandInExport } from "./exportCall";
+import type { ExportTimes } from "./types";
 import { heardVoice, voiceHeardOf } from "./voice";
 
 /** One queued export, as the real tool reports it. */
@@ -94,15 +106,51 @@ function refusedImport(a: Record<string, unknown>, src: Record<string, unknown>)
   return unsupportedMediaMessage(filename);
 }
 
+/** A plain call where the case gives this PC's estimates, as the app applies its rule (timeline/exportItems.ts
+ *  plainCallStart): the 'choose' reply that starts nothing, or the call as it starts, `mode` 'fast' where the Export
+ *  window would open on Fast. A call that names a setting ends the project's asked-once mark. */
+function plainStart(
+  call: Record<string, unknown>,
+  project: Timeline,
+  times: ExportTimes,
+  asked: AskedOnce,
+): { reply: ChooseReply } | { call: Record<string, unknown> } {
+  const PROJECT = "eval";
+  if (!isPlainCall(call)) {
+    asked.clear(PROJECT);
+    return { call };
+  }
+  const workload = summarizeEstimateWorkload(project);
+  const facts = projectFacts(workload, workload.durationSeconds);
+  const estimate = (seconds: number) => ({ seconds, guessed: times.guessed, finalBytes: null });
+  const estimates = { quality: estimate(times.quality), fast: estimate(times.fast) };
+  const rule = startFor(facts, estimates);
+  const now = Date.now();
+  const decision = plainCallDecision(rule, asked.recent(PROJECT, now));
+  if (decision.kind === "choose") {
+    const reply = chooseReply(facts, estimates);
+    if (reply) {
+      asked.mark(PROJECT, now);
+      return { reply };
+    }
+  }
+  asked.clear(PROJECT);
+  const choice = decision.kind === "start" ? decision.choice : (rule.start ?? "quality");
+  return { call: choice === "fast" ? { ...call, mode: "fast" } : call };
+}
+
 /** Register the workflow stand-ins. Timeline tools are registered separately and
  *  are the REAL implementations — only these three are stood in for. `timeline` reads the case's
- *  timeline, whose canvas the export's reply sizes its file from (none to read: the reply leaves the size out). */
+ *  timeline, whose canvas the export's reply sizes its file from (none to read: the reply leaves the size out).
+ *  `times` are the case's `exportTimes`. */
 export function registerJourneyStubs(
   registry: ClientToolRegistry,
   state: JourneyState,
   fps = 30,
   timeline?: () => Promise<Timeline>,
+  times?: ExportTimes,
 ): void {
+  const asked = new AskedOnce();
   registry.register("import_media", async (args) => {
     const a = (args ?? {}) as Record<string, unknown>;
     const src = (a.source ?? {}) as Record<string, unknown>;
@@ -162,8 +210,14 @@ export function registerJourneyStubs(
       };
 
     // The app's door reads the call first (the Export window's Quality or Fast and its Advanced settings) and refuses what it cannot read.
-    const canvas = timeline ? (await timeline().catch(() => null))?.canvas : null;
-    const door = readStandInExport(a, canvas);
+    const project = timeline ? await timeline().catch(() => null) : null;
+    let call = a;
+    if (times && project && COMPILED_FLAG_DEFAULTS.quick_route) {
+      const plain = plainStart(a, project, times, asked);
+      if ("reply" in plain) return { ...plain.reply };
+      call = plain.call;
+    }
+    const door = readStandInExport(call, project?.canvas);
     if (!door.ok) return { ok: false, error: door.error };
 
     const dest = await exportDestination(

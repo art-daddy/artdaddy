@@ -587,7 +587,7 @@ export async function driveScenario(
     // widens that to the WHOLE non-timeline catalog (see studio.ts) — same rule:
     // no network, no paid inference, no ffmpeg.
     if (scenario.surface === "journey")
-      registerJourneyStubs(registry, studio, 30, () => loadTimeline(store));
+      registerJourneyStubs(registry, studio, 30, () => loadTimeline(store), scenario.exportTimes);
     else if (scenario.surface === "studio") {
       registerStudioStubs(registry, studio, 30, () => loadTimeline(store), ctx);
       // A case with its own footage: the library, looks, speech and probe answer from it.

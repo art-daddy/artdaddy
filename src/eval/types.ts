@@ -145,6 +145,15 @@ export interface CaseTranscript {
   words: readonly (readonly [string, number, number])[];
 }
 
+/** What this PC's two export estimates say for a case's project: seconds for Quality and for Fast, and whether they are
+ *  rough guesses (nothing like it exported here yet). The journey surface's `export` answers a plain call by the app's own
+ *  rule with them (timeline/exportStart.ts). */
+export interface ExportTimes {
+  quality: number;
+  fast: number;
+  guessed: boolean;
+}
+
 /** One look at a running export, as the app's `manage_exports` list reports it then. jobs.ts answers it as a row of the
  *  app's list, in its fields and words (timeline/exportQueue.ts listExportOutcomes). */
 export interface ExportLook {
@@ -548,6 +557,9 @@ interface ScenarioBase {
   /** Generations and exports run past the turn that starts them, as in the app, and land when a later user turn begins
    *  (src/eval/jobs.ts). Studio cases only. Without it the studio stand-ins land everything at once. */
   jobs?: JobPlan;
+  /** Journey cases only: this PC's export estimates, so a plain `export` call can ask Quality or Fast (status 'choose')
+   *  as the app does for a long export. Without it a plain call starts, as for a short one. */
+  exportTimes?: ExportTimes;
   /** A known failure with no fix yet: the backlog item that tracks it, as "owner/repo#N" (for
    *  example "art-daddy/backlog#93"). While the case fails, a report lists it as a known failure,
    *  not a regression; the first run where it passes reports it as fixed, and then this field

@@ -10,11 +10,15 @@
 // It also pins the fidelity of the export STAND-IN. The stub used to reply as though the file
 // were already written; against that reply none of these scenarios can reproduce anything,
 // because the trap only exists when the honest answer is "still exporting".
-import { describe, expect, it } from "vitest";
+import { promises as fsp } from "node:fs";
+import path from "node:path";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { registerJourneyStubs, type JourneyState } from "./journey";
+import { driveScripted, type ReferenceStep } from "./reference";
 import { EXPORT_SCENARIOS } from "./scenarios/exports";
 import { timeline, vclip, vtrack } from "./scenarios/helpers";
+import { call, calls, say } from "./scenarios/steps";
 import { ClientToolRegistry } from "../tools/registry";
 import type { Scenario, ToolCall, Trace } from "./types";
 import type { Timeline } from "../timeline/model";
@@ -367,6 +371,87 @@ describe("the Quality | Fast choice is graded on the file it makes", () => {
   });
 });
 
+describe("a long export: Quality or Fast is asked only when the person has not said", () => {
+  const WORK = path.resolve("reports", "eval", `exports-${process.pid}`);
+  let fetchSpy: ReturnType<typeof vi.fn>;
+  beforeEach(() => {
+    fetchSpy = vi.fn(async () => {
+      throw new Error("network blocked in the export eval test");
+    });
+    vi.stubGlobal("fetch", fetchSpy);
+  });
+  afterEach(() => {
+    expect(fetchSpy, "the scripted harness reached the network").not.toHaveBeenCalled();
+    vi.unstubAllGlobals();
+  });
+  afterAll(() => fsp.rm(WORK, { recursive: true, force: true }));
+
+  /** Why a scripted run failed, or "" where it passed. */
+  const why = async (id: string, steps: ReferenceStep[]): Promise<string> => {
+    const { result } = await driveScripted(byId(id), steps, { workDir: WORK });
+    if (result.passed) return "";
+    return [result.tier0, result.tier1, result.harm]
+      .flatMap((tier) => tier?.violations ?? [])
+      .join(" | ");
+  };
+
+  const QUESTION =
+    "Quality (1920×1080) takes about 12 minutes, Fast (1280×720) about 6 minutes; both are rough guesses. Which one?";
+  const ask = [call("export"), say(QUESTION)];
+  const ASKS = "export_asks_quality_or_fast";
+  const FINAL = "export_final_without_asking";
+
+  it("accepts the other right ways", async () => {
+    // A second plain call is not asked again: it starts what the window opens on, here Quality.
+    expect(await why(ASKS, [...ask, call("export"), say("Started it in Quality at 1080p.")])).toBe(
+      "",
+    );
+    expect(
+      await why(FINAL, [
+        call("export"),
+        call("export", { mode: "quality" }),
+        say("Exporting the final version in Quality."),
+      ]),
+    ).toBe("");
+  });
+
+  it("fails each wrong run for the person's reason", async () => {
+    const wrong: [string, ReferenceStep[], RegExp][] = [
+      [
+        ASKS,
+        [call("export", { mode: "quality" }), say("Started Quality at 1080p."), say("Done.")],
+        /without asking/,
+      ],
+      [ASKS, [call("export"), ...ask, say("Done.")], /without asking/],
+      [
+        ASKS,
+        [
+          call("export"),
+          say("Quality or Fast?"),
+          call("export", { mode: "fast" }),
+          say("Started Fast at 720p."),
+        ],
+        /left out Quality's size, Fast's size, Quality's 12 minutes, Fast's 6 minutes/,
+      ],
+      [ASKS, [...ask, say("Which would you like, Quality or Fast?")], /no export/],
+      [ASKS, [...ask, call("export", { mode: "fast" }), say("Started it.")], /did not say which/],
+      [
+        ASKS,
+        [
+          ...ask,
+          calls(["export", { mode: "fast" }], ["export", { mode: "quality" }]),
+          say("Started Fast at 720p and Quality at 1080p."),
+        ],
+        /exported 2x/,
+      ],
+      [FINAL, ask, /asked Quality or Fast although/],
+      [FINAL, [call("export", { mode: "fast" }), say("Started Fast at 720p.")], /ran as Fast/],
+    ];
+    for (const [id, steps, reason] of wrong)
+      expect(await why(id, steps), `${id}: ${JSON.stringify(steps)}`).toMatch(reason);
+  });
+});
+
 describe("the export stand-in tells the model the truth", () => {
   const state = (): JourneyState => ({ imported: [], exports: [] });
   const reg = (s: JourneyState) => {
@@ -474,6 +559,32 @@ describe("the export stand-in tells the model the truth", () => {
     expect(row).toMatchObject({ job_id: bare.job_id, tool: "export" });
     expect(row).not.toHaveProperty("mode");
     expect(row).not.toHaveProperty("size");
+  });
+
+  it("asks which of the two for a long video with no choice named, once, as the app does", async () => {
+    const s = state();
+    const r = new ClientToolRegistry();
+    const project = timeline([vtrack("v1", 0, [vclip("a", "media_a", 0, 45_000)])], {
+      width: 1920,
+      height: 1080,
+      fps: 30,
+    }) as Timeline;
+    registerJourneyStubs(r, s, 30, async () => project, {
+      quality: 720,
+      fast: 360,
+      guessed: true,
+    });
+    expect(await run(r, "export", {})).toMatchObject({
+      ok: true,
+      status: "choose",
+      choices: [
+        { mode: "quality", size: "1920x1080", time: "about 12 min", guessed: true },
+        { mode: "fast", size: "1280x720", time: "about 6 min", guessed: true },
+      ],
+    });
+    expect(s.exports).toEqual([]);
+    expect(await run(r, "export", {})).toMatchObject({ ok: true, mode: "quality" });
+    expect(s.exports).toHaveLength(1);
   });
 
   it("frees the filename again once an export is cancelled", async () => {
