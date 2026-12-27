@@ -37,6 +37,7 @@ import { withoutKeptGraph } from "../test/keptGraph";
 import { AMF_B_FRAME_WARNING, FAILURE_TEXTS, H264_SLICES_WARNING } from "../test/failureTexts";
 import { findClipById, MemFs, registerTestDocument, resetTestDocuments } from "../test/timelineKit";
 import { agentToolContext } from "../tools/agentStore";
+import { importMediaTool } from "../tools/import";
 import type { CommandResult, CommandRunner } from "../tools/command";
 import type { ClientToolContext } from "../tools/context";
 import { runProjectMutation } from "../tools/coordinator";
@@ -4024,16 +4025,115 @@ describe("a long export drawn in segments, when it stops", () => {
       },
     );
 
-    it("the file the person chose to replace, unchanged: started again in one piece, and it replaces that file", async () => {
+    // Review of art-daddy/artdaddy#356, round 1: a copy of the same size and last write cannot be told apart from the file the person chose,
+    // and a file can arrive while the restart renders. So the restart replaces no file.
+    const BESIDE = "C:/Users/test/Videos/cut 2.mp4";
+    const ANOTHER = "a finished export another app saved";
+    it.each([
+      ["kept as it was", "an older cut", null, null],
+      [
+        "replaced by a copy of its size and last write while its parts were drawn",
+        "old complete film",
+        "new complete film",
+        null,
+      ],
+      ["replaced while it was drawn in one piece", "an older cut", null, ANOTHER],
+      ["empty until a file was saved there as it was drawn in one piece", null, null, ANOTHER],
+    ])(
+      "the file at the chosen name %s: saved beside it, and that file is left as it is",
+      async (_how, chosen, meanwhile, during) => {
+        const t = await longCuts();
+        lookable(t.fs);
+        if (chosen !== null) await t.fs.writeTextFile(CHOSEN, chosen);
+        const id = await fullAtTheJoin(t, { output_path: CHOSEN }, async () => {
+          if (meanwhile !== null) await t.fs.writeTextFile(CHOSEN, meanwhile);
+        });
+        expect(t.jobs.submitted, "started again").toHaveLength(2);
+        if (during !== null) await t.fs.writeTextFile(CHOSEN, during);
+        t.jobs.exit(t.jobs.submitted[1].id, 0);
+        expect(await whenExportEnds(id)).toMatchObject({ state: "done" });
+        await whenExportsSettle();
+        expect(t.fs.files.get(CHOSEN)).toBe(during ?? meanwhile ?? chosen);
+        expect(t.fs.files.get(BESIDE)).toBe("a whole video");
+        expect(listExportRecords()[0]).toMatchObject({
+          destPath: BESIDE,
+          filename: "cut 2.mp4",
+          note: expect.stringContaining("replaces no file"),
+        });
+      },
+    );
+
+    it("nothing at the chosen name, then or as it lands: saved at that name", async () => {
       const t = await longCuts();
       lookable(t.fs);
-      await t.fs.writeTextFile(CHOSEN, "an older cut");
       const id = await fullAtTheJoin(t, { output_path: CHOSEN }, () => undefined);
-      expect(t.jobs.submitted, "started again").toHaveLength(2);
       t.jobs.exit(t.jobs.submitted[1].id, 0);
       expect(await whenExportEnds(id)).toMatchObject({ state: "done" });
       await whenExportsSettle();
       expect(t.fs.files.get(CHOSEN)).toBe("a whole video");
+      expect(t.fs.files.has(BESIDE)).toBe(false);
+    });
+
+    it.each([
+      ["changed on disk", "the scene replaced by its editor"],
+      ["left as it was", null],
+    ])(
+      "a video linked in place, %s while its parts were drawn: started again only over the same video",
+      async (_how, newer) => {
+        const t = await longCuts();
+        const linked = "C:/media/footage.mp4";
+        await t.fs.writeTextFile(linked, "the scene at first admission");
+        const imported = (await importMediaTool({ source: { path: linked } }, t.nextPage())) as Any;
+        expect(imported, JSON.stringify(imported)).toMatchObject({ ok: true });
+        const relinked = await ctxApplyOp(t.nextPage(), "link the cuts", (timeline) => {
+          for (const track of timeline.tracks)
+            for (const clip of track.clips ?? []) clip.media_ref = imported.media_ref;
+          return {};
+        });
+        expect(relinked).toMatchObject({ ok: true });
+        const id = await fullAtTheJoin(t, {}, async () => {
+          if (newer !== null) await t.fs.writeTextFile(linked, newer);
+        });
+        const [first] = t.jobs.submitted;
+        expect((first.meta.plan as Any).sources).toContainEqual(
+          expect.objectContaining({ path: linked }),
+        );
+        if (newer !== null) {
+          await notStartedAgain(t, id);
+          expect(restartDecisions().map((d) => d.record)).toContain("refused_at_door");
+          expect(t.fs.files.has(joinPath(String(first.meta.destPath)))).toBe(false);
+        } else {
+          expect(t.jobs.submitted, "started again").toHaveLength(2);
+          t.jobs.exit(t.jobs.submitted[1].id, 0);
+          expect(await whenExportEnds(id)).toMatchObject({ state: "done" });
+          await whenExportsSettle();
+        }
+      },
+    );
+
+    it("the app process refusing the restart for a changed file: the full disk's failure shows", async () => {
+      const t = await longCuts();
+      const submit = t.jobs.submit.bind(t.jobs);
+      t.jobs.submit = async (spec, handOver) =>
+        t.jobs.submitted.length === 1
+          ? Promise.reject(
+              "restart sources changed: a file this export reads is not what its first attempt read",
+            )
+          : submit(spec, handOver);
+      const id = await fullAtTheJoin(t, {}, () => undefined);
+      // Refused as it was handed over: the restart's row took the first one's place, and shows the first failure.
+      expect(t.jobs.submitted, "not started again").toHaveLength(1);
+      expect(listExportRecords()).toHaveLength(1);
+      expect(listExportRecords()[0]).toMatchObject({
+        state: "failed",
+        canRetry: true,
+        error: expect.stringContaining("No space left on device"),
+      });
+      await whenExportsSettle();
+      expect(listExportRecords()[0].job_id).not.toBe(id);
+      const records = restartDecisions().map((d) => d.record);
+      expect(records).toContain("refused_at_door");
+      expect(records).not.toContain("flag_off");
     });
 
     /** A paid account that may leave either brand part out, with `switches` as the person set them, and the brand's files, the
@@ -4095,6 +4195,31 @@ describe("a long export drawn in segments, when it stops", () => {
         t.jobs.exit(again.id, 0);
         expect(await whenExportEnds(id)).toMatchObject({ state: "done" });
         await whenExportsSettle();
+      });
+
+      it.each([
+        ["the same policy", false],
+        ["no policy, so the half-size mark would be drawn full frame", true],
+      ])("a half-size mark, then %s as it would start again", async (_how, noAnswer) => {
+        const t = await longCuts();
+        await paidWith(t, { watermark: true, endCard: true });
+        policy.answer = { ...policy.answer, watermark_scale: 0.5 };
+        const id = await fullAtTheJoin(t, {}, () => {
+          if (noAnswer) policy.answer = null;
+        });
+        const [first] = t.jobs.submitted;
+        const at = `${joinPath(first.cwd ?? "?")}/`;
+        const files = [...t.fs.files.entries()].filter(([key]) => key.startsWith(at));
+        expect(JSON.stringify([first.args, first.steps, files])).toMatch(
+          /overlay=[1-9]\d*:[1-9]\d*:format=yuv420:eof_action=pass\[branded\]/,
+        );
+        if (noAnswer) await notStartedAgain(t, id);
+        else {
+          expect(t.jobs.submitted, "started again").toHaveLength(2);
+          t.jobs.exit(t.jobs.submitted[1].id, 0);
+          expect(await whenExportEnds(id)).toMatchObject({ state: "done" });
+          await whenExportsSettle();
+        }
       });
 
       it("the server giving no policy as it would start again, so the end card left out would be drawn: not started again", async () => {

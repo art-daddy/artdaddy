@@ -201,7 +201,8 @@ import {
   type MovedTo,
 } from "./exportQueue";
 import { restartSwitchedOn } from "./exportRestart";
-import { SEGMENTS_RESTART_REASON } from "./segmentsRestart";
+import { RESTART_SOURCES_CHANGED, SEGMENTS_RESTART_REASON } from "./segmentsRestart";
+import { canonical } from "./handRevert";
 import type { ClipAgain } from "./exportItems";
 import { attempts, type RestartLink } from "./exportAttempts";
 import type { ExportStory } from "./exportTrace";
@@ -6529,11 +6530,10 @@ function verbatimStem(path: unknown): string | null {
 }
 
 /** What an export was admitted with, which the app's own restart of one drawn in segments keeps to: what stood at the
- *  file the person named (`standingAt`; absent when the app chose a free name itself) and the parts of the brand it
- *  carried. */
+ *  file the person named (`standingAt`; absent when the app chose a free name itself) and the brand it carried. */
 export interface AsAdmitted {
   readonly standing?: string | null;
-  readonly brand: BrandingSwitches;
+  readonly brand: Branding | null;
 }
 
 /** What is at `path`, as one string: "" for nothing, a file's size and last write. Null when the platform cannot tell. */
@@ -6544,7 +6544,7 @@ async function standingAt(store: ProjectStoreAccess, path: string): Promise<stri
   return seen.kind === "file" && seen.mtimeMs !== null ? `${seen.size}:${seen.mtimeMs}` : null;
 }
 
-const drawnParts = (branding: Branding | undefined): BrandingSwitches => ({
+const drawnParts = (branding: Branding | null): BrandingSwitches => ({
   watermark: !!branding?.watermark,
   endCard: !!branding?.endcard,
 });
@@ -6654,7 +6654,8 @@ export async function exportTimelineTool(
     };
   const target = stagingPathFor(dest.path);
   // The app's own restart of an export drawn in segments is the export the person started: under the branding it began
-  // with, and over no file but the one that stood at the name they chose.
+  // with, only while what stood at the name they chose is still there, and replacing no file (exportQueue.ts publishes it
+  // beside whatever is there when it finishes).
   const restartOfSegments =
     retrying?.restart?.kind === "auto" && retrying.restart.meta.reason === SEGMENTS_RESTART_REASON;
   const prepared = await prepareRender(
@@ -6676,7 +6677,7 @@ export async function exportTimelineTool(
       ...(exportFlag("segments") && !retrying?.unsegmented ? {} : { segments: false }),
     },
     { args, processor: retrying?.processor === true, again: retrying !== undefined },
-    restartOfSegments ? retrying?.held?.brand : undefined,
+    restartOfSegments && retrying?.held ? drawnParts(retrying.held.brand) : undefined,
   );
   if (!prepared.ok) return prepared.result;
   // An export the app starts again by itself goes on with the project the first attempt was admitted on: an export is a
@@ -6703,8 +6704,8 @@ export async function exportTimelineTool(
         error:
           "the file at the chosen name changed after this export began, so it was not started again by itself",
       };
-    const parts = drawnParts(prepared.branding);
-    if (parts.watermark !== held.brand.watermark || parts.endCard !== held.brand.endCard)
+    // The whole brand, the size of the mark included: with no policy this time the mark is drawn full frame.
+    if (canonical(prepared.branding ?? null) !== canonical(held.brand))
       return {
         ok: false,
         error:
@@ -6741,7 +6742,7 @@ export async function exportTimelineTool(
       // request, so the export has it from the moment it is admitted, however soon it fails.
       startAgain: retryOf(callArgs, ctx, moved, retrying?.plain, retrying?.unsegmented, undefined, {
         standing,
-        brand: drawnParts(prepared.branding),
+        brand: prepared.branding ?? null,
       }),
     },
   );
@@ -7420,6 +7421,10 @@ export async function prepareRenderSubmission(
         warnings?: string[];
       };
       if (stop.why !== null) throw refused();
+      if (!res.ok && carry?.restart && String(res.error).includes(RESTART_SOURCES_CHANGED))
+        throw new RestartRefusedError(
+          `${RESTART_SOURCES_CHANGED}: a file this export reads is not what its first attempt read`,
+        );
       if (!res.ok)
         throw new ExportRunError(
           String(res.error ?? "render failed"),

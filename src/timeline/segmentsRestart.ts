@@ -9,6 +9,10 @@ import { limitThatFired, outputCapReached } from "./nativeDiagnostics";
 
 export const SEGMENTS_RESTART_REASON = "segments_scratch";
 
+/** How the app process refuses the restart when a file it reads is not the file its first attempt read (src-tauri
+ *  jobs.rs `retain_render_job`); the stand-in port (exportQueue.ts `localDeliveryPort`) refuses it the same way. */
+export const RESTART_SOURCES_CHANGED = "restart sources changed";
+
 /** Whether an export drawn in segments ended because what it wrote did not fit the space set aside for it: a segment's write was
  *  refused at that space's limit (the `scratch` limit), the joined export reached the room the segments left it while no other
  *  limit fired (the app ends a final file that reaches its room, nativeDiagnostics.ts `outputCapReached`), or a write found the disk

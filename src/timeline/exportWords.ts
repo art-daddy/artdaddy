@@ -372,6 +372,11 @@ export function savedBesideNote(asked: string, savedAs: string): string {
   return `A file was already at “${asked}” when ArtDaddy reopened, so this export was saved beside it as “${savedAs}”. That file was not touched.`;
 }
 
+/** The same for an export the app started again by itself (segmentsRestart.ts), which replaces no file either. */
+export function restartSavedBesideNote(asked: string, savedAs: string): string {
+  return `A file was at “${asked}”, and an export that ArtDaddy starts again by itself replaces no file, so it was saved beside it as “${savedAs}”. That file was not touched.`;
+}
+
 /** What an export is expected to take: one sentence for the Export dialog before the click and for the chat card while it runs (the card leaves a guess out).
  *  Nothing when there is no time to say. An assistant is told it through {@link describeExpectedForAssistant}, which says nothing for a guess.
  *  `all` is for several files run one after another: it names the time in all and no size, which is one file's. A rough guess says what it was made
