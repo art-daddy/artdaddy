@@ -274,8 +274,10 @@ async function monitorShows(q, key, ms, shotName) {
 }
 const NOTICES_JS = `[...document.querySelectorAll('[role=status], [role=alert], button.absolute.inset-x-2.bottom-2')].map((e) => e.innerText.trim()).filter(Boolean)`;
 
-async function scenario(q, out, id, what, ms, fn) {
-  if (left() < 45_000) {
+async function runScenario(q, out, id, what, ms, fn) {
+  // The head's scenarios stop in time for the base's big import; the most important run first.
+  const reserve = q.label === "head" ? watch + min(2.5) : 45_000;
+  if (left() < reserve) {
     out.push({ id, what, status: "not run", detail: "out of time" });
     return;
   }
@@ -299,7 +301,10 @@ async function scenario(q, out, id, what, ms, fn) {
 }
 
 // ------------------------------------------------------------------------------------------- the small library
+const PRIORITY = ["A04", "A05", "A07", "A09", "A11", "A08", "A14", "A12", "A10", "A06", "A02", "A03", "A15", "A13", "A01"];
 async function phaseA(q, out) {
+  const queued = [];
+  const scenario = (...args) => queued.push(args);
   const dir = path.join(scratch, `phA-${q.label}`);
   rmSync(dir, { recursive: true, force: true });
   for (const d of ["small", "replace", "special"]) cpSync(path.join(films, d), path.join(dir, d), { recursive: true });
@@ -564,6 +569,8 @@ async function phaseA(q, out) {
     const clips = (await q.clips()).map((c) => ({ id: c.id, text: c.text, drawn: c.drawn }));
     return { ok: !c.blank.length && !c.wrong.length && !top.wrong.length && !bottom.wrong.length, tiles: c, top, bottom, clips };
   });
+  const rank = (args) => PRIORITY.indexOf(args[2].slice(0, 3));
+  for (const args of queued.sort((a, b) => rank(a) - rank(b))) await runScenario(...args);
   return id;
 }
 
