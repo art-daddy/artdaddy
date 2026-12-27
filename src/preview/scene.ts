@@ -100,6 +100,15 @@ export interface Scene {
   time?: number;
 }
 
+interface ClipPlace {
+  clip: string;
+  track: string;
+}
+const places = new WeakMap<Layer, ClipPlace>();
+/** The clip a layer is of, and its track (neither for a colour quad or a title): what tells one cut of a file from the next.
+ *  Kept beside the layer, which is what is drawn and nothing more. */
+export const clipOf = (layer: Layer): ClipPlace | undefined => places.get(layer);
+
 function num(v: unknown, d = 0): number {
   return typeof v === "number" && !Number.isNaN(v) ? v : d;
 }
@@ -458,7 +467,8 @@ export function buildScene(
       // clip is on canvas (lead-in through hold) is the plan's onCanvasFrames, below. Keyed by clip
       // id (track-positional fallback for an id-less clip), matching resolveRenderPlan's key exactly;
       // never a bare index.
-      const pc = planByClip.get(`${track.id ?? ""}#${clip.id ?? `@${cidx}`}`);
+      const clipKey = `${track.id ?? ""}#${clip.id ?? `@${cidx}`}`;
+      const pc = planByClip.get(clipKey);
       // B2 sampling contract: the plan's ONE declared offset (clip start, seconds) + clip-relative
       // seconds, so opacity/rotate sample the SAME curve at the SAME base the exporter uses — neither
       // backend independently picks a time-base/offset (the drift the fps assert also guards).
@@ -700,6 +710,7 @@ export function buildScene(
             assertNever(tr.kind); // a new TransitionKind must add a branch above (won't compile otherwise)
         }
       }
+      places.set(layer, { clip: clipKey, track: track.id ?? "" });
       layers.push(layer);
     }
   }
