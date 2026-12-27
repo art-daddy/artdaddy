@@ -657,6 +657,8 @@ async function world(shape: { zoom?: boolean; opaque?: boolean } = {}) {
   let jobs: FakeJobs | undefined;
   const runner: CommandRunner = {
     run: async (program, args): Promise<CommandResult> => {
+      // The read of a source's picture changes (pictureChanges.ts): no video stream here, so none is followed.
+      if (args.includes("%+#16")) return { code: 0, stdout: '{"streams":[]}', stderr: "" };
       // Under the page only the lean probe runs ffmpeg: the render itself is the supervisor's job.
       if (program === "ffmpeg") {
         probes.push(args);
