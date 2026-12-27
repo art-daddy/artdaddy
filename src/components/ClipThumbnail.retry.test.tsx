@@ -62,6 +62,7 @@ describe("ClipThumbnail when the poster lands after it mounted", () => {
     // every tile N times over.
     announceMediaDerived("library/something_else.mp4");
     announceMediaDerived("library/another.mp4");
+    announceMediaDerived("library/media_gen_abc.mp4"); // nor its own preview copy, made long after the poster
     await flush();
     expect(resolve.mock.calls.length).toBe(calls);
   });

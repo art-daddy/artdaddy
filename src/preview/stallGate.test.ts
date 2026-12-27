@@ -79,7 +79,7 @@ describe("StallGate", () => {
     const g = new StallGate(100);
     g.setStarved(true);
     while (g.hold(16));
-    g.reset();
+    g.reset(0);
     expect(g.hold(16)).toBe(true);
   });
 
@@ -88,5 +88,95 @@ describe("StallGate", () => {
     g.setStarved(true);
     expect(g.hold(-1000)).toBe(true);
     expect(g.hold(NaN)).toBe(true);
+  });
+
+  // art-daddy/backlog#1152: a hold stops the sound and starts it again, which is heard; a picture a frame or two late
+  // is not seen. Once a picture is drawn and keeps up, the gate lets a short lateness pass.
+  const playOn = (g: StallGate, ms = 200): void => {
+    g.drew(0, 0);
+    for (let t = 0; t < ms; t += 16) g.hold(16);
+  };
+
+  it("lets a picture a frame or two late pass while playing", () => {
+    const g = new StallGate();
+    playOn(g);
+    for (let i = 0; i < 3; i++) {
+      g.setStarved(true);
+      expect([g.hold(16), g.hold(16)]).toEqual([false, false]);
+      g.setStarved(false);
+      for (let t = 0; t < 48; t += 16) expect(g.hold(16)).toBe(false);
+    }
+  });
+
+  it("still holds, for a bounded time, a picture that stays late while playing", () => {
+    const g = new StallGate(100, 100);
+    playOn(g);
+    g.setStarved(true);
+    let passed = 0;
+    while (!g.hold(16) && passed < 10_000) passed += 16;
+    expect(passed).toBeGreaterThanOrEqual(100 - 16);
+    expect(passed).toBeLessThanOrEqual(100 + 16);
+    let held = 16;
+    while (g.hold(16) && held < 10_000) held += 16;
+    expect(held).toBeLessThanOrEqual(100 + 16);
+  });
+
+  it("holds the whole of a delayed tick longer than the grace left", () => {
+    const g = new StallGate();
+    playOn(g);
+    g.setStarved(true);
+    expect([g.hold(16), g.hold(280)]).toEqual([false, true]);
+  });
+
+  it("never lets a late picture pass a tick that would end playback, though the bounded wait still does", () => {
+    const g = new StallGate(100);
+    playOn(g);
+    g.setStarved(true);
+    expect(g.hold(16, true)).toBe(true);
+    let held = 16;
+    while (g.hold(16, true) && held < 10_000) held += 16;
+    expect(held).toBeLessThanOrEqual(100 + 16);
+  });
+
+  it("holds at once a picture late again before the grace it spent is earned back", () => {
+    // A decoder that keeps flapping must not run a whole grace each time.
+    const g = new StallGate();
+    playOn(g);
+    g.setStarved(true);
+    for (let t = 0; t < 96; t += 16) g.hold(16);
+    g.setStarved(false);
+    g.hold(16);
+    g.setStarved(true);
+    expect([g.hold(16), g.hold(16)]).toEqual([false, true]);
+  });
+
+  it("holds at once again after Play or a jump, until the picture has kept up", () => {
+    const g = new StallGate();
+    playOn(g);
+    g.reset(0);
+    g.setStarved(true);
+    expect(g.hold(16)).toBe(true);
+  });
+
+  it("gives no grace before a picture has been drawn", () => {
+    // A worker still starting up names no stall at all, and draws nothing.
+    const g = new StallGate();
+    for (let t = 0; t < 400; t += 16) g.hold(16);
+    g.setStarved(true);
+    expect(g.hold(16)).toBe(true);
+  });
+
+  it("does not count a picture drawn for a time before the jump, or ahead of the playhead", () => {
+    for (const [atSec, nowSec] of [
+      [1, 4.1],
+      [6, 4.1],
+    ]) {
+      const g = new StallGate();
+      g.reset(4);
+      g.drew(atSec, nowSec);
+      for (let t = 0; t < 200; t += 16) g.hold(16);
+      g.setStarved(true);
+      expect(g.hold(16)).toBe(true);
+    }
   });
 });

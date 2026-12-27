@@ -25,7 +25,7 @@ const CHIPS: &[&[&str]] = if cfg!(target_os = "macos") {
 };
 
 /// The app's own ffmpeg.
-pub(super) fn bundled() -> PathBuf {
+pub(in crate::jobs) fn bundled() -> PathBuf {
   let target = if cfg!(windows) { "x86_64-pc-windows-msvc.exe" } else if cfg!(target_os = "macos") { "aarch64-apple-darwin" }
     else { "x86_64-unknown-linux-gnu" };
   Path::new(env!("CARGO_MANIFEST_DIR")).join("binaries").join(format!("artdaddy-ffmpeg-{target}"))
@@ -36,7 +36,7 @@ fn ffmpeg(dir: &Path, args: &[&str]) -> Output {
 }
 
 /// The file these arguments make, in the format the last one before its name says.
-pub(super) fn made(dir: &Path, args: &[&[&str]]) -> Vec<u8> {
+pub(in crate::jobs) fn made(dir: &Path, args: &[&[&str]]) -> Vec<u8> {
   let args = args.concat();
   let made = ffmpeg(dir, &args);
   assert!(made.status.success(), "{args:?}: {}", String::from_utf8_lossy(&made.stderr));

@@ -151,6 +151,9 @@ export const FINISHING_WORDS = "Finishing";
 export const LONGER_WORDS = "taking longer than expected";
 export const ESTIMATING_WORDS = "Estimating time";
 
+/** Said by the dialog and the menu bar while an export waits for the check of the saved sign-in (art-daddy/backlog#1143). */
+export const CHECKING_SIGN_IN = "Checking your sign-in…";
+
 /** A stored answer, read as one of the five the rule gives. Anything else (not an object, a kind the rule does not have, a figure that is not on the
  *  rounding grid or cannot be a time) reads as none: what the rule would not show is never said. */
 function readTimeLeft(value: unknown): TimeLeft {
@@ -378,6 +381,11 @@ export function besideRetryNote(asked: string, savedAs: string): string {
   return `A file was already at “${asked}”, so this export goes beside it, as “${savedAs}”. That file stays as it is.`;
 }
 
+/** The same for an export the app started again by itself (segmentsRestart.ts), which replaces no file either. */
+export function restartSavedBesideNote(asked: string, savedAs: string): string {
+  return `A file was at “${asked}”, and an export that ArtDaddy starts again by itself replaces no file, so it was saved beside it as “${savedAs}”. That file was not touched.`;
+}
+
 /** What an export is expected to take: one sentence for the Export dialog before the click and for the chat card while it runs (the card leaves a guess out).
  *  Nothing when there is no time to say. An assistant is told it through {@link describeExpectedForAssistant}, which says nothing for a guess.
  *  `all` is for several files run one after another: it names the time in all and no size, which is one file's. A rough guess says what it was made
@@ -453,6 +461,8 @@ export function describeDialogProgress(
     readonly speed: number;
     /** The export waits for a test of this PC's graphics chip before it is queued (the job's own, store/exportJob.ts). */
     readonly checkingChip?: boolean;
+    /** The export waits for the check of the saved sign-in before it is queued (the job's own, store/exportJob.ts). */
+    readonly checkingSignIn?: boolean;
   },
   now: number,
 ): DialogProgress {
@@ -470,9 +480,11 @@ export function describeDialogProgress(
   const fraction = unitOrNull(view.fraction);
   return {
     status: !rendering
-      ? view.checkingChip
-        ? CHIP_ROW_NOTES.checking
-        : "Preparing…"
+      ? view.checkingSignIn
+        ? CHECKING_SIGN_IN
+        : view.checkingChip
+          ? CHIP_ROW_NOTES.checking
+          : "Preparing…"
       : fraction === null
         ? "Starting…"
         : `${Math.round(fraction * 100)}%`,

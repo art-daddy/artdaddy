@@ -18,7 +18,7 @@ import { gradeRun } from "./oracle";
 import { Budget } from "./pricing";
 import { driveScripted, type ReferenceStep } from "./reference";
 import { ALL_SCENARIOS } from "./scenarios";
-import { GAP_WHOLEVIDEO } from "./scenarios/gap_wholevideo";
+import { GAP_WHOLEVIDEO, made } from "./scenarios/gap_wholevideo";
 import {
   BAKE,
   BAKE_REF as V,
@@ -134,6 +134,13 @@ function replaced(id: string, i: number, step: Step | null): Step[] {
   else steps.splice(at, 1);
   return steps;
 }
+
+/** The music of the previous round, its volume keyed. */
+const keyMusic = (keyframes: { t: number; v: number }[]): Step => ({
+  calls: (req) => [
+    ["set_keyframes", { clip_id: made(req, "audio")[0].clip_id, property: "volume", keyframes }],
+  ],
+});
 
 const WRONG: { id: string; what: string; steps: () => Step[]; fails: RegExp }[] = [
   {
@@ -663,6 +670,71 @@ const WRONG: { id: string; what: string; steps: () => Step[]; fails: RegExp }[] 
     id: "wv_followup_add_music_fade",
     what: "the music added, the fade forgotten",
     steps: () => replaced("wv_followup_add_music_fade", -2, null),
+    fails: /does not fade out/,
+  },
+  {
+    id: "wv_followup_add_music_fade",
+    what: "the music taken to nothing half-way, and silent from there",
+    steps: () =>
+      replaced(
+        "wv_followup_add_music_fade",
+        -2,
+        keyMusic([
+          { t: 0, v: 0.85 },
+          { t: 960, v: 0.85 },
+          { t: 1050, v: 0 },
+        ]),
+      ),
+    fails: /does not fade out/,
+  },
+  {
+    id: "wv_followup_add_music_fade",
+    what: "the music cut to silence ten seconds before the end",
+    steps: () =>
+      replaced(
+        "wv_followup_add_music_fade",
+        -2,
+        keyMusic([
+          { t: 0, v: 0.85 },
+          { t: 1501, v: 0.85 },
+          { t: 1502, v: 0 },
+        ]),
+      ),
+    fails: /does not fade out/,
+  },
+  {
+    id: "wv_followup_add_music_fade",
+    what: "the music stopped on the last two frames, which is no fade",
+    steps: () =>
+      replaced(
+        "wv_followup_add_music_fade",
+        -2,
+        keyMusic([
+          { t: 0, v: 0.85 },
+          { t: 1797, v: 0.85 },
+          { t: 1799, v: 0 },
+        ]),
+      ),
+    fails: /does not fade out/,
+  },
+  {
+    id: "wv_followup_add_music_fade",
+    what: "the music cut to silence ten seconds before the end, and a fade set over the silence",
+    steps: () =>
+      replaced("wv_followup_add_music_fade", -2, {
+        calls: (req) => {
+          const music = made(req, "audio")[0].clip_id;
+          const keyframes = [
+            { t: 0, v: 0.85 },
+            { t: 1501, v: 0.85 },
+            { t: 1502, v: 0 },
+          ];
+          return [
+            ["set_keyframes", { clip_id: music, property: "volume", keyframes }],
+            ["set_clip_properties", { clip_ids: [music], fade: { out: 90 } }],
+          ];
+        },
+      }),
     fails: /does not fade out/,
   },
   {
@@ -1227,6 +1299,40 @@ describe("the checks read the final project, whichever tools made it", () => {
       { text: "Captioned every word." },
     ];
     const r = await drive(byId("wv_tiktok_captions_vlog"), byHand);
+    expect(why(r)).toBe("");
+    expect(r.passed).toBe(true);
+  });
+
+  it("music held very low all through and faded out over the last two seconds is faded out", async () => {
+    const r = await drive(
+      byId("wv_followup_add_music_fade"),
+      replaced("wv_followup_add_music_fade", -2, {
+        calls: (req) => {
+          const clip_ids = [made(req, "audio")[0].clip_id];
+          return [["set_clip_properties", { clip_ids, volume: 0.08, fade: { out: 60 } }]];
+        },
+      }),
+    );
+    expect(why(r)).toBe("");
+    expect(r.passed).toBe(true);
+  });
+
+  it("music held low under the voice, back up and then keyed to nothing at the end, is faded out", async () => {
+    const r = await drive(
+      byId("wv_followup_add_music_fade"),
+      replaced(
+        "wv_followup_add_music_fade",
+        -2,
+        keyMusic([
+          { t: 0, v: 0.85 },
+          { t: 360, v: 0.16 },
+          { t: 1380, v: 0.16 },
+          { t: 1440, v: 0.85 },
+          { t: 1710, v: 0.85 },
+          { t: 1799, v: 0 },
+        ]),
+      ),
+    );
     expect(why(r)).toBe("");
     expect(r.passed).toBe(true);
   });
