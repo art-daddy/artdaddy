@@ -52,6 +52,10 @@ export interface FsLike {
   readHead?(path: string, maxBytes: number): Promise<Uint8Array>;
   /** `maxBytes` from `offset` on: short or empty past the end. Optional (desktop + e2e). */
   readRange?(path: string, offset: number, maxBytes: number): Promise<Uint8Array>;
+  /** The file system's record of a file (its size, its write and change times and which file it is) as one
+   *  string, without reading the file: a rewrite that puts the size and write time back still changes it.
+   *  Rejects where the file system keeps no change time. Optional (desktop + e2e). */
+  fileRecord?(path: string): Promise<string>;
   /** Size and file-vs-directory WITHOUT opening the file. Optional (desktop only).
    *  The cheap answer to both "how big is this?" and "is this a folder?" — asking either
    *  question by reading the file is what took a 16 GB machine down. `mtimeMs` is when the file
@@ -462,12 +466,19 @@ async function existsEach(fs: FsLike, paths: string[]): Promise<boolean[]> {
   return fs.existsMany ? fs.existsMany(paths) : Promise.all(paths.map((p) => fs.exists(p)));
 }
 
+/** How many times each project's library was written, whichever store object wrote it: the editor and the assistant's
+ *  tools each hold their own over one folder. */
+const libraryWrites = new Map<string, number>();
+
 export class ProjectStoreAccess {
   /** The project's session generation captured when THIS store was built. The editor
    *  (makeProjectStore) and the agent tool-host (makeTauriContext) each build their own store
    *  over the same dir; both capture the live generation, so a commit is abandoned once its
    *  store's session is superseded by a close. */
   private readonly sessionGen: number;
+
+  /** The read of the library under way for {@link clipsForLookUp}, and the library's writes when it began. */
+  private lookUpRead: { clips: Promise<LibraryClip[]>; writes: number } | null = null;
 
   constructor(
     readonly projectDir: string,
@@ -527,6 +538,24 @@ export class ProjectStoreAccess {
     return rememberNames(data.clips as LibraryClip[]);
   }
 
+  /** The library's rows for looking one ref up. Look-ups asked while the library is being read share that read: a library
+   *  panel looks all its tiles up at once, and read the whole library once per tile (art-daddy/backlog#740). Nothing is
+   *  kept after the read, and a read that began before the library was written is not shared after it.
+   *
+   *  A read that fails is made once more, then answers no rows as {@link listClips} does: where the file system cannot
+   *  rename, the library is written in place and a read can meet half of it, and a view looks its file up only once. */
+  private clipsForLookUp(): Promise<LibraryClip[]> {
+    const writes = libraryWrites.get(dirKey(this.projectDir)) ?? 0;
+    if (this.lookUpRead?.writes === writes) return this.lookUpRead.clips;
+    const read = { clips: this.readClips().catch(() => this.listClips()), writes };
+    this.lookUpRead = read;
+    const done = (): void => {
+      if (this.lookUpRead === read) this.lookUpRead = null;
+    };
+    void read.clips.then(done, done);
+    return read.clips;
+  }
+
   /**
    * Resolve a library id (`media_…`) / filename / alias / project-relative /
    * absolute reference to an absolute path on the shared filesystem, or null
@@ -556,7 +585,7 @@ export class ProjectStoreAccess {
       if (await this.fs.exists(direct)) return direct;
     }
 
-    const clips = await this.listClips();
+    const clips = await this.clipsForLookUp();
     const match = rowFor(clips, s);
     if (match) {
       const p = clipAbs(this.projectDir, match);
@@ -739,7 +768,7 @@ export class ProjectStoreAccess {
    *  besides the project's own folder that the preview may read, wherever they live (UJ-027). */
   async linksFile(abs: string): Promise<boolean> {
     const s = normSep(abs);
-    return (await this.listClips()).some(
+    return (await this.clipsForLookUp()).some(
       (c) => c.external === true && clipAbs(this.projectDir, c) === s,
     );
   }
@@ -813,7 +842,13 @@ export class ProjectStoreAccess {
    *  the fs has no rename (tests / older platforms). */
   writeTextAtomic(path: string, contents: string, guard?: () => boolean): Promise<boolean> {
     if (this.dead) return Promise.resolve(false); // deleted project: drop the write (RF4)
-    return atomicWriteText(this.fs, path, contents, guard);
+    const wrote = atomicWriteText(this.fs, path, contents, guard);
+    if (joinPath(path) !== this.catalogPath()) return wrote;
+    // Counted before the writer hears of it, and after a failed write too: what the file holds then is not known.
+    return wrote.finally(() => {
+      const dir = dirKey(this.projectDir);
+      libraryWrites.set(dir, (libraryWrites.get(dir) ?? 0) + 1);
+    });
   }
   /** Read raw bytes from an absolute path. Rejects if the fs has no binary read.
    *
@@ -872,6 +907,12 @@ export class ProjectStoreAccess {
     if (!st || st.isDirectory) return null;
     const t = st.mtimeMs;
     return { size: st.size, mtimeMs: typeof t === "number" && Number.isFinite(t) ? t : null };
+  }
+
+  /** The file system's record of a file (FsLike.fileRecord), or null where there is none to be had. */
+  async fileRecord(path: string): Promise<string | null> {
+    if (!this.fs.fileRecord) return null;
+    return this.fs.fileRecord(path).catch(() => null);
   }
 
   /** One look at `path` that tells "nothing is there" (the file system said NotFound) from a look it refused; null

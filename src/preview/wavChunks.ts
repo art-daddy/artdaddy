@@ -62,18 +62,25 @@ export async function findSamples(read: ReadBytes, size: number): Promise<WavFor
   return null;
 }
 
-/** Whether the WAV whose first bytes are `head` and whose length is `size` is one ffmpeg finished
- *  (art-daddy/backlog#146). ffmpeg writes a placeholder RIFF size first and the real one in its
- *  trailer, after the last sample, so a file it is still writing, or one a run died in, still holds
- *  the placeholder, and one torn by a second run writing the same file has lost its header. Past
- *  4 GiB the field cannot hold the length and ffmpeg leaves it as it was, and RF64 keeps its sizes
- *  elsewhere, so there it cannot tell. The rest of the header is findSamples' to judge. */
-export function wavFinished(head: Uint8Array, size: number): boolean {
-  if (head.length < 12 || tag(head, 8) !== "WAVE") return false;
-  if (tag(head, 0) === "RF64") return true;
-  if (tag(head, 0) !== "RIFF") return false;
-  if (size - 8 > 0xffffffff) return true;
-  return new DataView(head.buffer, head.byteOffset, 8).getUint32(4, true) === size - 8;
+/** Whether the WAV of `size` bytes that `read` reads is one ffmpeg finished and holds every sample its
+ *  header counts (art-daddy/backlog#146, #289). ffmpeg writes placeholder sizes first and the real ones
+ *  in its trailer, after the last sample, so a file it is still writing, or one a run died in, still
+ *  holds the placeholders; one torn by a second run writing the same file has lost its header; and one
+ *  cut short afterwards is shorter than its header says. So both sizes in it, the whole file's and the
+ *  samples' (always the last chunk of ffmpeg's), must end exactly where the file does. A file longer than
+ *  a RIFF header's 32 bits can say is written as RF64, with both in its first chunk, `ds64`, as 64 bits.
+ *  Bytes that cannot be read, or a header that says anything else, count as not finished. */
+export async function wavFinished(read: ReadBytes, size: number): Promise<boolean> {
+  const at = (await findSamples(read, size))?.dataOffset;
+  if (at === undefined) return false;
+  const head = await read(0, 35);
+  const own = await read(at - 4, at - 1);
+  if (head.length < 36 || own.length < 4) return false;
+  const u32 = (b: Uint8Array, i: number): number =>
+    new DataView(b.buffer, b.byteOffset, b.byteLength).getUint32(i, true);
+  const u64 = (i: number): number => u32(head, i) + u32(head, i + 4) * 2 ** 32;
+  if (tag(head, 0) === "RIFF") return u32(head, 4) === size - 8 && u32(own, 0) === size - at;
+  return tag(head, 12) === "ds64" && u64(20) === size - 8 && u64(28) === size - at;
 }
 
 /** A conformed WAV opened for reading, a chunk at a time. Opening it reads only its header. */
@@ -119,6 +126,17 @@ export class WavReader {
   /** Seconds of sound in the file. */
   get duration(): number {
     return this.frames / this.format.rate;
+  }
+
+  /** The same file read from frame `skip` on, `frames` frames at most: the sound of a window that
+   *  lies inside the one the file was extracted for (art-daddy/backlog#289). Null when the file
+   *  holds none of it. */
+  slice(skip: number, frames: number): WavReader | null {
+    const from = Math.floor(skip);
+    const n = Math.min(Math.floor(frames), this.frames - from);
+    if (!(from >= 0) || !(n > 0)) return null;
+    const dataOffset = this.format.dataOffset + from * 2 * this.format.channels;
+    return new WavReader(this.url, { ...this.format, dataOffset }, n);
   }
 
   /** Chunk `k`'s samples, interleaved by channel (empty past the end), and `overlap` frames after

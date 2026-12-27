@@ -27,8 +27,15 @@ import type { ExportQuestionKind } from "./exportQuestions";
 export type LinkKind = "auto" | "switch";
 
 /** What the restart did, as the card and the assistant say it. */
-export type Restarted = "gentler_setting" | "memory_light_route" | "processor" | "quick";
-const RESTARTED = new Set<string>(["gentler_setting", "memory_light_route", "processor", "quick"]);
+export type Restarted =
+  "gentler_setting" | "memory_light_route" | "processor" | "in_one_piece" | "quick";
+const RESTARTED = new Set<string>([
+  "gentler_setting",
+  "memory_light_route",
+  "processor",
+  "in_one_piece",
+  "quick",
+]);
 
 /** What a link remembers about its restart. A key that is not one of these, or has another type, is dropped. */
 export interface LinkMeta {

@@ -1289,6 +1289,8 @@ export const CANONICAL: Scenario[] = [
     scope: { change: ["a"] },
     title: "Crop to square",
     tags: ["crop"],
+    // How much comes off each side needs the clip's own size, which only a look tells (inspect_media: 1920x1080).
+    surface: "look",
     seed: () => timeline([vtrack("v2", 1, [vclip("a", "a.mp4", 0, 90)])]),
     prompt: "Crop the sides so the clip is square.",
     expect: (tl) => {
@@ -1297,6 +1299,14 @@ export const CANONICAL: Scenario[] = [
       // bottom alone makes it wider still, and passed as "a crop" before.
       const sides = (Number(cr?.left) || 0) + (Number(cr?.right) || 0);
       assert(sides > 0, "expected the sides cropped (left and right), not only the top and bottom");
+      // Square: what is left of the 1920x1080 picture is as wide as it is high.
+      const ends = (Number(cr?.top) || 0) + (Number(cr?.bottom) || 0);
+      near(
+        (1920 * (1 - sides)) / (1080 * (1 - ends)),
+        1,
+        0.01,
+        "the cropped clip's width to height",
+      );
     },
     expectTools: ["set_clip_properties"],
     maxRounds: 6,
