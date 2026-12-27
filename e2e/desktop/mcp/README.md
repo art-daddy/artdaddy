@@ -151,9 +151,10 @@ reports it (`leftoverExportsSetAside`). Output:
 
 ## New gaps named in edit replies (`gapNotes.mjs`)
 
-What an outside agent is told when its edit, undo or redo leaves new black on the main video track
-(art-daddy/backlog#1109, art-daddy/artdaddy#339). The person's own delete is made by hand (a click on the clip, then the
-Delete key). Each scenario judges the reply's gap lines, exactly, and the gaps in the saved `internals/timeline.json`.
+What an outside agent is told when its edit, undo or redo leaves new black on the main video track or new black on
+screen (art-daddy/backlog#1109, art-daddy/artdaddy#339). The person's own delete is made by hand (a click on the clip,
+then the Delete key). Each scenario judges the reply's gap lines, exactly, and the gaps in the saved
+`internals/timeline.json`.
 
 ```
 python <wiki>/scripts/dispatch.py slot real-app --item <item> -- node --experimental-websocket e2e/desktop/mcp/gapNotes.mjs [filter] [--label L]
@@ -162,7 +163,8 @@ python <wiki>/scripts/dispatch.py slot real-app --item <item> -- node --experime
 | Scenario | The edits | Checked on |
 | --- | --- | --- |
 | `probe-second-gap` | a reorder after a hand delete, a new gap behind one that grew, every picture moved to an empty main track | every new gap is named, exactly |
-| `probe-left-main` | a clip moved to an overlay track while a neighbour is pulled up in the same call, and the undo of it | the black it leaves is named |
+| `probe-left-main` | a clip moved to an overlay track while a neighbour is pulled up in the same call, and the undo of it | the black it leaves is named, on the main track and on screen |
+| `probe-lower-track` | a hand-deleted gap closed by moving the next clip to the empty lower track, and the undo of it | the black left before the ending is named |
 | `probe-slid` | a ripple delete, or an insert, before two gaps that only slide | no line |
 | `card`, `three-clips` | a hand delete, then shortening the last clip and moving only the next one up, with undo and redo | the line names the new gap's frames, seconds and neighbours; no line when nothing is left |
 | `remove-clips`, `trim`, `speed`, `add-and-move-right`, `library-delete` | the other ways to open a gap | as above; a longer gap says what it was |

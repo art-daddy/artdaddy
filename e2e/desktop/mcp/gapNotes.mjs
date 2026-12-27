@@ -171,8 +171,8 @@ function emptySpans(timeline, trackId) {
   return out;
 }
 
-const GAP_LINE = /gap on main track|more gaps? on main track/;
-/** The gap lines of a reply's notes. */
+const GAP_LINE = /gap on main track|more gaps? on main track|black on screen/;
+/** The gap and black-on-screen lines of a reply's notes. */
 const gapLines = (out) =>
   [out.payload?.notes ?? []].flat().map(String).filter((n) => GAP_LINE.test(n));
 
@@ -236,9 +236,12 @@ function context(s, app, client, state, files) {
       return out;
     },
     async project(name, fps = 30) {
-      const out = await t.call("manage_project", { action: "create", name: `sweep_qa339 ${name}`, aspect: "16:9", fps });
+      let out = await t.call("manage_project", { action: "create", name: `sweep_qa339 ${name}`, aspect: "16:9", fps });
       const id = out.payload?.created;
       if (id) state.created.push(id);
+      // A loaded machine can answer ready:false; the app's own remedy is to open the project again.
+      for (let i = 0; id && OURS.test(id) && out.payload?.ready !== true && i < 3; i++)
+        out = await t.call("manage_project", { action: "open", id });
       if (!id || !OURS.test(id) || out.payload?.ready !== true)
         throw new Error(`manage_project create answered: ${brief(out.text, 300)}`);
       state.openId = id;
@@ -248,8 +251,8 @@ function context(s, app, client, state, files) {
     async media(name) {
       if (!t.refs[name]) {
         const out = await t.ok("import_media", { source: { path: files[name] } });
-        const ref = out.text.match(/media_[a-z0-9]+/i)?.[0];
-        if (!ref) throw new Error(`import_media: no media_ref in ${brief(out.text)}`);
+        const ref = out.payload?.media_ref;
+        if (!/^media_[0-9a-f]+$/.test(String(ref))) throw new Error(`import_media: no media_ref in ${brief(out.text)}`);
         t.refs[name] = ref;
       }
       return t.refs[name];
@@ -304,6 +307,15 @@ function context(s, app, client, state, files) {
       return (
         `${was ? "longer" : "new"} gap on main track ${track}: frames ${start}-${end} ` +
         `(${size}${was ? `; it was ${was} frames` : ""}), ` +
+        `between ${left === null ? "the start of the timeline" : `clip '${left}'`} and clip '${right}'`
+      );
+    },
+    /** A line for black no track has a picture for, outside the main-track lines. */
+    black(start, end, seconds, [left, right], { was } = {}) {
+      const n = end - start;
+      return (
+        `${was ? "longer" : "new"} black on screen: frames ${start}-${end} ` +
+        `(${n} frame${n === 1 ? "" : "s"} of black, ${seconds} s${was ? `; it was ${was} frames` : ""}), ` +
         `between ${left === null ? "the start of the timeline" : `clip '${left}'`} and clip '${right}'`
       );
     },
@@ -384,7 +396,7 @@ const scenarios = [
         "kitchen to the overlay track, ending pulled up to 300",
         "move_clips",
         { moves: [{ clip_id: k, to_timeline_in: 900, to_track: "v2" }, { clip_id: e, to_timeline_in: 300 }] },
-        [t.line(150, 300, "5", [o, e])],
+        [t.line(150, 300, "5", [o, e]), t.black(450, 900, "15", [e, k])],
         [[150, 300]],
       );
       await t.project("probe first clip");
@@ -395,10 +407,40 @@ const scenarios = [
         "opening to the overlay track, garden pulled up to 150",
         "move_clips",
         { moves: [{ clip_id: a, to_timeline_in: 900, to_track: "v2" }, { clip_id: c, to_timeline_in: 150 }] },
-        [t.line(0, 150, "5", [null, c])],
+        [t.line(0, 150, "5", [null, c]), t.black(300, 900, "20", [c, a])],
         [[0, 150]],
       );
       await t.edit("undo that move (5 s of black where the garden was)", "undo", {}, [t.line(150, 300, "5", [a, c])], [[150, 300]]);
+    },
+  },
+  {
+    name: "probe-lower-track",
+    what: "Review r2 F1: a gap-closing move onto the empty lower track leaves black before the ending on the upper track, and the undo of it",
+    async run(t) {
+      await t.project("probe lower"); // v1 (main, empty) and a1
+      await t.ok("add_track", { id: "v2", kind: "video", z: 1 });
+      const [o, k, g, e] = await t.place(
+        [
+          ["opening", 0, 150],
+          ["kitchen", 150, 150],
+          ["garden", 300, 150],
+          ["ending", 450, 150],
+        ],
+        "v2",
+      );
+      await t.handDelete(k);
+      await t.edit(
+        "close the gap by moving the garden to the lower track at 150",
+        "move_clips",
+        { moves: [{ clip_id: g, to_timeline_in: 150, to_track: "v1" }] },
+        [t.black(300, 450, "5", [g, e])],
+      );
+      let tl = await t.saved();
+      t.check("the saved v1 holds the garden at 150-300", sameList(clipsOn(tl, "v1").map((c) => [c.id, c.timeline_in, c.timeline_out]), [[g, 150, 300]]));
+      t.check("the saved v2 is empty from 150 to 450", sameList(emptySpans(tl, "v2"), [[150, 450]]), JSON.stringify(emptySpans(tl, "v2")));
+      await t.edit("undo it (black at 150-300 again, on v2)", "undo", {}, [t.line(150, 300, "5", [o, g], { track: "v2" })]);
+      tl = await t.saved();
+      t.check("after the undo the saved v2 is empty from 150 to 300", sameList(emptySpans(tl, "v2"), [[150, 300]]), JSON.stringify(emptySpans(tl, "v2")));
     },
   },
   {
