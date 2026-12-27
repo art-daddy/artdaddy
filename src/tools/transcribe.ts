@@ -57,11 +57,30 @@ import {
   SpeechDeferredError,
   wasRunCancelledByPerson,
 } from "./speechAdmission";
-import { backendNow, backendOfRun, readPace, recordSpeechRun } from "./speechPace";
+import {
+  backendNow,
+  backendOfRun,
+  currentPaceModel,
+  readPace,
+  recordSpeechRun,
+} from "./speechPace";
 import { padded, playedSpan, spanWindows } from "./speechSpans";
 import { clipNoSpeech, transcriptClipEntry } from "./noSpeechReply";
 import { CAP_S } from "./speechPlan";
 import { showAdoptedRun, watchSpeechRun, type RunInfo, type StopReason } from "./speechRun";
+import {
+  isLong,
+  joinHeard,
+  nextPart,
+  partLengthMs,
+  partName,
+  rangesHeard,
+  unheardMs,
+  type HeardPiece,
+  type Link,
+  type Part,
+} from "./speechParts";
+import { keepRanges, keptRanges, partKey, windowOfKey, type KeptRange } from "./speechPartsIndex";
 import { measureVoiceStart, type VoiceStart } from "./speechLeadingQuiet";
 import {
   leadOf,
@@ -87,8 +106,10 @@ import {
   paceSeconds,
   prepassTimeoutMs,
   readSpeechRecord,
+  shiftSpans,
   spansFirst,
   spansOnlyArgs,
+  VOICE_FILTER_MODEL,
   VOICE_FILTER_RESOURCE,
   voiceFilterArgs,
   voiceFilterCacheKey,
@@ -240,12 +261,14 @@ interface WhisperSeg {
   text?: string;
   tokens?: WhisperToken[];
 }
-interface WhisperCppJson {
+export interface WhisperCppJson {
   result?: { language?: string | null };
   /** What the voice filter heard, written by our patch of the engine only for a launch with the filter
    *  (speechVoiceFilter.ts, `readSpeechRecord`): its spans in ms on the clock of the audio it was handed. */
   speech?: { filter?: string; found?: boolean; spans?: unknown[] };
   transcription?: WhisperSeg[];
+  /** "file": a window's words are on their file's own clock, so they may be joined to other stretches of it. */
+  clock?: "file";
 }
 
 interface WordPayload {
@@ -1299,6 +1322,9 @@ async function transferModel(
 export interface TranscribeWindow {
   start?: number | null;
   end?: number | null;
+  /** How long the whole file is, where the caller knows: whether it is long enough to be heard in parts goes by it. It
+   *  bounds nothing, and it is not in the key. */
+  length?: number | null;
 }
 
 /** whisper defaults to 4 threads whatever the machine has. Leave a couple of cores for the
@@ -1309,14 +1335,23 @@ function whisperThreads(): string {
 }
 
 /** The cache-key suffix that keeps a windowed transcript from ever being served as a full one
- *  ("" for the whole file). A window is transcribed from its own extracted audio (see runWhisper),
+ *  ("" for the whole file), and the window it names: in seconds, as its audio is cut, and in the milliseconds of the
+ *  key. A window is transcribed from its own extracted audio (see runWhisper),
  *  so whisper itself is never given `-ot`/`-d`. */
-function windowArgs(w?: TranscribeWindow | null): { key: string } {
+function windowArgs(w?: TranscribeWindow | null): {
+  key: string;
+  start: number;
+  end: number | null;
+  from: number;
+  to: number | null;
+} {
   const start = Math.max(0, Number(w?.start) || 0);
   const rawEnd = Number(w?.end);
   const end = Number.isFinite(rawEnd) && rawEnd > start ? rawEnd : null;
-  if (!start && end === null) return { key: "" };
-  return { key: `|w${Math.floor(start * 1000)}-${end === null ? "" : Math.ceil(end * 1000)}` };
+  const from = Math.floor(start * 1000);
+  const to = end === null ? null : Math.ceil(end * 1000);
+  const key = !start && end === null ? "" : `|w${from}-${to ?? ""}`;
+  return { key, start, end, from, to };
 }
 
 /** One run per output path. Whisper is minutes long and BOTH the background indexer and
@@ -1419,12 +1454,16 @@ async function wavOnDisk(ctx: ClientToolContext, wav: string): Promise<boolean> 
  *  Written under a temporary name and renamed into place, so `exists(wav)` means COMPLETE. It was
  *  written straight to `wav`, and a window asked for while the whole file was still being extracted
  *  read the half-written file; a failed extraction also left one behind for the next call to reuse.
- *  Without rename (web) it writes in place, as before. */
+ *  Without rename (web) it writes in place, as before.
+ *
+ *  `onFileClock`: audio that begins later in the file than the window does is preceded by silence, as the export hears
+ *  it. Without it every word of the window would be early by the gap, and two parts of one file would say some words
+ *  twice where they meet. */
 async function extractWav(
   ctx: ClientToolContext,
   src: string,
   wav: string,
-  span?: { start: number; end: number | null },
+  span?: { start: number; end: number | null; onFileClock?: boolean },
 ): Promise<string> {
   if (await wavOnDisk(ctx, wav)) return wav;
   return once(`wav\u0000${wav}`, async () => {
@@ -1442,6 +1481,7 @@ async function extractWav(
         ...seek,
         "-i",
         src,
+        ...(span?.onFileClock ? ["-af", "aresample=first_pts=0"] : []),
         "-ar",
         "16000",
         "-ac",
@@ -1609,27 +1649,51 @@ interface ReadKey {
   heardAs?: string;
 }
 
+/** Where the words put together from the parts of a whole file are kept (keepWhole): apart from the file's own transcript,
+ *  so that they are read only while files are heard in parts. */
+const joinedKey = (full: string): string => voiceFilterCacheKey(`${full}|joined`);
+
 /** The keys a request reads, in the order it reads them: this window's own transcript before the whole file's (which
  *  answers every window), each followed, for a request that names a language, by the same one made with the language
  *  detected. While the voice filter's switch is on, the ones made with the filter come first
  *  (speechVoiceFilter.ts, `voiceFilterCacheKey`), then the ones made without it, which are kept and still served (the
  *  owner's answer 5 of 1 Dec 2026). With the switch off only the ones made without it are read: that is what makes
- *  the switch a way back for transcripts already made. */
-function readKeys(k: Awaited<ReturnType<typeof transcriptKeys>>): ReadKey[] {
+ *  the switch a way back for transcripts already made.
+ *
+ *  A key says how its words were made: the window, how its audio was cut, and the language told. So no run replaces
+ *  words made another way, and only words made as releases before parts make them are under the keys those read. The
+ *  words of a window made while files are heard in parts ({@link partKey}) and the ones put together from parts
+ *  ({@link joinedKey}) are read only while they are: after this window's own and before the whole file's, and last.
+ *
+ *  `part`: the window is a part to be joined to others (speechParts.ts). Its own transcript made as releases before parts
+ *  made it will not do for that: it is not on the file's own clock. */
+function readKeys(
+  k: Awaited<ReturnType<typeof transcriptKeys>>,
+  part?: Pick<PartOf, "told">,
+): ReadKey[] {
   const own = (key: string | null): ReadKey[] => (key === null ? [] : [{ key }]);
   const heard = (key: string | undefined): ReadKey[] =>
     key === undefined ? [] : [{ key, heardAs: k.lang }];
-  const plain = [
-    ...own(k.out),
-    ...heard(k.detected?.out),
-    ...own(k.full),
-    ...heard(k.detected?.full),
-  ];
+  const windowed = k.win.key !== "";
+  const released = part && windowed ? [] : [...own(k.out), ...heard(k.detected?.out)];
+  const slots = part?.told && part.told !== k.lang ? [null, part.told] : [null];
+  const parts =
+    windowed && exportFlag("speech_in_parts")
+      ? slots.flatMap((told) => [
+          ...own(k.out && partKey(k.out, told)),
+          ...heard(k.detected ? partKey(k.detected.out, told) : undefined),
+        ])
+      : [];
+  const file = [...own(k.full), ...heard(k.detected?.full)];
   const filtered = exportFlag("speech_voice_filter")
-    ? plain.map((r) => ({ ...r, key: voiceFilterCacheKey(r.key) }))
+    ? [...released, ...parts, ...file].map((r) => ({ ...r, key: voiceFilterCacheKey(r.key) }))
     : [];
+  const joined =
+    exportFlag("speech_in_parts") && exportFlag("speech_voice_filter")
+      ? file.map((r) => ({ ...r, key: joinedKey(r.key) }))
+      : [];
   const seen = new Set<string>();
-  return [...filtered, ...plain].filter((r) => {
+  return [...filtered, ...released, ...file, ...joined].filter((r) => {
     if (seen.has(r.key)) return false;
     seen.add(r.key);
     return true;
@@ -1660,7 +1724,9 @@ function answersIn(data: WhisperCppJson, lang: string): boolean {
 
 /** The transcript {@link runWhisper} would return for this request, WITHOUT running anything:
  *  this window's own, or the whole file's (which answers every window), or null. For a request that names a language,
- *  one made with the language detected answers too, when the engine heard that language ({@link readKeys}). */
+ *  one made with the language detected answers too, when the engine heard that language ({@link readKeys}). So do
+ *  stretches of the file that hold all of the request together ({@link planParts}): a clip trimmed after its words were
+ *  made keeps them. */
 export async function peekTranscript(
   ctx: ClientToolContext,
   src: string,
@@ -1668,19 +1734,19 @@ export async function peekTranscript(
   language?: string,
   window?: TranscribeWindow | null,
 ): Promise<ParsedTranscript | null> {
-  const data = await firstCached(
-    ctx,
-    readKeys(await transcriptKeys(ctx, src, size, language, window)),
-  );
+  const keys = await transcriptKeys(ctx, src, size, language, window);
+  let data = await firstCached(ctx, readKeys(keys));
+  if (!data && exportFlag("speech_in_parts") && exportFlag("speech_voice_filter"))
+    data = (await planParts(ctx, keys, keys.win, lengthMs(src, window))).words;
   return data ? parseWhisperCpp(data) : null;
 }
 
 /** Is a run for exactly this request going right now, started by anything (a look, captions, the
- *  indexer)? A request for it joins that run instead of starting one, so it is never too long to be
- *  answered: only a run that has not started is. False for a file with no identity, where the join is
- *  keyed by a scratch path that cannot be known without making it. Exactly: a run with the language detected that a
- *  request naming a language would wait for ({@link heardByDetection}) is not counted, since it may hear another
- *  language, and then this request runs after all. */
+ *  indexer)? A request for it joins that run, or waits for it ({@link heardByDetection}), instead of starting one, so it
+ *  is never too long to be answered: only a run that has not started is. False for a file with no identity, where the
+ *  join is keyed by a scratch path that cannot be known without making it. Exactly: a run with the language detected that
+ *  a request naming a language would wait for is not counted, since it may hear another language, and then this request
+ *  runs after all. */
 export async function transcriptRunning(
   ctx: ClientToolContext,
   src: string,
@@ -1688,8 +1754,268 @@ export async function transcriptRunning(
   language?: string,
   window?: TranscribeWindow | null,
 ): Promise<boolean> {
-  const { out } = await transcriptKeys(ctx, src, size, language, window);
-  return out !== null && inflight.has(joinKeyOf(out, await filterMayHear(ctx)));
+  const { out, win } = await transcriptKeys(ctx, src, size, language, window);
+  if (out === null) return false;
+  const filtered = await filterMayHear(ctx);
+  return (win.key === "" ? [out] : [out, partKey(out, null)]).some((base) => {
+    const key = joinKeyOf(base, filtered);
+    return inflight.has(key) || inParts.has(key);
+  });
+}
+
+type TranscriptKeys = Awaited<ReturnType<typeof transcriptKeys>>;
+
+/** What a run that hears one part of a longer request is told of the request (speechParts.ts). */
+interface PartOf {
+  /** The language the engine is told; null when the part's own audio decides it, as for any run. */
+  told: string | null;
+  /** The stretch asked for, in seconds; null for the whole file. */
+  request: { start: number; end: number | null } | null;
+  /** Seconds of the request that have words already, and the ones still to hear after this part (null: not known). */
+  heardS: number;
+  leftS: number | null;
+  /** The background hears this file by itself ({@link hearNextPart}): what holds for its run over a whole file holds for
+   *  the part. After a Cancel the file is left alone, and the live check may stop it. */
+  own: boolean;
+  /** The cap let the background begin this file, and a part of it is heard: only the live check stops it now. A pace
+   *  that reads slower for a minute must not leave a file half heard. */
+  letIn: boolean;
+  /** The version of the file the part was planned for. Another one is not heard by it: what it is told, and what is
+   *  kept of it, are the planned version's ({@link FileReplaced}). */
+  identity: string | null;
+}
+
+/** The file changed while a part of it was asked for. The request begins again on what the file is now. */
+class FileReplaced extends Error {}
+
+/** The requests being heard in parts now, by what another request for the same would join ({@link joinKeyOf}), with how
+ *  many there are of each: between two parts no run of theirs is going. */
+const inParts = new Map<string, number>();
+async function whileInParts<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  inParts.set(key, (inParts.get(key) ?? 0) + 1);
+  try {
+    return await fn();
+  } finally {
+    const others = (inParts.get(key) ?? 1) - 1;
+    if (others > 0) inParts.set(key, others);
+    else inParts.delete(key);
+  }
+}
+
+/** Whether a file may be heard in parts now: the switch is on, there is a cache to keep them in, and the voice filter
+ *  will hear each part in a launch of its own. Only where it heard no voice may a file be cut, and only a run with its
+ *  record says where that is. */
+async function partsAllowed(ctx: ClientToolContext): Promise<boolean> {
+  return (
+    exportFlag("speech_in_parts") &&
+    spansFirst() &&
+    (await filterMayHear(ctx)) &&
+    (await ctx.store.appCache()) !== null
+  );
+}
+
+/** How long the file is, in ms: as the caller knows it, else as the indexer measured it, else null. */
+function lengthMs(src: string, window?: TranscribeWindow | null): number | null {
+  const seconds = window?.length || knownAudioLength(src);
+  return seconds ? seconds * 1000 : null;
+}
+
+/** The stretches kept that may answer a request: the ones heard for its language, and for a request that names one, the
+ *  ones heard with the language detected that turned out to be in it, as for whole transcripts ({@link readKeys}). */
+async function keptFor(ctx: ClientToolContext, keys: TranscriptKeys): Promise<KeptRange[]> {
+  const cache = keys.full === null ? null : await ctx.store.appCache();
+  if (!cache || keys.full === null) return [];
+  const own = await keptRanges(cache, keys.full);
+  if (!keys.detected) return own;
+  const detected = await keptRanges(cache, keys.detected.full);
+  return [...own, ...detected.filter((r) => r.language === null || r.language === keys.lang)];
+}
+
+/** What a request for `asked` of the file comes to from what is kept of it: its words, or the part to hear next for them
+ *  and the stretches there are. A stretch whose transcript has left the cache counts as never heard. One that is kept is
+ *  never the part to hear, on the list or not: the cache would answer it, and the request would be no further. */
+async function planParts(
+  ctx: ClientToolContext,
+  keys: TranscriptKeys,
+  asked: { from: number; to: number | null },
+  length: number | null,
+  tried: ReadonlySet<string> = new Set(),
+): Promise<
+  { words: WhisperCppJson; hear: null } | { words: null; hear: Part; kept: readonly KeptRange[] }
+> {
+  const { from, to } = asked;
+  const partMs = partLengthMs(currentPaceModel());
+  const gone = new Set<string>();
+  const met = new Set(tried);
+  for (;;) {
+    const kept = (await keptFor(ctx, keys)).filter((r) => !gone.has(r.key));
+    const heard = new Set([...met, ...kept.map(partName)]);
+    const plan = nextPart({ kept, from, to, length, partMs, tried: heard });
+    if (plan.hear) {
+      if (plan.hear.asAsked || !(await listKept(ctx, keys, plan.hear)))
+        return { words: null, hear: plan.hear, kept };
+      met.add(partName(plan.hear));
+      continue;
+    }
+    const words = await wordsOf(ctx, plan.links, gone, asked);
+    if (words) return { words, hear: null };
+  }
+}
+
+/** Put a stretch on its file's list when its transcript is kept though no list names it: the list was lost, or could not
+ *  be written. False when it is not kept. */
+async function listKept(
+  ctx: ClientToolContext,
+  keys: TranscriptKeys,
+  part: Pick<Part, "from" | "to" | "told">,
+): Promise<boolean> {
+  const cache = await ctx.store.appCache();
+  for (const full of [keys.full, keys.detected?.full]) {
+    if (!cache || !full) continue;
+    for (const told of part.told ? [null, part.told] : [null]) {
+      const key = partKey(`${full}|w${partName(part)}`, told);
+      const data = await cachedWhisper(ctx, voiceFilterCacheKey(key));
+      if (!data || data.clock !== "file" || (full !== keys.full && !answersIn(data, keys.lang)))
+        continue;
+      const named = full === keys.full && keys.lang !== "auto";
+      await noteStretch(
+        cache,
+        key,
+        named || (part.told !== null && answersIn(data, part.told)),
+        data,
+      );
+      return true;
+    }
+  }
+  return false;
+}
+
+/** The transcripts of `links`, which answer a request for `asked`, as one; or null when one of them is not in the cache
+ *  any more, or cannot be joined to others: its key is added to `gone`. */
+async function wordsOf(
+  ctx: ClientToolContext,
+  links: readonly Link<KeptRange>[],
+  gone: Set<string>,
+  asked: { from: number; to: number | null },
+): Promise<WhisperCppJson | null> {
+  const pieces: HeardPiece[] = [];
+  for (const { range, from, to } of links) {
+    const json = await cachedWhisper(ctx, range.key);
+    if (json && (links.length === 1 || json.clock === "file")) pieces.push({ json, from, to });
+    else gone.add(range.key);
+  }
+  return pieces.length === links.length ? joinHeard(pieces, asked) : null;
+}
+
+/** Keep words put together from every part of a file, which answer for all of it ({@link joinedKey}). */
+async function keepWhole(
+  ctx: ClientToolContext,
+  keys: TranscriptKeys,
+  words: WhisperCppJson,
+): Promise<void> {
+  const cache = await ctx.store.appCache();
+  if (keys.full !== null) await cache?.put(TRANSCRIPTS, joinedKey(keys.full), words);
+}
+
+/** Hear one part of a request: a run of its own over the part's window. An edge the part shares with the request is the
+ *  request's own number of seconds, so both name the same window. "unreadable" when the part's audio cannot be read by
+ *  itself: then one run hears everything, as it did before there were parts. "replaced" when the file is not the one the
+ *  part was planned for any more. */
+async function hearPart(
+  ctx: ClientToolContext,
+  file: {
+    src: string;
+    size: string;
+    language: string | undefined;
+    length: number | null;
+    identity: string | null;
+  },
+  request: TranscriptKeys["win"],
+  plan: { hear: Part; kept: readonly KeptRange[] },
+  whose: Pick<PartOf, "own" | "letIn">,
+): Promise<"heard" | "unreadable" | "replaced"> {
+  const { from, to, told } = plan.hear;
+  const wholeFile = from === 0 && to === null;
+  const end = request.to ?? file.length;
+  const last = to === null || to === request.to;
+  const left = last ? 0 : end === null ? null : unheardMs(plan.kept, to, end);
+  const before =
+    end === null || left === null
+      ? from - request.from
+      : end - request.from - ((to ?? end) - from) - left;
+  const window = {
+    start: from === request.from ? request.start : from / 1000,
+    end: last ? request.end : to / 1000,
+  };
+  const part: PartOf = {
+    told,
+    request: request.key === "" ? null : { start: request.start, end: request.end },
+    heardS: Math.max(0, before) / 1000,
+    leftS: left === null ? null : left / 1000,
+    ...whose,
+    identity: file.identity,
+  };
+  try {
+    await runWhisperHeld(ctx, file.src, file.size, file.language, window, false, undefined, part);
+    return "heard";
+  } catch (e) {
+    if (e instanceof FileReplaced) return "replaced";
+    const unread = e instanceof TranscriptionFailure && e.reason === "audio_extraction_failed";
+    if (unread && !wholeFile) return "unreadable";
+    throw e;
+  }
+}
+
+/** Whether one run over all of this request is going: its own, or the one with the language detected that it would wait
+ *  for ({@link heardByDetection}). */
+const goingAsOne = ({ out, detected }: TranscriptKeys): boolean =>
+  [out, detected?.out].some((key) => !!key && inflight.has(joinKeyOf(key, true)));
+
+/** The words of a request heard in parts (speechParts.ts, art-daddy/backlog#222): what is kept of the file is used, and
+ *  only what is missing is heard, a long stretch one part after the other, each kept as it ends. So a Cancel or a quit
+ *  loses one part at most, and the next request goes on from there.
+ *
+ *  Null when the request is to be heard in one run, as every request was before there were parts: it is short and nothing
+ *  of it is kept, its file has no pause to be cut at, parts are not allowed ({@link partsAllowed}), or a run over all of
+ *  it is going, which the caller joins. */
+async function heardInParts(
+  ctx: ClientToolContext,
+  src: string,
+  size: string,
+  language: string | undefined,
+  window: TranscribeWindow | null | undefined,
+  /** How often the file has changed under this request. */
+  replaced = 0,
+): Promise<ParsedTranscript | null> {
+  if (!(await partsAllowed(ctx))) return null;
+  const keys = await transcriptKeys(ctx, src, size, language, window);
+  const { out, win, identity } = keys;
+  if (out === null) return null;
+  const done = await firstCached(ctx, readKeys(keys));
+  if (done) return parseWhisperCpp(done);
+  await adoptTranscriptions(ctx.store);
+  const file = { src, size, language, length: lengthMs(src, window), identity };
+  const tried = new Set<string>();
+  const heard = await whileInParts(joinKeyOf(out, true), async () => {
+    while (!goingAsOne(keys) && (await partsAllowed(ctx))) {
+      const plan = await planParts(ctx, keys, win, file.length, tried);
+      if (plan.words) {
+        if (win.key === "") await keepWhole(ctx, keys, plan.words);
+        return parseWhisperCpp(plan.words);
+      }
+      if (plan.hear.asAsked) return null;
+      const whose = { own: false, letIn: tried.size > 0 };
+      tried.add(partName(plan.hear));
+      const part = await hearPart(ctx, file, win, plan, whose);
+      if (part === "replaced") return part;
+      if (part === "unreadable") return null;
+      if (ctx.signal?.aborted) throw new Error("transcription cancelled");
+    }
+    return null;
+  });
+  if (heard !== "replaced") return heard;
+  // Begun again, on what the file is now; one that keeps changing is heard in one run, as it is then.
+  return replaced < 2 ? heardInParts(ctx, src, size, language, window, replaced + 1) : null;
 }
 
 /** A transcription, kept for the file and language it was asked for. What it is made with follows speechModel.ts
@@ -1710,9 +2036,10 @@ export async function runWhisper(
    *  needs: it is run with what that language needs at once instead of being predicted again. */
   redoWith?: ModelPlan,
 ): Promise<ParsedTranscript> {
-  return forWords(ctx, (held) =>
-    runWhisperHeld(held, src, size, language, window, joined, redoWith),
-  );
+  return forWords(ctx, async (held) => {
+    const words = joined || redoWith ? null : await heardInParts(held, src, size, language, window);
+    return words ?? runWhisperHeld(held, src, size, language, window, joined, redoWith);
+  });
 }
 
 async function runWhisperHeld(
@@ -1723,6 +2050,8 @@ async function runWhisperHeld(
   window: TranscribeWindow | null | undefined,
   joined: boolean,
   redoWith: ModelPlan | undefined,
+  /** The window is one part of a longer request ({@link hearPart}). */
+  part?: PartOf,
 ): Promise<ParsedTranscript> {
   let redo = redoWith;
   /** Whether a transcript of this request was refused for its language and this run replaces it (what the telemetry
@@ -1745,6 +2074,7 @@ async function runWhisperHeld(
         joined,
         refused,
         wentOn,
+        part,
       );
       // The full-size file ran what the smaller one could not: the smaller file is the likely cause on this PC.
       if (wentOn) smallerFileFailed = true;
@@ -1946,24 +2276,38 @@ export async function ensureLaunchModel(
   return ensureWhisperModel(asked, plan.key);
 }
 
-/** The words of the run with the language detected that is going now for this file (or this window of it), when what it
- *  hears is the language this request names: the request waits for that run and reads what it kept, instead of making a
- *  second run of the same audio beside it (art-daddy/backlog#150). Null when no such run is going, when it heard another
- *  language, or when it failed: this request then makes its own run, as it would have. Its caller leaving while it waits
- *  ends this request as cancelled and leaves the run alone, which was never this request's; the person's Cancel of that
- *  run ends this request as stopped, as it ends every request that joined it (they saw one run, and pressed Cancel on
- *  it). */
+/** The words of a run going now that this request can be answered by: the run with the language detected, for a request
+ *  that names a language (art-daddy/backlog#150), or a run over the same window made the other way (a part and a window
+ *  heard by itself keep their words apart, {@link partKey}). The request waits for it and reads what it kept, instead of
+ *  making a second run of the same audio beside it. Null when no such run is going, when it heard another language, or
+ *  when it failed: this request then makes its own run, as it would have. Its caller leaving while it waits ends this
+ *  request as cancelled and leaves the run alone, which was never this request's; the person's Cancel of that run ends
+ *  this request as stopped, as it ends every request that joined it (they saw one run, and pressed Cancel on it). */
 async function heardByDetection(
   ctx: ClientToolContext,
   keys: Awaited<ReturnType<typeof transcriptKeys>>,
+  /** The window is a part to be joined to others ({@link readKeys}). */
+  part?: Pick<PartOf, "told">,
 ): Promise<ParsedTranscript | null> {
-  if (!keys.detected) return null;
-  const going = inflight.get(joinKeyOf(keys.detected.out, await filterMayHear(ctx)));
+  const { out, win, detected } = keys;
+  const others = (
+    win.key === ""
+      ? [detected?.out]
+      : [
+          part ? out : undefined,
+          detected?.out,
+          part || out === null ? undefined : partKey(out, null),
+          detected ? partKey(detected.out, null) : undefined,
+        ]
+  ).filter((base): base is string => !!base);
+  if (!others.length) return null;
+  const filtered = await filterMayHear(ctx);
+  const going = others.map((base) => inflight.get(joinKeyOf(base, filtered))).find(Boolean);
   if (!going) return null;
   const failure = await failureOrLeft(going, ctx.signal);
   if (failure === LEFT) throw new Error("transcription cancelled");
   if (isSpeechCancelled(failure)) throw failure;
-  const data = await firstCached(ctx, readKeys(keys));
+  const data = await firstCached(ctx, readKeys(keys, part));
   return data ? parseWhisperCpp(data) : null;
 }
 
@@ -2005,20 +2349,31 @@ async function runWhisperOnce(
   /** This run is the net: the engine failed on the smaller model file and the request goes on with the full-size one (the
    *  speech sample's `net`). */
   net = false,
+  part?: PartOf,
 ): Promise<ParsedTranscript> {
   const keys = await transcriptKeys(ctx, src, size, language, window);
-  const { lang, identity, out, win } = keys;
+  const { lang, identity, full, out, win } = keys;
+  if (part && identity !== part.identity) throw new FileReplaced();
+  /** This run hears a whole file, or one part of one. */
+  const ofFile = win.key === "" || part?.request === null;
+  /** A Cancel of this run leaves the file alone afterwards, and the live check may stop it when the background made it:
+   *  a run over a file, and a stretch the background chose to hear by itself. */
+  const asFile = ofFile || part?.own === true;
+  /** What the engine is told, and what its file and width are chosen for. */
+  const told = part?.told ?? lang;
+  /** The planner's language, when this run is told it rather than the request's own: kept apart ({@link partKey}). */
+  const partTold = part?.told && part.told !== lang ? part.told : null;
   // A full transcript already answers every window, so a windowed ask must never re-run
   // over one we have — the indexer builds these in the background for exactly this reason.
   // A window's OWN transcript answers first: whisper hears that stretch with less around it, and
   // on the 12-minute QA file it had words and times the whole file's lacked (4h2).
-  const done = await firstCached(ctx, readKeys(keys));
+  const done = await firstCached(ctx, readKeys(keys, part));
   if (done) return parseWhisperCpp(done);
   // Not before this page has taken over what a crashed page left running: a transcription of this
   // file still at work there is joined below, never run a second time (4i).
   await adoptTranscriptions(ctx.store);
   if (!joined) {
-    const heard = await heardByDetection(ctx, keys);
+    const heard = await heardByDetection(ctx, keys, part);
     if (heard) return heard;
   }
 
@@ -2029,8 +2384,16 @@ async function runWhisperOnce(
   // it, and so does every request that joins it, so a request made with the switch off never gets the words of a run
   // that heard with the filter.
   const filterOn = await filterMayHear(ctx);
-  const joinKey = joinKeyOf(out ?? scratchBase, filterOn);
+  // A part joins only a run that keeps its words where its own would be kept; a window heard by itself is joined as
+  // releases before parts join it.
+  const joinKey = joinKeyOf(
+    (part && win.key !== "" && out ? partKey(out, partTold) : out) ?? scratchBase,
+    filterOn,
+  );
   const run = async (): Promise<ParsedTranscript> => {
+    // A run that ended after the look above and before this one was registered has kept its words by now.
+    const meanwhile = await firstCached(ctx, readKeys(keys, part));
+    if (meanwhile) return parseWhisperCpp(meanwhile);
     // The one place every whole-file start passes (S2-02): the background's own runs, and the ones a
     // batch runs alone after missing them, before any audio is read or any engine is started. A file this
     // PC would take longer than the cap for is not started by itself; a request (a look, captions,
@@ -2038,13 +2401,15 @@ async function runWhisperOnce(
     // The length is what the indexer measured (`noteAudioLength`); a run never probes a file to plan it,
     // and a length nobody measured is a run here: it is read again, from the audio itself, just before the
     // engine is launched (below).
-    if (ctx.background && win.key === "") {
+    if (ctx.background && asFile) {
       // The person stopped this file's run (a look, captions, the indexer's own): the background never
       // starts it by itself afterwards, however its queue names the file (F7). A request still runs it.
       // With the switch off nothing here decides anything: it is 0.27.0, where a whole file asked for by a
       // request on the background's queue (a long look) must run.
-      if (exportFlag("speech_cpu_cap") && wasRunCancelledByPerson(out))
+      if (exportFlag("speech_cpu_cap") && wasRunCancelledByPerson(full))
         throw new SpeechCancelledError();
+    }
+    if (ctx.background && ofFile && !part?.letIn) {
       const admission = admitWholeFile({
         file: fileLabel(src),
         where: "boundary",
@@ -2054,28 +2419,51 @@ async function runWhisperOnce(
     }
     // What to run with is decided before the model is fetched, because it says WHICH file: the smaller one on a PC
     // that transcribes on its processor, for a language the gate cleared it for; the full-size one everywhere else.
-    const plan = await planFor(ctx, size, lang, redo);
+    const plan = await planFor(ctx, size, told, redo);
     const model = await modelFor(ctx, plan.key);
     // A window is transcribed from its OWN audio only. Extracting a 2-hour file to transcribe 30
     // seconds of it was most of the wait (UJ-012); and whisper loads the whole file it is handed, so
     // `-ot/-d` on an 80-minute extract took 11.9 s for a 60 s window where the window's own WAV took
     // 7.3 s (QA, 2026-10-03). The window is cut from the whole-file extract when that is on disk
-    // (published by rename, so it is complete), else from the source.
+    // (published by rename, so it is complete), else from the source. A part is cut from the source on the file's own
+    // clock, which the extract does not have, so that it may be joined to others where the filter says it pauses; so is a
+    // window of a file with no extract while files are heard in parts.
     const audioOf = identity ?? src;
     const fullWav = await wavPathFor(ctx, audioOf);
-    const winWav = win.key === "" ? null : await wavPathFor(ctx, audioOf, win.key);
-    const start = Math.max(0, Number(window?.start) || 0);
-    const rawEnd = Number(window?.end);
-    const end = Number.isFinite(rawEnd) && rawEnd > start ? rawEnd : null;
+    const onFileClock =
+      win.key !== "" &&
+      (part !== undefined ||
+        (filterOn && exportFlag("speech_in_parts") && !(await wavOnDisk(ctx, fullWav))));
+    const winWav =
+      win.key === ""
+        ? null
+        : await wavPathFor(ctx, audioOf, onFileClock ? `${win.key}|file` : win.key);
+    const { start, end } = win;
     const wavs = winWav ? [fullWav, winWav] : [fullWav];
     return holdingWavs(ctx.store, wavs, async () => {
       const wav =
         winWav === null
           ? await extractWav(ctx, src, fullWav)
-          : await extractWav(ctx, (await wavOnDisk(ctx, fullWav)) ? fullWav : src, winWav, {
-              start,
-              end,
-            });
+          : await extractWav(
+              ctx,
+              !onFileClock && (await wavOnDisk(ctx, fullWav)) ? fullWav : src,
+              winWav,
+              { start, end, onFileClock },
+            );
+      // Cut from another file than the one the part was planned for, it must not be heard as that one.
+      if (part && (await ctx.store.fileIdentity(src, ctx.libraryRow?.(src))) !== part.identity)
+        throw new FileReplaced();
+      if (part && win.key !== "" && (await holdsNothing(ctx, wav))) {
+        // Past the end of the file's audio, when the length it was given is wrong; or a file that can only be read from
+        // its start. The audio a run over the whole file would hear says which.
+        const all = await wavSeconds(ctx, await extractWav(ctx, src, fullWav));
+        if (all === null || all > start + NO_AUDIO_S)
+          throw new TranscriptionFailure(
+            "audio_extraction_failed",
+            "the audio of this file could not be read from the middle",
+          );
+        return keepEndOfFile(ctx, keys);
+      }
       // The audio is read now, so its length is exact: the engine's chip entry shows it, and the plan is read
       // again by it before the engine is launched (below).
       const spanS = await wavSeconds(ctx, wav);
@@ -2085,7 +2473,7 @@ async function runWhisperOnce(
       // leave a window cached on its own clock if anything stopped between the two writes.
       const meta: TranscriptJobMeta = {
         kind: "transcript",
-        key: out,
+        key: onFileClock && out ? partKey(out, partTold) : out,
         once: joinKey,
         scratch: `${scratchBase}.${scratchToken()}.tmp`,
         // A window's own audio starts where the window does (only the whole file starts at 0).
@@ -2094,6 +2482,9 @@ async function runWhisperOnce(
         beam: plan.beam,
         variant: plan.variant,
         requested: lang,
+        ...(part?.told ? { told: part.told } : {}),
+        ...(onFileClock ? { fileClock: true } : {}),
+        ...(asFile && full !== out ? { cancels: full } : {}),
         ...(rerun ? { rerun: true } : {}),
         ...(net && speechFactsOn() ? { notes: { net: true as const } } : {}),
         label: fileLabel(src),
@@ -2115,7 +2506,7 @@ async function runWhisperOnce(
         "-t",
         whisperThreads(),
         "-l",
-        lang,
+        told,
         "-mc",
         "0",
         ...decodeArgs(plan.beam),
@@ -2124,11 +2515,11 @@ async function runWhisperOnce(
       // failed or lied) or what has changed since (a model that took an hour to install, a pace measured by
       // another run) is read again where the run can still be left undone (S2-02): no engine is launched,
       // and the audio is let go of as for any run that fails. Only the whole files the background starts.
-      if (ctx.background && win.key === "") {
+      if (ctx.background && ofFile && !part?.letIn) {
         const admission = admitWholeFile({
           file: fileLabel(src),
           where: "boundary",
-          audioS: spanS ?? knownAudioLength(src),
+          audioS: end === null && spanS !== null ? start + spanS : knownAudioLength(src),
           recheck: true,
         });
         if (admission?.plan === "ondemand") throw new SpeechDeferredError(admission);
@@ -2144,14 +2535,15 @@ async function runWhisperOnce(
             {
               source: src,
               language: normLanguage(language),
-              window: win.key === "" ? null : { start, end },
+              window: part ? part.request : win.key === "" ? null : { start, end },
             },
           ],
           spanS,
+          ...(part ? { heardS: part.heardS, leftS: part.leftS } : {}),
           threads: Number(whisperThreads()) || null,
-          // Only a whole file that the background started by itself can be stopped for being too slow:
+          // Only a file that the background started by itself can be stopped for being too slow:
           // what a request asked for (a look, captions, get_transcript) runs until it is done or Cancelled.
-          liveStop: ctx.background === true && win.key === "",
+          liveStop: ctx.background === true && asFile,
           several: false,
         },
         plan.key,
@@ -2169,7 +2561,7 @@ async function runWhisperOnce(
       } catch (e) {
         // The person stopped a whole file's run: it is theirs to ask for again, and nothing starts it behind
         // their back (the check at the top of this run, for the background).
-        if (isSpeechCancelled(e) && win.key === "") markRunCancelledByPerson(out);
+        if (isSpeechCancelled(e) && asFile) markRunCancelledByPerson(full);
         throw e;
       } finally {
         // Its words are kept, or it failed: nothing is left for another page to finish.
@@ -2184,6 +2576,10 @@ async function runWhisperOnce(
     // The run this request joined was the background's, and it was left undone for the cap before it
     // began. A request is never planned away: it makes its own run.
     if (!ctx.background && isSpeechDeferred(e)) return riding(ctx.wordsHold, joinKey, run);
+    // The run this request joined heard a part of the file that changed under it. A request that is no part asks again,
+    // of the file as it is now.
+    if (!part && e instanceof FileReplaced)
+      return runWhisperOnce(ctx, src, size, language, window, redo, joined, rerun, net);
     throw e;
   }
 }
@@ -2205,6 +2601,46 @@ async function wavSeconds(ctx: ClientToolContext, wav: string): Promise<number |
   } catch {
     return null;
   }
+}
+
+/** Less audio than this says nothing. */
+const NO_AUDIO_S = 0.25;
+
+/** Whether the extract `wav` has no audio in it to speak of; false when its size cannot be read. */
+async function holdsNothing(ctx: ClientToolContext, wav: string): Promise<boolean> {
+  const bytes = await ctx.store.byteSize(wav).catch(() => null);
+  return typeof bytes === "number" && (bytes - 44) / 32_000 < NO_AUDIO_S;
+}
+
+/** Keep that there is nothing more to hear from where this window starts: the file's audio has ended there. */
+async function keepEndOfFile(
+  ctx: ClientToolContext,
+  { full, out, win }: TranscriptKeys,
+): Promise<ParsedTranscript> {
+  const nothing: WhisperCppJson = {
+    result: { language: null },
+    speech: { filter: VOICE_FILTER_MODEL.file, found: false, spans: [] },
+    transcription: [],
+    clock: "file",
+  };
+  const cache = await ctx.store.appCache();
+  const key = out && partKey(out, null);
+  if (cache && full && key && (await cache.put(TRANSCRIPTS, voiceFilterCacheKey(key), nothing)))
+    await keepRanges(
+      cache,
+      full,
+      win,
+      rangesHeard({
+        from: win.from,
+        to: null,
+        language: null,
+        told: false,
+        decodedFromMs: 0,
+        voice: [],
+        sentences: [],
+      }),
+    );
+  return parseWhisperCpp(nothing);
 }
 
 /** Where whisper's scratch output for one request lives: the same place for a run alone and for a run
@@ -2953,6 +3389,15 @@ interface TranscriptJobMeta {
   variant?: ModelVariant;
   /** The language the caller asked for ("auto" when it named none). */
   requested?: string;
+  /** The language the engine was told all the same, for a part of a file whose language an earlier part decided
+   *  (speechParts.ts). Its transcript is kept for the language that was asked for, and says nothing about what this PC
+   *  hears next. Written only when there is one. */
+  told?: string;
+  /** True for a window cut on its file's own clock ({@link WhisperCppJson.clock}). Written only then. LOCAL. */
+  fileClock?: boolean;
+  /** The key of the whole file's transcript, for a part of one: a Cancel of this run is a Cancel of the file. Written
+   *  only when it is not `key`. */
+  cancels?: string | null;
   /** True for the run that replaced one refused for being narrower than its language needs. */
   rerun?: boolean;
   /** What the chip shows of this run if a page that did not start it takes it over after a crash (F4): the
@@ -3061,15 +3506,16 @@ async function finishWhisper(
     // run (one that decoded nothing cannot be too narrow, and an unknown language is acceptable only at the widest beam).
     // It is kept as no speech, and the launch it took is the only one.
     const noVoice = heard !== null && !heard.found;
-    const detected = noVoice ? "" : detectedLanguage(data, meta.requested);
+    const detected = noVoice ? "" : detectedLanguage(data, meta.told ?? meta.requested);
     // What this machine hears next is predicted from what it was last told it heard, so the
     // language is remembered even when this transcript is refused: it is still what was heard. Not a language the
     // engine said it was unsure of (speechDecoding.ts, sureOfLanguage): music read as speech would make the next file
     // start in a language nobody spoke. That is all its certainty decides: what is kept, and the refusal below, are as
-    // for any run.
+    // for any run. Nor the language a part of a file was told: nobody heard it there.
     if (
       !noVoice &&
       meta.requested === "auto" &&
+      meta.told === undefined &&
       detected &&
       sureOfLanguage(languageCallOf(run.stderr, meta, detected, batch))
     )
@@ -3081,14 +3527,23 @@ async function finishWhisper(
     )
       throw new WeakDecodeError(detected, meta.beam);
     shiftWhisperJson(data, meta.shiftMs);
+    if (meta.fileClock) data.clock = "file";
     // Read the way the run was made, and as 0.27.0 read it when the behaviour has been switched off since.
     const parsed = parseWhisperCpp(data, meta.wordTimes === true && wordTimesOn());
     // Kept outside the project, so it is kept even when the project closed while whisper ran. A transcript the filter
     // heard is kept under its own key, which is read only while the switch is on.
-    if (meta.key)
-      await (
-        await io.appCache()
-      )?.put(TRANSCRIPTS, heard ? voiceFilterCacheKey(meta.key) : meta.key, data);
+    const cache = meta.key ? await io.appCache() : null;
+    if (cache && meta.key) {
+      const kept = await cache.put(
+        TRANSCRIPTS,
+        heard ? voiceFilterCacheKey(meta.key) : meta.key,
+        data,
+      );
+      if (kept && heard && exportFlag("speech_in_parts")) {
+        const told = (meta.told ?? meta.requested ?? "auto") !== "auto";
+        await noteStretch(cache, meta.key, told, data);
+      }
+    }
     if (!batch) {
       const facts = whisperRunFacts(run.stderr);
       reportTranscription(facts, undefined, {
@@ -3116,6 +3571,41 @@ async function finishWhisper(
     await io.remove(json).catch(() => undefined);
     await io.remove(`${filterOutputOf(meta.scratch)}.json`).catch(() => undefined);
   }
+}
+
+/** List the stretch whose transcript is kept under `key`, so that others may be answered by it and joined to it
+ *  (speechParts.ts). `data`: that transcript; `told`: the engine was told its language. A whole file's needs no list, one
+ *  with voice that does not say its language is only ever read by its own key, and one that is not on its file's own clock
+ *  is never joined to another. */
+async function noteStretch(
+  cache: AppCache,
+  key: string,
+  told: boolean,
+  data: WhisperCppJson,
+): Promise<void> {
+  const window = windowOfKey(key);
+  const record = readSpeechRecord(data);
+  const language = whisperCode(data.result?.language) || null;
+  if (!window?.slot || data.clock !== "file" || !record || (record.found && !language)) return;
+  const onItsClock = { ...record, spans: shiftSpans(record.spans, -window.from) };
+  await keepRanges(
+    cache,
+    window.full,
+    window,
+    rangesHeard({
+      from: window.from,
+      to: window.to,
+      language,
+      told,
+      decodedFromMs: Math.round(1000 * decodeFrom(voiceHeardOf(onItsClock))),
+      voice: record.spans,
+      sentences: (data.transcription ?? []).map(({ offsets }): readonly [number, number] => [
+        offsets?.from ?? 0,
+        offsets?.to ?? 0,
+      ]),
+    }),
+    window.slot,
+  );
 }
 
 /** The language whisper says it transcribed: the one it detected, or the one it was told. */
@@ -3289,7 +3779,7 @@ async function adoptOrphans(io?: ScratchIO): Promise<number> {
         // A failure reaches whoever joins it; nobody else is waiting on it. A file the person stopped is
         // theirs to ask for again, and nothing starts it behind their back (F7).
         finished.catch((e: unknown) => {
-          if (isSpeechCancelled(e)) markRunCancelledByPerson(m.key);
+          if (isSpeechCancelled(e)) markRunCancelledByPerson(m.cancels ?? m.key);
         });
         joinable(m.once, finished);
         return finished;
@@ -3336,7 +3826,7 @@ async function adoptOrphans(io?: ScratchIO): Promise<number> {
         shown?.end("done");
         return parsed;
       } catch (e) {
-        if (isSpeechCancelled(e)) markRunCancelledByPerson(m.key);
+        if (isSpeechCancelled(e)) markRunCancelledByPerson(m.cancels ?? m.key);
         shown?.end(isSpeechCancelled(e) ? "cancelled" : "failed");
         throw e;
       }
@@ -3411,6 +3901,112 @@ async function ensureTranscriptHeld(
   const made = await peekTranscript(ctx, src, size, language);
   if (made) return { parsed: made, existed: true };
   return { parsed: await runWhisper(ctx, src, size, language), existed: false };
+}
+
+/** What is left to hear of a file that is heard one part at a time ({@link hearNextPart}). */
+export interface PartsLeft {
+  /** Some of it is of the stretches that come first. */
+  first: boolean;
+  /** Seconds: of those stretches while some of them is left, else of the file. */
+  leftS: number;
+}
+
+/** How the background hears a file one part at a time ({@link hearNextPart}). */
+export interface PartsWanted {
+  /** The stretches (source seconds) to hear before the rest of the file. */
+  first: readonly TranscribeWindow[];
+  /** Whether the rest of the file is heard too. */
+  rest: boolean;
+  /** An earlier part of the file is heard, so the cap has let it in ({@link PartOf}). */
+  letIn: boolean;
+  /** Whether the project that wants it has closed: no run over the whole file is started for it then. */
+  closed?: () => boolean;
+}
+
+/** Hear the next part of `ref` for the background, and only that: what waits behind a long file has its turn before the
+ *  part after it. A file that is not to be heard in parts is heard whole at once, as {@link ensureTranscript} does; when
+ *  only stretches of it are wanted, nothing is heard then, and each is heard when it is asked for. Null when nothing is
+ *  left to hear. */
+export async function hearNextPart(
+  ctx: ClientToolContext,
+  ref: string,
+  language: string | undefined,
+  wanted: PartsWanted,
+): Promise<PartsLeft | null> {
+  return forWords(ctx, (held) => hearNextPartHeld(held, ref, language, wanted));
+}
+
+async function hearNextPartHeld(
+  ctx: ClientToolContext,
+  ref: string,
+  language: string | undefined,
+  wanted: PartsWanted,
+  /** The file has changed under this turn once already. */
+  again = false,
+): Promise<PartsLeft | null> {
+  const { first, rest, letIn, closed } = wanted;
+  const src = await sourcePath(ctx, ref);
+  const size = DEFAULT_MODEL;
+  const keys = await transcriptKeys(ctx, src, size, language, null);
+  if (await firstCached(ctx, readKeys(keys))) return null;
+  await adoptTranscriptions(ctx.store);
+  const length = lengthMs(src);
+  if (
+    keys.out === null ||
+    length === null ||
+    goingAsOne(keys) ||
+    !(await partsAllowed(ctx)) ||
+    (rest && !isLong(length, partLengthMs(currentPaceModel())))
+  ) {
+    if (rest && !closed?.()) await runWhisper(ctx, src, size, language);
+    return null;
+  }
+  const stretches = first.map(windowArgs);
+  const targets = rest ? [...stretches, keys.win] : stretches;
+  const next = async () => {
+    for (const target of targets) {
+      const plan = await planParts(ctx, keys, target, length);
+      if (plan.words) {
+        if (target.key === "") await keepWhole(ctx, keys, plan.words);
+        continue;
+      }
+      // One with a transcript of its own that is not on the list (a version that kept no list made it, or it was made
+      // without the voice filter) has its words.
+      const own = await transcriptKeys(ctx, src, size, language, target);
+      if (!(await firstCached(ctx, readKeys(own)))) return { target, plan };
+      await listKept(ctx, keys, { ...target, told: null });
+    }
+    return null;
+  };
+  const done = await whileInParts(joinKeyOf(keys.out, true), async () => {
+    const now = await next();
+    if (!now) return null;
+    const file = { src, size, language, length, identity: keys.identity };
+    const heard = await hearPart(ctx, file, now.target, now.plan, { own: true, letIn });
+    if (heard === "replaced") return heard;
+    const then = heard === "heard" ? await next() : now;
+    if (!then) return null;
+    if (partName(then.plan.hear) === partName(now.plan.hear)) {
+      // The same part again: its audio cannot be read by itself, or it was heard and could not be kept as a part, and once
+      // more would not help. When that is because the voice filter stopped working here, no file is heard in parts now.
+      if (rest && (heard !== "heard" || !(await partsAllowed(ctx))) && !closed?.())
+        await runWhisperHeld(ctx, src, size, language, null, false, undefined);
+      return null;
+    }
+    const { kept } = then.plan;
+    const ofFirst = then.target.key !== "";
+    const leftMs = (ofFirst ? stretches : [keys.win]).reduce(
+      (ms, { from, to }) => ms + unheardMs(kept, from, to ?? length),
+      0,
+    );
+    return { first: ofFirst, leftS: leftMs / 1000 };
+  });
+  if (done !== "replaced") return done;
+  // The turn begins again, on what the file is now; one that keeps changing is heard in one run.
+  if (closed?.()) return null;
+  if (!again) return hearNextPartHeld(ctx, ref, language, wanted, true);
+  if (rest) await runWhisperHeld(ctx, src, size, language, null, false, undefined);
+  return null;
 }
 
 /** The transcript of one stretch of `ref` (source seconds): this stretch's own, or the file's whole one
@@ -3578,6 +4174,7 @@ async function transcribeTogether(
         // request's own ask decides whether it goes on (ensureWhisperModel).
         if (
           error instanceof VoiceFilterRefused ||
+          error instanceof FileReplaced ||
           (error instanceof LeftTheDownload && !ctx.signal?.aborted)
         )
           await runWhisper(ctx, k.src, size, language);

@@ -91,6 +91,8 @@ export interface ExportDelivery {
   /** The film waits to be saved and holds its name against no export (jobs.rs `set_aside`); only the app process's `list`
    *  says so. */
   set_aside?: boolean;
+  /** The failed export this one is the app's own restart of: it replaces no file and reads only what that one read. */
+  restart_of?: string;
 }
 
 export type ExportDeliverySource =
@@ -111,6 +113,8 @@ export interface ExportDeliveryPort {
     source: ExportDeliverySource,
     /** The person chose `destPath` with Save As for this export (see `publish`). */
     replace?: boolean,
+    /** See {@link ExportDelivery.restart_of}. */
+    restartOf?: string,
   ): Promise<ExportDelivery>;
   verify(id: string): Promise<ExportDelivery>;
   /** Saves the checked film. Nothing at its destination is replaced - it is saved under a new name beside it, returned as
@@ -150,7 +154,7 @@ class TauriJobSupervisor implements JobSupervisor {
       refuseCopyPaths([...files.flatMap((f) => listedFiles(f.content)), ...fonts]);
       return this.invoke<string>("jobs_stage_render_scratch", { id, files, fonts });
     },
-    prepare: async (id, projectDir, stagePath, destPath, source, replace) => {
+    prepare: async (id, projectDir, stagePath, destPath, source, replace, restartOf) => {
       refuseCopyPaths(source.kind === "copy" ? [source.path] : source.paths);
       return this.invoke<ExportDelivery>("jobs_prepare_export", {
         id,
@@ -159,6 +163,7 @@ class TauriJobSupervisor implements JobSupervisor {
         destPath,
         source,
         ...(replace ? { replace } : {}),
+        ...(restartOf ? { restartOf } : {}),
       });
     },
     verify: (id) => this.invoke<ExportDelivery>("jobs_verify_export", { id }),

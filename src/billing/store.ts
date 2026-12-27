@@ -23,8 +23,10 @@
 //    answer brings that answer back later, when the change may have been undone, so that read waits until the server
 //    looks at Dodo again. Keeping the plan is held to what was seen in the same way: the switch that was on screen is
 //    withdrawn, or none.
-//  * "Waiting for payment" ends because the server's state CHANGED, never because a link was
-//    opened or came back: the return link and a window focus only ask for a fresh read.
+//  * "Waiting for payment" ends only when a read of the account SHOWS what the page was opened to buy (the plan, or
+//    more top-up credits), never because a link was opened or came back, or because something else in the account
+//    changed: the return link and a window focus only ask for a fresh read. A top-up spent before it is read shows no
+//    more credits, so its own checkout is asked too: paid ends the wait, without claiming what the read does not show.
 import { create } from "zustand";
 
 import { readSubscriptionWith, refreshUsage } from "../api/usage";
@@ -83,9 +85,12 @@ export interface BillingDeps {
 
 export interface WaitingFor {
   since: number;
-  /** What the account looked like when the payment page was opened; a different one means it landed.
-   *  Null when the account had not been read yet: the first read then becomes the baseline. */
-  signature: string | null;
+  /** What the payment page was opened to buy; a read of the account that shows it ends the wait. A top-up is shown
+   *  by more top-up credits than `topupOver`, the fewest read since the page opened (a purchase only adds to them,
+   *  spending only takes away); null until the account has been read. */
+  buys: { plan: string } | { topupOver: number | null };
+  /** The checkout says the top-up is paid, but no read has shown its credits yet. */
+  paid?: boolean;
 }
 
 export interface BillingStore {
@@ -143,6 +148,23 @@ export function signatureOf(state: BillingState): string {
     state.wallet?.frozen ?? false,
     state.blocked,
   ]);
+}
+
+const topupOf = (state: BillingState): number => state.wallet?.topup ?? 0;
+
+const toppingUp = (waiting: WaitingFor | null): boolean =>
+  waiting !== null && "topupOver" in waiting.buys;
+
+/** Whether a read of the account shows what a payment page was opened to buy. */
+function shows(state: BillingState, buys: WaitingFor["buys"]): boolean {
+  if ("plan" in buys) return state.subscription?.plan === buys.plan;
+  return buys.topupOver !== null && topupOf(state) > buys.topupOver;
+}
+
+/** What is still waited for after a read that does not show it. */
+function stillBuying(state: BillingState, buys: WaitingFor["buys"]): WaitingFor["buys"] {
+  if ("plan" in buys) return buys;
+  return { topupOver: Math.min(buys.topupOver ?? Infinity, topupOf(state)) };
 }
 
 /** Has the server said how this checkout ended: paid, refused outright, or a payment that failed without taking money?
@@ -243,11 +265,13 @@ interface Work {
   mine: number;
 }
 
-/** A checkout whose payment page was opened, waited for: once the account changes, its outcome is asked for. */
+/** A checkout whose payment page was opened, waited for: its outcome is asked for once the account shows it, and, for a
+ *  top-up, after each read that does not. */
 interface Awaiting {
   key: string;
   id: string;
   account: string;
+  asking?: boolean;
 }
 
 export function createBillingStore(deps: BillingDeps) {
@@ -364,22 +388,22 @@ export function createBillingStore(deps: BillingDeps) {
       const { waiting, state: previous } = get();
       const read = withState(state, ticket);
       if (read === null) return;
-      const signature = signatureOf(state);
-      const changed = previous === null || signatureOf(previous) !== signature;
-      const landed =
-        waiting !== null && waiting.signature !== null && waiting.signature !== signature;
+      const changed = previous === null || signatureOf(previous) !== signatureOf(state);
+      const landed = waiting !== null && shows(state, waiting.buys);
       set({
         ...read,
         ...(landed
           ? { waiting: null, notice: "Your account has been updated." }
-          : waiting !== null && waiting.signature === null
-            ? { waiting: { ...waiting, signature } }
+          : waiting !== null
+            ? { waiting: { ...waiting, buys: stillBuying(state, waiting.buys) } }
             : {}),
       });
       if (landed && awaiting !== null) {
         const waitedFor = awaiting;
         awaiting = null;
         void confirmEnded(w, waitedFor);
+      } else if (!landed && awaiting !== null && toppingUp(waiting)) {
+        void askPaid(w, awaiting);
       }
       if (changed) deps.onChanged(); // the balance shown elsewhere follows, but only when something moved
     };
@@ -403,6 +427,28 @@ export function createBillingStore(deps: BillingDeps) {
     const rereadLater = async (w: Work): Promise<BillingState | null> => {
       await deps.wait(LOOKED_SINCE_MS);
       return reread(w);
+    };
+
+    /** Ask the checkout a top-up is waited for whether it was paid. Once it was, that is said, and the account is read
+     *  again, late enough for the server to have booked it. The wait goes on until a read shows the credits, or the
+     *  screen stops looking for them: the checkout can say paid before they are booked. */
+    const askPaid = async (w: Work, a: Awaiting): Promise<void> => {
+      if (a.asking) return;
+      a.asking = true;
+      try {
+        const view = await fresh(w, deps.api.checkout(w.grant, a.id));
+        if (view.payment_status !== "succeeded") return;
+        ended(w, a);
+        const { waiting } = get();
+        if (awaiting !== a || !waiting || !toppingUp(waiting)) return; // over already, or waiting for something else
+        awaiting = null;
+        set({ waiting: { ...waiting, paid: true }, notice: "Your payment went through." });
+        await rereadLater(w);
+      } catch {
+        /* the next read asks again */
+      } finally {
+        a.asking = false;
+      }
     };
 
     /** The plan list again, beside a read of the account, while it is on screen: its prices are part of what a question
@@ -448,22 +494,39 @@ export function createBillingStore(deps: BillingDeps) {
       }
     };
 
-    /** Open a payment page and wait for the account to change. False when it did not open, or when the work ended
-     *  while the browser was being asked (then nothing is written). */
-    const openAndWait = async (w: Work, url: string): Promise<boolean> => {
+    /** A wait, from now, for the purchase of `plan`, or of top-up credits (null). */
+    const waitFor = (plan: string | null): WaitingFor => {
+      const { state } = get();
+      const buys = plan !== null ? { plan } : { topupOver: state ? topupOf(state) : null };
+      return { since: deps.now(), buys };
+    };
+
+    /** Open a payment page and wait for the account to show what it buys (`plan`, or top-up credits: null). When it does
+     *  not open, or the work ended while the browser was being asked, nothing is waited for. `a` is the checkout that
+     *  page pays for, when it is one. */
+    const openAndWait = async (
+      w: Work,
+      url: string,
+      plan: string | null,
+      a?: Awaiting,
+    ): Promise<void> => {
       const opened = await deps.openLink(url, w.grant);
-      if (!live(w)) return false;
+      if (!live(w)) return;
       if (!opened) {
         set({ error: "We couldn't open your browser. Please try again." });
-        return false;
+        return;
       }
-      const state = get().state;
-      set({ waiting: { since: deps.now(), signature: state ? signatureOf(state) : null } });
-      return true;
+      if (a) awaiting = a; // before the wait shows: a read may ask this checkout about it at once
+      set({ waiting: waitFor(plan) });
     };
 
     /** What to do with the checkout a request answered with: open its payment page, or say why not. */
-    const present = async (w: Work, view: CheckoutView, a: Awaiting): Promise<void> => {
+    const present = async (
+      w: Work,
+      view: CheckoutView,
+      a: Awaiting,
+      plan: string | null,
+    ): Promise<void> => {
       if (view.state === "rejected") {
         ended(w, a); // Dodo refused it outright, so nothing exists and a new request is safe
         throw new BillingError(400, "billing_product_not_supported", "rejected");
@@ -484,21 +547,21 @@ export function createBillingStore(deps: BillingDeps) {
       }
       if (view.payment_status === "processing") {
         // On its way: the id stays (if it fails, the same page lets the person pay again).
-        const state = get().state;
+        awaiting = a;
         set({
           notice: "Your payment is being processed. This page updates as soon as it lands.",
-          waiting: { since: deps.now(), signature: state ? signatureOf(state) : null },
+          waiting: waitFor(plan),
         });
-        awaiting = a;
         return;
       }
       // Opened or not, the id stays until the server says how this purchase ended: a retry gets this same checkout.
-      if (await openAndWait(w, view.checkout_url)) awaiting = a;
+      await openAndWait(w, view.checkout_url, plan, a);
     };
 
     const checkout = async (
       w: Work,
       key: string,
+      plan: string | null,
       request: (id: string) => Promise<CheckoutView>,
     ): Promise<void> => {
       const a: Awaiting = { key, account: account(w), id: "" };
@@ -512,7 +575,7 @@ export function createBillingStore(deps: BillingDeps) {
         // request's status and never to start a new request, so the id stays and its status is read.
         view = await fresh(w, deps.api.checkout(w.grant, a.id));
       }
-      await present(w, view, a);
+      await present(w, view, a, plan);
     };
 
     /** The question about a change to `plan` as the server puts it now: the account and the plan list are read again beside
@@ -591,7 +654,7 @@ export function createBillingStore(deps: BillingDeps) {
       if (sub?.plan === plan) {
         set({ notice: "Your account has been updated." });
       } else if (view.payment_link !== null) {
-        await openAndWait(w, view.payment_link);
+        await openAndWait(w, view.payment_link, plan);
       } else if (seen.kind === "upgrade") {
         set({
           notice:
@@ -807,14 +870,14 @@ export function createBillingStore(deps: BillingDeps) {
 
       buyPlan: (plan) =>
         run(`plan:${plan}`, (w) =>
-          checkout(w, planIntent(plan), (id) =>
+          checkout(w, planIntent(plan), plan, (id) =>
             deps.api.createCheckout(w.grant, { request_id: id, kind: "plan", plan }),
           ),
         ),
 
       buyTopup: (usd) =>
         run("topup", (w) =>
-          checkout(w, topupIntent(usd), (id) =>
+          checkout(w, topupIntent(usd), null, (id) =>
             deps.api.createCheckout(w.grant, { request_id: id, kind: "topup", topup_usd: usd }),
           ),
         ),
@@ -879,8 +942,10 @@ export function createBillingStore(deps: BillingDeps) {
 
       continueUpgrade: () =>
         run("continue", async (w) => {
-          const link = get().state?.pending_change?.payment_link;
-          if (link) await openAndWait(w, link);
+          const pending = get().state?.pending_change;
+          // The server names the plan of every upgrade it keeps; without a name the wait is ended by hand.
+          if (pending?.payment_link)
+            await openAndWait(w, pending.payment_link, pending.to_plan ?? "");
         }),
 
       stopWaiting: () => set({ waiting: null }),
