@@ -27,16 +27,18 @@
 //                    the export moving again, the queue's cancel (x). The open dialog is a wait of its own, so the call
 //                    lasts until it closes (art-daddy/backlog#354, a bug outside this change: marked as expected failures);
 //                    once it closes the flash must stop
-//   two     R7 R2e R5a R5b  the person at the window (no flash); the no-progress switch turned off and on; an export an
-//                    outside agent asks for over MCP that stops at its confirm question (the PC's free memory made to read
-//                    short, as the MCP confirm lane does) while this one's question is up: each answer ends only its own
-//                    call and leaves the other question up
+//   two     R7 R2e   the person at the window (no flash); the no-progress switch turned off and on
+//
+// Retired (art-daddy/backlog#795, 16 Dec 2026): R5a R5b, an outside agent's export over MCP stopping at the export check's
+// question (the PC's free memory made to read short) while this one's question is up. Since art-daddy/artdaddy#217 no
+// export asks about memory, and a space question cannot be brought on by hand (../export/scenarios/07-prompts.mjs,
+// NO_SPACE_QUESTION).
 //
 // What a person does is simulated as qa.mjs does it: nothing is pressed over CDP while the app is behind (CDP input gives the
 // page the focus); a question answered "elsewhere" is answered by the page's own code (element.click()) or over MCP, the
 // export stands still and moves again by suspending and resuming its encoder (only processes the run's own app started).
-// Only `export` and `manage_exports` are called over MCP, and only while this run's app holds port 19787. No paid tool, no
-// model, no vendor. Everything it makes goes into the run folder; the projects are qa.mjs's own `sweep_qa97 …`, removed by it.
+// Only `manage_exports` is called over MCP, and only while this run's app holds port 19787. No paid tool, no model, no
+// vendor. Everything it makes goes into the run folder; the projects are qa.mjs's own `sweep_qa97 …`, removed by it.
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, rmSync } from "node:fs";
 import path from "node:path";
@@ -47,7 +49,6 @@ import {
   dialogState,
   exportProcesses,
   openExportDialog,
-  pcSays,
   pressInDialog,
   startExport,
 } from "../export/journey.mjs";
@@ -71,14 +72,11 @@ const FRONT_WATCH_MS = 8_000;
 const CLOCK_RATE = 60;
 const FAST_TICK_MS = 250;
 const MCP_URL = "http://127.0.0.1:19787/mcp";
-const MCP_TOOLS = new Set(["export", "manage_exports"]);
+const MCP_TOOLS = new Set(["manage_exports"]);
 const CARD = '[aria-label="exports"]';
 const DIALOG = '[aria-label="export video"]';
 const STALL_Q = "[data-testid=export-stall-question]";
 const LONG_Q = "[data-testid=export-long-run-question]";
-const CONFIRM_Q = "[data-export-question] [role=dialog]";
-/** The figure that makes the pre-export check ask "Not enough free memory" (e2e/desktop/mcp/exportConfirm.mjs). */
-const SHORT = { available_memory_bytes: 50_000_000 };
 const BUG_354 =
   "art-daddy/backlog#354: The taskbar keeps flashing after the question ends if a dialog the person opened (Help > About) is still open";
 /** Where the app keeps what earlier exports on this PC took, for its time estimate (store/exportJob.ts). */
@@ -332,7 +330,6 @@ export async function runaskQa(ctx) {
         card: text('${CARD} ${STALL_Q}') ?? text('${CARD} ${LONG_Q}'),
         dialog: text('${DIALOG} ${STALL_Q}') ?? text('${DIALOG} ${LONG_Q}'),
         dialogOpen: !!document.querySelector('${DIALOG}'),
-        confirm: text('${CONFIRM_Q}'),
         real: performance.timeOrigin + performance.now(), page: Date.now(),
       };
     })()`);
@@ -1354,34 +1351,9 @@ export async function runaskQa(ctx) {
   });
 
   // -------------------------------------------------------------------------------------------------------------
-  // two: R7, R2e, R5a, R5b.
+  // two: R7, R2e.
   await part("two", async () => {
-    const mcp = await mcpClient();
     const C = await exportNow("runaskqa two.mp4");
-    const asked = [];
-    /** An export an outside agent asks for over MCP, stopped at its confirm question (free memory reads short meanwhile). */
-    const mcpExportThatAsks = async (label) => {
-      const undo = await pcSays(d, SHORT);
-      try {
-        const { body, ms } = await mcp.call("export", {
-          output_path: path.join(out, `runaskqa two ${label}.mp4`),
-        });
-        if (body?.job_id) asked.push(body.job_id);
-        const q = await waitLook((x) => !!x.confirm, 30_000, 250);
-        recordTime(
-          "mcp: export call answered while another export waits on the person (real app)",
-          ms,
-        );
-        check(
-          `R5 ${label}: the outside agent's export is answered at once and waits for the person's confirmation in the app`,
-          !!body?.job_id && /^Waiting for your confirmation/.test(body?.note ?? "") && !!q,
-          { reply: body, ms, question: q?.confirm ?? null },
-        );
-        return body?.job_id ?? null;
-      } finally {
-        await undo();
-      }
-    };
     try {
       // R7: the person at the window when the question comes.
       await toFront();
@@ -1430,152 +1402,15 @@ export async function runaskQa(ctx) {
       );
       if (!up.l) throw new Error("the question did not come back with the switch");
 
-      // R5: the outside agent's export asks its confirm question while this export's question flashes. Each confirm that
-      // comes up is judged (the taskbar must go on flashing: one call for both); when the app takes its call back by
-      // itself as it asks (BUG_FOCUS), that confirm is withdrawn over MCP, this export's question is asked again (the
-      // switch off and on: it comes back at once) and the confirm is asked for again, up to three times.
-      /** This export's question up again with a call of its own: the switch off and on (no new interval is needed). */
-      const askAgain = async (id, label) => {
-        await setSwitch(false);
-        await waitLook((x) => !x.asking && !x.card, 30_000, 250);
-        const sr = await realNow();
-        const sp = await pageNow();
-        await setSwitch(true);
-        const again = await comesUp(id, label, {
-          away: "behind",
-          sinceReal: sr,
-          sincePage: sp,
-          waitMs: 30_000,
-          every: 250,
-        });
-        if (!again.l) throw new Error("the question did not come back with the switch");
-        return again;
-      };
-      /** The outside agent's export, stopped at its confirm question while this export's question flashes: judged as it
-       *  comes up. Returns its job id and whether the app took its call back by itself as it asked. */
-      const confirmComesUp = async (id, label) => {
-        const sincePage = await pageNow();
-        const from = Date.now();
-        const jobId = await mcpExportThatAsks(label);
-        const q = await waitLook((x) => !!x.confirm, 30_000, 250);
-        const shownAt = q?.real ?? Date.now();
-        await sleep(Math.max(0, shownAt + 4_000 - Date.now()));
-        const said = await outcomes(sincePage);
-        const r = {
-          id,
-          label: `the outside agent's confirm question comes up while this export's question flashes ${label}`,
-          shownAt: iso(shownAt),
-          flashesAfterShown: flashes(shownAt + 500, shownAt + 4_000).length,
-          outcomes: said,
-          inputsDuring: inputsBetween(from),
-          strayReturn: strayReturn(said, from),
-          pageFocus: await focusBetween(from - 5_000, Date.now()),
-        };
-        mine.rows.push(r);
-        verdict(
-          `${id} ${r.label}: both questions are up and the taskbar goes on flashing`,
-          !!q && (await look()).asking && r.flashesAfterShown >= 2 && !r.strayReturn,
-          r,
-          { straysAllowed: true },
-        );
-        return { jobId, stray: r.strayReturn || r.flashesAfterShown < 2 };
-      };
-      /** Up to three confirms, until one comes up with the call going on; a confirm withdrawn on the way is cancelled. */
-      const cleanConfirm = async (id, label) => {
-        for (let attempt = 1; attempt <= 3; attempt++) {
-          const c = await confirmComesUp(id, `(${label}, try ${attempt})`);
-          if (c.jobId && !c.stray) return c.jobId;
-          note(
-            `two ${id}: the flash did not go on as the confirm question came up (try ${attempt}); that export is withdrawn and this export's question asked again`,
-          );
-          if (c.jobId) await mcp.call("manage_exports", { action: "cancel", job_id: c.jobId });
-          await waitLook((x) => !x.confirm, 30_000, 250);
-          await askAgain(id, `this export's question asked again (before try ${attempt + 1})`);
-        }
-        return null;
-      };
-
-      // R5a: the confirm question is answered first (cancelled over MCP); this export's question keeps the call.
-      const b1 = await cleanConfirm("R5a", "mcp 1");
-      if (b1) {
-        const rows1 = await rowsOf(mcp);
-        check(
-          "R5a both questions are up and listed: this export waits for an answer, the outside agent's for its confirmation",
-          /^Waiting for your answer/.test(rows1.find((x) => x.job_id === C.jobId)?.note ?? "") &&
-            rows1.find((x) => x.job_id === b1)?.state === "awaiting_confirmation" &&
-            (await look()).asking,
-          {
-            rows: rows1.map((x) => ({
-              job_id: x.job_id,
-              state: x.state,
-              note: (x.note ?? "").slice(0, 90),
-            })),
-          },
-        );
-        await goes(
-          "R5a",
-          "the outside agent's confirm question answered first (manage_exports cancel)",
-          async () =>
-            note(
-              `two R5a: cancel answered ${JSON.stringify((await mcp.call("manage_exports", { action: "cancel", job_id: b1 })).body)}`,
-            ),
-          (x) => !x.confirm,
-          { expect: "goes on", probe: null },
-        );
-        const after5a = await look();
-        check(
-          "R5a the answer did not clear the other question: this export's question is still up",
-          after5a.asking && !!after5a.card,
-          { card: after5a.card },
-        );
-        // R2e (off): the switch off: this question goes, nothing else waits, the flash stops.
-        await goes(
-          "R2e",
-          "the switch turned off (stall_stop) while the question is up",
-          () => setSwitch(false),
-          (x) => !x.asking && !x.card,
-        );
-      } else
-        note(
-          "two R5a: not judged: the flash stopped by itself as each of three confirm questions came up",
-        );
-
-      // R5b: this export's question again; the confirm question comes up; this export moves again first.
-      await askAgain("R5b", "the switch on again: the question comes back and calls");
-      const b2 = await cleanConfirm("R5b", "mcp 2");
-      if (b2) {
-        await goes(
-          "R5b",
-          "this export moves again while the outside agent's confirm question is up",
-          async () => moveAgain("two R5b"),
-          (x) => !x.asking && !x.card,
-          { expect: "goes on" },
-        );
-        const rows2 = await rowsOf(mcp);
-        check(
-          "R5b the answer did not clear the other question: the confirm question is still up and listed as awaiting confirmation",
-          !!(await look()).confirm &&
-            rows2.find((x) => x.job_id === b2)?.state === "awaiting_confirmation",
-          { row: rows2.find((x) => x.job_id === b2) ?? null },
-        );
-        await goes(
-          "R5b",
-          "then the outside agent's confirm question is answered (manage_exports cancel)",
-          async () =>
-            note(
-              `two R5b: cancel answered ${JSON.stringify((await mcp.call("manage_exports", { action: "cancel", job_id: b2 })).body)}`,
-            ),
-          (x) => !x.confirm,
-          { probe: null },
-        );
-      } else
-        note(
-          "two R5b: not judged: the flash stopped by itself as each of three confirm questions came up",
-        );
+      // R2e (off): the switch off: this question goes, nothing else waits, the flash stops.
+      await goes(
+        "R2e",
+        "the switch turned off (stall_stop) while the question is up",
+        () => setSwitch(false),
+        (x) => !x.asking && !x.card,
+      );
     } finally {
       await setSwitch(true).catch(() => {});
-      for (const id of asked)
-        await mcp.call("manage_exports", { action: "cancel", job_id: id }).catch(() => {});
       await stopExport(C.jobId);
       await toFront();
     }

@@ -2,12 +2,18 @@ import fc from "fast-check";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { IndexCoordinator } from "./indexCoordinator";
+import { __resetSpeechJobs, useSpeechJobs } from "./speechJobs";
 import { __resetExportFlags, __setExportFlag } from "../api/exportFlags";
 import { useProxyJobs } from "./proxyJobs";
+import { onMediaDerived } from "../preview/mediaDerived";
 import type { Timeline } from "../timeline/model";
 import { SPEECH_PACE_KEY } from "../tools/speechPace";
 import { BATCH_LOOKAHEAD, BATCH_MAX_FILES } from "../tools/transcribeBatch";
-import { backgroundLoudness, prioritizeTranscript } from "../tools/transcriptQueue";
+import {
+  backgroundLoudness,
+  prioritizeTranscript,
+  transcriptQueueStatus,
+} from "../tools/transcriptQueue";
 import { setExportsBusy } from "../tools/workGate";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -60,6 +66,11 @@ vi.mock("../preview/resolve", () => ({ clearSourceUrlCache }));
 vi.mock("../tools/transcribe", () => ({
   ensureTranscript,
   ensureTranscripts,
+  // A long file is one run here: how it is heard in parts is indexCoordinatorParts.test.ts's.
+  hearNextPart: async (ctx: Any, ref: string, language?: string) => {
+    await (ensureTranscript as Any)(ctx, ref, undefined, language);
+    return null;
+  },
   runWhisper,
   isSpeechEngineUnavailable,
   adoptTranscriptions,
@@ -79,14 +90,24 @@ const makeRunner = async () => runner as Any;
 const fakeStore = (
   clips: { path: string; status?: string; id?: string }[] = [],
   offline: Set<string> = new Set(),
-): Any => ({
-  projectDir: "C:/p",
-  listClips: vi.fn(async () => clips),
-  resolveRef: vi.fn(async (r: string) =>
-    offline.has(r) ? null : /^[A-Za-z]:\//.test(r) ? r : `C:/p/${r}`,
-  ),
-  offlineMedia: vi.fn(async (r: string) => (offline.has(r) ? { id: r, path: r } : null)),
-});
+): Any => {
+  const store: Any = {
+    projectDir: "C:/p",
+    listClips: vi.fn(async () => clips),
+    resolveRef: vi.fn(async (r: string) =>
+      offline.has(r) ? null : /^[A-Za-z]:\//.test(r) ? r : `C:/p/${r}`,
+    ),
+    // An offline row is always a linked one: copied media lives in the project (store.ts isOffline).
+    offlineMedia: vi.fn(async (r: string) =>
+      offline.has(r) ? { id: r, path: r, external: true } : null,
+    ),
+    // Every file is on disk but the ones a test takes offline.
+    exists: vi.fn(async (p: string) => !offline.has(p)),
+  };
+  // The sweep's strict read: the rows a test gives `listClips`, whenever it gives them.
+  store.readClips = vi.fn(() => store.listClips());
+  return store;
+};
 
 function tl(clips: { media_ref: string; kind?: string }[]): Timeline {
   return {
@@ -129,8 +150,8 @@ beforeEach(() => {
 });
 
 describe("IndexCoordinator", () => {
-  // UJ-012: a look at a long file does not wait for its transcript. It puts the file at the FRONT
-  // of this queue (still one whisper at a time) and tells the model to come back.
+  // UJ-012: a look at a long file does not wait for its transcript. It puts the file before every file nobody asked
+  // for in this queue (still one whisper at a time) and tells the model to come back.
   describe("a look's transcript jumps the queue", () => {
     /** A coordinator whose transcriptions wait at a gate, with the first one already running. */
     async function busy(): Promise<{ c: IndexCoordinator; release: () => Promise<void> }> {
@@ -415,6 +436,45 @@ describe("IndexCoordinator", () => {
     expect(transcribed()).toEqual(["library/a.mp4"]);
   });
 
+  // art-daddy/backlog#273: a look took 7 to 51 s beside an import's preview copy or the speech engine at the same priority,
+  // 3 s alone. Nobody waits on the index's work, so every command of its passes is background work, which the app runs
+  // below normal priority; the same runner's other commands are not.
+  it("runs every command of its passes as background work", async () => {
+    const { startedForBackground } = await import("../tools/command");
+    const seen: Array<[string, boolean]> = [];
+    const recording = {
+      run: vi.fn(async (program: string) => {
+        seen.push([program, startedForBackground()]);
+        return { code: 0, stdout: "", stderr: "" };
+      }),
+    } as Any;
+    (processImportedMedia as Any).mockImplementation(async (_s: Any, r: Any) => {
+      await r.run("ffmpeg-copy", ["-i", "a.mp4"]);
+      return false;
+    });
+    (ensureTranscript as Any).mockImplementation(async (ctx: Any) => {
+      await ctx.runner.run("whisper-cli", []);
+      return { path: "t.json", parsed: {}, existed: false };
+    });
+    (ensureTranscripts as Any).mockImplementation(async (ctx: Any, refs: readonly string[]) => {
+      await ctx.runner.run("whisper-cli", []);
+      return refs.map(() => ({ ok: true as const, existed: false }));
+    });
+    (measureLoudness as Any).mockImplementation(async (ctx: Any) => {
+      await ctx.runner.run("ffmpeg-loudness", []);
+      return FIGURES;
+    });
+    const c = new IndexCoordinator(fakeStore(), async () => recording, vi.fn(), vi.fn());
+    await c.sweep(tl([{ media_ref: "library/a.mp4" }]));
+    await settle(() => new Set(seen.map(([p]) => p)).size >= 3);
+    expect(new Set(seen.map(([p]) => p))).toEqual(
+      new Set(["ffmpeg-copy", "whisper-cli", "ffmpeg-loudness"]),
+    );
+    expect(seen.filter(([, background]) => !background)).toEqual([]);
+    await recording.run("ffprobe");
+    expect(seen.at(-1)).toEqual(["ffprobe", false]);
+  });
+
   // Her footage included silent video. ffmpeg is asked for an audio-only output, says "Output
   // file does not contain any stream" and exits EINVAL -- which read as a broken transcriber.
   it("never transcribes media that has no audio track", async () => {
@@ -631,6 +691,142 @@ describe("IndexCoordinator", () => {
       await settle(() => transcribed().length > 1);
       expect(transcribed()).toEqual([GONE, GONE]);
     });
+
+    // review-230 r2, R2-4: a transcript no sweep queues (one asked for in a language, for a part, or of a film on no
+    // track) was let go when its file was offline, so once the file was back nothing made it.
+    it.each([
+      { asked: "in a language", language: "es", window: undefined },
+      { asked: "for a part", language: "", window: { start: 59, end: 91 } },
+      { asked: "whole, of a film on no track", language: "", window: undefined },
+    ])(
+      "makes a transcript asked for $asked once its file is back, at the next sweep",
+      async ({ language, window }) => {
+        const TALK = "D:/Downloads/charla.mp4";
+        const offline = new Set([TALK]);
+        const store = fakeStore([], offline);
+        const c = new IndexCoordinator(store, makeRunner, vi.fn(), vi.fn());
+        const ran = () =>
+          [...ensureTranscript.mock.calls, ...runWhisper.mock.calls].map((k) => {
+            const call = k as unknown[];
+            return [call[1], call[3], call[4]];
+          });
+        try {
+          expect(prioritizeTranscript("C:/p", TALK, language, window)).toBe(true);
+          await settle(() => store.offlineMedia.mock.calls.length > 0);
+          await c.sweep(tl([])); // still offline: kept, and nothing tried
+          await new Promise((r) => setTimeout(r, 30));
+          expect(ran()).toEqual([]);
+          expect(reportAppError).not.toHaveBeenCalled();
+
+          offline.delete(TALK);
+          await c.sweep(tl([]));
+          await settle(() => ran().length > 0);
+          expect(ran()).toEqual([[TALK, language || undefined, window]]);
+        } finally {
+          c.dispose();
+        }
+      },
+    );
+
+    // review-230 r3, finding 2: a job can find its file gone, and the drive come back, between two of the editor's
+    // checks of the linked files. No badge changed, so no sweep ran, and nothing queued the job again, ever.
+    it("queues what waited for a file once a check finds that file, with no sweep", async () => {
+      const TALK = "D:/Downloads/charla.mp4";
+      const OTHER = "D:/Downloads/otra.mp4";
+      const VIDEO = "D:/Downloads/hero.mp4";
+      const offline = new Set([TALK, OTHER, VIDEO]);
+      const store = fakeStore([{ id: "v1", path: VIDEO }], offline);
+      const c = new IndexCoordinator(store, makeRunner, vi.fn(), vi.fn());
+      const ran = () =>
+        [...ensureTranscript.mock.calls, ...runWhisper.mock.calls]
+          .map((k) => {
+            const call = k as unknown[];
+            return `${String(call[1])}|${String(call[3] ?? "")}`;
+          })
+          .sort();
+      const proxied = () => processImportedMedia.mock.calls.map((k) => (k as unknown[])[2]);
+      try {
+        await c.sweep(tl([{ media_ref: "v1", kind: "video" }]));
+        expect(prioritizeTranscript("C:/p", TALK, "es")).toBe(true);
+        expect(prioritizeTranscript("C:/p", OTHER, "es")).toBe(true);
+        await settle(() => store.offlineMedia.mock.calls.length >= 4);
+        await new Promise((r) => setTimeout(r, 50));
+        expect(ran()).toEqual([]);
+        expect(proxied()).toEqual([]);
+
+        // All three are back on disk; the check found two of them.
+        offline.clear();
+        c.filesBack([
+          { id: "media_talk", path: TALK, external: true },
+          { id: "v1", path: VIDEO, external: true },
+        ]);
+        await settle(() => ran().length > 1 && proxied().length > 0);
+        await new Promise((r) => setTimeout(r, 50));
+        // The film's own transcript and copy, and the one asked for in Spanish; not the other file's.
+        expect(ran()).toEqual([`${TALK}|es`, `${VIDEO}|`].sort());
+        expect(proxied()).toEqual([VIDEO]);
+        expect(reportAppError).not.toHaveBeenCalled();
+      } finally {
+        c.dispose();
+      }
+    });
+  });
+
+  // review-230 r2, R2-3: the library read as having no rows when it could not be read, and the indexer took that
+  // for the library: it forgot every film it knew, and the next job on one read the whole library to find its row.
+  it("forgets nothing it knew when the library cannot be read", async () => {
+    const HERO = "D:/films/hero.mp4";
+    const lib = [{ id: "media_1", path: HERO, external: true }];
+    let unreadable = false;
+    const store = fakeStore(lib);
+    // What each read answers while another program holds the file: none rows, or a failure.
+    store.listClips.mockImplementation(async () => (unreadable ? [] : lib));
+    store.readClips.mockImplementation(async () => {
+      if (unreadable) throw new Error("EBUSY: resource busy or locked");
+      return lib;
+    });
+    const c = new IndexCoordinator(store, makeRunner, vi.fn(), vi.fn());
+    try {
+      await c.sweep(tl([]));
+      await settle(() => transcribed().length > 0);
+      unreadable = true;
+      await c.sweep(tl([]));
+      expect(prioritizeTranscript("C:/p", HERO, "es")).toBe(true);
+      await settle(() => transcribed().length > 1);
+      expect(transcribed()).toEqual([HERO, HERO]);
+      // Each job asked about the one row it knew, never the whole library.
+      for (const call of store.offlineMedia.mock.calls)
+        expect((call as unknown[])[1]).toEqual([expect.objectContaining({ id: "media_1" })]);
+    } finally {
+      c.dispose();
+    }
+  });
+
+  // review-230 F2: two sweeps read the library at different times, and the older reading can land last (its read was
+  // slow). It must not replace what the newer one learned. Here the film was relinked from a slow share to a copy on a
+  // local disk (the share still holds the old file) and a second film was linked: the old file is no longer the film's,
+  // and nothing is built or transcribed from it.
+  it("a sweep that read the library before a newer one did changes nothing when it lands last", async () => {
+    const store = fakeStore();
+    let release!: (rows: unknown[]) => void;
+    store.listClips
+      .mockImplementationOnce(() => new Promise((r) => (release = r)))
+      .mockImplementation(async () => [
+        { id: "media_1", path: "E:/moved/hero.mp4" },
+        { id: "media_2", path: "E:/moved/broll.mp4" },
+      ]);
+    const c = new IndexCoordinator(store, makeRunner, vi.fn(), vi.fn());
+    const timeline = tl([{ media_ref: "media_1" }, { media_ref: "media_2" }]);
+    const older = c.sweep(timeline);
+    await c.sweep(timeline);
+    release([{ id: "media_1", path: "D:/share/hero.mp4" }]);
+    await older;
+    await settle(() => transcribed().length >= 2 && processImportedMedia.mock.calls.length >= 2);
+    await new Promise((r) => setTimeout(r, 30));
+
+    const films = ["E:/moved/broll.mp4", "E:/moved/hero.mp4"];
+    expect(processImportedMedia.mock.calls.map((k) => (k as unknown[])[2]).sort()).toEqual(films);
+    expect(transcribed().sort()).toEqual(films);
   });
 
   it("the engine-down report carries the END of the error, where the NTSTATUS is", async () => {
@@ -653,6 +849,32 @@ describe("IndexCoordinator", () => {
     await settle(() => onProxy.mock.calls.length > 0);
     expect(clearSourceUrlCache).toHaveBeenCalled();
     expect(onProxy).toHaveBeenCalled();
+  });
+
+  // A view that looked before a film's picture was there looks again only when told of that film. Its job here may have
+  // nothing to announce (another window of the project made the picture) or fail after writing it (art-daddy/backlog#740).
+  it.each([
+    ["finds everything made already", async () => false],
+    [
+      "fails part way",
+      async () => {
+        throw new Error("ffprobe died");
+      },
+    ],
+  ])("a job that %s still tells the views of its own film", async (_how, job) => {
+    processImportedMedia.mockImplementation(job);
+    const told: unknown[] = [];
+    const off = onMediaDerived((news) => told.push([news.source, news.refs]));
+    const clips = [{ path: "library/a.mp4", id: "media_a" }];
+    const c = new IndexCoordinator(fakeStore(clips), makeRunner, vi.fn(), vi.fn());
+    try {
+      await c.sweep(tl([]));
+      await settle(() => told.length > 0);
+      expect(told).toEqual([["library/a.mp4", ["media_a"]]]);
+    } finally {
+      off();
+      c.dispose();
+    }
   });
 
   it("toggles the importing overlay around a proxy transcode", async () => {
@@ -1219,6 +1441,16 @@ describe("IndexCoordinator", () => {
         .sort((a, b) => a.at - b.at)
         .map((r) => r.clips);
     const clipsRun = (): number => runs().flat().length;
+    /** Queue with `queue` (which waits for nothing) while the clock the queue reads says `ms`: when each file it
+     *  queues joined the queue. */
+    const queuedAt = (ms: number, queue: () => void): void => {
+      const clock = vi.spyOn(performance, "now").mockReturnValue(ms);
+      try {
+        queue();
+      } finally {
+        clock.mockRestore();
+      }
+    };
 
     it("hands short clips that are waiting to ONE run, in the order they were queued", async () => {
       const clips = names(6);
@@ -1431,8 +1663,10 @@ describe("IndexCoordinator", () => {
     });
 
     // The rule that survives any rewrite of how a run is chosen: whatever is queued, every clip is run
-    // exactly once, a run of several fits the engine's limits, and the first clip queued is in the first run.
-    it("property: every queued clip runs exactly once, in a run that fits", async () => {
+    // exactly once, a run of several fits the engine's limits, and the clips queued together are taken
+    // shortest first, a length nobody could tell last, equal ones in the order they were queued
+    // (art-daddy/backlog#1081).
+    it("property: every queued clip runs exactly once, in a run that fits, the shortest first", async () => {
       await fc.assert(
         fc.asyncProperty(
           fc.array(fc.constantFrom(0, 1, 2, 3, 5, 8, 13, 21, 40), { minLength: 1, maxLength: 12 }),
@@ -1442,25 +1676,148 @@ describe("IndexCoordinator", () => {
             const clips = seconds.map((_, i) => `library/p${i + 1}.mp3`);
             lengths(Object.fromEntries(clips.map((n, i) => [n, seconds[i]])));
             const c = new IndexCoordinator(fakeStore(), makeRunner, vi.fn(), vi.fn());
-            for (const n of clips) c.indexSource(n);
+            queuedAt(0, () => {
+              for (const n of clips) c.indexSource(n);
+            });
             await settle(() => clipsRun() >= clips.length, 3000);
             c.dispose();
             const got = runs();
-            expect([...got.flat()].sort()).toEqual([...clips].sort());
             const secondsOf = (n: string): number => seconds[clips.indexOf(n)];
+            const longest = (n: string): number => secondsOf(n) || Infinity;
+            const shortestFirst = [...clips].sort(
+              (a, b) => longest(a) - longest(b) || clips.indexOf(a) - clips.indexOf(b),
+            );
+            expect(got.flat()).toEqual(shortestFirst);
             for (const run of got) {
               if (run.length === 1) continue;
               expect(run.length).toBeLessThanOrEqual(BATCH_MAX_FILES);
               expect(run.every((n) => secondsOf(n) > 0)).toBe(true);
               expect(run.reduce((t, n) => t + secondsOf(n), 0)).toBeLessThanOrEqual(CAP_S);
-              const places = run.map((n) => clips.indexOf(n));
-              expect(places).toEqual([...places].sort((a, b) => a - b));
             }
-            expect(got[0]).toContain(clips[0]);
           },
         ),
         { numRuns: 25 },
       );
+    });
+
+    // art-daddy/backlog#1081. Which file the queue takes next (transcriptOrder.ts): a file somebody waits for, then
+    // the files the open timeline uses, then the shortest, and no file is passed once it is due. Chosen again at each
+    // pick, and a run that started is never stopped. What is checked is which files each run was handed, and what a
+    // tool and the chip are told while they wait.
+    describe("the order the queue takes files in (art-daddy/backlog#1081)", () => {
+      beforeEach(() => __resetSpeechJobs());
+      const [podcast, clip] = ["library/podcast.mp3", "library/clip.mp3"];
+
+      it("runs a short file queued after a long one first", async () => {
+        lengths({ [podcast]: 600, [clip]: 5 });
+        const c = new IndexCoordinator(fakeStore(), makeRunner, vi.fn(), vi.fn());
+        c.indexSource(podcast);
+        c.indexSource(clip);
+        await settle(() => clipsRun() >= 2);
+        expect(runs()).toEqual([[clip], [podcast]]);
+        c.dispose();
+      });
+
+      it("never stops the file that is running: a shorter one queued meanwhile runs after it", async () => {
+        lengths({ [podcast]: 600, [clip]: 5 });
+        let open!: () => void;
+        ensureTranscript.mockImplementationOnce(async () => {
+          await new Promise<void>((r) => (open = r));
+          return { path: "t.json", parsed: {}, existed: false };
+        });
+        const c = new IndexCoordinator(fakeStore(), makeRunner, vi.fn(), vi.fn());
+        c.indexSource(podcast);
+        await settle(() => clipsRun() >= 1);
+        c.indexSource(clip);
+        await new Promise((r) => setTimeout(r, 20));
+        expect(runs()).toEqual([[podcast]]);
+        open();
+        await settle(() => clipsRun() >= 2);
+        expect(runs()).toEqual([[podcast], [clip]]);
+        c.dispose();
+      });
+
+      it("reads at the pick the length of each file as it is then: a file written over while it waited runs alone", async () => {
+        setExportsBusy(true);
+        const [a, b] = names(2);
+        lengths({ [a]: 5, [b]: 5 });
+        const c = new IndexCoordinator(fakeStore(), makeRunner, vi.fn(), vi.fn());
+        c.indexSource(a);
+        c.indexSource(b);
+        await settle(() => sourceDurationSeconds.mock.calls.length >= 2); // read for the order
+        lengths({ [a]: 600, [b]: 5 }); // a long film was exported over the first file while it waited
+        setExportsBusy(false);
+        await settle(() => clipsRun() >= 2);
+        expect([...runs().flat()].sort()).toEqual([a, b]);
+        // 605 s of audio never shares one run as the 10 s it was when it was read for the order
+        expect(runs().every((run) => run.length === 1)).toBe(true);
+        c.dispose();
+      });
+
+      it("runs a library file a clip on the open timeline now uses before the library files queued with it", async () => {
+        setExportsBusy(true); // the queue waits for its turn while the person places a clip
+        const clips = names(3);
+        lengths({ ...allTake(clips, 10), [clips[2]]: 300 }); // the placed one is the longest
+        const rows = clips.map((path, i) => ({ id: `m${i}`, path }));
+        const c = new IndexCoordinator(fakeStore(rows), makeRunner, vi.fn(), vi.fn());
+        await c.sweep(tl([]));
+        await new Promise((r) => setTimeout(r, 20));
+        await c.sweep(tl([{ media_ref: "m2" }]));
+        setExportsBusy(false);
+        await settle(() => clipsRun() >= 3);
+        expect(runs()).toEqual([[clips[2]], [clips[0]], [clips[1]]]);
+        c.dispose();
+      });
+
+      it("tells a tool where a file stands as the queue is ordered now", async () => {
+        setExportsBusy(true);
+        lengths({ [podcast]: 600, [clip]: 5 });
+        const c = new IndexCoordinator(fakeStore(), makeRunner, vi.fn(), vi.fn());
+        c.indexSource(podcast);
+        c.indexSource(clip);
+        const where = (source: string) => transcriptQueueStatus("C:/p", source, "");
+        await settle(() => where(clip)?.ahead === 0);
+        expect(where(clip)).toEqual({ state: "queued", ahead: 0, held_by: "export" });
+        expect(where(podcast)).toEqual({ state: "queued", ahead: 1, held_by: "export" });
+        c.dispose();
+      });
+
+      it("names on the chip the file that comes first while an export holds the turn, and a file asked for once it is", async () => {
+        setExportsBusy(true);
+        lengths({ [podcast]: 600, [clip]: 5 });
+        const c = new IndexCoordinator(fakeStore(), makeRunner, vi.fn(), vi.fn());
+        c.indexSource(podcast);
+        c.indexSource(clip);
+        const labels = (): string[] => useSpeechJobs.getState().jobs.map((j) => j.label);
+        // the lengths are read beside the wait: the chip names the short file once its length is known
+        await settle(() => labels()[0] === "clip.mp3");
+        expect(labels()).toEqual(["clip.mp3"]);
+        prioritizeTranscript("C:/p", "C:/media/talk.mp4", "");
+        expect(labels()).toEqual(["talk.mp4"]);
+        c.dispose();
+      });
+
+      it("serves the files asked for in the order they were asked for, and asking again keeps a file's place", async () => {
+        const c = new IndexCoordinator(fakeStore(), makeRunner, vi.fn(), vi.fn());
+        for (const f of ["a", "b", "c"]) prioritizeTranscript("C:/p", `C:/media/${f}.mp4`, "");
+        prioritizeTranscript("C:/p", "C:/media/b.mp4", "");
+        await settle(() => clipsRun() >= 3);
+        expect(runs()).toEqual([["C:/media/a.mp4"], ["C:/media/b.mp4"], ["C:/media/c.mp4"]]);
+        c.dispose();
+      });
+
+      it("lets a shorter file pass a long one only until the long one is due", async () => {
+        const [long, early, late] = ["library/long.mp3", "library/early.mp3", "library/late.mp3"];
+        lengths({ [early]: 10, [late]: 10 }); // the long one's length cannot be told: it counts as the longest
+        const c = new IndexCoordinator(fakeStore(), makeRunner, vi.fn(), vi.fn());
+        queuedAt(0, () => c.indexSource(long));
+        queuedAt(1_000, () => c.indexSource(early));
+        // An hour on: a file no clip on the timeline uses is due within the hour, so the long one is due now.
+        queuedAt(3_600_001, () => c.indexSource(late));
+        await settle(() => clipsRun() >= 3);
+        expect(runs()).toEqual([[early], [long], [late]]);
+        c.dispose();
+      });
     });
   });
 });
@@ -1788,6 +2145,36 @@ describe("the copies being built are listed while they are built (UJ-091)", () =
     release();
     await settle(() => onProxy.mock.calls.length > 1);
     expect(onProxy).toHaveBeenCalledTimes(2); // and again when the copy lands
+    c.dispose();
+  });
+
+  // Forgetting every address at each finished picture made the preview ask the disk about all the films of the timeline
+  // (art-daddy/backlog#740).
+  it("a picture or a copy that lands has only its own film's address forgotten, by its file and its library ids", async () => {
+    const named: unknown[][] = [];
+    (processImportedMedia as Any).mockImplementation(
+      async (_s: Any, _r: Any, src: Any, _mark: Any, _sig: Any, hooks?: Any) => {
+        named.push([src, hooks.refs?.()]); // what its announcement carries (mediaProxy.ts)
+        hooks.onArtifacts();
+        return true;
+      },
+    );
+    const onProxy = vi.fn();
+    const clips = [
+      { id: "media_a", path: "library/a.mp4" },
+      { id: "media_b", path: "library/b.mp4" },
+    ];
+    const c = new IndexCoordinator(fakeStore(clips), makeRunner, onProxy, vi.fn());
+    await c.sweep(tl([{ media_ref: "media_a" }]));
+    await settle(() => onProxy.mock.calls.length > 3);
+    const films = [
+      ["library/a.mp4", ["media_a"]],
+      ["library/b.mp4", ["media_b"]],
+    ];
+    expect(named.sort()).toEqual(films);
+    expect([...clearSourceUrlCache.mock.calls].sort()).toEqual(
+      films.flatMap((film) => [film, film]),
+    );
     c.dispose();
   });
 });

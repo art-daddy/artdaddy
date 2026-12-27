@@ -15,6 +15,7 @@ export default function PreviewCanvas({
   time = 0,
   zoom = "fit",
   onStalled,
+  onDrawn,
   children,
 }: {
   timeline: Timeline | null;
@@ -24,17 +25,21 @@ export default function PreviewCanvas({
   /** Fires when the compositor has no decoded frame for a visible clip, and again on
    *  recovery, so playback can wait for the picture instead of running past it. */
   onStalled?: (stalled: boolean) => void;
+  /** Fires for each picture drawn in full, with its time (previewClient.ts). */
+  onDrawn?: (atSec: number) => void;
   children?: React.ReactNode;
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const clientRef = useRef<PreviewClient | null>(null);
   const disposeTimer = useRef<number | null>(null);
   const thumbTimer = useRef<number | null>(null);
-  const errRef = useRef<HTMLParagraphElement>(null);
+  const [failure, setFailure] = useState<string | null>(null);
   const store = useEditor((s) => s.store);
-  // The client is built once, so it must not capture this frame's callback.
+  // The client is built once, so it must not capture this frame's callbacks.
   const stalledRef = useRef(onStalled);
   stalledRef.current = onStalled;
+  const drawnRef = useRef(onDrawn);
+  drawnRef.current = onDrawn;
 
   // Create the worker-backed client once. The canvas is transferred to the
   // worker (transferControlToOffscreen), which is ONE-SHOT per <canvas> node —
@@ -53,13 +58,12 @@ export default function PreviewCanvas({
     if (!clientRef.current) {
       try {
         clientRef.current = createPreviewClient(canvas, {
-          onError: (m) => {
-            if (errRef.current) errRef.current.textContent = `Preview unavailable: ${m}`;
-          },
+          onError: (m) => setFailure(m),
           onStalled: (s) => stalledRef.current?.(s),
+          onDrawn: (at) => drawnRef.current?.(at),
         });
       } catch (e) {
-        if (errRef.current) errRef.current.textContent = `Preview unavailable: ${String(e)}`;
+        setFailure(String(e));
       }
     }
     return () => {
@@ -141,10 +145,13 @@ export default function PreviewCanvas({
         style={{ width: size.w || undefined, height: size.h || undefined }}
       >
         <canvas ref={canvasRef} className="block h-full w-full rounded bg-black" />
-        <p
-          ref={errRef}
-          className="pointer-events-none absolute bottom-1 left-2 text-[10px] text-amber-500"
-        />
+        {/* The words are for the person; the error after them is the preview's own. */}
+        {failure !== null && (
+          <p className="pointer-events-none absolute bottom-1 left-2 right-2">
+            <span className="for-person">Preview unavailable:</span>{" "}
+            <span className="text-[10px] text-amber-500">{failure}</span>
+          </p>
+        )}
         {/* Overlays live HERE, not in the padded stage box: this box is exactly the area the
             canvas occupies at the current zoom, so their geometry can't drift from the picture. */}
         {children}

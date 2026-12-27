@@ -44,6 +44,15 @@ export function orientationOf(
   track: ArrayLike<number> | null | undefined,
   movie?: ArrayLike<number> | null,
 ): Orientation {
+  return wholeTurn(track, movie) ?? UPRIGHT;
+}
+
+/** The same, but null for a turn that is not a whole quarter and for a slant: the picture ffmpeg makes of such a file can
+ *  be another one than the preview shows (pictureTimes.ts). */
+export function wholeTurn(
+  track: ArrayLike<number> | null | undefined,
+  movie?: ArrayLike<number> | null,
+): Orientation | null {
   const t = linear(track) ?? [1, 0, 0, 1];
   const mv = linear(movie) ?? [1, 0, 0, 1];
   // Row vectors, as the format and ffmpeg's mov_read_tkhd use them: shown = stored x track x movie.
@@ -59,7 +68,7 @@ export function orientationOf(
     return { m: [Math.sign(a), 0, 0, Math.sign(d)], swap: false };
   if (zero(a) && zero(d) && !zero(b) && !zero(c))
     return { m: [0, Math.sign(b), Math.sign(c), 0], swap: true };
-  return UPRIGHT;
+  return null;
 }
 
 /** The orientation mp4box's parse of a file declares for `track`: its header times the movie's. */

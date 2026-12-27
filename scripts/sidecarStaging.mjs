@@ -2,6 +2,8 @@
 // main() at import, so nothing in it can be imported without downloading sidecars.
 
 import { createHash } from "node:crypto";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { dirname, join } from "node:path";
 
 /** The ffmpeg each platform ships. It used to be whatever "latest" served on the day of the build,
  *  so two releases a day apart shipped different encoders. A pin is bumped on purpose: change the
@@ -72,11 +74,11 @@ export const FFMPEG_PINS = {
  *  Assets: the Windows and Linux builds are x64, the macOS one is a universal binary. */
 // <yt-dlp-pin>
 export const YT_DLP_PIN = {
-  version: "2026.11.23",
+  version: "2026.12.12",
   assets: {
-    win: { name: "yt-dlp.exe", sha256: "622ed48023cac1daa52a3bf3a6ac38f03514de214b5f0fa069389fd0f6d17e5c" },
-    mac: { name: "yt-dlp_macos", sha256: "57654854886d0398a798895aadf5173e2749fbb5e249b9f3728022ab376e11fb" },
-    linux: { name: "yt-dlp_linux", sha256: "249ddb058234276bc449b9cd9492aad9f133bda5923c61a9e39983ae114ef17d" },
+    win: { name: "yt-dlp.exe", sha256: "4ecf269cf8d492df9a1e5c8b52658a2b531bb18cb7739045229707fa3d8c76b6" },
+    mac: { name: "yt-dlp_macos", sha256: "1f5896e8d8f6a29c97ce1b9831923284cbe852d086a52b9d7286065e5bbed619" },
+    linux: { name: "yt-dlp_linux", sha256: "57fb976d662123be366065e364f0f4a8924007c2988c7b1ca3b309201333cc7a" },
   },
 };
 // </yt-dlp-pin>
@@ -333,4 +335,26 @@ export function describeGhFailure({ ghInstalled, stderr = "" }) {
   if (/rate limit/i.test(s)) return "the GitHub API rate limit is exhausted — retry later";
   const first = s.split(/\r?\n/).find((l) => l.trim());
   return first ? first.trim() : "gh failed without saying why";
+}
+
+export const NODE_LICENCE = /Node\.js is licensed/;
+
+/** Where fetch-sidecars keeps the licence of the Node.js it stages, for licences.mjs. Not in binaries/: everything
+ *  there is a program, and the macOS release reads every file in it as one. */
+export const stagedNodeLicence = (tauriDir, triple) => join(tauriDir, "licence-staging", `node-${triple}.LICENSE`);
+
+/** The LICENSE of the Node.js install `execPath` belongs to, or null. The link is resolved first: nvm and Homebrew
+ *  run `node` through one. */
+export function nodeLicenceBeside(execPath) {
+  let dir;
+  try {
+    dir = dirname(realpathSync(execPath));
+  } catch {
+    return null;
+  }
+  return (
+    [join(dir, "LICENSE"), join(dir, "..", "LICENSE")].find(
+      (path) => existsSync(path) && NODE_LICENCE.test(readFileSync(path, "utf8")),
+    ) ?? null
+  );
 }

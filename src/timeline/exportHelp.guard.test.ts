@@ -3,7 +3,9 @@
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
+
+import { HANG_TIMEOUT_MS, readAhead } from "../test/busyPc";
 
 const SRC = path.resolve(__dirname, "..");
 
@@ -25,13 +27,28 @@ const sources = (): string[] =>
       !/__e2e\.ts$/.test(file),
   );
 const rel = (file: string): string => path.relative(SRC, file).replace(/\\/g, "/");
+/** The sources and their code, read once for every test below and without holding the event loop (busyPc.ts says why). */
+let shipped: string[] = [];
+let read = (file: string): string => readFileSync(file, "utf8");
+const codes = new Map<string, string>();
+beforeAll(async () => {
+  shipped = sources();
+  read = await readAhead(shipped);
+  for (const file of shipped) code(file);
+}, HANG_TIMEOUT_MS);
 /** A source with its comments taken out, so a sentence that names a function is not a use of it. */
-const code = (file: string): string =>
-  readFileSync(file, "utf8")
-    .replace(/\/\*[\s\S]*?\*\//g, "")
-    .replace(/(^|[^:])\/\/.*$/gm, "$1");
+function code(file: string): string {
+  let text = codes.get(file);
+  if (text === undefined) {
+    text = read(file)
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/(^|[^:])\/\/.*$/gm, "$1");
+    codes.set(file, text);
+  }
+  return text;
+}
 const filesWith = (pattern: RegExp): string[] =>
-  sources()
+  shipped
     .filter((file) => pattern.test(code(file)))
     .map(rel)
     .sort();

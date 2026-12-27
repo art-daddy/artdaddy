@@ -27,6 +27,10 @@ import type { Page } from "@playwright/test";
 /** Where the app's own folders appear, from the page's side. */
 export const VIRTUAL_ROOT = "/qa-home";
 
+/** What the shell answers when the page asks for this computer's hash (`device_hash`): made up, never read from the
+ *  machine. */
+export const QA_DEVICE_HASH = "0123456789abcdef".repeat(4);
+
 type Args = Record<string, unknown>;
 
 /** The commands that change files. They take turns with the test's reads (`inFileTurn`). */
@@ -93,6 +97,7 @@ export class QaShell {
   private readonly picks: Array<string[] | null> = [];
   private readonly answers: boolean[] = [];
   private readonly runs = new Map<string, { child: ChildProcess; run: SidecarRun }>();
+  private readonly refused = new Map<string, string>();
   private fileTurn: Promise<unknown> = Promise.resolve();
 
   private constructor(readonly root: string) {}
@@ -162,6 +167,14 @@ export class QaShell {
   /** The next yes/no dialog (`ask`/`confirm`) answers this. Unqueued ones answer no. */
   answerDialog(yes: boolean): void {
     this.answers.push(yes);
+  }
+
+  /** Every later start of the helper `program` ("ffprobe", "ffmpeg", "yt-dlp"...) is refused the way Windows refuses
+   *  one its app control policy blocks: the app's `sidecar_run` rejects with the system's words (`words`, which name
+   *  the os error). null lets it start again. The run is still listed in `sidecarRuns`, never `running`. */
+  refuseStart(program: string, words: string | null): void {
+    if (words === null) this.refused.delete(program);
+    else this.refused.set(program, words);
   }
 
   /** Wire the bridge into `page`: before navigation, so it exists before the app's first line. */
@@ -333,12 +346,19 @@ export class QaShell {
         return new Uint8Array(
           await readRange(p(), String(a.path), Number(a.offset) || 0, Number(a.maxBytes) || 0),
         );
+      case "file_record": {
+        const s = await fsp.stat(p(), { bigint: true }).catch(() => null);
+        if (!s?.isFile()) throw new Error(`${String(a.path)}: not a file (os error 2)`);
+        return `${s.size}:${s.mtimeNs}:${s.ctimeNs}:${s.dev}:${s.ino}`;
+      }
       case "probe_media_file": {
         const bytes = await readOrExplain(p(), String(a.path));
         const sha256 = createHash("sha256").update(bytes).digest("hex");
         const head = Array.from(bytes.subarray(0, Math.max(0, Number(a.headBytes) || 0)));
         return { id12: sha256.slice(0, 12), sha256, size: bytes.length, head };
       }
+      case "paths_exist":
+        return (Array.isArray(a.paths) ? a.paths : []).map((x) => existsSync(this.real(String(x))));
       case "allow_preview_path":
         return null;
       // ── the shipped sidecars, on the shell's real files ────────────────────
@@ -398,6 +418,7 @@ export class QaShell {
         return { holder: "none" };
       case "mcp_set_instructions":
       case "mcp_reply":
+      case "mcp_progress":
         return null;
       case "load_refresh_token":
         return this.refreshToken;
@@ -420,7 +441,11 @@ export class QaShell {
       case "open_install_link":
       case "open_desktop_auth":
       case "reveal_mcp_bundle":
+      case "open_billing_link":
         return null;
+      case "device_hash":
+        // A made-up hash, never this computer's: the page asks for it only once a server asked it to.
+        return QA_DEVICE_HASH;
       case "plugin:app|version":
         return this.appVersion;
       case "plugin:app|name":
@@ -439,7 +464,10 @@ export class QaShell {
     const program = String(a.program ?? "");
     const ext = process.platform === "win32" ? ".exe" : "";
     const bin = path.resolve("src-tauri/binaries", `${program}-${hostTriple()}${ext}`);
-    if (!existsSync(bin))
+    // Windows refuses to start a blocked program whether its file is there or not, so a lane that stages
+    // no such helper (CI stages no yt-dlp) is refused the same way.
+    const refusal = this.refused.get(program.replace(/^artdaddy-/, ""));
+    if (refusal === undefined && !existsSync(bin))
       return {
         code: -1,
         stdout: "",
@@ -459,6 +487,10 @@ export class QaShell {
       killed: false,
     };
     this.sidecarRuns.push(run);
+    if (refusal !== undefined) {
+      run.ended = { at: performance.now(), code: null };
+      throw new Error(refusal);
+    }
     return new Promise((resolve) => {
       const child = spawn(bin, args, { cwd, windowsHide: true });
       const runId = String(a.runId ?? "");

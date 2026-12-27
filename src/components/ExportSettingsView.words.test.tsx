@@ -1,12 +1,13 @@
 // T3 and T4 of the D2 UI spec (section 5): the words of the settings view, as a whole-screen WHITELIST and not a search, and the words that must never be drawn. Both run in the two states of the view:
 // without the choice row (`fastChoice` false: the Quality-only screen, which must stay as it was) and with it (the default).
 // T3: with the door closed the visible text of the view is exactly (the words "Quality" and "Fast" of the choice row where it is drawn,) Resolution (where the list has two entries), the select's own text, "Advanced
-//     settings", Cancel and Export; with the door open it gains only the line under the door (the row's state, where a project can be read), the light-compression line (where the app's look says it will use that
-//     setting), Frame rate and its select (where drawn), Quality and Medium, and the chip row where a chip was found. The expected lists are written out below, by hand, for each project.
+//     settings", Cancel and Export, plus, where Off is saved on a PC with a chip, the line under the door that says so and its one button (#608); with the door open it gains only the line under the door (the
+//     row's state, where a project can be read), the light-compression line (where the app's look says it will use that setting), Frame rate and its select (where drawn), Quality and Medium, and the chip row
+//     where a chip was found (with "(slower)" beside Off where the chip passed its test), and the #608 line is gone. The expected lists are written out below, by hand, for each project.
 // T4: nothing of the "never drawn" list is in the DOM at all, hidden or not, closed or open, on Quality and on Fast: the Mode row, the estimate line, "Never upscales", the 0.28.0 quality hints, any figure of minutes or
 //     MB, any speed figure, any tooltip, the question, and EVERY retired name. With the row the radiogroup "export choice" with exactly the radios "Quality" and "Fast" is allowed; without it, neither exists.
 // Mutants this file must kill: an extra sentence in the normal view; the 0.28.0 Mode row, estimate or hints drawn; a Resolution row for a project with no smaller size; the light-compression line drawn where the look does
-// not want it; a figure or a tooltip on Fast; the row drawn with fastChoice false.
+// not want it; a figure or a tooltip on Fast; the row drawn with fastChoice false; the #608 line missing with Off saved, drawn with the door open, or carrying more than its sentence and one button.
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -123,19 +124,27 @@ const DEFAULT = sized(1080, 1920, 30);
 
 const LIGHT_LINE = "To save time, ArtDaddy will use light compression.";
 const CHIP_PASSED_NOTE = "Auto: used on this PC. The file is usually larger.";
+const CHIP_OFF_NOTE =
+  "Off: the graphics chip is not tested, offered or used on this PC. Everything runs on the processor.";
+/** The line under the closed door with Off saved on a PC whose chip was never tested, and its one button (#608). */
+const CHIP_OFF_LINE = "Graphics chip is off, so exports use the processor.";
+const TURN_ON = "Turn it back on";
 
 const settleAll = () =>
   act(async () => void (await new Promise((resolve) => setTimeout(resolve, 30))));
 const noop = (): void => undefined;
 
-/** The view, on a PC with these chips, with the app's answer to the encoder look; settled, with the door closed. `row` false is the Quality-only screen (`fastChoice` false). */
+/** The view, on a PC with these chips, with the app's answer to the encoder look; settled, with the door closed. `row` false is the Quality-only screen (`fastChoice` false). `chipOff`: the
+ *  Graphics chip's Off is saved on this PC. */
 async function show(
   workload: RenderWorkload | null,
   look: ExportEncoderDecision = decision(),
   adapters: GraphicsAdapter[] = [],
   row = true,
+  chipOff = false,
 ) {
   localStorage.clear();
+  if (chipOff) localStorage.setItem("artdaddy.chipPref.v1", "off");
   __resetChipTests();
   useEditor.setState({ timeline: null });
   useExportJob.getState().reset();
@@ -376,7 +385,45 @@ describe.each(STATES)(
         "Graphics chip",
         "Auto",
         "Off",
+        "(slower)",
         CHIP_PASSED_NOTE,
+        "Cancel",
+        "Export",
+      ]);
+    });
+
+    it("shows, with Off saved on a PC with a chip and the door closed, only the line under the door that says so and its one button; open, the chip row's words instead (#608)", async () => {
+      const { container, user } = await show(DEFAULT, decision(), [amd], row, true);
+      await waitFor(() =>
+        expect(screen.getByTestId("chip-row-note").textContent).toBe(CHIP_OFF_NOTE),
+      );
+      await settleAll();
+      expect(door()).toHaveAttribute("aria-expanded", "false");
+      expect(visibleWords(container)).toEqual([
+        ...(row ? ROW_WORDS : []),
+        "Resolution",
+        "Same as project (1080 x 1920)",
+        "Advanced settings",
+        CHIP_OFF_LINE,
+        TURN_ON,
+        "Cancel",
+        "Export",
+      ]);
+      await user.click(door());
+      expect(visibleWords(container)).toEqual([
+        ...(row ? ROW_WORDS : []),
+        "Resolution",
+        "Same as project (1080 x 1920)",
+        "Advanced settings",
+        ...(row ? [START_LINE] : []),
+        "Frame rate",
+        "Same as project (30 fps)",
+        "Quality",
+        "Medium",
+        "Graphics chip",
+        "Auto",
+        "Off",
+        CHIP_OFF_NOTE,
         "Cancel",
         "Export",
       ]);

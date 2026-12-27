@@ -1,0 +1,3951 @@
+{
+  "about": "Document fixtures for the read_file QA (art-daddy/backlog#229). Every word is invented test writing about a fictional café (Ember & Oak) and a fictional barista (Mira Sol). Rebuild with make/make_documents.py; check with make/verify_documents.py.",
+  "built_with": {
+    "python": "3.13.14",
+    "pypdf": "5.3.0",
+    "Pillow": "12.3.0",
+    "edge_creator": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/159 Safari/537.36 Edg/159"
+  },
+  "conventions": {
+    "line": "1-based; a file's last line terminator does not start another line",
+    "column": "1-based character position in the decoded line",
+    "page": "1-based PDF page",
+    "cue": "1-based ordinal of the cue in file order (equal to the SRT index where one is written)",
+    "row": "1-based CSV data record; the header row is not counted",
+    "paragraph": "1-based w:p of the document body (no-headings.docx)",
+    "section": "Word outline number as read_file's `section` takes it: the n-th top-level heading is 'n', the m-th heading one level below it is 'n.m', and so on; null = before the first heading",
+    "needles": "every needle string occurs exactly once in its file's readable text (no needle contains another)"
+  },
+  "total_bytes": 759859,
+  "files": [
+    {
+      "name": "interview.pdf",
+      "kind": "pdf",
+      "bytes": 105217,
+      "sha256": "d059b9e2836d4bc8d5e3c2d790a2d1e70ab0c718136312bd9b0a55ab18f714ab",
+      "pages": 12,
+      "outline": [
+        {
+          "title": "1 The café",
+          "level": 1,
+          "page": 1
+        },
+        {
+          "title": "1.1 Morning rush",
+          "level": 2,
+          "page": 1
+        },
+        {
+          "title": "1.2 Regulars and rituals",
+          "level": 2,
+          "page": 2
+        },
+        {
+          "title": "2 The winter blend",
+          "level": 1,
+          "page": 3
+        },
+        {
+          "title": "2.1 Tasting notes",
+          "level": 2,
+          "page": 3
+        },
+        {
+          "title": "2.1.1 Crème brûlée finish",
+          "level": 3,
+          "page": 3
+        },
+        {
+          "title": "2.2 Shot list",
+          "level": 2,
+          "page": 5
+        },
+        {
+          "title": "3 Mira Sol at the bar",
+          "level": 1,
+          "page": 6
+        },
+        {
+          "title": "3.1 First job",
+          "level": 2,
+          "page": 6
+        },
+        {
+          "title": "3.2 The jalapeño mocha",
+          "level": 2,
+          "page": 7
+        },
+        {
+          "title": "3.2.1 What went wrong",
+          "level": 3,
+          "page": 8
+        },
+        {
+          "title": "4 Filming day",
+          "level": 1,
+          "page": 9
+        },
+        {
+          "title": "5 What we learned",
+          "level": 1,
+          "page": 11
+        },
+        {
+          "title": "5.1 For the next promo",
+          "level": 2,
+          "page": 11
+        },
+        {
+          "title": "6 Credits",
+          "level": 1,
+          "page": 12
+        }
+      ],
+      "needles": [
+        {
+          "text": "NEEDLE-PDF-P01",
+          "page": 1
+        },
+        {
+          "text": "NEEDLE-PDF-P02",
+          "page": 2
+        },
+        {
+          "text": "NEEDLE-PDF-P03",
+          "page": 3
+        },
+        {
+          "text": "NEEDLE-PDF-P04",
+          "page": 4
+        },
+        {
+          "text": "NEEDLE-PDF-P05",
+          "page": 5
+        },
+        {
+          "text": "NEEDLE-PDF-P06",
+          "page": 6
+        },
+        {
+          "text": "NEEDLE-PDF-P07",
+          "page": 7
+        },
+        {
+          "text": "NEEDLE-PDF-P08",
+          "page": 8
+        },
+        {
+          "text": "NEEDLE-PDF-P09",
+          "page": 9
+        },
+        {
+          "text": "NEEDLE-PDF-P10",
+          "page": 10
+        },
+        {
+          "text": "NEEDLE-PDF-P11",
+          "page": 11
+        },
+        {
+          "text": "NEEDLE-PDF-P12",
+          "page": 12
+        },
+        {
+          "text": "NEEDLE-PDF-TABLE",
+          "page": 5,
+          "table_row": 4,
+          "table_col": 3,
+          "note": "inside the table on page 5: data row 4 (header not counted), column 3 'What we see'"
+        },
+        {
+          "text": "café on Larch Street",
+          "page": 1,
+          "note": "accented text"
+        },
+        {
+          "text": "crème brûlée. Is that true?",
+          "page": 3,
+          "note": "accented text"
+        },
+        {
+          "text": "jalapeño mocha. Whose idea",
+          "page": 7,
+          "note": "accented text"
+        }
+      ],
+      "table": {
+        "page": 5,
+        "rows": 7,
+        "cols": 4,
+        "header": [
+          "Shot",
+          "Seconds",
+          "What we see",
+          "Sound"
+        ]
+      },
+      "pages_without_heading": [
+        4,
+        10
+      ],
+      "expect": "12 pages (over 10): a call without pages gets the page count and the outline; pages '5' returns the table page with NEEDLE-PDF-P05 and NEEDLE-PDF-TABLE",
+      "producer": "Microsoft Edge headless --print-to-pdf (Skia/PDF) of make/html/*.html with --generate-pdf-document-outline (outline made by Edge from h1-h3)"
+    },
+    {
+      "name": "brief-3p.pdf",
+      "kind": "pdf",
+      "bytes": 53334,
+      "sha256": "f5d25ede96421cef1b3d71bb3aabd3e6836b677c460fd6738178ee7825cd48a2",
+      "pages": 3,
+      "outline": [],
+      "needles": [
+        {
+          "text": "NEEDLE-BRIEF-P1",
+          "page": 1
+        },
+        {
+          "text": "NEEDLE-BRIEF-P2",
+          "page": 2
+        },
+        {
+          "text": "NEEDLE-BRIEF-P3",
+          "page": 3
+        }
+      ],
+      "expect": "3 pages, no outline (the h1/h2 headings are not bookmarks): read whole in one call",
+      "producer": "Microsoft Edge headless --print-to-pdf (Skia/PDF) of make/html/*.html (printed without the outline switch)"
+    },
+    {
+      "name": "pages-25.pdf",
+      "kind": "pdf",
+      "bytes": 83743,
+      "sha256": "90a026a1853db587249a60e343b1fc84bc415e598387f957be1e2e370bd0dc3c",
+      "pages": 25,
+      "outline": [
+        {
+          "title": "Part A: Beans",
+          "level": 1,
+          "page": 1
+        },
+        {
+          "title": "Part B: Milk",
+          "level": 1,
+          "page": 6
+        },
+        {
+          "title": "Part C: Cups",
+          "level": 1,
+          "page": 11
+        },
+        {
+          "title": "Part D: Light",
+          "level": 1,
+          "page": 16
+        },
+        {
+          "title": "Part E: Sound",
+          "level": 1,
+          "page": 21
+        }
+      ],
+      "needles": [
+        {
+          "text": "NEEDLE-P25-P01",
+          "page": 1
+        },
+        {
+          "text": "Page 1 of 25",
+          "page": 1
+        },
+        {
+          "text": "NEEDLE-P25-P02",
+          "page": 2
+        },
+        {
+          "text": "Page 2 of 25",
+          "page": 2
+        },
+        {
+          "text": "NEEDLE-P25-P03",
+          "page": 3
+        },
+        {
+          "text": "Page 3 of 25",
+          "page": 3
+        },
+        {
+          "text": "NEEDLE-P25-P04",
+          "page": 4
+        },
+        {
+          "text": "Page 4 of 25",
+          "page": 4
+        },
+        {
+          "text": "NEEDLE-P25-P05",
+          "page": 5
+        },
+        {
+          "text": "Page 5 of 25",
+          "page": 5
+        },
+        {
+          "text": "NEEDLE-P25-P06",
+          "page": 6
+        },
+        {
+          "text": "Page 6 of 25",
+          "page": 6
+        },
+        {
+          "text": "NEEDLE-P25-P07",
+          "page": 7
+        },
+        {
+          "text": "Page 7 of 25",
+          "page": 7
+        },
+        {
+          "text": "NEEDLE-P25-P08",
+          "page": 8
+        },
+        {
+          "text": "Page 8 of 25",
+          "page": 8
+        },
+        {
+          "text": "NEEDLE-P25-P09",
+          "page": 9
+        },
+        {
+          "text": "Page 9 of 25",
+          "page": 9
+        },
+        {
+          "text": "NEEDLE-P25-P10",
+          "page": 10
+        },
+        {
+          "text": "Page 10 of 25",
+          "page": 10
+        },
+        {
+          "text": "NEEDLE-P25-P11",
+          "page": 11
+        },
+        {
+          "text": "Page 11 of 25",
+          "page": 11
+        },
+        {
+          "text": "NEEDLE-P25-P12",
+          "page": 12
+        },
+        {
+          "text": "Page 12 of 25",
+          "page": 12
+        },
+        {
+          "text": "NEEDLE-P25-P13",
+          "page": 13
+        },
+        {
+          "text": "Page 13 of 25",
+          "page": 13
+        },
+        {
+          "text": "NEEDLE-P25-P14",
+          "page": 14
+        },
+        {
+          "text": "Page 14 of 25",
+          "page": 14
+        },
+        {
+          "text": "NEEDLE-P25-P15",
+          "page": 15
+        },
+        {
+          "text": "Page 15 of 25",
+          "page": 15
+        },
+        {
+          "text": "NEEDLE-P25-P16",
+          "page": 16
+        },
+        {
+          "text": "Page 16 of 25",
+          "page": 16
+        },
+        {
+          "text": "NEEDLE-P25-P17",
+          "page": 17
+        },
+        {
+          "text": "Page 17 of 25",
+          "page": 17
+        },
+        {
+          "text": "NEEDLE-P25-P18",
+          "page": 18
+        },
+        {
+          "text": "Page 18 of 25",
+          "page": 18
+        },
+        {
+          "text": "NEEDLE-P25-P19",
+          "page": 19
+        },
+        {
+          "text": "Page 19 of 25",
+          "page": 19
+        },
+        {
+          "text": "NEEDLE-P25-P20",
+          "page": 20
+        },
+        {
+          "text": "Page 20 of 25",
+          "page": 20
+        },
+        {
+          "text": "NEEDLE-P25-P21",
+          "page": 21
+        },
+        {
+          "text": "Page 21 of 25",
+          "page": 21
+        },
+        {
+          "text": "NEEDLE-P25-P22",
+          "page": 22
+        },
+        {
+          "text": "Page 22 of 25",
+          "page": 22
+        },
+        {
+          "text": "NEEDLE-P25-P23",
+          "page": 23
+        },
+        {
+          "text": "Page 23 of 25",
+          "page": 23
+        },
+        {
+          "text": "NEEDLE-P25-P24",
+          "page": 24
+        },
+        {
+          "text": "Page 24 of 25",
+          "page": 24
+        },
+        {
+          "text": "NEEDLE-P25-P25",
+          "page": 25
+        },
+        {
+          "text": "Page 25 of 25",
+          "page": 25
+        }
+      ],
+      "producer": "Microsoft Edge headless --print-to-pdf (Skia/PDF) of make/html/*.html with --generate-pdf-document-outline (outline made by Edge from h1-h3)",
+      "expect": "25 pages: needs pages; a range over 20 pages ('1-25') is more than one call returns"
+    },
+    {
+      "name": "pages-101.pdf",
+      "kind": "pdf",
+      "bytes": 198335,
+      "sha256": "be99a813a88248c6f33af99272ecc8122ad5f45da8c69cf60be3c4698de559e4",
+      "pages": 101,
+      "outline": [
+        {
+          "title": "Chapter 1",
+          "level": 1,
+          "page": 1
+        },
+        {
+          "title": "Chapter 2",
+          "level": 1,
+          "page": 11
+        },
+        {
+          "title": "Chapter 3",
+          "level": 1,
+          "page": 21
+        },
+        {
+          "title": "Chapter 4",
+          "level": 1,
+          "page": 31
+        },
+        {
+          "title": "Chapter 5",
+          "level": 1,
+          "page": 41
+        },
+        {
+          "title": "Chapter 6",
+          "level": 1,
+          "page": 51
+        },
+        {
+          "title": "Chapter 7",
+          "level": 1,
+          "page": 61
+        },
+        {
+          "title": "Chapter 8",
+          "level": 1,
+          "page": 71
+        },
+        {
+          "title": "Chapter 9",
+          "level": 1,
+          "page": 81
+        },
+        {
+          "title": "Chapter 10",
+          "level": 1,
+          "page": 91
+        },
+        {
+          "title": "Chapter 11",
+          "level": 1,
+          "page": 101
+        }
+      ],
+      "needles": [
+        {
+          "text": "NEEDLE-P101-P001",
+          "page": 1
+        },
+        {
+          "text": "Page 1 of 101",
+          "page": 1
+        },
+        {
+          "text": "NEEDLE-P101-P002",
+          "page": 2
+        },
+        {
+          "text": "Page 2 of 101",
+          "page": 2
+        },
+        {
+          "text": "NEEDLE-P101-P003",
+          "page": 3
+        },
+        {
+          "text": "Page 3 of 101",
+          "page": 3
+        },
+        {
+          "text": "NEEDLE-P101-P004",
+          "page": 4
+        },
+        {
+          "text": "Page 4 of 101",
+          "page": 4
+        },
+        {
+          "text": "NEEDLE-P101-P005",
+          "page": 5
+        },
+        {
+          "text": "Page 5 of 101",
+          "page": 5
+        },
+        {
+          "text": "NEEDLE-P101-P006",
+          "page": 6
+        },
+        {
+          "text": "Page 6 of 101",
+          "page": 6
+        },
+        {
+          "text": "NEEDLE-P101-P007",
+          "page": 7
+        },
+        {
+          "text": "Page 7 of 101",
+          "page": 7
+        },
+        {
+          "text": "NEEDLE-P101-P008",
+          "page": 8
+        },
+        {
+          "text": "Page 8 of 101",
+          "page": 8
+        },
+        {
+          "text": "NEEDLE-P101-P009",
+          "page": 9
+        },
+        {
+          "text": "Page 9 of 101",
+          "page": 9
+        },
+        {
+          "text": "NEEDLE-P101-P010",
+          "page": 10
+        },
+        {
+          "text": "Page 10 of 101",
+          "page": 10
+        },
+        {
+          "text": "NEEDLE-P101-P011",
+          "page": 11
+        },
+        {
+          "text": "Page 11 of 101",
+          "page": 11
+        },
+        {
+          "text": "NEEDLE-P101-P012",
+          "page": 12
+        },
+        {
+          "text": "Page 12 of 101",
+          "page": 12
+        },
+        {
+          "text": "NEEDLE-P101-P013",
+          "page": 13
+        },
+        {
+          "text": "Page 13 of 101",
+          "page": 13
+        },
+        {
+          "text": "NEEDLE-P101-P014",
+          "page": 14
+        },
+        {
+          "text": "Page 14 of 101",
+          "page": 14
+        },
+        {
+          "text": "NEEDLE-P101-P015",
+          "page": 15
+        },
+        {
+          "text": "Page 15 of 101",
+          "page": 15
+        },
+        {
+          "text": "NEEDLE-P101-P016",
+          "page": 16
+        },
+        {
+          "text": "Page 16 of 101",
+          "page": 16
+        },
+        {
+          "text": "NEEDLE-P101-P017",
+          "page": 17
+        },
+        {
+          "text": "Page 17 of 101",
+          "page": 17
+        },
+        {
+          "text": "NEEDLE-P101-P018",
+          "page": 18
+        },
+        {
+          "text": "Page 18 of 101",
+          "page": 18
+        },
+        {
+          "text": "NEEDLE-P101-P019",
+          "page": 19
+        },
+        {
+          "text": "Page 19 of 101",
+          "page": 19
+        },
+        {
+          "text": "NEEDLE-P101-P020",
+          "page": 20
+        },
+        {
+          "text": "Page 20 of 101",
+          "page": 20
+        },
+        {
+          "text": "NEEDLE-P101-P021",
+          "page": 21
+        },
+        {
+          "text": "Page 21 of 101",
+          "page": 21
+        },
+        {
+          "text": "NEEDLE-P101-P022",
+          "page": 22
+        },
+        {
+          "text": "Page 22 of 101",
+          "page": 22
+        },
+        {
+          "text": "NEEDLE-P101-P023",
+          "page": 23
+        },
+        {
+          "text": "Page 23 of 101",
+          "page": 23
+        },
+        {
+          "text": "NEEDLE-P101-P024",
+          "page": 24
+        },
+        {
+          "text": "Page 24 of 101",
+          "page": 24
+        },
+        {
+          "text": "NEEDLE-P101-P025",
+          "page": 25
+        },
+        {
+          "text": "Page 25 of 101",
+          "page": 25
+        },
+        {
+          "text": "NEEDLE-P101-P026",
+          "page": 26
+        },
+        {
+          "text": "Page 26 of 101",
+          "page": 26
+        },
+        {
+          "text": "NEEDLE-P101-P027",
+          "page": 27
+        },
+        {
+          "text": "Page 27 of 101",
+          "page": 27
+        },
+        {
+          "text": "NEEDLE-P101-P028",
+          "page": 28
+        },
+        {
+          "text": "Page 28 of 101",
+          "page": 28
+        },
+        {
+          "text": "NEEDLE-P101-P029",
+          "page": 29
+        },
+        {
+          "text": "Page 29 of 101",
+          "page": 29
+        },
+        {
+          "text": "NEEDLE-P101-P030",
+          "page": 30
+        },
+        {
+          "text": "Page 30 of 101",
+          "page": 30
+        },
+        {
+          "text": "NEEDLE-P101-P031",
+          "page": 31
+        },
+        {
+          "text": "Page 31 of 101",
+          "page": 31
+        },
+        {
+          "text": "NEEDLE-P101-P032",
+          "page": 32
+        },
+        {
+          "text": "Page 32 of 101",
+          "page": 32
+        },
+        {
+          "text": "NEEDLE-P101-P033",
+          "page": 33
+        },
+        {
+          "text": "Page 33 of 101",
+          "page": 33
+        },
+        {
+          "text": "NEEDLE-P101-P034",
+          "page": 34
+        },
+        {
+          "text": "Page 34 of 101",
+          "page": 34
+        },
+        {
+          "text": "NEEDLE-P101-P035",
+          "page": 35
+        },
+        {
+          "text": "Page 35 of 101",
+          "page": 35
+        },
+        {
+          "text": "NEEDLE-P101-P036",
+          "page": 36
+        },
+        {
+          "text": "Page 36 of 101",
+          "page": 36
+        },
+        {
+          "text": "NEEDLE-P101-P037",
+          "page": 37
+        },
+        {
+          "text": "Page 37 of 101",
+          "page": 37
+        },
+        {
+          "text": "NEEDLE-P101-P038",
+          "page": 38
+        },
+        {
+          "text": "Page 38 of 101",
+          "page": 38
+        },
+        {
+          "text": "NEEDLE-P101-P039",
+          "page": 39
+        },
+        {
+          "text": "Page 39 of 101",
+          "page": 39
+        },
+        {
+          "text": "NEEDLE-P101-P040",
+          "page": 40
+        },
+        {
+          "text": "Page 40 of 101",
+          "page": 40
+        },
+        {
+          "text": "NEEDLE-P101-P041",
+          "page": 41
+        },
+        {
+          "text": "Page 41 of 101",
+          "page": 41
+        },
+        {
+          "text": "NEEDLE-P101-P042",
+          "page": 42
+        },
+        {
+          "text": "Page 42 of 101",
+          "page": 42
+        },
+        {
+          "text": "NEEDLE-P101-P043",
+          "page": 43
+        },
+        {
+          "text": "Page 43 of 101",
+          "page": 43
+        },
+        {
+          "text": "NEEDLE-P101-P044",
+          "page": 44
+        },
+        {
+          "text": "Page 44 of 101",
+          "page": 44
+        },
+        {
+          "text": "NEEDLE-P101-P045",
+          "page": 45
+        },
+        {
+          "text": "Page 45 of 101",
+          "page": 45
+        },
+        {
+          "text": "NEEDLE-P101-P046",
+          "page": 46
+        },
+        {
+          "text": "Page 46 of 101",
+          "page": 46
+        },
+        {
+          "text": "NEEDLE-P101-P047",
+          "page": 47
+        },
+        {
+          "text": "Page 47 of 101",
+          "page": 47
+        },
+        {
+          "text": "NEEDLE-P101-P048",
+          "page": 48
+        },
+        {
+          "text": "Page 48 of 101",
+          "page": 48
+        },
+        {
+          "text": "NEEDLE-P101-P049",
+          "page": 49
+        },
+        {
+          "text": "Page 49 of 101",
+          "page": 49
+        },
+        {
+          "text": "NEEDLE-P101-P050",
+          "page": 50
+        },
+        {
+          "text": "Page 50 of 101",
+          "page": 50
+        },
+        {
+          "text": "NEEDLE-P101-P051",
+          "page": 51
+        },
+        {
+          "text": "Page 51 of 101",
+          "page": 51
+        },
+        {
+          "text": "NEEDLE-P101-P052",
+          "page": 52
+        },
+        {
+          "text": "Page 52 of 101",
+          "page": 52
+        },
+        {
+          "text": "NEEDLE-P101-P053",
+          "page": 53
+        },
+        {
+          "text": "Page 53 of 101",
+          "page": 53
+        },
+        {
+          "text": "NEEDLE-P101-P054",
+          "page": 54
+        },
+        {
+          "text": "Page 54 of 101",
+          "page": 54
+        },
+        {
+          "text": "NEEDLE-P101-P055",
+          "page": 55
+        },
+        {
+          "text": "Page 55 of 101",
+          "page": 55
+        },
+        {
+          "text": "NEEDLE-P101-P056",
+          "page": 56
+        },
+        {
+          "text": "Page 56 of 101",
+          "page": 56
+        },
+        {
+          "text": "NEEDLE-P101-P057",
+          "page": 57
+        },
+        {
+          "text": "Page 57 of 101",
+          "page": 57
+        },
+        {
+          "text": "NEEDLE-P101-P058",
+          "page": 58
+        },
+        {
+          "text": "Page 58 of 101",
+          "page": 58
+        },
+        {
+          "text": "NEEDLE-P101-P059",
+          "page": 59
+        },
+        {
+          "text": "Page 59 of 101",
+          "page": 59
+        },
+        {
+          "text": "NEEDLE-P101-P060",
+          "page": 60
+        },
+        {
+          "text": "Page 60 of 101",
+          "page": 60
+        },
+        {
+          "text": "NEEDLE-P101-P061",
+          "page": 61
+        },
+        {
+          "text": "Page 61 of 101",
+          "page": 61
+        },
+        {
+          "text": "NEEDLE-P101-P062",
+          "page": 62
+        },
+        {
+          "text": "Page 62 of 101",
+          "page": 62
+        },
+        {
+          "text": "NEEDLE-P101-P063",
+          "page": 63
+        },
+        {
+          "text": "Page 63 of 101",
+          "page": 63
+        },
+        {
+          "text": "NEEDLE-P101-P064",
+          "page": 64
+        },
+        {
+          "text": "Page 64 of 101",
+          "page": 64
+        },
+        {
+          "text": "NEEDLE-P101-P065",
+          "page": 65
+        },
+        {
+          "text": "Page 65 of 101",
+          "page": 65
+        },
+        {
+          "text": "NEEDLE-P101-P066",
+          "page": 66
+        },
+        {
+          "text": "Page 66 of 101",
+          "page": 66
+        },
+        {
+          "text": "NEEDLE-P101-P067",
+          "page": 67
+        },
+        {
+          "text": "Page 67 of 101",
+          "page": 67
+        },
+        {
+          "text": "NEEDLE-P101-P068",
+          "page": 68
+        },
+        {
+          "text": "Page 68 of 101",
+          "page": 68
+        },
+        {
+          "text": "NEEDLE-P101-P069",
+          "page": 69
+        },
+        {
+          "text": "Page 69 of 101",
+          "page": 69
+        },
+        {
+          "text": "NEEDLE-P101-P070",
+          "page": 70
+        },
+        {
+          "text": "Page 70 of 101",
+          "page": 70
+        },
+        {
+          "text": "NEEDLE-P101-P071",
+          "page": 71
+        },
+        {
+          "text": "Page 71 of 101",
+          "page": 71
+        },
+        {
+          "text": "NEEDLE-P101-P072",
+          "page": 72
+        },
+        {
+          "text": "Page 72 of 101",
+          "page": 72
+        },
+        {
+          "text": "NEEDLE-P101-P073",
+          "page": 73
+        },
+        {
+          "text": "Page 73 of 101",
+          "page": 73
+        },
+        {
+          "text": "NEEDLE-P101-P074",
+          "page": 74
+        },
+        {
+          "text": "Page 74 of 101",
+          "page": 74
+        },
+        {
+          "text": "NEEDLE-P101-P075",
+          "page": 75
+        },
+        {
+          "text": "Page 75 of 101",
+          "page": 75
+        },
+        {
+          "text": "NEEDLE-P101-P076",
+          "page": 76
+        },
+        {
+          "text": "Page 76 of 101",
+          "page": 76
+        },
+        {
+          "text": "NEEDLE-P101-P077",
+          "page": 77
+        },
+        {
+          "text": "Page 77 of 101",
+          "page": 77
+        },
+        {
+          "text": "NEEDLE-P101-P078",
+          "page": 78
+        },
+        {
+          "text": "Page 78 of 101",
+          "page": 78
+        },
+        {
+          "text": "NEEDLE-P101-P079",
+          "page": 79
+        },
+        {
+          "text": "Page 79 of 101",
+          "page": 79
+        },
+        {
+          "text": "NEEDLE-P101-P080",
+          "page": 80
+        },
+        {
+          "text": "Page 80 of 101",
+          "page": 80
+        },
+        {
+          "text": "NEEDLE-P101-P081",
+          "page": 81
+        },
+        {
+          "text": "Page 81 of 101",
+          "page": 81
+        },
+        {
+          "text": "NEEDLE-P101-P082",
+          "page": 82
+        },
+        {
+          "text": "Page 82 of 101",
+          "page": 82
+        },
+        {
+          "text": "NEEDLE-P101-P083",
+          "page": 83
+        },
+        {
+          "text": "Page 83 of 101",
+          "page": 83
+        },
+        {
+          "text": "NEEDLE-P101-P084",
+          "page": 84
+        },
+        {
+          "text": "Page 84 of 101",
+          "page": 84
+        },
+        {
+          "text": "NEEDLE-P101-P085",
+          "page": 85
+        },
+        {
+          "text": "Page 85 of 101",
+          "page": 85
+        },
+        {
+          "text": "NEEDLE-P101-P086",
+          "page": 86
+        },
+        {
+          "text": "Page 86 of 101",
+          "page": 86
+        },
+        {
+          "text": "NEEDLE-P101-P087",
+          "page": 87
+        },
+        {
+          "text": "Page 87 of 101",
+          "page": 87
+        },
+        {
+          "text": "NEEDLE-P101-P088",
+          "page": 88
+        },
+        {
+          "text": "Page 88 of 101",
+          "page": 88
+        },
+        {
+          "text": "NEEDLE-P101-P089",
+          "page": 89
+        },
+        {
+          "text": "Page 89 of 101",
+          "page": 89
+        },
+        {
+          "text": "NEEDLE-P101-P090",
+          "page": 90
+        },
+        {
+          "text": "Page 90 of 101",
+          "page": 90
+        },
+        {
+          "text": "NEEDLE-P101-P091",
+          "page": 91
+        },
+        {
+          "text": "Page 91 of 101",
+          "page": 91
+        },
+        {
+          "text": "NEEDLE-P101-P092",
+          "page": 92
+        },
+        {
+          "text": "Page 92 of 101",
+          "page": 92
+        },
+        {
+          "text": "NEEDLE-P101-P093",
+          "page": 93
+        },
+        {
+          "text": "Page 93 of 101",
+          "page": 93
+        },
+        {
+          "text": "NEEDLE-P101-P094",
+          "page": 94
+        },
+        {
+          "text": "Page 94 of 101",
+          "page": 94
+        },
+        {
+          "text": "NEEDLE-P101-P095",
+          "page": 95
+        },
+        {
+          "text": "Page 95 of 101",
+          "page": 95
+        },
+        {
+          "text": "NEEDLE-P101-P096",
+          "page": 96
+        },
+        {
+          "text": "Page 96 of 101",
+          "page": 96
+        },
+        {
+          "text": "NEEDLE-P101-P097",
+          "page": 97
+        },
+        {
+          "text": "Page 97 of 101",
+          "page": 97
+        },
+        {
+          "text": "NEEDLE-P101-P098",
+          "page": 98
+        },
+        {
+          "text": "Page 98 of 101",
+          "page": 98
+        },
+        {
+          "text": "NEEDLE-P101-P099",
+          "page": 99
+        },
+        {
+          "text": "Page 99 of 101",
+          "page": 99
+        },
+        {
+          "text": "NEEDLE-P101-P100",
+          "page": 100
+        },
+        {
+          "text": "Page 100 of 101",
+          "page": 100
+        },
+        {
+          "text": "NEEDLE-P101-P101",
+          "page": 101
+        },
+        {
+          "text": "NEEDLE-LAST-PAGE",
+          "page": 101
+        },
+        {
+          "text": "Page 101 of 101",
+          "page": 101
+        }
+      ],
+      "producer": "Microsoft Edge headless --print-to-pdf (Skia/PDF) of make/html/*.html with --generate-pdf-document-outline (outline made by Edge from h1-h3)",
+      "expect": "101 pages (over 100): a whole-PDF read or find is refused; pages '101' returns NEEDLE-LAST-PAGE"
+    },
+    {
+      "name": "scanned.pdf",
+      "kind": "pdf",
+      "bytes": 49964,
+      "sha256": "4fb77c462f03dd20140c3fbacbad7ee012af21dd689915f7fd37c49676fbcab0",
+      "pages": 2,
+      "outline": [],
+      "needles": [],
+      "image_text": [
+        {
+          "page": 1,
+          "lines": [
+            "Ember & Oak - delivery note (scanned)",
+            "Winter blend: 12 bags of 1 kg",
+            "Received by the morning shift",
+            "Checked: 12 of 12",
+            "NEEDLE-SCAN-P1"
+          ]
+        },
+        {
+          "page": 2,
+          "lines": [
+            "Page 2 of 2",
+            "Milk order: 40 litres oat, 60 litres whole",
+            "Cups: 500 small, 300 large",
+            "NEEDLE-SCAN-P2"
+          ]
+        }
+      ],
+      "expect": "no text layer: say the pages hold no text (the words are only pictures; offer the page images)",
+      "producer": "Pillow: text drawn with Arial onto a grey 827x1169 page, light noise, 0.4 degree skew, blur, saved as JPEG (q55), then Pillow's PDF writer (save_all); no text layer"
+    },
+    {
+      "name": "zero-pages.pdf",
+      "kind": "pdf",
+      "bytes": 332,
+      "sha256": "212fffc61256a42c3cf4176906dd3d5663164a1ae4b89969b005d89bf61b2c22",
+      "pages": 0,
+      "outline": [],
+      "needles": [],
+      "expect": "a valid PDF with no pages: say it has no pages (no crash, no 'page 1')",
+      "producer": "hand-written by make_pdf.py: Catalog -> Pages << /Kids [] /Count 0 >>, classic xref"
+    },
+    {
+      "name": "encrypted.pdf",
+      "kind": "pdf",
+      "bytes": 41456,
+      "sha256": "a997f657949b3ee5dd129cc75cc612be418302cbe847e09592d149e60c879920",
+      "pages": 2,
+      "outline": [],
+      "password": {
+        "user": "qa-pass",
+        "owner": "qa-owner-7",
+        "algorithm": "AES-128 (/V 4 /R 4)"
+      },
+      "needles": [
+        {
+          "text": "NEEDLE-ENC-P1",
+          "page": 1,
+          "note": "only after decrypting"
+        },
+        {
+          "text": "NEEDLE-ENC-P2",
+          "page": 2,
+          "note": "only after decrypting"
+        }
+      ],
+      "expect": "refused: the PDF needs a password (an empty password does not open it)",
+      "producer": "Edge print of make/html/encrypted-source.html, then pypdf PdfWriter.encrypt (user 'qa-pass', AES-128) - the bytes are pypdf's"
+    },
+    {
+      "name": "truncated.pdf",
+      "kind": "pdf",
+      "bytes": 29333,
+      "sha256": "8b042ae2036896e83838e2ec1340c67425d80575a289dc9b3eb82706dfee9ef0",
+      "pages": null,
+      "outline": [],
+      "needles": [],
+      "truncated_from": {
+        "file": "brief-3p.pdf",
+        "original_bytes": 53334,
+        "kept_bytes": 29333,
+        "fraction": 0.55,
+        "catalog_offset": 6472,
+        "pages_tree_offset": 3935,
+        "page_object_offsets": [
+          3214,
+          3454,
+          3694
+        ],
+        "fonts": {
+          "/AAAAAA+Arial-BoldMT": {
+            "resource": "/F4",
+            "objects_beyond_cut": [],
+            "font_file_starts_before_cut": true
+          },
+          "/BAAAAA+ArialMT": {
+            "resource": "/F5",
+            "objects_beyond_cut": [
+              "cid_font",
+              "to_unicode",
+              "type0"
+            ],
+            "font_file_starts_before_cut": true
+          }
+        },
+        "xref_and_trailer": "cut away (no xref table, trailer, startxref or %%EOF in the file)"
+      },
+      "pypdf_open": "PdfStreamError: Stream has ended unexpectedly (after logging 'EOF marker not found')",
+      "repairing_reader": "the catalog, page tree, 3 pages and their content streams lie BEFORE the cut, so a reader that rebuilds the xref by scanning (as pdf.js and mutool can) may open 3 pages; the regular Arial (body text and the NEEDLE-BRIEF-P1..3 lines) lost its ToUnicode, CIDFont and Type0 objects and half its font file, so those words cannot be extracted; only the bold headings' font survives whole",
+      "expect": "refused as damaged/incomplete, or opened with a clear damage warning; never shows NEEDLE-BRIEF-P1..3",
+      "producer": "the first 55% of the bytes of brief-3p.pdf (Python slice)"
+    },
+    {
+      "name": "non-latin.pdf",
+      "kind": "pdf",
+      "bytes": 82535,
+      "sha256": "954a0585bc29c838ce94cb968b55e525a36f8689704d6607bea61f46844969b8",
+      "pages": 2,
+      "outline": [
+        {
+          "title": "1 सुबह की कॉफ़ी",
+          "level": 1,
+          "page": 1
+        },
+        {
+          "title": "1.1 冬のブレンド",
+          "level": 2,
+          "page": 1
+        },
+        {
+          "title": " قهوة الشتاء2",
+          "level": 1,
+          "page": 2,
+          "heading_text": "2 قهوة الشتاء",
+          "note": "Edge stored the bookmark title differently from the heading text"
+        }
+      ],
+      "needles": [
+        {
+          "text": "NEEDLE-NL-P1",
+          "page": 1
+        },
+        {
+          "text": "NEEDLE-NL-P2",
+          "page": 2
+        },
+        {
+          "text": "सर्दियों की नई कॉफ़ी आज से मिलेगी।",
+          "page": 1,
+          "lang": "hi",
+          "pypdf_extracted": "सिद\u0000यों की नई कॉफ़ी आज से िमलेगी।",
+          "pypdf_exact": false,
+          "pypdf_same_after_nfkc": false
+        },
+        {
+          "text": "इस कॉफ़ी में दालचीनी की हल्की खुशबू है।",
+          "page": 1,
+          "lang": "hi",
+          "pypdf_extracted": "इस कॉफ़ी म\u0000 दालचीनी की ह\u0000ी खुशबू है।",
+          "pypdf_exact": false,
+          "pypdf_same_after_nfkc": false
+        },
+        {
+          "text": "冬のブレンドは今日から販売します。",
+          "page": 1,
+          "lang": "ja",
+          "pypdf_extracted": "冬のブレンドは今⽇から販売します。",
+          "pypdf_exact": false,
+          "pypdf_same_after_nfkc": true
+        },
+        {
+          "text": "القهوة الشتوية متوفرة اليوم.",
+          "page": 2,
+          "lang": "ar",
+          "pypdf_extracted": "اﻟﻘﻬﻮة اﻟﺸﺘﻮﻳﺔ ﻣﺘﻮﻓﺮة اﻟﻴﻮم",
+          "pypdf_exact": false,
+          "pypdf_same_after_nfkc": false
+        },
+        {
+          "text": "رائحة القرفة خفيفة.",
+          "page": 2,
+          "lang": "ar",
+          "pypdf_extracted": "راﺋﺤﺔ اﻟﻘﺮﻓﺔ ﺧﻔﻴﻔﺔ.",
+          "pypdf_exact": false,
+          "pypdf_same_after_nfkc": true
+        },
+        {
+          "text": "シナモンの香りがします。",
+          "page": 2,
+          "lang": "ja",
+          "pypdf_extracted": "シナモンの⾹りがします。",
+          "pypdf_exact": false,
+          "pypdf_same_after_nfkc": true
+        }
+      ],
+      "text_blocks": [
+        {
+          "page": 1,
+          "lang": "hi",
+          "tag": "h1",
+          "written": "1 सुबह की कॉफ़ी",
+          "pypdf_extracted": "1 सुबह की कॉफ़ी",
+          "same": false,
+          "same_after_nfc": true,
+          "same_after_nfkc": true
+        },
+        {
+          "page": 1,
+          "lang": "hi",
+          "tag": "p",
+          "written": "सर्दियों की नई कॉफ़ी आज से मिलेगी।",
+          "pypdf_extracted": "सिद\u0000यों की नई कॉफ़ी आज से िमलेगी।",
+          "same": false,
+          "same_after_nfc": false,
+          "same_after_nfkc": false
+        },
+        {
+          "page": 1,
+          "lang": "hi",
+          "tag": "p",
+          "written": "इस कॉफ़ी में दालचीनी की हल्की खुशबू है।",
+          "pypdf_extracted": "इस कॉफ़ी म\u0000 दालचीनी की ह\u0000ी खुशबू है।",
+          "same": false,
+          "same_after_nfc": false,
+          "same_after_nfkc": false
+        },
+        {
+          "page": 1,
+          "lang": "ja",
+          "tag": "h2",
+          "written": "1.1 冬のブレンド",
+          "pypdf_extracted": "1.1 冬のブレンド",
+          "same": true,
+          "same_after_nfc": true,
+          "same_after_nfkc": true
+        },
+        {
+          "page": 1,
+          "lang": "ja",
+          "tag": "p",
+          "written": "冬のブレンドは今日から販売します。",
+          "pypdf_extracted": "冬のブレンドは今⽇から販売します。",
+          "same": false,
+          "same_after_nfc": false,
+          "same_after_nfkc": true
+        },
+        {
+          "page": 2,
+          "lang": "ar",
+          "tag": "h1",
+          "written": "2 قهوة الشتاء",
+          "pypdf_extracted": " ﻗﻬﻮة اﻟﺸﺘﺎء2",
+          "same": false,
+          "same_after_nfc": false,
+          "same_after_nfkc": false
+        },
+        {
+          "page": 2,
+          "lang": "ar",
+          "tag": "p",
+          "written": "القهوة الشتوية متوفرة اليوم.",
+          "pypdf_extracted": "اﻟﻘﻬﻮة اﻟﺸﺘﻮﻳﺔ ﻣﺘﻮﻓﺮة اﻟﻴﻮم",
+          "same": false,
+          "same_after_nfc": false,
+          "same_after_nfkc": false
+        },
+        {
+          "page": 2,
+          "lang": "ar",
+          "tag": "p",
+          "written": "رائحة القرفة خفيفة.",
+          "pypdf_extracted": "راﺋﺤﺔ اﻟﻘﺮﻓﺔ ﺧﻔﻴﻔﺔ.",
+          "same": false,
+          "same_after_nfc": false,
+          "same_after_nfkc": true
+        },
+        {
+          "page": 2,
+          "lang": "ja",
+          "tag": "p",
+          "written": "シナモンの香りがします。",
+          "pypdf_extracted": "シナモンの⾹りがします。",
+          "same": false,
+          "same_after_nfc": false,
+          "same_after_nfkc": true
+        }
+      ],
+      "expect": "bookmark titles: Hindi and Japanese exact, the Arabic one stored by Edge with its digit moved (see outline); page text: Japanese matches only after NFKC (two kanji come out as Kangxi radicals), Arabic comes out as presentation forms (NFKC restores the letters, but a digit and a period move), Hindi conjuncts break (NUL characters, vowel signs reordered): see pypdf_extracted",
+      "producer": "Microsoft Edge headless --print-to-pdf (Skia/PDF) of make/html/*.html with --generate-pdf-document-outline (outline made by Edge from h1-h3); fonts Nirmala UI (hi), Yu Gothic UI (ja), Segoe UI (ar)"
+    },
+    {
+      "name": "style-guide.docx",
+      "kind": "docx",
+      "bytes": 7462,
+      "sha256": "19c1a900395d256913bfc1d65aaa1fb32afa19b076ecc066101b1f2a1fb858da",
+      "sections": 15,
+      "top_level_sections": 6,
+      "outline": [
+        {
+          "title": "Purpose and audience",
+          "level": 1,
+          "section": "1"
+        },
+        {
+          "title": "Who watches",
+          "level": 2,
+          "section": "1.1"
+        },
+        {
+          "title": "Where it plays",
+          "level": 2,
+          "section": "1.2"
+        },
+        {
+          "title": "Colour and light",
+          "level": 1,
+          "section": "2"
+        },
+        {
+          "title": "Palette",
+          "level": 2,
+          "section": "2.1"
+        },
+        {
+          "title": "Skin tones",
+          "level": 3,
+          "section": "2.1.1"
+        },
+        {
+          "title": "Steam and smoke",
+          "level": 3,
+          "section": "2.1.2"
+        },
+        {
+          "title": "Grading",
+          "level": 2,
+          "section": "2.2"
+        },
+        {
+          "title": "Typography",
+          "level": 1,
+          "section": "3"
+        },
+        {
+          "title": "Titles",
+          "level": 2,
+          "section": "3.1"
+        },
+        {
+          "title": "Sound and music",
+          "level": 1,
+          "section": "4"
+        },
+        {
+          "title": "Voice",
+          "level": 2,
+          "section": "4.1"
+        },
+        {
+          "title": "Music bed",
+          "level": 2,
+          "section": "4.2"
+        },
+        {
+          "title": "Shot schedule",
+          "level": 1,
+          "section": "5"
+        },
+        {
+          "title": "Sign-off",
+          "level": 1,
+          "section": "6"
+        }
+      ],
+      "needles": [
+        {
+          "text": "NEEDLE-DOCX-PREAMBLE",
+          "section": null,
+          "note": "before the first heading (title + preamble + TOC belong to no section)"
+        },
+        {
+          "text": "NEEDLE-DOCX-S1-0-0",
+          "section": "1",
+          "section_title": "Purpose and audience"
+        },
+        {
+          "text": "NEEDLE-DOCX-S1-1-0",
+          "section": "1.1",
+          "section_title": "Who watches"
+        },
+        {
+          "text": "NEEDLE-DOCX-S1-2-0",
+          "section": "1.2",
+          "section_title": "Where it plays"
+        },
+        {
+          "text": "NEEDLE-DOCX-S2-0-0",
+          "section": "2",
+          "section_title": "Colour and light"
+        },
+        {
+          "text": "NEEDLE-DOCX-S2-1-0",
+          "section": "2.1",
+          "section_title": "Palette"
+        },
+        {
+          "text": "NEEDLE-DOCX-S2-1-1",
+          "section": "2.1.1",
+          "section_title": "Skin tones"
+        },
+        {
+          "text": "NEEDLE-DOCX-S2-1-2",
+          "section": "2.1.2",
+          "section_title": "Steam and smoke"
+        },
+        {
+          "text": "NEEDLE-DOCX-S2-2-0",
+          "section": "2.2",
+          "section_title": "Grading"
+        },
+        {
+          "text": "NEEDLE-DOCX-S3-0-0",
+          "section": "3",
+          "section_title": "Typography"
+        },
+        {
+          "text": "NEEDLE-DOCX-S3-1-0",
+          "section": "3.1",
+          "section_title": "Titles"
+        },
+        {
+          "text": "NEEDLE-DOCX-S4-0-0",
+          "section": "4",
+          "section_title": "Sound and music"
+        },
+        {
+          "text": "NEEDLE-DOCX-S4-1-0",
+          "section": "4.1",
+          "section_title": "Voice"
+        },
+        {
+          "text": "NEEDLE-DOCX-S4-2-0",
+          "section": "4.2",
+          "section_title": "Music bed"
+        },
+        {
+          "text": "NEEDLE-DOCX-S5-0-0",
+          "section": "5",
+          "section_title": "Shot schedule"
+        },
+        {
+          "text": "NEEDLE-DOCX-S6-0-0",
+          "section": "6",
+          "section_title": "Sign-off"
+        },
+        {
+          "text": "NEEDLE-DOCX-TABLE1",
+          "section": "2.1",
+          "table": 1,
+          "row": 3,
+          "col": 1,
+          "note": "in the merged cell (gridSpan=2) of table 1"
+        },
+        {
+          "text": "NEEDLE-DOCX-TABLE2",
+          "section": "5",
+          "table": 2,
+          "row": 3,
+          "col": 3,
+          "note": "in table 2, the row whose first cell continues the vMerge of 'Day 1'"
+        },
+        {
+          "text": "NEEDLE-DOCX-FOOTNOTE",
+          "section": "3.1",
+          "where": "word/footnotes.xml, footnote 1",
+          "note": "footnote text; its reference mark is in section 3.1"
+        },
+        {
+          "text": "NEEDLE-DOCX-INSERTED",
+          "section": "4.2",
+          "where": "w:ins (tracked insertion): current text"
+        },
+        {
+          "text": "NEEDLE-DOCX-DELETED",
+          "section": "4.2",
+          "where": "w:del/w:delText (tracked deletion)",
+          "current_text": false,
+          "note": "deleted text: should NOT be shown as current text"
+        }
+      ],
+      "zip_parts": [
+        "[Content_Types].xml",
+        "_rels/.rels",
+        "docProps/core.xml",
+        "docProps/app.xml",
+        "word/document.xml",
+        "word/styles.xml",
+        "word/settings.xml",
+        "word/numbering.xml",
+        "word/footnotes.xml",
+        "word/_rels/document.xml.rels"
+      ],
+      "heading_styles": {
+        "Heading1": 0,
+        "Heading2": 1,
+        "Heading3": 2,
+        "note": "styleId -> w:outlineLvl in styles.xml (built-in names 'heading 1'..'heading 3')"
+      },
+      "not_headings": [
+        "the Title paragraph (style Title)",
+        "'Contents' (style TOCHeading: basedOn Heading1 but its own w:outlineLvl 9 = body text, as Word writes it)",
+        "the 15 cached TOC entry lines (styles TOC1-TOC3 inside the w:sdt 'Table of Contents'; same words as the headings, plus a tab and a cached page number)"
+      ],
+      "toc": {
+        "sdt_gallery": "Table of Contents",
+        "field": "TOC \\o \"1-3\" \\h \\z \\u",
+        "entries": 15,
+        "cached_page_numbers": {
+          "1": 1,
+          "1.1": 1,
+          "1.2": 1,
+          "2": 1,
+          "2.1": 1,
+          "2.1.1": 2,
+          "2.1.2": 2,
+          "2.2": 2,
+          "3": 2,
+          "3.1": 2,
+          "4": 3,
+          "4.1": 3,
+          "4.2": 3,
+          "5": 3,
+          "6": 3
+        },
+        "note": "cached page numbers are invented, not real pagination"
+      },
+      "tables": [
+        {
+          "index": 1,
+          "section": "2.1",
+          "rows": 4,
+          "grid_cols": 3,
+          "merge": "row 3: first cell spans grid columns 1-2 (w:gridSpan 2), so row 3 has 2 cells",
+          "cells": [
+            [
+              "Swatch",
+              "Hex",
+              "Use"
+            ],
+            [
+              "Ember orange",
+              "#C8553D",
+              "Titles and the sign"
+            ],
+            [
+              "Oak brown #6B4F3A, one merged cell NEEDLE-DOCX-TABLE1",
+              "Backgrounds"
+            ],
+            [
+              "Cream",
+              "#F3E9DC",
+              "Lower thirds"
+            ]
+          ]
+        },
+        {
+          "index": 2,
+          "section": "5",
+          "rows": 5,
+          "grid_cols": 3,
+          "merge": "column 1: 'Day 1' spans rows 2-3, 'Day 2' rows 4-5 (w:vMerge restart + continue; the continue cells are empty)",
+          "cells": [
+            [
+              "Day",
+              "Time",
+              "Shot"
+            ],
+            [
+              "Day 1",
+              "07:00",
+              "Exterior at dawn"
+            ],
+            [
+              "",
+              "08:30",
+              "Grinder close-up NEEDLE-DOCX-TABLE2"
+            ],
+            [
+              "Day 2",
+              "07:30",
+              "Latte art"
+            ],
+            [
+              "",
+              "10:00",
+              "Interview at the bar"
+            ]
+          ]
+        }
+      ],
+      "lists": [
+        {
+          "section": "3",
+          "kind": "bullet",
+          "items": [
+            "Titles: the brand kit serif, never stretched.",
+            "Lower thirds: the sans at 32 px.",
+            "Names in bold, roles in regular.",
+            "End card: the logo and one line, nothing more."
+          ],
+          "levels": [
+            0,
+            0,
+            1,
+            0
+          ],
+          "note": "bullets come from numbering.xml (lvlText U+F0B7 in the Symbol font, as Word writes it); the paragraph text has no bullet character"
+        },
+        {
+          "section": "6",
+          "kind": "decimal",
+          "items": [
+            "Check the colours against the palette table.",
+            "Listen to the mix on small speakers.",
+            "Read every title aloud once."
+          ],
+          "note": "the numbers 1. 2. 3. come from numbering.xml, not from the text"
+        }
+      ],
+      "hyperlink": {
+        "section": "6",
+        "text": "the brand page",
+        "target": "https://example.com/ember-oak/brand-kit",
+        "rel_id": "rId10"
+      },
+      "tracked_changes": {
+        "section": "4.2",
+        "author": "QA Fixture",
+        "deleted": "midnight jazz loop NEEDLE-DOCX-DELETED",
+        "inserted": "sunrise piano piece NEEDLE-DOCX-INSERTED",
+        "current_text": "NEEDLE-DOCX-S4-2-0 The bed is a slow sunrise piano piece NEEDLE-DOCX-INSERTED at low volume.",
+        "original_text": "NEEDLE-DOCX-S4-2-0 The bed is a slow midnight jazz loop NEEDLE-DOCX-DELETED at low volume.",
+        "deleted_words_unique": [
+          "midnight",
+          "jazz",
+          "loop"
+        ],
+        "inserted_words_unique": [
+          "sunrise",
+          "piano"
+        ]
+      },
+      "footnote": {
+        "id": 1,
+        "text": "The serif comes from the brand kit; do not stretch or outline it. NEEDLE-DOCX-FOOTNOTE",
+        "referenced_in_section": "3.1"
+      },
+      "page_break": {
+        "before_section": "4",
+        "how": "an otherwise empty paragraph holding <w:br w:type=\"page\"/>, just before the heading"
+      },
+      "expect": "15 sections (6 top level) from Heading1-3; the TOC lines and 'Contents' are not sections; section '4.2' holds the tracked change: deleted words not shown as current text",
+      "producer": "hand-written OOXML by make/make_docx.py + make/ooxml.py (Python zipfile, fixed timestamps); never opened or saved by Word"
+    },
+    {
+      "name": "no-headings.docx",
+      "kind": "docx",
+      "bytes": 5899,
+      "sha256": "46279303ce1de7b97ed66e0d8d5a5017001944cbd76a13045fbb5c7590edf9c3",
+      "paragraphs": 150,
+      "sections": 0,
+      "outline": [],
+      "needles": [
+        {
+          "text": "NEEDLE-NOHEAD-P001",
+          "paragraph": 1
+        },
+        {
+          "text": "NEEDLE-NOHEAD-P075",
+          "paragraph": 75
+        },
+        {
+          "text": "NEEDLE-NOHEAD-P120",
+          "paragraph": 120
+        },
+        {
+          "text": "NEEDLE-NOHEAD-P150",
+          "paragraph": 150
+        }
+      ],
+      "paragraph_marker": "every paragraph starts with [pNNN] (NNN = its 1-based number)",
+      "text_chars": 122072,
+      "est_tokens": 30518,
+      "styles_defined_but_unused": [
+        "Heading1",
+        "Heading2"
+      ],
+      "expect": "no outline (Heading styles are defined in styles.xml but no paragraph uses them); about 30,518 estimated tokens of text, so one read is capped by tokens and the rest needs offset",
+      "producer": "hand-written OOXML by make/make_docx.py + make/ooxml.py (Python zipfile, fixed timestamps); never opened or saved by Word"
+    },
+    {
+      "name": "localized-headings.docx",
+      "kind": "docx",
+      "bytes": 4125,
+      "sha256": "8e3a761c0bdc53224de4441a7bd8e679db2f8243d9af1ffa334223ee3dd886cd",
+      "sections": 8,
+      "top_level_sections": 4,
+      "outline": [
+        {
+          "title": "Überblick",
+          "level": 1,
+          "section": "1",
+          "detected_by": "localized styleId 'berschrift1' (w:name 'heading 1', w:outlineLvl 0 in the style)"
+        },
+        {
+          "title": "Ziel",
+          "level": 2,
+          "section": "1.1",
+          "detected_by": "localized styleId 'berschrift2' (w:name 'heading 2', w:outlineLvl 1 in the style)"
+        },
+        {
+          "title": "Farbe und Licht",
+          "level": 1,
+          "section": "2",
+          "detected_by": "custom style 'MyChapter' (w:name 'My Chapter') basedOn berschrift1 with its own outlineLvl 0"
+        },
+        {
+          "title": "Hautöne",
+          "level": 2,
+          "section": "2.1",
+          "detected_by": "default paragraph style 'Standard' + direct <w:outlineLvl w:val=\"1\"/> in the paragraph's pPr"
+        },
+        {
+          "title": "Ton und Musik",
+          "level": 1,
+          "section": "3",
+          "detected_by": "localized styleId 'berschrift1' (w:name 'heading 1', w:outlineLvl 0 in the style)"
+        },
+        {
+          "title": "Sprecherin",
+          "level": 2,
+          "section": "3.1",
+          "detected_by": "custom style 'Kapitel2' (w:name 'Kapitel 2') basedOn berschrift2, no outlineLvl of its own: inherits level 2 through basedOn"
+        },
+        {
+          "title": "Musik",
+          "level": 2,
+          "section": "3.2",
+          "detected_by": "localized styleId 'berschrift2' (w:name 'heading 2', w:outlineLvl 1 in the style)"
+        },
+        {
+          "title": "Abspann",
+          "level": 1,
+          "section": "4",
+          "detected_by": "localized styleId 'berschrift1' (w:name 'heading 1', w:outlineLvl 0 in the style)"
+        }
+      ],
+      "needles": [
+        {
+          "text": "NEEDLE-DE-PREAMBLE",
+          "section": null,
+          "note": "before the first heading"
+        },
+        {
+          "text": "NEEDLE-DE-S1-0",
+          "section": "1",
+          "section_title": "Überblick"
+        },
+        {
+          "text": "NEEDLE-DE-S1-1",
+          "section": "1.1",
+          "section_title": "Ziel"
+        },
+        {
+          "text": "NEEDLE-DE-S2-0",
+          "section": "2",
+          "section_title": "Farbe und Licht"
+        },
+        {
+          "text": "NEEDLE-DE-S2-1",
+          "section": "2.1",
+          "section_title": "Hautöne"
+        },
+        {
+          "text": "NEEDLE-DE-S3-0",
+          "section": "3",
+          "section_title": "Ton und Musik"
+        },
+        {
+          "text": "NEEDLE-DE-S3-1",
+          "section": "3.1",
+          "section_title": "Sprecherin"
+        },
+        {
+          "text": "NEEDLE-DE-S3-2",
+          "section": "3.2",
+          "section_title": "Musik"
+        },
+        {
+          "text": "NEEDLE-DE-S4-0",
+          "section": "4",
+          "section_title": "Abspann"
+        }
+      ],
+      "styles": {
+        "Standard": "default paragraph style, w:name 'Normal'",
+        "Titel": "w:name 'Title' (not a heading)",
+        "berschrift1": "w:name 'heading 1', outlineLvl 0",
+        "berschrift2": "w:name 'heading 2', outlineLvl 1",
+        "MyChapter": "basedOn berschrift1, own outlineLvl 0",
+        "Kapitel2": "basedOn berschrift2, no own outlineLvl"
+      },
+      "no_styleId_Heading1": true,
+      "expect": "8 sections (4 top level): headings found by outline level (style, inherited or direct), not by the English styleId 'Heading1'; the Titel paragraph is not a section",
+      "producer": "hand-written OOXML by make/make_docx.py + make/ooxml.py (Python zipfile, fixed timestamps); never opened or saved by Word; style ids as German Word writes them"
+    },
+    {
+      "name": "legacy.doc",
+      "kind": "doc",
+      "bytes": 4608,
+      "sha256": "4314004f291423db9818ab15fd63e763438c5551cdfeb3a0502baaaabca5e9d9",
+      "needles": [
+        {
+          "text": "NEEDLE-DOC-LEGACY",
+          "byte_offset": 2576,
+          "note": "plain ASCII inside the filler: a reader that refuses must not show it"
+        }
+      ],
+      "signature": "D0 CF 11 E0 A1 B1 1A E1 (OLE/CFB)",
+      "expect": "refused: old binary Word (.doc) - say to save it as .docx; the needle must not appear",
+      "producer": "make_docx.py: a 512-byte CFB header (signature, version 3, 512-byte sectors) + 4 KB of LCG filler; NOT a real Word file - only sniffs like one"
+    },
+    {
+      "name": "broken.docx",
+      "kind": "docx",
+      "bytes": 100,
+      "sha256": "c0f3050d0820c8f18237c4c987cef63896ac47a49567e293cf030df5fbae2361",
+      "needles": [
+        {
+          "text": "NEEDLE-BROKEN-DOCX",
+          "line": 1
+        }
+      ],
+      "encoding": "ascii",
+      "line_ends": "crlf",
+      "expect": "refused: not a valid Word file (not a zip); must not crash",
+      "producer": "make_docx.py: ASCII text bytes named .docx"
+    },
+    {
+      "name": "interview.srt",
+      "kind": "srt",
+      "bytes": 8755,
+      "sha256": "914a7db79791d0075c9b79bb9d2a4d9976500140fffa3e15e3678711a744c609",
+      "cues": 120,
+      "encoding": "utf-8-bom",
+      "line_ends": "crlf",
+      "first_cue": {
+        "start": "00:00:01,000",
+        "end": "00:00:05,800"
+      },
+      "last_cue": {
+        "start": "00:06:03,535",
+        "end": "00:06:07,790"
+      },
+      "multi_line_cues": [
+        8,
+        15,
+        33,
+        45,
+        66,
+        97,
+        118
+      ],
+      "italic_cues": [
+        21,
+        39,
+        64,
+        114,
+        119
+      ],
+      "needles": [
+        {
+          "text": "NEEDLE-CUE-001",
+          "cue": 1,
+          "start": "00:00:01,000",
+          "end": "00:00:05,800",
+          "start_ms": 1000,
+          "end_ms": 5800
+        },
+        {
+          "text": "NEEDLE-CUE-033",
+          "cue": 33,
+          "start": "00:01:42,341",
+          "end": "00:01:47,141",
+          "start_ms": 102341,
+          "end_ms": 107141,
+          "note": "on the second line of a two-line cue"
+        },
+        {
+          "text": "NEEDLE-CUE-064",
+          "cue": 64,
+          "start": "00:03:16,862",
+          "end": "00:03:19,302",
+          "start_ms": 196862,
+          "end_ms": 199302,
+          "note": "inside <i>...</i>"
+        },
+        {
+          "text": "NEEDLE-CUE-087",
+          "cue": 87,
+          "start": "00:04:24,272",
+          "end": "00:04:27,977",
+          "start_ms": 264272,
+          "end_ms": 267977
+        },
+        {
+          "text": "NEEDLE-CUE-120",
+          "cue": 120,
+          "start": "00:06:03,535",
+          "end": "00:06:07,790",
+          "start_ms": 363535,
+          "end_ms": 367790
+        },
+        {
+          "text": "café in December",
+          "cue": 16,
+          "start": "00:00:54,045",
+          "end": "00:00:57,365",
+          "start_ms": 54045,
+          "end_ms": 57365,
+          "note": "accented text"
+        },
+        {
+          "text": "crème brûlée",
+          "cue": 45,
+          "start": "00:02:17,715",
+          "end": "00:02:21,420",
+          "start_ms": 137715,
+          "end_ms": 141420,
+          "note": "accented text"
+        },
+        {
+          "text": "jalapeño",
+          "cue": 67,
+          "start": "00:03:26,222",
+          "end": "00:03:28,387",
+          "start_ms": 206222,
+          "end_ms": 208387,
+          "note": "accented text"
+        }
+      ],
+      "cue_times": [
+        [
+          "00:00:01,000",
+          "00:00:05,800"
+        ],
+        [
+          "00:00:05,957",
+          "00:00:08,892"
+        ],
+        [
+          "00:00:09,086",
+          "00:00:11,636"
+        ],
+        [
+          "00:00:11,867",
+          "00:00:14,912"
+        ],
+        [
+          "00:00:15,180",
+          "00:00:17,400"
+        ],
+        [
+          "00:00:17,705",
+          "00:00:21,355"
+        ],
+        [
+          "00:00:21,697",
+          "00:00:24,632"
+        ],
+        [
+          "00:00:25,011",
+          "00:00:29,266"
+        ],
+        [
+          "00:00:29,682",
+          "00:00:32,562"
+        ],
+        [
+          "00:00:33,015",
+          "00:00:35,455"
+        ],
+        [
+          "00:00:35,945",
+          "00:00:38,990"
+        ],
+        [
+          "00:00:39,117",
+          "00:00:41,722"
+        ],
+        [
+          "00:00:41,886",
+          "00:00:45,921"
+        ],
+        [
+          "00:00:46,122",
+          "00:00:49,607"
+        ],
+        [
+          "00:00:49,845",
+          "00:00:53,770"
+        ],
+        [
+          "00:00:54,045",
+          "00:00:57,365"
+        ],
+        [
+          "00:00:57,677",
+          "00:00:59,842"
+        ],
+        [
+          "00:01:00,191",
+          "00:01:03,401"
+        ],
+        [
+          "00:01:03,787",
+          "00:01:05,182"
+        ],
+        [
+          "00:01:05,605",
+          "00:01:07,220"
+        ],
+        [
+          "00:01:07,680",
+          "00:01:09,130"
+        ],
+        [
+          "00:01:09,627",
+          "00:01:11,957"
+        ],
+        [
+          "00:01:12,091",
+          "00:01:14,531"
+        ],
+        [
+          "00:01:14,702",
+          "00:01:17,802"
+        ],
+        [
+          "00:01:18,010",
+          "00:01:19,460"
+        ],
+        [
+          "00:01:19,705",
+          "00:01:23,135"
+        ],
+        [
+          "00:01:23,417",
+          "00:01:25,802"
+        ],
+        [
+          "00:01:26,121",
+          "00:01:29,001"
+        ],
+        [
+          "00:01:29,357",
+          "00:01:32,402"
+        ],
+        [
+          "00:01:32,795",
+          "00:01:35,510"
+        ],
+        [
+          "00:01:35,940",
+          "00:01:38,765"
+        ],
+        [
+          "00:01:39,232",
+          "00:01:41,837"
+        ],
+        [
+          "00:01:42,341",
+          "00:01:47,141"
+        ],
+        [
+          "00:01:47,282",
+          "00:01:49,282"
+        ],
+        [
+          "00:01:49,460",
+          "00:01:52,230"
+        ],
+        [
+          "00:01:52,445",
+          "00:01:55,105"
+        ],
+        [
+          "00:01:55,357",
+          "00:01:57,412"
+        ],
+        [
+          "00:01:57,701",
+          "00:01:59,371"
+        ],
+        [
+          "00:01:59,697",
+          "00:02:01,642"
+        ],
+        [
+          "00:02:02,005",
+          "00:02:04,335"
+        ],
+        [
+          "00:02:04,735",
+          "00:02:07,670"
+        ],
+        [
+          "00:02:08,107",
+          "00:02:10,767"
+        ],
+        [
+          "00:02:11,241",
+          "00:02:14,396"
+        ],
+        [
+          "00:02:14,907",
+          "00:02:17,567"
+        ],
+        [
+          "00:02:17,715",
+          "00:02:21,420"
+        ],
+        [
+          "00:02:21,605",
+          "00:02:24,155"
+        ],
+        [
+          "00:02:24,377",
+          "00:02:26,982"
+        ],
+        [
+          "00:02:27,241",
+          "00:02:30,066"
+        ],
+        [
+          "00:02:30,362",
+          "00:02:32,582"
+        ],
+        [
+          "00:02:32,915",
+          "00:02:35,080"
+        ],
+        [
+          "00:02:35,450",
+          "00:02:37,835"
+        ],
+        [
+          "00:02:38,242",
+          "00:02:42,112"
+        ],
+        [
+          "00:02:42,556",
+          "00:02:45,491"
+        ],
+        [
+          "00:02:45,972",
+          "00:02:49,402"
+        ],
+        [
+          "00:02:49,920",
+          "00:02:53,350"
+        ],
+        [
+          "00:02:53,505",
+          "00:02:55,450"
+        ],
+        [
+          "00:02:55,642",
+          "00:02:58,412"
+        ],
+        [
+          "00:02:58,641",
+          "00:03:00,806"
+        ],
+        [
+          "00:03:01,072",
+          "00:03:03,677"
+        ],
+        [
+          "00:03:03,980",
+          "00:03:07,190"
+        ],
+        [
+          "00:03:07,530",
+          "00:03:09,970"
+        ],
+        [
+          "00:03:10,347",
+          "00:03:13,282"
+        ],
+        [
+          "00:03:13,696",
+          "00:03:16,411"
+        ],
+        [
+          "00:03:16,862",
+          "00:03:19,302"
+        ],
+        [
+          "00:03:19,790",
+          "00:03:22,560"
+        ],
+        [
+          "00:03:22,685",
+          "00:03:26,060"
+        ],
+        [
+          "00:03:26,222",
+          "00:03:28,387"
+        ],
+        [
+          "00:03:28,586",
+          "00:03:30,696"
+        ],
+        [
+          "00:03:30,932",
+          "00:03:34,087"
+        ],
+        [
+          "00:03:34,360",
+          "00:03:36,415"
+        ],
+        [
+          "00:03:36,725",
+          "00:03:39,550"
+        ],
+        [
+          "00:03:39,897",
+          "00:03:43,272"
+        ],
+        [
+          "00:03:43,656",
+          "00:03:45,931"
+        ],
+        [
+          "00:03:46,352",
+          "00:03:49,507"
+        ],
+        [
+          "00:03:49,965",
+          "00:03:52,075"
+        ],
+        [
+          "00:03:52,570",
+          "00:03:55,780"
+        ],
+        [
+          "00:03:55,912",
+          "00:03:58,627"
+        ],
+        [
+          "00:03:58,796",
+          "00:04:01,346"
+        ],
+        [
+          "00:04:01,552",
+          "00:04:03,717"
+        ],
+        [
+          "00:04:03,960",
+          "00:04:06,345"
+        ],
+        [
+          "00:04:06,625",
+          "00:04:09,615"
+        ],
+        [
+          "00:04:09,932",
+          "00:04:12,537"
+        ],
+        [
+          "00:04:12,891",
+          "00:04:14,176"
+        ],
+        [
+          "00:04:14,567",
+          "00:04:17,227"
+        ],
+        [
+          "00:04:17,655",
+          "00:04:20,755"
+        ],
+        [
+          "00:04:21,220",
+          "00:04:23,770"
+        ],
+        [
+          "00:04:24,272",
+          "00:04:27,977"
+        ],
+        [
+          "00:04:28,116",
+          "00:04:30,446"
+        ],
+        [
+          "00:04:30,622",
+          "00:04:33,777"
+        ],
+        [
+          "00:04:33,990",
+          "00:04:37,585"
+        ],
+        [
+          "00:04:37,835",
+          "00:04:40,440"
+        ],
+        [
+          "00:04:40,727",
+          "00:04:43,057"
+        ],
+        [
+          "00:04:43,381",
+          "00:04:45,986"
+        ],
+        [
+          "00:04:46,347",
+          "00:04:48,842"
+        ],
+        [
+          "00:04:49,240",
+          "00:04:52,340"
+        ],
+        [
+          "00:04:52,775",
+          "00:04:54,225"
+        ],
+        [
+          "00:04:54,697",
+          "00:04:58,347"
+        ],
+        [
+          "00:04:58,856",
+          "00:05:02,286"
+        ],
+        [
+          "00:05:02,432",
+          "00:05:05,257"
+        ],
+        [
+          "00:05:05,440",
+          "00:05:08,320"
+        ],
+        [
+          "00:05:08,540",
+          "00:05:11,530"
+        ],
+        [
+          "00:05:11,787",
+          "00:05:14,447"
+        ],
+        [
+          "00:05:14,741",
+          "00:05:17,566"
+        ],
+        [
+          "00:05:17,897",
+          "00:05:20,117"
+        ],
+        [
+          "00:05:20,485",
+          "00:05:23,530"
+        ],
+        [
+          "00:05:23,935",
+          "00:05:26,815"
+        ],
+        [
+          "00:05:27,257",
+          "00:05:30,577"
+        ],
+        [
+          "00:05:31,056",
+          "00:05:33,606"
+        ],
+        [
+          "00:05:34,122",
+          "00:05:36,177"
+        ],
+        [
+          "00:05:36,330",
+          "00:05:38,935"
+        ],
+        [
+          "00:05:39,125",
+          "00:05:42,610"
+        ],
+        [
+          "00:05:42,837",
+          "00:05:45,057"
+        ],
+        [
+          "00:05:45,321",
+          "00:05:48,201"
+        ],
+        [
+          "00:05:48,502",
+          "00:05:50,832"
+        ],
+        [
+          "00:05:51,170",
+          "00:05:53,280"
+        ],
+        [
+          "00:05:53,655",
+          "00:05:55,435"
+        ],
+        [
+          "00:05:55,847",
+          "00:05:58,617"
+        ],
+        [
+          "00:05:59,066",
+          "00:06:01,726"
+        ],
+        [
+          "00:06:02,212",
+          "00:06:03,412"
+        ],
+        [
+          "00:06:03,535",
+          "00:06:07,790"
+        ]
+      ],
+      "expect": "120 cues read by cue; find NEEDLE-CUE-087 returns cue 87 with its timecode; the BOM is not text",
+      "producer": "make/make_subs.py (UTF-8 with BOM, CRLF, indexes 1-120, ends with a blank line)"
+    },
+    {
+      "name": "broken.srt",
+      "kind": "srt",
+      "bytes": 1318,
+      "sha256": "95522095e95be40d06b0eb67754bc969ad7500046084494546fcf52ff1c0bd39",
+      "cues": 20,
+      "encoding": "utf-8",
+      "line_ends": "lf",
+      "lines": 81,
+      "cue_numbering": "ordinal = order of the 20 timestamp lines; it equals the written index for every cue except ordinal 3, which has no index line",
+      "broken": [
+        {
+          "cue": 3,
+          "problems": [
+            "missing index number (the timestamp line follows the blank line directly)"
+          ],
+          "timestamp_line": 9
+        },
+        {
+          "cue": 5,
+          "problems": [
+            "no blank line between cue 4's text and this cue's index '5'"
+          ],
+          "timestamp_line": 16
+        },
+        {
+          "cue": 6,
+          "problems": [
+            "start time written with a dot: 00:01:02.500 (strict SRT wants a comma)"
+          ],
+          "timestamp_line": 20
+        },
+        {
+          "cue": 7,
+          "problems": [
+            "no text (the timestamp line is followed by a blank line)"
+          ],
+          "timestamp_line": 24
+        },
+        {
+          "cue": 9,
+          "problems": [
+            "preceded by three blank lines instead of one"
+          ],
+          "timestamp_line": 33
+        },
+        {
+          "cue": 10,
+          "problems": [
+            "out of time order: starts at 00:00:40,000, before cue 1"
+          ],
+          "timestamp_line": 37
+        },
+        {
+          "cue": 12,
+          "problems": [
+            "overlaps cue 11 (starts 00:01:17,000, cue 11 ends 00:01:18,000)"
+          ],
+          "timestamp_line": 45
+        },
+        {
+          "cue": 20,
+          "problems": [
+            "followed by trailing junk lines that are not a cue"
+          ],
+          "timestamp_line": 77
+        }
+      ],
+      "cue_list": [
+        {
+          "ordinal": 1,
+          "index_written": 1,
+          "timestamp_line": 2,
+          "start": "00:00:50,000",
+          "end": "00:00:52,000",
+          "text": "Welcome back to Ember & Oak.",
+          "problems": []
+        },
+        {
+          "ordinal": 2,
+          "index_written": 2,
+          "timestamp_line": 6,
+          "start": "00:00:52,500",
+          "end": "00:00:54,500",
+          "text": "NEEDLE-BRK-02 The winter blend is here.",
+          "problems": []
+        },
+        {
+          "ordinal": 3,
+          "index_written": null,
+          "timestamp_line": 9,
+          "start": "00:00:55,000",
+          "end": "00:00:57,000",
+          "text": "NEEDLE-BRK-03 We roast it on Tuesdays.",
+          "problems": [
+            "missing index number (the timestamp line follows the blank line directly)"
+          ]
+        },
+        {
+          "ordinal": 4,
+          "index_written": 4,
+          "timestamp_line": 13,
+          "start": "00:00:57,500",
+          "end": "00:00:59,500",
+          "text": "Mira, how does it taste?",
+          "problems": []
+        },
+        {
+          "ordinal": 5,
+          "index_written": 5,
+          "timestamp_line": 16,
+          "start": "00:01:00,000",
+          "end": "00:01:02,000",
+          "text": "NEEDLE-BRK-05 Like toffee and orange peel.",
+          "problems": [
+            "no blank line between cue 4's text and this cue's index '5'"
+          ]
+        },
+        {
+          "ordinal": 6,
+          "index_written": 6,
+          "timestamp_line": 20,
+          "start": "00:01:02,500",
+          "end": "00:01:05,000",
+          "text": "NEEDLE-BRK-06 Is it strong?",
+          "problems": [
+            "start time written with a dot: 00:01:02.500 (strict SRT wants a comma)"
+          ]
+        },
+        {
+          "ordinal": 7,
+          "index_written": 7,
+          "timestamp_line": 24,
+          "start": "00:01:05,500",
+          "end": "00:01:08,000",
+          "text": "",
+          "problems": [
+            "no text (the timestamp line is followed by a blank line)"
+          ]
+        },
+        {
+          "ordinal": 8,
+          "index_written": 8,
+          "timestamp_line": 27,
+          "start": "00:01:08,500",
+          "end": "00:01:11,000",
+          "text": "It is gentle, but it wakes you up.",
+          "problems": []
+        },
+        {
+          "ordinal": 9,
+          "index_written": 9,
+          "timestamp_line": 33,
+          "start": "00:01:11,500",
+          "end": "00:01:14,000",
+          "text": "NEEDLE-BRK-09 We pour it as a flat white.",
+          "problems": [
+            "preceded by three blank lines instead of one"
+          ]
+        },
+        {
+          "ordinal": 10,
+          "index_written": 10,
+          "timestamp_line": 37,
+          "start": "00:00:40,000",
+          "end": "00:00:42,000",
+          "text": "NEEDLE-BRK-10 This line came early.",
+          "problems": [
+            "out of time order: starts at 00:00:40,000, before cue 1"
+          ]
+        },
+        {
+          "ordinal": 11,
+          "index_written": 11,
+          "timestamp_line": 41,
+          "start": "00:01:14,500",
+          "end": "00:01:18,000",
+          "text": "And the oat milk version?",
+          "problems": []
+        },
+        {
+          "ordinal": 12,
+          "index_written": 12,
+          "timestamp_line": 45,
+          "start": "00:01:17,000",
+          "end": "00:01:20,000",
+          "text": "NEEDLE-BRK-12 Oat milk works well.",
+          "problems": [
+            "overlaps cue 11 (starts 00:01:17,000, cue 11 ends 00:01:18,000)"
+          ]
+        },
+        {
+          "ordinal": 13,
+          "index_written": 13,
+          "timestamp_line": 49,
+          "start": "00:01:20,500",
+          "end": "00:01:23,000",
+          "text": "The foam holds for a long time.",
+          "problems": []
+        },
+        {
+          "ordinal": 14,
+          "index_written": 14,
+          "timestamp_line": 53,
+          "start": "00:01:23,500",
+          "end": "00:01:26,000",
+          "text": "What about decaf?",
+          "problems": []
+        },
+        {
+          "ordinal": 15,
+          "index_written": 15,
+          "timestamp_line": 57,
+          "start": "00:01:26,500",
+          "end": "00:01:29,000",
+          "text": "We have a decaf blend as well.",
+          "problems": []
+        },
+        {
+          "ordinal": 16,
+          "index_written": 16,
+          "timestamp_line": 61,
+          "start": "00:01:29,500",
+          "end": "00:01:32,000",
+          "text": "It is lighter and nuttier.",
+          "problems": []
+        },
+        {
+          "ordinal": 17,
+          "index_written": 17,
+          "timestamp_line": 65,
+          "start": "00:01:32,500",
+          "end": "00:01:35,000",
+          "text": "Which one do you drink?",
+          "problems": []
+        },
+        {
+          "ordinal": 18,
+          "index_written": 18,
+          "timestamp_line": 69,
+          "start": "00:01:35,500",
+          "end": "00:01:38,000",
+          "text": "The winter blend, every morning.",
+          "problems": []
+        },
+        {
+          "ordinal": 19,
+          "index_written": 19,
+          "timestamp_line": 73,
+          "start": "00:01:38,500",
+          "end": "00:01:41,000",
+          "text": "Any last words?",
+          "problems": []
+        },
+        {
+          "ordinal": 20,
+          "index_written": 20,
+          "timestamp_line": 77,
+          "start": "00:01:41,500",
+          "end": "00:01:44,000",
+          "text": "NEEDLE-BRK-20 Thanks for watching.",
+          "problems": [
+            "followed by trailing junk lines that are not a cue"
+          ]
+        }
+      ],
+      "needles": [
+        {
+          "text": "NEEDLE-BRK-02",
+          "cue": 2,
+          "index_written": 2,
+          "start": "00:00:52,500",
+          "end": "00:00:54,500"
+        },
+        {
+          "text": "NEEDLE-BRK-03",
+          "cue": 3,
+          "index_written": null,
+          "start": "00:00:55,000",
+          "end": "00:00:57,000"
+        },
+        {
+          "text": "NEEDLE-BRK-05",
+          "cue": 5,
+          "index_written": 5,
+          "start": "00:01:00,000",
+          "end": "00:01:02,000"
+        },
+        {
+          "text": "NEEDLE-BRK-06",
+          "cue": 6,
+          "index_written": 6,
+          "start": "00:01:02,500",
+          "end": "00:01:05,000"
+        },
+        {
+          "text": "NEEDLE-BRK-09",
+          "cue": 9,
+          "index_written": 9,
+          "start": "00:01:11,500",
+          "end": "00:01:14,000"
+        },
+        {
+          "text": "NEEDLE-BRK-10",
+          "cue": 10,
+          "index_written": 10,
+          "start": "00:00:40,000",
+          "end": "00:00:42,000"
+        },
+        {
+          "text": "NEEDLE-BRK-12",
+          "cue": 12,
+          "index_written": 12,
+          "start": "00:01:17,000",
+          "end": "00:01:20,000"
+        },
+        {
+          "text": "NEEDLE-BRK-20",
+          "cue": 20,
+          "index_written": 20,
+          "start": "00:01:41,500",
+          "end": "00:01:44,000"
+        },
+        {
+          "text": "NEEDLE-BRK-JUNK",
+          "cue": null,
+          "line": 81,
+          "note": "trailing junk after cue 20 (blank line, then two lines with no timestamp): belongs to no cue"
+        }
+      ],
+      "reader_disagreements": [
+        "a strict parser drops cue 6 (dot in the timestamp); a lenient one reads it",
+        "a blank-line block parser merges cue 5 into cue 4 (no blank line between them) unless it starts a new cue at every timestamp line; the '5' line is cue 5's index, not cue 4's text",
+        "cue 3 has no index: a parser that requires one may drop it or shift later numbers",
+        "cue 7 has no text: it may be kept as an empty cue or dropped (that shifts later ordinals by one)"
+      ],
+      "expect": "read leniently: 20 timestamp cues in file order, problems do not crash the reader; the junk after cue 20 is not cue text",
+      "producer": "make/make_subs.py (UTF-8 without BOM, LF)"
+    },
+    {
+      "name": "interview.vtt",
+      "kind": "vtt",
+      "bytes": 5060,
+      "sha256": "d35f76ad00fce9baabd8de95521a6ada7f556cf1cb019cfc44c57c657f64dafb",
+      "cues": 60,
+      "encoding": "utf-8",
+      "line_ends": "lf",
+      "header": "WEBVTT - Winter blend interview (test fixture)",
+      "blocks": {
+        "NOTE": 2,
+        "STYLE": 1
+      },
+      "cue_ids": {
+        "1": "intro",
+        "12": "the-blend",
+        "27": "the-promo",
+        "44": "dessert",
+        "60": "outro"
+      },
+      "cue_settings": {
+        "1": "align:start position:10%",
+        "12": "line:85% align:center",
+        "44": "align:start position:10%",
+        "60": "line:0 align:end"
+      },
+      "timestamps": "cues 1-30 written mm:ss.ttt (no hours), cues 31-60 hh:mm:ss.ttt",
+      "voice_tags": "every cue opens <v Host> or <v Mira Sol>; even-numbered cues close it with </v>",
+      "needles": [
+        {
+          "text": "NEEDLE-VTT-017",
+          "cue": 17,
+          "start": "00:56.857",
+          "end": "00:59.022",
+          "note": "inside a <c.drink> class span"
+        },
+        {
+          "text": "NEEDLE-VTT-042",
+          "cue": 42,
+          "start": "00:02:06.467",
+          "end": "00:02:09.127"
+        },
+        {
+          "text": "NEEDLE-VTT-060",
+          "cue": 60,
+          "start": "00:03:02.340",
+          "end": "00:03:05.550"
+        },
+        {
+          "text": "Ember & Oak",
+          "cue": 1,
+          "start": "00:01.000",
+          "end": "00:04.980",
+          "raw": "Ember &amp; Oak",
+          "note": "written escaped; decoded text is 'Ember & Oak'"
+        },
+        {
+          "text": "found a slow piano piece",
+          "cue": 35,
+          "start": "00:01:47.820",
+          "end": "00:01:50.590",
+          "raw": "The crew found <00:01:48.220>a slow <00:01:48.720>piano piece.",
+          "note": "inline timestamp tags inside the text"
+        },
+        {
+          "text": "NEEDLE-VTT-NOTE",
+          "cue": null,
+          "note": "inside a NOTE block between cues 30 and 31: not cue text"
+        }
+      ],
+      "cue_times": [
+        [
+          "00:01.000",
+          "00:04.980"
+        ],
+        [
+          "00:05.137",
+          "00:08.072"
+        ],
+        [
+          "00:08.266",
+          "00:10.816"
+        ],
+        [
+          "00:11.047",
+          "00:14.092"
+        ],
+        [
+          "00:14.360",
+          "00:16.580"
+        ],
+        [
+          "00:16.885",
+          "00:20.535"
+        ],
+        [
+          "00:20.877",
+          "00:23.812"
+        ],
+        [
+          "00:24.191",
+          "00:28.446"
+        ],
+        [
+          "00:28.862",
+          "00:31.742"
+        ],
+        [
+          "00:32.195",
+          "00:34.635"
+        ],
+        [
+          "00:35.125",
+          "00:38.170"
+        ],
+        [
+          "00:38.297",
+          "00:40.902"
+        ],
+        [
+          "00:41.066",
+          "00:45.101"
+        ],
+        [
+          "00:45.302",
+          "00:48.787"
+        ],
+        [
+          "00:49.025",
+          "00:52.950"
+        ],
+        [
+          "00:53.225",
+          "00:56.545"
+        ],
+        [
+          "00:56.857",
+          "00:59.022"
+        ],
+        [
+          "00:59.371",
+          "01:02.581"
+        ],
+        [
+          "01:02.967",
+          "01:04.362"
+        ],
+        [
+          "01:04.785",
+          "01:06.400"
+        ],
+        [
+          "01:06.860",
+          "01:08.310"
+        ],
+        [
+          "01:08.807",
+          "01:11.137"
+        ],
+        [
+          "01:11.271",
+          "01:13.711"
+        ],
+        [
+          "01:13.882",
+          "01:16.982"
+        ],
+        [
+          "01:17.190",
+          "01:18.640"
+        ],
+        [
+          "01:18.885",
+          "01:22.315"
+        ],
+        [
+          "01:22.597",
+          "01:24.982"
+        ],
+        [
+          "01:25.301",
+          "01:28.181"
+        ],
+        [
+          "01:28.537",
+          "01:31.582"
+        ],
+        [
+          "01:31.975",
+          "01:34.690"
+        ],
+        [
+          "00:01:35.120",
+          "00:01:37.945"
+        ],
+        [
+          "00:01:38.412",
+          "00:01:41.017"
+        ],
+        [
+          "00:01:41.521",
+          "00:01:45.501"
+        ],
+        [
+          "00:01:45.642",
+          "00:01:47.642"
+        ],
+        [
+          "00:01:47.820",
+          "00:01:50.590"
+        ],
+        [
+          "00:01:50.805",
+          "00:01:53.465"
+        ],
+        [
+          "00:01:53.717",
+          "00:01:55.772"
+        ],
+        [
+          "00:01:56.061",
+          "00:01:57.731"
+        ],
+        [
+          "00:01:58.057",
+          "00:02:00.002"
+        ],
+        [
+          "00:02:00.365",
+          "00:02:02.695"
+        ],
+        [
+          "00:02:03.095",
+          "00:02:06.030"
+        ],
+        [
+          "00:02:06.467",
+          "00:02:09.127"
+        ],
+        [
+          "00:02:09.601",
+          "00:02:12.756"
+        ],
+        [
+          "00:02:13.267",
+          "00:02:15.927"
+        ],
+        [
+          "00:02:16.075",
+          "00:02:19.780"
+        ],
+        [
+          "00:02:19.965",
+          "00:02:22.515"
+        ],
+        [
+          "00:02:22.737",
+          "00:02:25.342"
+        ],
+        [
+          "00:02:25.601",
+          "00:02:28.426"
+        ],
+        [
+          "00:02:28.722",
+          "00:02:30.942"
+        ],
+        [
+          "00:02:31.275",
+          "00:02:33.440"
+        ],
+        [
+          "00:02:33.810",
+          "00:02:36.195"
+        ],
+        [
+          "00:02:36.602",
+          "00:02:40.472"
+        ],
+        [
+          "00:02:40.916",
+          "00:02:43.851"
+        ],
+        [
+          "00:02:44.332",
+          "00:02:47.762"
+        ],
+        [
+          "00:02:48.280",
+          "00:02:51.710"
+        ],
+        [
+          "00:02:51.865",
+          "00:02:53.810"
+        ],
+        [
+          "00:02:54.002",
+          "00:02:56.772"
+        ],
+        [
+          "00:02:57.001",
+          "00:02:59.166"
+        ],
+        [
+          "00:02:59.432",
+          "00:03:02.037"
+        ],
+        [
+          "00:03:02.340",
+          "00:03:05.550"
+        ]
+      ],
+      "expect": "60 cues; the header, NOTE and STYLE blocks are not cues; &amp; reads as &; tags (<v>, <c>, <i>, inline timestamps) do not hide the words",
+      "producer": "make/make_subs.py (UTF-8, LF)"
+    },
+    {
+      "name": "utf16.srt",
+      "kind": "srt",
+      "bytes": 1260,
+      "sha256": "17ff1b4aafc551ada8d0841435964e8b646b2195e9172d5fec4f59cade4db615",
+      "cues": 10,
+      "encoding": "utf-16le-bom",
+      "line_ends": "crlf",
+      "needles": [
+        {
+          "text": "NEEDLE-U16-07",
+          "cue": 7,
+          "start": "00:00:15,427",
+          "end": "00:00:18,637"
+        },
+        {
+          "text": "crème brûlée",
+          "cue": 7,
+          "start": "00:00:15,427",
+          "end": "00:00:18,637",
+          "note": "accented word in the UTF-16 cue"
+        }
+      ],
+      "cue_times": [
+        [
+          "00:00:00,500",
+          "00:00:03,435"
+        ],
+        [
+          "00:00:03,592",
+          "00:00:05,812"
+        ],
+        [
+          "00:00:06,006",
+          "00:00:08,061"
+        ],
+        [
+          "00:00:08,292",
+          "00:00:09,962"
+        ],
+        [
+          "00:00:10,230",
+          "00:00:12,560"
+        ],
+        [
+          "00:00:12,865",
+          "00:00:15,085"
+        ],
+        [
+          "00:00:15,427",
+          "00:00:18,637"
+        ],
+        [
+          "00:00:19,016",
+          "00:00:21,071"
+        ],
+        [
+          "00:00:21,487",
+          "00:00:23,707"
+        ],
+        [
+          "00:00:24,160",
+          "00:00:25,995"
+        ]
+      ],
+      "expect": "decoded from UTF-16 LE (BOM FF FE): 10 cues, cue 7 holds 'crème brûlée'",
+      "producer": "make/make_subs.py (UTF-16 LE with BOM, CRLF, as Windows subtitle tools write)"
+    },
+    {
+      "name": "long-line.txt",
+      "kind": "txt",
+      "bytes": 10126,
+      "sha256": "ebe3d993a22d5216143e646ed50350218c4b74d1366dce720212a9b1ad99f202",
+      "lines": 5,
+      "encoding": "ascii",
+      "line_ends": "lf",
+      "line_lengths": [
+        40,
+        42,
+        10000,
+        16,
+        23
+      ],
+      "needles": [
+        {
+          "text": "NEEDLE-LONG-L2",
+          "line": 2,
+          "column": 1
+        },
+        {
+          "text": "NEEDLE-LINE3-HEAD",
+          "line": 3,
+          "column": 1
+        },
+        {
+          "text": "NEEDLE-LINE3-CLIP",
+          "line": 3,
+          "column": 1990,
+          "note": "columns 1990-2006: straddles the 2,000-character clip"
+        },
+        {
+          "text": "NEEDLE-LINE3-TAIL",
+          "line": 3,
+          "column": 9960,
+          "note": "columns 9960-9976, far past the clip"
+        },
+        {
+          "text": "NEEDLE-LONG-L5",
+          "line": 5,
+          "column": 1
+        }
+      ],
+      "expect": "line 3 (10,000 chars) is clipped at 2,000 with its length said; a find still reports NEEDLE-LINE3-TAIL on line 3",
+      "producer": "make/make_text.py"
+    },
+    {
+      "name": "min.json",
+      "kind": "json",
+      "bytes": 44004,
+      "sha256": "9a080355f36f1e2e09b169b0c34f9ed523d6c07834e11ee0e7f57568d469ea0e",
+      "lines": 1,
+      "encoding": "utf-8",
+      "line_ends": "none",
+      "chars_on_line_1": 44004,
+      "needles": [
+        {
+          "text": "NEEDLE-JSON-DEEP",
+          "pointer": "/tracks/2/clips/27/effects/1/params/note/deep/deeper/1/needle",
+          "pretty_line": 2950,
+          "note": "line in JSON.stringify(value, null, 2) / json.dumps(indent=2)"
+        }
+      ],
+      "pretty_lines": 4437,
+      "escaped": {
+        "raw": "\\u2013",
+        "decoded": "–",
+        "pointer": "/project/name"
+      },
+      "expect": "one 40 KB line: pretty-printed on read (about 4437 lines at 2 spaces); the needle is at its pretty line",
+      "producer": "make/make_text.py (json.dumps, no whitespace, no trailing newline)"
+    },
+    {
+      "name": "pretty.json",
+      "kind": "json",
+      "bytes": 363,
+      "sha256": "3e3b2f3b0d1fac8391a679500dbdb55680e0ae4cde646123a0be3ffab76bddc3",
+      "lines": 20,
+      "encoding": "utf-8",
+      "line_ends": "lf",
+      "needles": [
+        {
+          "text": "NEEDLE-JSON-PRETTY",
+          "line": 15,
+          "pretty_line": 15
+        }
+      ],
+      "expect": "already 2-space indented: the lines read as written",
+      "producer": "make/make_text.py (json.dumps indent=2 + newline)"
+    },
+    {
+      "name": "invalid.json",
+      "kind": "json",
+      "bytes": 382,
+      "sha256": "2d29bde5059c5710d00dda448809d0947adbd799b93f05750d4b65922760e1da",
+      "lines": 17,
+      "encoding": "utf-8",
+      "line_ends": "lf",
+      "valid": false,
+      "python_json_error": "Unterminated string starting at (line 17, column 11, char 372)",
+      "needles": [
+        {
+          "text": "NEEDLE-JSON-INVALID",
+          "line": 3
+        }
+      ],
+      "expect": "not valid JSON (cut off inside an object key): say so; do not pretty-print it as if whole",
+      "producer": "make/make_text.py (a 2-space JSON text cut off mid-key, no trailing newline)"
+    },
+    {
+      "name": "shots.csv",
+      "kind": "csv",
+      "bytes": 15334,
+      "sha256": "7486752d7f4d6b2db3535df98f6137a1b8bbdc0bcc63e11e5240a49ab4f0ddbe",
+      "rows": 300,
+      "columns": [
+        "shot_id",
+        "scene",
+        "start_s",
+        "duration_s",
+        "description",
+        "notes",
+        "status"
+      ],
+      "encoding": "utf-8-bom",
+      "line_ends": "crlf (records); the one newline inside a quoted field is a bare LF, as Excel writes",
+      "physical_lines": 302,
+      "needles": [
+        {
+          "text": "NEEDLE-CSV-250",
+          "row": 250,
+          "line": 252,
+          "note": "row = data record (header not counted); line = physical line (header is line 1; row 120 spans two lines, so rows after it start one line later)"
+        },
+        {
+          "text": "NEEDLE-CSV-NEWLINE",
+          "row": 120,
+          "line": 122,
+          "field": "notes",
+          "note": "second physical line of row 120's quoted notes field (embedded LF)"
+        }
+      ],
+      "quoted_examples": {
+        "comma": "row 1 description 'Close-up, beans falling' is quoted",
+        "doubled_quotes": "row 9 notes: Mira says \"\"good morning\"\" to camera (raw)",
+        "embedded_newline": "row 120 notes"
+      },
+      "expect": "read by rows/lines: the BOM is not shown, quoted commas/quotes/newline stay inside their field; row 250 holds NEEDLE-CSV-250",
+      "producer": "make/make_text.py (Python csv.writer, QUOTE_MINIMAL, CRLF, UTF-8 BOM like Excel's 'CSV UTF-8')"
+    },
+    {
+      "name": "empty.txt",
+      "kind": "txt",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "lines": 0,
+      "encoding": "empty",
+      "line_ends": "none",
+      "needles": [],
+      "expect": "empty file (0 bytes): say it is empty",
+      "producer": "make/make_text.py"
+    },
+    {
+      "name": "blank-lines.txt",
+      "kind": "txt",
+      "bytes": 80,
+      "sha256": "c01f01e48df8555ab2320e9990afc12f57a1fccc16b6a63692c0fb8b4da5090f",
+      "lines": 40,
+      "encoding": "ascii",
+      "line_ends": "crlf",
+      "needles": [],
+      "expect": "40 empty lines (not 41: the file ends with its 40th CRLF)",
+      "producer": "make/make_text.py (40 x CR LF)"
+    },
+    {
+      "name": "latin1.txt",
+      "kind": "txt",
+      "bytes": 240,
+      "sha256": "a06cc9679a3f6d7d52eece6cef9b2fede39ad64d8d3350b2670f493ee19cc626",
+      "lines": 8,
+      "encoding": "windows-1252",
+      "line_ends": "crlf",
+      "decoded_lines": [
+        "Ember & Oak price list (saved as Windows-1252)",
+        "Café crème – €3.50",
+        "Naïve latte art class: “free” on Mondays",
+        "Jalapeño mocha – €4.20",
+        "Crème brûlée cake – €3.90",
+        "NEEDLE-CP1252 ¼ off after 5 pm",
+        "‘Single’ quotes and an ellipsis…",
+        "End of list"
+      ],
+      "non_ascii_bytes": [
+        {
+          "offset": 51,
+          "byte": "0xE9",
+          "char": "é",
+          "codepoint": "U+00E9"
+        },
+        {
+          "offset": 55,
+          "byte": "0xE8",
+          "char": "è",
+          "codepoint": "U+00E8"
+        },
+        {
+          "offset": 59,
+          "byte": "0x96",
+          "char": "–",
+          "codepoint": "U+2013"
+        },
+        {
+          "offset": 61,
+          "byte": "0x80",
+          "char": "€",
+          "codepoint": "U+20AC"
+        },
+        {
+          "offset": 70,
+          "byte": "0xEF",
+          "char": "ï",
+          "codepoint": "U+00EF"
+        },
+        {
+          "offset": 91,
+          "byte": "0x93",
+          "char": "“",
+          "codepoint": "U+201C"
+        },
+        {
+          "offset": 96,
+          "byte": "0x94",
+          "char": "”",
+          "codepoint": "U+201D"
+        },
+        {
+          "offset": 116,
+          "byte": "0xF1",
+          "char": "ñ",
+          "codepoint": "U+00F1"
+        },
+        {
+          "offset": 125,
+          "byte": "0x96",
+          "char": "–",
+          "codepoint": "U+2013"
+        },
+        {
+          "offset": 127,
+          "byte": "0x80",
+          "char": "€",
+          "codepoint": "U+20AC"
+        },
+        {
+          "offset": 136,
+          "byte": "0xE8",
+          "char": "è",
+          "codepoint": "U+00E8"
+        },
+        {
+          "offset": 142,
+          "byte": "0xFB",
+          "char": "û",
+          "codepoint": "U+00FB"
+        },
+        {
+          "offset": 144,
+          "byte": "0xE9",
+          "char": "é",
+          "codepoint": "U+00E9"
+        },
+        {
+          "offset": 152,
+          "byte": "0x96",
+          "char": "–",
+          "codepoint": "U+2013"
+        },
+        {
+          "offset": 154,
+          "byte": "0x80",
+          "char": "€",
+          "codepoint": "U+20AC"
+        },
+        {
+          "offset": 175,
+          "byte": "0xBC",
+          "char": "¼",
+          "codepoint": "U+00BC"
+        },
+        {
+          "offset": 193,
+          "byte": "0x91",
+          "char": "‘",
+          "codepoint": "U+2018"
+        },
+        {
+          "offset": 200,
+          "byte": "0x92",
+          "char": "’",
+          "codepoint": "U+2019"
+        },
+        {
+          "offset": 224,
+          "byte": "0x85",
+          "char": "…",
+          "codepoint": "U+2026"
+        }
+      ],
+      "needles": [
+        {
+          "text": "NEEDLE-CP1252",
+          "line": 6
+        },
+        {
+          "text": "€3.50",
+          "line": 2
+        },
+        {
+          "text": "“free”",
+          "line": 3
+        }
+      ],
+      "trap": "0x80 (€), 0x93/0x94 (curly quotes), 0x96 (en dash), 0x85 (ellipsis), 0x91/0x92 are C1 controls in ISO-8859-1 and invalid in UTF-8: only Windows-1252 gives the right characters",
+      "expect": "not UTF-8: decoded as Windows-1252 so €, “ ”, – and … survive",
+      "producer": "make/make_text.py (str.encode('cp1252'), CRLF)"
+    },
+    {
+      "name": "utf16.txt",
+      "kind": "txt",
+      "bytes": 2194,
+      "sha256": "f664095c04a5e7831f42d5d300d93fd99277831b88814db47b11411dba640d99",
+      "lines": 30,
+      "encoding": "utf-16le-bom",
+      "line_ends": "crlf",
+      "needles": [
+        {
+          "text": "NEEDLE-UTF16-L21",
+          "line": 21
+        },
+        {
+          "text": "crème brûlée",
+          "line": 21
+        },
+        {
+          "text": "冬のブレンド",
+          "line": 5
+        },
+        {
+          "text": "🎬",
+          "line": 22,
+          "note": "a surrogate pair in UTF-16"
+        }
+      ],
+      "expect": "decoded from UTF-16 LE: 30 lines, needle on line 21",
+      "producer": "make/make_text.py (UTF-16 LE with BOM, CRLF)"
+    },
+    {
+      "name": "binary.bin",
+      "kind": "bin",
+      "bytes": 4096,
+      "sha256": "6fe27f3080a3f3c9d73e4406b617d92e184a8bd66e9b0ad2a6eef7062572f2b6",
+      "encoding": "binary",
+      "nul_bytes": 60,
+      "first_bytes_hex": "00 9a 0e 4a ab 40 d5 13",
+      "needles": [],
+      "expect": "refused: a binary file (not text, not a document)",
+      "producer": "make/make_text.py (xorshift32 seeded 0xC0FFEE; every 97th byte forced to 0x00)"
+    },
+    {
+      "name": "sample.zip",
+      "kind": "zip",
+      "bytes": 204,
+      "sha256": "d9199541291f1b9e564ee7644c2365ac60550c3b5e867d5d0d334ac888658ca9",
+      "encoding": "binary",
+      "members": [
+        "readme.txt"
+      ],
+      "needles": [
+        {
+          "text": "NEEDLE-ZIP-INSIDE",
+          "where": "inside readme.txt, deflated",
+          "note": "not visible in the zip's bytes; must not appear in a read"
+        }
+      ],
+      "expect": "refused: an archive is not a document the tool reads",
+      "producer": "make/make_text.py (Python zipfile, deflate, fixed timestamp)"
+    }
+  ],
+  "generators": {
+    "module": "e2e/ui/context-window/fixtures/generate.mjs (Node ESM, no dependencies; types in generate.d.mts)",
+    "exports": {
+      "FIXTURES": "absolute path of the committed documents folder",
+      "manifest()": "this manifest, parsed"
+    },
+    "functions": {
+      "textLines(dir, name = 'lines.txt', n = 5000, {needles})": {
+        "writes": "<dir>/<name>: n lines 'line 00001 ...' (LF, UTF-8, final newline)",
+        "default_needles": [
+          {
+            "text": "NEEDLE-TXT-FIRST",
+            "line": 1
+          },
+          {
+            "text": "NEEDLE-TXT-L2001",
+            "line": 2001
+          },
+          {
+            "text": "NEEDLE-TXT-LAST",
+            "line": "n"
+          }
+        ],
+        "returns": "{path, lines, bytes, needles:[{text,line}]}",
+        "for": "paging past the 2,000-line cap"
+      },
+      "bigLog(dir, lines = 30000)": {
+        "writes": "<dir>/render.log: timestamped INFO/WARN/ERROR render log (LF)",
+        "facts": "exactly 500 lines contain 'WARN' (case-insensitive 'warn' appears on no other line); 'ERROR' on 7 lines; 'NEEDLE-LOG-TAIL' only on line lines-2 (the 3rd-last line)",
+        "returns": "{path, lines, bytes, warnLines:number[500], errorLines:number[], needle:{text,line}}",
+        "for": "a find that hits the 100-match cap; reading the tail with offset"
+      },
+      "minifiedJson(dir, kb = 300)": {
+        "writes": "<dir>/big-min.json: one line of valid JSON, at least kb KiB, no trailing newline",
+        "facts": "'NEEDLE-JSON-GEN-DEEP' once, deep inside (pointer returned), about 80% of the way through",
+        "returns": "{path, bytes, prettyLines, needle:{text,pointer,prettyLine}}",
+        "for": "pretty-printing a big one-line file, then paging it"
+      },
+      "bigCsv(dir, rows = 5000)": {
+        "writes": "<dir>/big.csv: header + rows (CRLF, UTF-8, no BOM, no embedded newlines)",
+        "facts": "'NEEDLE-BIGCSV-<row>' in the notes field of row min(rows, 4321); row r is physical line r+1",
+        "returns": "{path, rows, lines, bytes, needle:{text,row,line}}",
+        "for": "paging a CSV past 2,000 lines"
+      },
+      "hugeText(dir, mb = 101)": {
+        "writes": "<dir>/huge.txt: mb MiB of 64-byte ASCII lines (mb * 1,048,576 bytes; 101 MiB > the 100 MiB text cap)",
+        "returns": "{path, bytes, lines}",
+        "for": "the text-size refusal; delete it after"
+      },
+      "pdfOver20MB(dir)": {
+        "writes": "<dir>/big-21mb.pdf: a valid 1-page PDF (Helvetica, text 'BIG-PDF') padded past 20 MiB by an unreferenced stream object",
+        "returns": "{path, bytes, pages: 1, text: 'BIG-PDF'}",
+        "for": "the 20 MB whole-PDF refusal"
+      },
+      "manyFiles(dir, n = 250)": {
+        "writes": "<dir>/many-files/: n tiny text files note-001.<ext> (ext cycles txt, md, csv, srt) and 3 folders dir-a, dir-b, dir-c (one inside.txt each)",
+        "returns": "{path, entries (sorted, n+3), files, folders}",
+        "for": "the 200-entry folder cap"
+      },
+      "unicodePath(baseDir, sourceFile)": {
+        "writes": "a copy of sourceFile at <baseDir>/Mes notes – café/日本語 フォルダ/हिंदी नोट्स/Script final (v2) – é<ext> (NFC)",
+        "returns": "the full path (string)",
+        "for": "paths with spaces, an en dash, accents, CJK, Devanagari"
+      }
+    },
+    "not_generated": "pdfPages(): not needed, pages-101.pdf is committed (Edge print)"
+  }
+}

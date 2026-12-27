@@ -1,6 +1,6 @@
 [package]
 name = "artdaddy"
-version = "0.30.1"
+version = "0.32.2"
 description = "ArtDaddy desktop app"
 authors = ["you"]
 license = ""
@@ -54,6 +54,8 @@ tokio = { version = "1", features = ["time"] }
 glob = "0.3"
 reqwest = { version = "0.13", default-features = false, features = ["json"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# sign_in_return.rs tests read a request a second way, with hyper's own reader. Already in the lock through hyper.
+httparse = "1.10"
 
 # tests/update_canary.rs (macOS only) and tests/update_signature.rs (macOS and Linux) run the real updater
 # plugin on tauri's mock runtime. The `test` feature is for test builds only and is not part of the shipped
@@ -78,6 +80,11 @@ libc = "0.2"
 [target.'cfg(windows)'.dependencies]
 webview2-com = "0.39"
 windows-sys = { version = "=0.60.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_Diagnostics_ToolHelp", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Registry"] }
+
+# Tests only (jobs.rs): a source rewritten through a memory-mapped view, as QA changed one in the real app. The same
+# windows-sys as above with one more feature, so nothing new is fetched and the lock does not change.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "=0.60.2", features = ["Win32_System_Memory"] }
 
 [profile.dev.package.sha2]
 opt-level = 3

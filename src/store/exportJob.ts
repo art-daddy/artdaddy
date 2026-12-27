@@ -9,8 +9,10 @@ import { COST_FEATURES, type FeatureLoads } from "../timeline/costShape";
 import { attempts } from "../timeline/exportAttempts";
 import { ENCODER_IDS, type ExportEncoder } from "../timeline/exportEncoder";
 import {
+  CALIBRATION_ENGINES,
   learnedHistory,
   withLearned,
+  type CalibrationEngine,
   type ExportCalibration,
   type ExportEngine,
 } from "../timeline/exportOptions";
@@ -87,15 +89,28 @@ function calibration(value: unknown): ExportCalibration | null {
     ["width", "height", "fps"].some((key) => !number(output[key]))
   )
     return null;
+  // Which settings its peak was measured with (exportOptions.ts): anything but the one word is today's command, as every measurement saved before it.
+  const settings = raw.settings === "extra_memory" ? raw.settings : null;
+  // A stop (exportOptions.ts `stopped`) measured a peak with those settings and nothing else: no time, no file. Anything else that says it is one is
+  // not a measurement at all, so a damaged stop cannot reach the estimate as a run that took no time.
+  const stopped = raw.stopped === true;
+  if (
+    stopped &&
+    (settings === null ||
+      raw.elapsedSeconds !== 0 ||
+      raw.finalBytes !== 0 ||
+      !number(raw.memoryBytes))
+  )
+    return null;
   if (
     !number(workload.width) ||
     !number(workload.height) ||
     !number(workload.fps) ||
     !number(workload.durationSeconds) ||
-    !number(raw.elapsedSeconds) ||
-    !number(raw.finalBytes) ||
+    (!stopped && !number(raw.elapsedSeconds)) ||
+    (!stopped && !number(raw.finalBytes)) ||
     !["high", "medium", "low"].includes(String(raw.quality)) ||
-    !["file-sequence-v1", "partition-pipes-v1"].includes(String(raw.engine)) ||
+    !(CALIBRATION_ENGINES as readonly string[]).includes(String(raw.engine)) ||
     (raw.encoder !== undefined && !(ENCODER_IDS as readonly string[]).includes(String(raw.encoder)))
   )
     return null;
@@ -114,13 +129,15 @@ function calibration(value: unknown): ExportCalibration | null {
     raw.standstillSeconds > 0
       ? raw.standstillSeconds
       : null;
+  // What its time says of this PC's pace (exportOptions.ts): a damaged one is none, so its time says it.
+  const pace = number(raw.paceSeconds);
   return {
     workload: Object.fromEntries(
       keys.map((key) => [key, workload[key]]),
     ) as unknown as ExportCalibration["workload"],
     output: { width: Number(output.width), height: Number(output.height), fps: Number(output.fps) },
     quality: String(raw.quality),
-    engine: raw.engine as ExportEngine,
+    engine: raw.engine as CalibrationEngine,
     // An encoder that is not named is the processor's normal one (every measurement made before S4 says nothing).
     encoder: (ENCODER_IDS as readonly string[]).includes(String(raw.encoder))
       ? (raw.encoder as ExportEncoder)
@@ -130,6 +147,9 @@ function calibration(value: unknown): ExportCalibration | null {
     ...(cost === null ? {} : { cost }),
     ...(timing === null ? {} : { timing }),
     ...(standstill === null ? {} : { standstillSeconds: standstill }),
+    ...(pace === null ? {} : { paceSeconds: pace }),
+    ...(settings === null ? {} : { settings }),
+    ...(stopped ? { stopped: true as const } : {}),
     elapsedSeconds: Number(raw.elapsedSeconds),
     finalBytes: Number(raw.finalBytes),
     memoryBytes: number(raw.memoryBytes),
@@ -188,6 +208,10 @@ export interface ExportJob {
   savedTo: string | null;
   error: string | null;
   startedAt: number;
+  /** The export waits for a test of this PC's graphics chip before it is queued (art-daddy/backlog#750): what the dialog says while its job has no id. */
+  checkingChip: boolean;
+  /** The export waits for the check of the saved sign-in, which decides what it carries (art-daddy/backlog#1143): likewise. */
+  checkingSignIn: boolean;
 }
 
 const IDLE: ExportJob = {
@@ -202,6 +226,8 @@ const IDLE: ExportJob = {
   savedTo: null,
   error: null,
   startedAt: 0,
+  checkingChip: false,
+  checkingSignIn: false,
 };
 
 /** The export that is running right now, whoever asked for it: what the chat card shows. Unlike the job
@@ -216,6 +242,10 @@ export interface ExportLive extends LiveFacts {
   /** How much of the output ffmpeg has written, in ms of its time (`out_time`), when it has said: it moves with the sound
    *  before the first picture, so it is movement, and it is never the share made (the pictures are). */
   readonly position?: number;
+  /** The share of the export's pictures made, where its reporter says it apart from the bar (a long export made in segments, whose bar keeps
+   *  the join's last tenth: render.ts `segmentedProgress`): what the restart's quarter rule reads (exportRestart.ts `producedFraction`). It never
+   *  goes back within an attempt. Absent for every other render, whose bar is that share. */
+  readonly made?: number | null;
   /** What may be said about the time left of THIS attempt: the rule's answer after the last report (exportTimeLeft.ts). */
   readonly timeLeft: TimeLeft;
   /** The rule's memory of this attempt. A new attempt is a new object (`beginLive`), so nothing of an earlier one's latches is carried into it. */
@@ -232,6 +262,8 @@ type ProgressPatch = JobPatch & {
   steps?: number | null;
   bytes?: number;
   position?: number;
+  /** The share of the pictures made, where the bar is not that share (see {@link ExportLive.made}). */
+  made?: number | null;
 };
 
 interface ExportState extends ExportJob {
@@ -251,6 +283,11 @@ interface ExportState extends ExportJob {
   /** Set while a render is in flight, so the dialog can offer Cancel. */
   abort: (() => void) | null;
   begin: (abort: (() => void) | null) => void;
+  /** Whether the dialog's export waits for a chip's test now (timeline/render.ts `chipWaitSaid`). Only while the job prepares and has no id: a late answer, or one about
+   *  another export once this one has an id, changes nothing; false always ends it. */
+  setCheckingChip: (checking: boolean) => void;
+  /** Whether the dialog's export waits now for the check of the saved sign-in (timeline/render.ts `signInWaitSaid`), by the same rule. */
+  setCheckingSignIn: (checking: boolean) => void;
   /** Says which export the job follows, once the queue has given it an id. Ignored once the job has ended: an answer
    *  that arrives late follows nothing. */
   attach: (jobId: string) => void;
@@ -305,13 +342,33 @@ export const useExportJob = create<ExportState>((set, get) => ({
   },
   abort: null,
   begin: (abort) => set({ ...IDLE, phase: "preparing", startedAt: Date.now(), abort }),
+  setCheckingChip: (checking) =>
+    set((s) =>
+      checking
+        ? s.phase === "preparing" && s.jobId === null && !s.checkingChip
+          ? { checkingChip: true }
+          : s
+        : s.checkingChip
+          ? { checkingChip: false }
+          : s,
+    ),
+  setCheckingSignIn: (checking) =>
+    set((s) =>
+      s.checkingSignIn !== checking && (!checking || (s.phase === "preparing" && s.jobId === null))
+        ? { checkingSignIn: checking }
+        : s,
+    ),
   attach: (jobId) =>
-    set((s) => (s.phase === "preparing" || s.phase === "rendering" ? { jobId } : s)),
+    set((s) =>
+      s.phase === "preparing" || s.phase === "rendering"
+        ? { jobId, checkingChip: false, checkingSignIn: false }
+        : s,
+    ),
   // Progress must never resurrect a job that already finished: ffmpeg's last blocks can arrive
   // after the process exits, and a bar that jumps back to 90% after saying "done" reads as a bug.
   update: (patch) =>
     set((s) => {
-      const { step, steps, bytes, position, ...job } = patch;
+      const { step, steps, bytes, position, made, ...job } = patch;
       const now = Date.now();
       const live = s.live ? advanced(s.live, patch, now) : null;
       // The dialog's job follows the export that is rendering: its bar is that feed's, which never goes back.
@@ -322,7 +379,8 @@ export const useExportJob = create<ExportState>((set, get) => ({
           : s;
       return live ? { ...moved, live } : moved;
     }),
-  finish: (patch) => set((s) => ({ ...s, ...patch, abort: null })),
+  finish: (patch) =>
+    set((s) => ({ ...s, ...patch, abort: null, checkingChip: false, checkingSignIn: false })),
   reset: () => set({ ...IDLE, abort: null }),
   beginLive: (jobId) => {
     const now = Date.now();
@@ -447,6 +505,8 @@ function advanced(live: ExportLive, patch: ProgressPatch, now: number): ExportLi
     patch.position !== undefined && Number.isFinite(patch.position)
       ? patch.position
       : live.position;
+  // The pictures' share, like the bar, never goes back within an attempt.
+  const made = patch.made !== undefined ? forward(live.made ?? null, patch.made) : live.made;
   const next: ExportLive = {
     ...live,
     fraction: patch.fraction !== undefined ? forward(live.fraction, patch.fraction) : live.fraction,
@@ -457,6 +517,7 @@ function advanced(live: ExportLive, patch: ProgressPatch, now: number): ExportLi
     steps: patch.steps !== undefined ? patch.steps : live.steps,
     ...(bytes !== undefined ? { bytes } : {}),
     ...(position !== undefined ? { position } : {}),
+    ...(made !== undefined ? { made } : {}),
   };
   const moved =
     next.frame !== live.frame ||
@@ -503,3 +564,12 @@ export function exportRunning(): boolean {
   const p = useExportJob.getState().phase;
   return p === "preparing" || p === "rendering";
 }
+
+/** Whether the dialog's own export says it waits for the chip's test (art-daddy/backlog#750): only while that job prepares and
+ *  has no id yet. A word left over from a wait that another export ended late never shows on a job that is past it. */
+export const saysCheckingChip = (s: ExportJob): boolean =>
+  s.phase === "preparing" && s.jobId === null && s.checkingChip;
+
+/** The same for the wait for the check of the saved sign-in (art-daddy/backlog#1143). */
+export const saysCheckingSignIn = (s: ExportJob): boolean =>
+  s.phase === "preparing" && s.jobId === null && s.checkingSignIn;

@@ -89,7 +89,7 @@ async function attachTakes(qa: AgentRig, numbers: number[]): Promise<string[]> {
     pages.push(await qa.shell.addMedia(file, name));
   }
   qa.shell.pickFiles(pages);
-  await qa.page.getByTitle("Attach images, video, or audio").click();
+  await qa.page.getByTitle("Attach", { exact: true }).click();
   for (const name of names)
     await expect(qa.pane.getByText(name, { exact: true })).toBeVisible({ timeout: 30_000 });
   let refs: string[] = [];

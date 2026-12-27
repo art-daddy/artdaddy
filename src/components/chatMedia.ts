@@ -21,14 +21,15 @@ export function attachmentKindFromName(name: string): "video" | "audio" | "image
   return kind === "subtitle" ? null : kind;
 }
 
-/** What an import of `uploaded` attaches to a message: the PORTABLE library ref (project-relative), never an
- *  absolute system path (the model only ever sees the asset id). A subtitle is imported but not attached: there
- *  is nothing to look at or listen to. The one mapping for the composer and for the start screen's footage. */
+/** What an import of `uploaded` attaches to a message: the file's library ref (its id, media_...), the ref every tool takes,
+ *  and its own name. Never where the file is: a LINKED file's library path is its full path on this computer, which names
+ *  the person's folders (art-daddy/backlog#80). A subtitle is imported but not attached: there is nothing to look at or
+ *  listen to. The one mapping for the composer and for the start screen's footage. */
 export function attachmentsFromUploads(
-  uploaded: ReadonlyArray<{ rel: string; name: string }>,
+  uploaded: ReadonlyArray<{ id: string; name: string }>,
 ): Attachment[] {
   return uploaded.flatMap((u): Attachment[] => {
     const kind = attachmentKindFromName(u.name);
-    return kind ? [{ path: u.rel, kind, caption: u.name }] : [];
+    return kind ? [{ path: u.id, kind, caption: u.name }] : [];
   });
 }

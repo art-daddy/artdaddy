@@ -329,3 +329,67 @@ describe("the step that runs it", () => {
     }
   });
 });
+
+describe("how much of the browser step's time limit a run used", () => {
+  /** A real report whose tests all passed, with the run's time as Playwright records it in `stats`. */
+  const lasting = (duration) => {
+    const report = hookTimeout();
+    for (const { test } of unexpectedTests(report)) test.status = "expected";
+    report.stats = { ...report.stats, startTime: "2026-12-13T16:25:26.914Z", duration };
+    return JSON.stringify(report);
+  };
+  const run = (duration, env) => {
+    const io = memoryIo({ "r.json": lasting(duration) });
+    expect(reportFlakyTests("r.json", env, io)).toBe(0);
+    return io;
+  };
+  const warnings = (io) => io.lines.filter((l) => l.startsWith("::warning"));
+
+  it("says on every run how long the tests took against the step's limit, and records it in the job summary", () => {
+    // The Windows browser job of run 49133441628 (13 Dec 2026), as its report recorded it.
+    const io = run(5_698_098.752, {
+      RUNNER_OS: "Windows",
+      ARTDADDY_BROWSER_STEP_MINUTES: "180",
+      GITHUB_STEP_SUMMARY: "S.md",
+    });
+    expect(io.lines).toHaveLength(1);
+    expect(io.lines[0]).toMatch(/ They took 95 of the step's 180 minutes \(53%\)\.$/);
+    expect(io.summaries).toEqual([
+      { file: "S.md", text: "Browser tests (Windows) took 95 of the step's 180 minutes (53%).\n" },
+    ]);
+  });
+
+  it("warns, once, when a run took three quarters of its limit or more, and never below that", () => {
+    // About what macOS 26 needed on 13 Dec 2026: the old limit of 120 stopped it; 180 holds it under three quarters.
+    const macos26 = 128 * 60_000;
+    expect(warnings(run(macos26, { RUNNER_OS: "macOS", ARTDADDY_BROWSER_STEP_MINUTES: "180" }))).toEqual([]);
+    const over = run(macos26, { RUNNER_OS: "macOS", ARTDADDY_BROWSER_STEP_MINUTES: "120", GITHUB_STEP_SUMMARY: "S.md" });
+    expect(warnings(over)).toHaveLength(1);
+    // A workflow command carries `%` as `%25`; the run page shows it as `%`.
+    expect(warnings(over)[0]).toMatch(/^::warning title=Browser tests near their time limit \(macOS\)::The browser tests took 128 of the step's 120 minutes \(107%25\)\./);
+    expect(over.summaries[0].text).toBe("Browser tests (macOS) took 128 of the step's 120 minutes (107%): near the limit.\n");
+    // Three quarters of 180 is 135 minutes: from there on it warns, a second under it does not.
+    expect(warnings(run(135 * 60_000, { ARTDADDY_BROWSER_STEP_MINUTES: "180" }))).toHaveLength(1);
+    expect(warnings(run(135 * 60_000 - 1000, { ARTDADDY_BROWSER_STEP_MINUTES: "180" }))).toEqual([]);
+  });
+
+  it("says nothing about the time when it cannot know it: no limit (a run outside CI) or no time in the report", () => {
+    for (const [duration, limit] of [
+      [128 * 60_000, undefined],
+      [128 * 60_000, ""],
+      [128 * 60_000, "no"],
+      [128 * 60_000, "0"],
+      [undefined, "180"],
+      ["soon", "180"],
+      [-1, "180"],
+    ]) {
+      const io = memoryIo({ "r.json": lasting(duration) });
+      const env = { RUNNER_OS: "macOS", GITHUB_STEP_SUMMARY: "S.md" };
+      if (limit !== undefined) env.ARTDADDY_BROWSER_STEP_MINUTES = limit;
+      expect(reportFlakyTests("r.json", env, io)).toBe(0);
+      expect(io.lines, `${duration} of ${limit}`).toHaveLength(1);
+      expect(io.lines[0]).not.toMatch(/They took/);
+      expect(io.summaries).toEqual([]);
+    }
+  });
+});

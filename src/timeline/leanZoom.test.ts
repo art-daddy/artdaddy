@@ -2,12 +2,23 @@
 // The pixels themselves are proved against real ffmpeg by the sweep harness (framemd5 of the picture before the encoder, flag off against on); these tests pin the
 // decision and the graph.
 import { describe, expect, it } from "vitest";
+import type { ExportOptions } from "./exportOptions";
 import type { Timeline } from "./model";
-import { buildLeanRenderCommand, buildRenderCommand } from "./render";
+import { buildLeanRenderCommand, buildRenderCommand, type RenderPlan } from "./render";
 import { LEAN_FIXES, LEAN_KEPT_REASONS, LeanTally, mergeLeanRecords } from "./leanRecord";
-import { LEAN_MAX_MASK_BOXES, leanZoomMask, preAlphaIsLeanSafe } from "./leanZoom";
+import {
+  LEAN_MAX_MASK_BOXES,
+  LEAN_MAX_MASK_CHARS,
+  leanZoomMask,
+  preAlphaIsLeanSafe,
+} from "./leanZoom";
 import { COMPILED_FLAG_DEFAULTS, EXPORT_FLAG_NAMES } from "../api/exportFlags";
-import { LEAN_FLAG_NAMES, type LeanOptions, type LeanProbed } from "./leanOptions";
+import {
+  LEAN_FLAG_NAMES,
+  type LeanMaskBudget,
+  type LeanOptions,
+  type LeanProbed,
+} from "./leanOptions";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
@@ -39,16 +50,48 @@ const oneClip = (seconds = 2, extra: Record<string, unknown> = {}) =>
 
 const OUT = "/out.mp4";
 const PRESCALE = "scale=w=2304:h=1296:force_original_aspect_ratio=increase:force_divisible_by=2";
-const probed = (fmt = "yuv420p"): LeanProbed => ({
+const probed = (fmt = "yuv420p", more: Partial<LeanProbed> = {}): LeanProbed => ({
   fmt,
   source: [1920, 1080],
   scaled: [2304, 1296],
+  codec: "h264",
+  single: false,
+  ...more,
 });
 const key = `/a.mp4\n${PRESCALE}`;
-const withProbe = (fmt?: string, zoom = true): LeanOptions => ({
+const withProbe = (fmt?: string, zoom = true, more: Partial<LeanProbed> = {}): LeanOptions => ({
   zoom,
-  probed: new Map([[key, probed(fmt)]]),
+  probed: new Map([[key, probed(fmt, more)]]),
 });
+
+/** The size the mask of the probe above was drawn for: the merge takes it only where the picture has this size (art-daddy/backlog#965). */
+const FITS = "eq(w,2304)*eq(h,1296)";
+/** Clip `i`'s mask taken out of a lean graph again: the split's branch that reads the picture's size, the mask stream, the scale that fits the mask to that
+ *  size, the merge (and the darken a glow over grain or custom text merges through), and the `enable` that keeps today's aperture `geq` off at the mask's
+ *  size. Each must be there exactly as written; what is left is today's graph when the mask was the only thing the lean path changed. */
+function unmask(fc: string, i = 0): string {
+  const fits = String.raw`eq\(w,(\d+)\)\*eq\(h,(\d+)\)`;
+  const merge = new RegExp(
+    String.raw`,split=(2|3)\[leanpic${i}\](\[leankeep${i}\])?\[leanref${i}\];color=c=white:s=(\d+)x(\d+):[^[]*\[leanmask${i}\];` +
+      String.raw`\[leanref${i}\]trim=end_frame=1\[leansize${i}\];\[leanmask${i}\]\[leansize${i}\]scale=w=rw:h=rh\[leanfit${i}\];` +
+      String.raw`\[leanpic${i}\]\[leanfit${i}\]alphamerge=enable='${fits}'` +
+      String.raw`(\[leanmasked${i}\];\[leankeep${i}\]\[leanmasked${i}\]blend=c3_mode=darken)?,`,
+  );
+  const m = merge.exec(fc);
+  if (!m) throw new Error(`no size-safe mask merge for clip ${i}`);
+  const [, ways, keep, width, height, fitW, fitH, darken] = m;
+  // a darken merge splits the picture three ways, a plain one two; the merge takes the mask at the size it was drawn for
+  expect(ways === "3").toBe(keep !== undefined);
+  expect(darken !== undefined).toBe(keep !== undefined);
+  expect([fitW, fitH]).toEqual([width, height]);
+  const gate = `:enable='not(eq(w,${width})*eq(h,${height}))'`;
+  const rest = fc.replace(merge, ",");
+  expect(
+    rest.split(gate).length - 1,
+    "today's aperture geq is there once, off at the mask's size",
+  ).toBe(1);
+  return rest.replace(gate, "");
+}
 
 describe("leanRecord", () => {
   it("the six lean switches are the names lane L2 released, in the agreed order, each one a real flag that is compiled ON (disable-only)", () => {
@@ -119,30 +162,24 @@ describe("fix 1: the builder", () => {
     expect(asked.lean).toEqual({ ran: [], kept: ["unknown_source"] });
   });
 
-  it("with the answer it takes the mask: alphamerge right after the picture's alpha plane exists, no per-pixel geq, nothing else in the graph moved", () => {
+  it("with the answer it takes the mask: alphamerge right after the picture's alpha plane exists, today's geq only off the mask's size, nothing else moved", () => {
     const base = buildRenderCommand(oneClip(), OUT);
     const plan = buildRenderCommand(oneClip(), OUT, { lean: withProbe() });
     const fc = plan.filterComplex;
     expect(plan.lean).toEqual({ ran: ["zoom"], kept: [] });
-    expect(fc).not.toContain("gte(X,(W-");
     expect(fc).toMatch(
-      /,format=yuva420p\[leanpic0\];color=c=white:s=2304x1296:r=30:d=[\d.]+,format=gray/,
+      /,format=yuva420p,split=2\[leanpic0\]\[leanref0\];color=c=white:s=2304x1296:r=30:d=[\d.]+,format=gray/,
     );
+    expect(fc).toContain(
+      `,setpts=PTS+0[leanmask0];[leanref0]trim=end_frame=1[leansize0];[leanmask0][leansize0]scale=w=rw:h=rh[leanfit0];` +
+        `[leanpic0][leanfit0]alphamerge=enable='${FITS}',geq=`,
+    );
+    // today's aperture geq, in its place before the zoom, runs only where the picture is not the size the mask was drawn for
     expect(fc).toMatch(
-      /,setpts=PTS\+0\[leanmask0\];\[leanpic0\]\[leanmask0\]alphamerge,scale=w='max\(2,round\(/,
+      /a='alpha\(X,Y\)\*gte\(X,\(W-[^']*':enable='not\(eq\(w,2304\)\*eq\(h,1296\)\)',scale=w='max\(2,round\(/,
     );
-    // everything that is not the aperture is the same text: put today's geq back where the mask was and the two graphs are equal
-    const aperture =
-      /geq=lum='lum\(X,Y\)':cb='cb\(X,Y\)':cr='cr\(X,Y\)':a='alpha\(X,Y\)\*gte\(X,\(W-[^']*'/.exec(
-        base.filterComplex,
-      )![0];
-    const rebuilt = fc
-      .replace(
-        /;color=c=white:[^[]*\[leanmask0\];\[leanpic0\]\[leanmask0\]alphamerge,/,
-        `,${aperture},`,
-      )
-      .replace("[leanpic0]", "");
-    expect(rebuilt).toBe(base.filterComplex);
+    // everything that is not the mask is the same text: take the mask out and the two graphs are equal
+    expect(unmask(fc)).toBe(base.filterComplex);
   });
 
   it("a see-through source (alpha) keeps today's graph, counted as see_through; an unknown format as unknown_source", () => {
@@ -155,8 +192,32 @@ describe("fix 1: the builder", () => {
     expect(palette.lean).toEqual({ ran: [], kept: ["unknown_source"] });
   });
 
+  // Review of art-daddy/artdaddy#296 (round 2): a PNG or ProRes join can turn half see-through after an opaque first frame, and `alphamerge` would put the
+  // aperture's 255 in place of that alpha. Only a file shown to be opaque throughout takes the mask: a single picture, or a codec that never brings alpha in.
+  it("a file whose codec can bring alpha in after an opaque first frame keeps today's graph, counted as unknown_source", () => {
+    const base = buildRenderCommand(oneClip(), OUT);
+    for (const more of [
+      { codec: "png" },
+      { codec: "prores" },
+      { codec: "qtrle" },
+      { codec: null },
+    ] as Partial<LeanProbed>[]) {
+      const plan = buildRenderCommand(oneClip(), OUT, { lean: withProbe("rgb24", true, more) });
+      expect(plan.filterComplex, String(more.codec)).toBe(base.filterComplex);
+      expect(plan.lean, String(more.codec)).toEqual({ ran: [], kept: ["unknown_source"] });
+    }
+    for (const [fmt, more] of [
+      ["yuv420p10le", { codec: "hevc" }],
+      ["rgb24", { codec: "png", single: true }],
+    ] as [string, Partial<LeanProbed>][])
+      expect(
+        buildRenderCommand(oneClip(), OUT, { lean: withProbe(fmt, true, more) }).lean,
+        JSON.stringify(more),
+      ).toEqual({ ran: ["zoom"], kept: [] });
+  });
+
   it("shapes the proof does not cover keep today's graph, counted as not_proven", () => {
-    for (const extra of [{ speed: 2 }, { flip: { h: true } }, { glow: { amount: 0.5 } }]) {
+    for (const extra of [{ speed: 2 }, { flip: { h: true } }]) {
       const t = oneClip(2, extra);
       const base = buildRenderCommand(t, OUT);
       const plan = buildRenderCommand(t, OUT, { lean: withProbe() });
@@ -180,21 +241,41 @@ describe("fix 1: the builder", () => {
       const plan = buildRenderCommand(t, OUT, { lean: withProbe() });
       const fc = plan.filterComplex;
       expect(plan.lean, JSON.stringify(rotate)).toEqual({ ran: ["zoom"], kept: [] });
-      expect(fc).not.toContain("gte(X,(W-");
       expect(fc).toMatch(
-        /\[leanpic0\]\[leanmask0\]alphamerge,split=2\[rotationSource0\]\[fitSource0\];/,
+        /\[leanpic0\]\[leanfit0\]alphamerge=enable='[^']*',geq=[^;]*:enable='not\([^']*\)',split=2\[rotationSource0\]\[fitSource0\];/,
       );
-      const aperture =
-        /geq=lum='lum\(X,Y\)':cb='cb\(X,Y\)':cr='cr\(X,Y\)':a='alpha\(X,Y\)\*gte\(X,\(W-[^']*'/.exec(
-          base.filterComplex,
-        )![0];
-      const rebuilt = fc
-        .replace(
-          /;color=c=white:[^[]*\[leanmask0\];\[leanpic0\]\[leanmask0\]alphamerge,/,
-          `,${aperture},`,
-        )
-        .replace("[leanpic0]", "");
-      expect(rebuilt).toBe(base.filterComplex);
+      expect(unmask(fc)).toBe(base.filterComplex);
+    }
+  });
+
+  // art-daddy/backlog#739: a video that zoomed under a glow kept the per-pixel geq on every frame, and its export crawled. The bloom runs before the
+  // alpha stage, on the opaque picture, so the mask merges with the bloom's output. A ROUTE CHECK: it reads the graph and proves which route the
+  // plan takes, not its pictures; the pictures (old route against new, frame for frame) and the time are the outcome guards of glowZoom.smoke.e2e.ts.
+  it("route: a clip that zooms under a glow takes the mask after the bloom: nothing else in the graph moved", () => {
+    for (const extra of [
+      { glow: { amount: 40 } },
+      // the card's clips: a glow and a vignette from the effects list
+      {
+        effects: [
+          { type: "glow", params: { intensity: 14, opacity: 0.18 } },
+          { type: "vignette", params: { vignette: 0.12 } },
+        ],
+      },
+      { glow: 30, rotate: 10 },
+      { glow: { amount: 40, opacity: 0.4 }, fade: { in: 9, out: 9 } },
+    ]) {
+      const what = JSON.stringify(extra);
+      const t = oneClip(2, extra);
+      const base = buildRenderCommand(t, OUT).filterComplex;
+      const plan = buildRenderCommand(t, OUT, { lean: withProbe() });
+      const fc = plan.filterComplex;
+      expect(plan.lean?.ran, what).toEqual(["zoom"]);
+      expect(plan.lean?.kept, what).not.toContain("not_proven");
+      expect(fc, what).toMatch(
+        /\[g0a\]\[g0bl\]blend=c0_mode=screen:c0_opacity=[\d.]+\[g0o\];\[g0o\]format=yuva420p,split=2\[leanpic0\]\[leanref0\];color=c=white:/,
+      );
+      // the lean graph without its mask is today's graph: the bloom, the alpha steps after it, the aperture, the turn and the zoom are the same text
+      expect(unmask(fc), what).toBe(base);
     }
   });
 
@@ -232,9 +313,15 @@ describe("fix 1: the builder", () => {
     const plan = buildRenderCommand(t, OUT, { lean: withProbe() });
     const fc = plan.filterComplex;
     expect(plan.lean?.ran).toEqual(["zoom"]);
-    const after = fc.split("alphamerge,")[1];
+    const after = fc.split(/alphamerge=enable='[^']*',/)[1];
     expect(after.indexOf("geq=")).toBeGreaterThan(-1);
     expect(after.indexOf("geq=")).toBeLessThan(after.indexOf("scale=w='max(2"));
+    // the crossfade's geq, then today's aperture geq (off at the mask's size), then the zoom: 0.27.0's order, and nothing else moved
+    const zoomAt = after.indexOf("scale=w='max(2");
+    expect(after.slice(0, zoomAt).split("geq=")).toHaveLength(3);
+    expect(after.slice(0, zoomAt)).toMatch(/:enable='not\([^']*\)',$/);
+    const zoomed = /\[leanpic(\d+)\]/.exec(fc)![1];
+    expect(unmask(fc, Number(zoomed))).toBe(buildRenderCommand(t, OUT).filterComplex);
   });
 
   it("a long, slowly changing zoom stays inside the budget or keeps today's graph, never an enormous graph", () => {
@@ -269,10 +356,11 @@ describe("fix 1: the decision, one clip at a time", () => {
     from: 0,
     to: 30,
     unproven: false,
+    glow: false,
   };
   const run = (lean: LeanOptions, over: Partial<typeof base> & { unproven?: boolean } = {}) => {
     const tally = new LeanTally();
-    const budget = { chars: 0, boxes: 0 };
+    const budget = { chars: 0, boxes: 0, glowChars: 0, glowBoxes: 0 };
     const mask = leanZoomMask({ lean, tally, budget, ...base, ...over });
     return { mask, record: tally.record(), budget };
   };
@@ -299,7 +387,7 @@ describe("fix 1: the decision, one clip at a time", () => {
   it("counts an expression it cannot read as error, and a spent budget as over_budget", () => {
     expect(run(withProbe(), { widthExpr: "sin(T)" }).record.kept).toEqual(["error"]);
     const tally = new LeanTally();
-    const budget = { chars: 0, boxes: LEAN_MAX_MASK_BOXES };
+    const budget = { chars: 0, boxes: LEAN_MAX_MASK_BOXES, glowChars: 0, glowBoxes: 0 };
     const mask = leanZoomMask({ lean: withProbe(), tally, budget, ...base });
     expect(mask).toBeNull();
     expect(tally.record().kept).toEqual(["over_budget"]);
@@ -310,6 +398,12 @@ describe("fix 1: the decision, one clip at a time", () => {
     expect(mask).not.toBeNull();
     expect(budget.chars).toBe(mask!.text.length);
     expect(budget.boxes).toBe(mask!.boxes);
+  });
+
+  it("names the size it drew the mask for, the one the merge checks each picture against (art-daddy/backlog#965)", () => {
+    const { mask } = run(withProbe());
+    expect(mask).toMatchObject({ width: 2304, height: 1296 });
+    expect(mask!.text.startsWith(`color=c=white:s=${mask!.width}x${mask!.height}:`)).toBe(true);
   });
 });
 
@@ -345,6 +439,55 @@ describe("fix 1: shapes where the mask would change the picture keep today's geq
     expect(plan.lean).toEqual({ ran: [], kept: ["not_proven"] });
   });
 
+  // art-daddy/backlog#867: a glowing zoom over a filter that can write the alpha plane kept the per-pixel geq, because the mask's alphamerge
+  // REPLACES that plane, which the bloom carries (grain's noise grains it, a custom tmix can dim it). Its mask now merges through a darken
+  // blend that keeps the alpha it carries inside the aperture and clears it outside, as the geq's 0-or-1 multiply does. A ROUTE CHECK: the
+  // pictures (the geq's against the mask's, bit for bit, and the plain merge's differing) are the outcome guards of glowZoom.smoke.e2e.ts.
+  it.each<[string, Record<string, unknown>]>([
+    [
+      "a legacy glow over grain: noise grains the alpha plane too",
+      { glow: 30, effects: [{ type: "grain", params: { grain: 10 } }] },
+    ],
+    [
+      "a glow from the effects list over a custom noise filter that grains every plane",
+      {
+        effects: [
+          { type: "custom", params: { expr: "noise=alls=8:allf=t" } },
+          { type: "glow", params: { intensity: 14, opacity: 0.18 } },
+        ],
+      },
+    ],
+    [
+      "a glow over a custom tmix that halves the alpha plane alone (review of art-daddy/artdaddy#228, round 2)",
+      {
+        effects: [
+          { type: "custom", params: { expr: "tmix=frames=2:planes=8:scale=0.25" } },
+          { type: "glow", params: { intensity: 30, opacity: 0.3 } },
+        ],
+      },
+    ],
+    [
+      "a glow over a custom gblur: custom text is not the builder's, whatever filter it names",
+      { glow: 30, effects: [{ type: "custom", params: { expr: "gblur=sigma=2" } }] },
+    ],
+  ])("route: %s takes the mask through the darken merge that keeps that alpha", (what, extra) => {
+    const base = todays(extra).filterComplex;
+    const plan = lean(extra);
+    const fc = plan.filterComplex;
+    expect(plan.lean, what).toEqual({ ran: ["zoom"], kept: [] });
+    expect(fc, what).toMatch(
+      /\[g0o\]format=yuva420p,split=3\[leanpic0\]\[leankeep0\]\[leanref0\];/,
+    );
+    expect(fc, what).toMatch(
+      /\[leanpic0\]\[leanfit0\]alphamerge=enable='[^']*'\[leanmasked0\];\[leankeep0\]\[leanmasked0\]blend=c3_mode=darken,/,
+    );
+    // the lean graph without its mask, merge and darken is today's graph: nothing else in the graph moved
+    expect(unmask(fc), what).toBe(base);
+  });
+
+  // A route check (which effects take the mask); the glow's pictures are the outcome guards of glowZoom.smoke.e2e.ts. Grain takes the mask
+  // although its noise grains the alpha plane too (leanZoom.ts, PRE_ALPHA_SAFE): without a glow its mask replaces that grained alpha (the
+  // plain merge since Phase 3a); under a glow it merges through the darken blend that keeps it (the test above).
   it("walks every effect type the builder knows: only the ones that leave size, alpha and format alone take the mask", () => {
     const effects: Array<[string, Record<string, unknown>, boolean]> = [
       ["blur", { radius: 3 }, true],
@@ -355,16 +498,51 @@ describe("fix 1: shapes where the mask would change the picture keep today's geq
       ["motion", { frames: 3 }, true],
       ["clarity", { clarity: 0.5, dehaze: 0.3 }, true],
       ["chroma", { color: "#00FF00" }, false],
-      ["glow", { glow: 0.5 }, false],
+      ["glow", { intensity: 14, opacity: 0.18 }, true],
       ["custom", { expr: "hue=s=2" }, false],
     ];
     for (const [type, params, takes] of effects) {
       const plan = lean({ effects: [{ type, params }] });
       expect(plan.lean?.ran.includes("zoom"), type).toBe(takes);
+      // without a glow every mask is the plain merge staging draws, over grain too (its pictures are staging's)
+      expect(plan.filterComplex, type).not.toContain("blend=c3_mode=darken");
       if (!takes)
         expect(plan.filterComplex, type).toBe(
           todays({ effects: [{ type, params }] }).filterComplex,
         );
+    }
+  });
+
+  // Under a glow a clip takes the mask wherever it takes it without one. Where the builder wrote every filter before it and knows each keeps an
+  // opaque alpha plane opaque (render.ts, `effectFilters`; glowZoom.smoke.e2e.ts renders each against the geq) the mask replaces that plane, as
+  // #739 merged it; where one can write alpha (grain's noise; custom text, which is not the builder's even when it names an allowed filter) it
+  // merges through the darken blend that keeps the alpha the bloom carries (art-daddy/backlog#867). A chroma key and a filter off the
+  // allow-list keep the geq, as they do without a glow.
+  it("walks every effect type the builder knows under a glow: the mask where it is taken without one, the darken merge where alpha can arrive written", () => {
+    const effects: Array<[string, Record<string, unknown>, "mask" | "carry" | "geq"]> = [
+      ["blur", { radius: 3 }, "mask"],
+      ["denoise", { strength: 3 }, "mask"],
+      ["sharpen", { sharpness: 1 }, "mask"],
+      ["grain", { grain: 10 }, "carry"],
+      ["vignette", { vignette: 0.4 }, "mask"],
+      ["motion", { frames: 3 }, "mask"],
+      ["clarity", { clarity: 0.5, dehaze: 0.3 }, "mask"],
+      ["chroma", { color: "#00FF00" }, "geq"],
+      ["custom", { expr: "eq=contrast=1.1" }, "carry"],
+      ["custom", { expr: "hue=s=2" }, "geq"],
+    ];
+    for (const [type, params, route] of effects) {
+      const what = `${type} ${JSON.stringify(params)}`;
+      const extra = {
+        effects: [
+          { type, params },
+          { type: "glow", params: { intensity: 14, opacity: 0.18 } },
+        ],
+      };
+      const plan = lean(extra);
+      expect(plan.lean?.ran.includes("zoom"), what).toBe(route !== "geq");
+      expect(plan.filterComplex.includes("blend=c3_mode=darken"), what).toBe(route === "carry");
+      if (route === "geq") expect(plan.filterComplex, what).toBe(todays(extra).filterComplex);
     }
   });
 
@@ -469,7 +647,12 @@ describe("fix 1: a retry and the mask budget", () => {
     const boxesPerClip = (one.filterComplex.match(/drawbox=/g) ?? []).length;
     expect(boxesPerClip).toBeGreaterThan(50);
     // room for a little more than one clip's boxes: the first part takes its mask, the later ones cannot
-    const budget = { chars: 0, boxes: LEAN_MAX_MASK_BOXES - Math.ceil(boxesPerClip * 1.5) };
+    const budget = {
+      chars: 0,
+      boxes: LEAN_MAX_MASK_BOXES - Math.ceil(boxesPerClip * 1.5),
+      glowChars: 0,
+      glowBoxes: 0,
+    };
     const plan = buildRenderCommand(t, OUT, {
       engine: "partition-pipes-v1",
       lean: { ...withProbe(), budget },
@@ -481,5 +664,84 @@ describe("fix 1: a retry and the mask budget", () => {
     expect(drawn).toBeLessThanOrEqual(Math.ceil(boxesPerClip * 1.5));
     expect(plan.lean?.ran).toEqual(["zoom"]);
     expect(plan.lean?.kept).toContain("over_budget");
+  });
+});
+
+// Review of art-daddy/artdaddy#228, round 2: staging never gave a glowing zoom a mask, so every mask a zoom without a glow took was the room
+// staging gave it; a glowing zoom that newly takes one must take only what those leave, wherever it stands. Route checks (which clip takes the
+// mask); glowZoom.smoke.e2e.ts renders the grain-only zoom that would otherwise change its pictures.
+describe("art-daddy/backlog#739: a glowing zoom's mask takes only the room the zooms without a glow leave", () => {
+  const fresh = (): LeanMaskBudget => ({ chars: 0, boxes: 0, glowChars: 0, glowBoxes: 0 });
+  const graphsOf = (plan: RenderPlan): string =>
+    [
+      plan.filterComplex,
+      ...plan.assFiles.filter((f) => f.name.endsWith(".ffgraph")).map((f) => f.content),
+    ].join("\n");
+  const masksIn = (plan: RenderPlan): number =>
+    (graphsOf(plan).match(/\[leanpic\d+\]\[leanfit\d+\]alphamerge/g) ?? []).length;
+  /** The masks merged with a bloom's output: a glowing clip's. */
+  const bloomedIn = (plan: RenderPlan): number =>
+    (graphsOf(plan).match(/\[g\d+o\]format=yuva420p,split=[23]\[leanpic\d+\]/g) ?? []).length;
+  /** The plan with room for every mask, and the plan (and its budget) with one character, or one box, less than those masks take. */
+  const roomyAndTight = (t: Timeline, short: "chars" | "boxes", options: ExportOptions = {}) => {
+    const roomy = fresh();
+    const wide = buildRenderCommand(t, OUT, {
+      ...options,
+      lean: { ...withProbe(), budget: roomy },
+    });
+    const tight = fresh();
+    tight[short] =
+      (short === "chars" ? LEAN_MAX_MASK_CHARS : LEAN_MAX_MASK_BOXES) -
+      (short === "chars" ? roomy.chars + roomy.glowChars : roomy.boxes + roomy.glowBoxes) +
+      1;
+    const narrow = buildRenderCommand(t, OUT, {
+      ...options,
+      lean: { ...withProbe(), budget: tight },
+    });
+    return { wide, narrow, tight };
+  };
+
+  it.each([0, 1])(
+    "with room for one of two masks the zoom without a glow takes it, wherever the glowing one stands (the glowing clip is clip %i)",
+    (glowing) => {
+      const clips = [0, 1].map((k) => ({
+        ...zoomClip(2, k === glowing ? { glow: 30 } : {}),
+        id: `c${k}`,
+        timeline_in: 2 * k,
+        timeline_out: 2 * k + 2,
+      }));
+      const { wide, narrow, tight } = roomyAndTight(
+        timeline([{ id: "v", kind: "video", z: 0, clips }]),
+        "chars",
+      );
+      expect(masksIn(wide)).toBe(2);
+      expect(bloomedIn(wide)).toBe(1);
+      const plain = 1 - glowing;
+      expect(narrow.filterComplex).toContain(`[leanpic${plain}][leanfit${plain}]alphamerge`);
+      expect(narrow.filterComplex).not.toContain(`[leanpic${glowing}]`);
+      expect(narrow.lean?.kept).toContain("over_budget");
+      expect(tight.chars + tight.glowChars).toBeLessThanOrEqual(LEAN_MAX_MASK_CHARS);
+    },
+  );
+
+  it("across the parts of a streamed export: a glowing zoom in the first parts leaves every mask the later zooms take with room for all", () => {
+    const clips = [0, 1, 2, 3].map((k) => ({
+      ...zoomClip(70, k === 0 ? { glow: 30 } : {}),
+      id: `c${k}`,
+      timeline_in: k * 70,
+      timeline_out: (k + 1) * 70,
+    }));
+    const { wide, narrow, tight } = roomyAndTight(
+      timeline([{ id: "v", kind: "video", z: 0, clips }]),
+      "boxes",
+      { engine: "partition-pipes-v1" },
+    );
+    expect(wide.steps?.length).toBeGreaterThan(4);
+    const glowing = bloomedIn(wide);
+    expect(glowing).toBeGreaterThanOrEqual(2);
+    expect(masksIn(narrow) - bloomedIn(narrow)).toBe(masksIn(wide) - glowing);
+    expect(bloomedIn(narrow)).toBeLessThan(glowing);
+    expect(narrow.lean?.kept).toContain("over_budget");
+    expect(tight.boxes + tight.glowBoxes).toBeLessThanOrEqual(LEAN_MAX_MASK_BOXES);
   });
 });

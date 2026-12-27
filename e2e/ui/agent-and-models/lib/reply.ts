@@ -7,11 +7,18 @@
 //
 // A new scripted reply is one small file in ../fixtures/replies/ that exports a function returning
 // a `Reply` built with the helpers below. See ../README.md.
+import type { RoundContext } from "../../../../src/agent/contextWindow";
 import type { RoundResultDTO } from "../../../../src/agent/types";
 
 /** The round's record, as the server's `result` frame carries it: the app's own type
  *  (src/agent/types.ts), so a reply cannot drift from the shape the app reads. */
 export type RoundResult = RoundResultDTO;
+
+/** The server's account of the chat's context window after a round (the `context` block of its
+ *  `result` frame, art-daddy/backlog#229): the shape the app reads it in
+ *  (src/agent/contextWindow.ts), less the mark only the app itself sets, plus the model that ran the
+ *  round, which the server sends and the app does not keep. */
+export type ContextAccount = Omit<RoundContext, "estimated"> & { model?: string };
 
 export type Step =
   /** Nothing is written for this long (milliseconds). A client that leaves meanwhile is noticed. */
@@ -114,14 +121,18 @@ export function wordsOf(text: string): string[] {
 }
 
 /** A streamed answer in words: a delta per word, `gapMs` apart, then the result. `usage` is what the
- *  round reports (the context meter reads `input_tokens`); `refusedFrames` names pictures the
- *  provider refused, as the server reports them after it searched (UJ-046). */
+ *  round reports, merged over the default (its `credits` is what the round was charged; left out, as
+ *  by default, the charge is not known); `context` is the server's account of the window after the
+ *  round, which the context ring reads (with none, the ring estimates from `usage.input_tokens`);
+ *  `refusedFrames` names pictures the provider refused, as the server reports them after it searched
+ *  (UJ-046). */
 export function say(
   text: string,
   opts: {
     gapMs?: number;
     firstTokenMs?: number;
     usage?: RoundResult["usage"];
+    context?: ContextAccount;
     refusedFrames?: RoundResult["refused_frames"];
   } = {},
 ): Reply {
@@ -133,6 +144,7 @@ export function say(
   }
   const result: RoundResult = { ...textResult(text) };
   if (opts.usage) result.usage = { ...result.usage, ...opts.usage };
+  if (opts.context) result.context = { ...opts.context };
   if (opts.refusedFrames) result.refused_frames = opts.refusedFrames;
   steps.push({ result });
   return { kind: "stream", steps, note: `says ${JSON.stringify(text.slice(0, 40))}` };

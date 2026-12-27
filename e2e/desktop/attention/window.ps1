@@ -11,6 +11,9 @@
 #   before it relies on one), `closebox <pid>` (that process's system message boxes are closed as their X button
 #   does: Cancel), `quit`. The front is moved with SetForegroundWindow, joined to the input of the window
 #   in front for the moment it takes; no key is pressed and the pointer is not moved.
+# - A command may end with `#<n>`, the run's number for it: its answer then carries `"id":<n>`, so the run matches each
+#   answer to its command without comparing this window's clock, whose grain is coarser, with its own
+#   (art-daddy/backlog#863). A command with no number is answered as before.
 #
 #   powershell -NoProfile -STA -ExecutionPolicy Bypass -File e2e/desktop/attention/window.ps1 -Log <file>
 param([Parameter(Mandatory = $true)][string]$Log)
@@ -126,8 +129,8 @@ public class AttentionWatch : Form {
     base.WndProc(ref m);
   }
 
-  void Report(string what) {
-    Write("{\"t\":" + Now() + ",\"event\":\"" + what + "\",\"foreground\":{" + Describe(GetForegroundWindow()) + "}}");
+  void Report(string what, string idField) {
+    Write("{\"t\":" + Now() + ",\"event\":\"" + what + "\"" + idField + ",\"foreground\":{" + Describe(GetForegroundWindow()) + "}}");
   }
 
   void ToFront(IntPtr target) {
@@ -145,8 +148,23 @@ public class AttentionWatch : Form {
     }
   }
 
+  // The words of a command, without its trailing "#<n>"; `idField` is what its answer carries for that number (empty
+  // when the command has none).
+  public static string[] Bare(string line, out string idField) {
+    idField = "";
+    var parts = new List<string>((line ?? "").Trim().Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries));
+    long id;
+    string last = parts.Count > 1 ? parts[parts.Count - 1] : "";
+    if (last.Length > 1 && last[0] == '#' && long.TryParse(last.Substring(1), out id)) {
+      idField = ",\"id\":" + id;
+      parts.RemoveAt(parts.Count - 1);
+    }
+    return parts.ToArray();
+  }
+
   public void Command(string line) {
-    string[] parts = line.Trim().Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+    string idField;
+    string[] parts = Bare(line, out idField);
     if (parts.Length == 0) return;
     try {
       switch (parts[0]) {
@@ -159,26 +177,26 @@ public class AttentionWatch : Form {
             if (pid == want && IsWindowVisible(h) && GetWindow(h, 4) == IntPtr.Zero) found.Add("{" + Describe(h) + "}");
             return true;
           }, IntPtr.Zero);
-          Write("{\"t\":" + Now() + ",\"event\":\"found\",\"windows\":[" + string.Join(",", found) + "]}");
+          Write("{\"t\":" + Now() + ",\"event\":\"found\"" + idField + ",\"windows\":[" + string.Join(",", found) + "]}");
           break;
         }
         case "front":
           ToFront(Handle);
-          Report("front");
+          Report("front", idField);
           break;
         case "give":
           ToFront(new IntPtr(long.Parse(parts[1])));
-          Report("give");
+          Report("give", idField);
           break;
         case "fg":
-          Report("fg");
+          Report("fg", idField);
           break;
         case "selfflash": {
           // The check of the check: this window flashes its own taskbar button twice, which the shell must report.
           var info = new FLASHWINFO { hwnd = Handle, dwFlags = 2, uCount = 2, dwTimeout = 0 };
           info.cbSize = (uint)Marshal.SizeOf(info);
           FlashWindowEx(ref info);
-          Report("selfflash");
+          Report("selfflash", idField);
           break;
         }
         case "closebox": {
@@ -197,16 +215,16 @@ public class AttentionWatch : Form {
             }
             return true;
           }, IntPtr.Zero);
-          Write("{\"t\":" + Now() + ",\"event\":\"closebox\",\"windows\":[" + string.Join(",", closed) + "]}");
+          Write("{\"t\":" + Now() + ",\"event\":\"closebox\"" + idField + ",\"windows\":[" + string.Join(",", closed) + "]}");
           break;
         }
         case "quit":
-          Report("quit");
+          Report("quit", idField);
           Close();
           break;
       }
     } catch (Exception ex) {
-      Write("{\"t\":" + Now() + ",\"event\":\"error\",\"command\":" + Json(line) + ",\"message\":" + Json(ex.Message) + "}");
+      Write("{\"t\":" + Now() + ",\"event\":\"error\"" + idField + ",\"command\":" + Json(line) + ",\"message\":" + Json(ex.Message) + "}");
     }
   }
 
@@ -217,7 +235,9 @@ public class AttentionWatch : Form {
       while ((line = Console.In.ReadLine()) != null) {
         string command = line;
         try { form.BeginInvoke(new Action(() => form.Command(command))); } catch { return; }
-        if (command.Trim() == "quit") return;
+        string ignored;
+        string[] words = Bare(command, out ignored);
+        if (words.Length == 1 && words[0] == "quit") return;
       }
       try { form.BeginInvoke(new Action(() => form.Close())); } catch { }
     });

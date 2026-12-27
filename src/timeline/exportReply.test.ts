@@ -9,12 +9,14 @@ import { ExportMemFs, registerTestDocument, resetTestDocuments } from "../test/t
 import { __setHeldOffByBuild } from "../api/exportFlags";
 import { ensureTimeline } from "./engine";
 import { __resetExportQueue, listExportRecords, whenExportsSettle } from "./exportQueue";
+import { FEW_EXPORTS } from "./exportOptions";
 import { describeExpected } from "./exportWords";
 import { addClipsTool } from "./placement";
 import { exportTimelineTool } from "./render";
 import { ProjectStoreAccess } from "../tools/store";
 import { setClerkTokenProvider } from "../api/auth";
 import { useAuth } from "../store/auth";
+import { useBrandingSwitches } from "../store/brandingSwitches";
 import { useExportJob } from "../store/exportJob";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -37,6 +39,8 @@ const EARLIER_EXPORT_TAKES_MS = 30;
  *  the app keeps no measurement of it (`calibration()` in src/store/exportJob.ts drops an `elapsedSeconds` of 0), so an export that is to be an earlier one takes some. */
 async function exportNineSeconds(o: {
   brandAssets: boolean;
+  /** False: the file carries no end card (the person turned it off on a paid plan). */
+  card?: boolean;
   outputPath?: string;
   door?: "menu" | "chat" | "mcp";
   takesMs?: number;
@@ -56,7 +60,7 @@ async function exportNineSeconds(o: {
       if (
         program === "ffprobe" &&
         args.includes("-select_streams") &&
-        !args.includes("-count_frames")
+        !args.includes("-count_packets")
       )
         return {
           code: 0,
@@ -72,7 +76,7 @@ async function exportNineSeconds(o: {
           stderr: "",
         };
       if (program === "ffprobe") {
-        const frames = o.brandAssets ? 331 : 270;
+        const frames = o.brandAssets && o.card !== false ? 331 : 270;
         return {
           code: 0,
           stdout: JSON.stringify({
@@ -83,6 +87,7 @@ async function exportNineSeconds(o: {
                 height: 1920,
                 avg_frame_rate: "30/1",
                 nb_read_frames: frames,
+                nb_read_packets: frames,
                 duration: String(frames / 30),
               },
             ],
@@ -175,12 +180,96 @@ describe("the export reply", () => {
     expect(r.duration_s).toBeCloseTo(9, 3);
   });
 
+  // A paid plan (art-daddy/backlog#12): the person may turn the watermark or the end card off. The reply says what the file carries and
+  // how long it runs, and never claims a part that is not in it.
+  describe("on a paid plan", () => {
+    beforeEach(() => {
+      setClerkTokenProvider(async () => "account-token");
+      useAuth.setState({
+        status: "unlocked",
+        profile: {
+          user_id: "user_paid",
+          email: "",
+          display_name: "",
+          image_url: "",
+          metered: true,
+        },
+      });
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () =>
+            new Response(
+              JSON.stringify({
+                user_id: "user_paid",
+                watermark: true,
+                end_card: true,
+                watermark_scale: 0.5,
+                watermark_optional: true,
+                end_card_optional: true,
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            ),
+        ),
+      );
+    });
+    afterEach(() => useBrandingSwitches.setState({ saved: {} }));
+
+    it("says the watermark and end card are added while both switches are on", async () => {
+      const r = await exportNineSeconds({ brandAssets: true });
+      expect(r.ok, JSON.stringify(r)).toBe(true);
+      expect(r.branding).toEqual({ watermark: true, end_card_s: 2.033, timeline_s: 9 });
+      expect(String(r.note)).toMatch(/watermark and end card are added/i);
+    });
+
+    it("says the end card is off and the file runs the timeline's length, with the end card turned off", async () => {
+      useBrandingSwitches.getState().set("user_paid", { endCard: false });
+      const r = await exportNineSeconds({ brandAssets: true, card: false });
+      expect(r.ok, JSON.stringify(r)).toBe(true);
+      expect(r.duration_s).toBeCloseTo(9, 3);
+      expect(r.branding).toEqual({ watermark: true, end_card_s: 0, timeline_s: 9 });
+      const note = String(r.note);
+      expect(note).toContain(
+        "The ArtDaddy watermark is added; the end card is disabled for this account",
+      );
+      expect(note).toContain("9.0 s");
+      expect(note).not.toMatch(/s end card|end card (is|are) added/);
+      expect((r.warnings as string[]).join(" ")).not.toMatch(/unbranded/);
+    });
+
+    it("says the watermark is off, with the watermark turned off", async () => {
+      useBrandingSwitches.getState().set("user_paid", { watermark: false });
+      const r = await exportNineSeconds({ brandAssets: true });
+      expect(r.ok, JSON.stringify(r)).toBe(true);
+      expect(r.branding).toEqual({ watermark: false, end_card_s: 2.033, timeline_s: 9 });
+      expect(String(r.note)).toContain("corner watermark is disabled for this account");
+    });
+
+    it("claims no branding and warns of nothing, with both turned off", async () => {
+      useBrandingSwitches.getState().set("user_paid", { watermark: false, endCard: false });
+      const r = await exportNineSeconds({ brandAssets: true, card: false });
+      expect(r.ok, JSON.stringify(r)).toBe(true);
+      expect(r.duration_s).toBeCloseTo(9, 3);
+      expect(r).not.toHaveProperty("branding");
+      expect(String(r.note ?? "")).not.toMatch(/end card|watermark/i);
+      expect((r.warnings as string[]).join(" ")).not.toMatch(/unbranded|brand/i);
+    });
+  });
+
   // An assistant that started an export used to be told nothing about how long it would take, so it could not tell
   // the person: the estimate was shown only to someone using the Export menu. It is told what the chat card shows: a time
   // worked out from this PC's own earlier exports, and nothing for a guess from the size of the export (said aloud, a guess
   // reads as a promise). Whichever door asked, the same function builds the reply. The build's state is the shipped one.
   describe("how long it is expected to take", () => {
     const DOORS = ["menu", "chat", "mcp"] as const;
+    /** What this PC measured of the earlier export, made one that needs no heads-up (inside twice the video's length), as FEW_EXPORTS such
+     *  exports: enough of its kind for a sure time (exportOptions.ts, art-daddy/backlog#366). One alone is a rough guess, which is not said. */
+    const measuredAsSure = () =>
+      useExportJob.setState((state) => ({
+        calibrations: state.calibrations.flatMap((c) =>
+          Array.from({ length: FEW_EXPORTS }, () => ({ ...c, elapsedSeconds: 12 })),
+        ),
+      }));
     // Every export that ends adds to what this PC has measured: start each of these knowing nothing, so the
     // estimate is a guess until a test exports the project once.
     beforeEach(() => {
@@ -227,9 +316,7 @@ describe("the export reply", () => {
           useExportJob.getState().calibrations.length,
           "the earlier export left a measurement",
         ).toBeGreaterThan(0);
-        useExportJob.setState((state) => ({
-          calibrations: state.calibrations.map((c) => ({ ...c, elapsedSeconds: 12 })),
-        }));
+        measuredAsSure();
         const r = await exportNineSeconds({ brandAssets: true, door });
         expect(r.ok, JSON.stringify(r)).toBe(true);
         const record = listExportRecords().find((row) => row.job_id === r.job_id);
@@ -256,9 +343,7 @@ describe("the export reply", () => {
         useExportJob.getState().calibrations.length,
         "the earlier export left a measurement",
       ).toBeGreaterThan(0);
-      useExportJob.setState((state) => ({
-        calibrations: state.calibrations.map((c) => ({ ...c, elapsedSeconds: 12 })),
-      }));
+      measuredAsSure();
       const r = await exportNineSeconds({ brandAssets: false, outputPath: "D:/Videos/cut.mp4" });
       expect(r.ok, JSON.stringify(r)).toBe(true);
       expect(String(r.note)).toMatch(/^Expected: /);

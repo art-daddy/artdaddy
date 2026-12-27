@@ -12,6 +12,7 @@ export const MCP_CLIENTS = [
   "claude_code",
   "claude_desktop",
   "vscode",
+  "copilot_cli",
   "cursor",
   "codex",
   "antigravity",
@@ -30,6 +31,7 @@ export const MCP_CLIENT_TITLES: Record<McpClient, string> = {
   claude_code: "Claude Code",
   claude_desktop: "Claude Desktop",
   vscode: "VS Code / Copilot",
+  copilot_cli: "GitHub Copilot CLI",
   cursor: "Cursor",
   codex: "Codex",
   antigravity: "Antigravity",
@@ -37,6 +39,26 @@ export const MCP_CLIENT_TITLES: Record<McpClient, string> = {
   gemini_cli: "Gemini CLI",
   zed: "Zed",
   inspector: "MCP Inspector",
+  other: "Another program",
+  unknown: "An agent",
+};
+
+/** What the chat's chip calls each program. At the default chat width the chip has about 90 px for a name, less with a
+ *  "+1" beside it, and fonts on Linux are wider than on Windows: a title longer than that is cut to the part people say
+ *  ("Claude Desktop" is "Claude"). Each is part of its title and no two are the same (a test walks the whole list), and
+ *  the chip's hover and accessible name still carry the whole title. */
+export const MCP_CLIENT_CHIP_NAMES: Record<McpClient, string> = {
+  claude_code: "Claude Code",
+  claude_desktop: "Claude",
+  vscode: "VS Code",
+  copilot_cli: "Copilot CLI",
+  cursor: "Cursor",
+  codex: "Codex",
+  antigravity: "Antigravity",
+  windsurf: "Windsurf",
+  gemini_cli: "Gemini CLI",
+  zed: "Zed",
+  inspector: "Inspector",
   other: "Another program",
   unknown: "An agent",
 };
@@ -56,6 +78,8 @@ const RULES: ReadonlyArray<readonly [RegExp, McpClient]> = [
   [/claude/, "claude_desktop"],
   [/codex/, "codex"],
   [/gemini/, "gemini_cli"],
+  // The GitHub Copilot CLI announces "copilot-cli"; every other Copilot is the one in VS Code.
+  [/copilot[\s_.-]*cli\b/, "copilot_cli"],
   [/copilot|vs[\s_.-]*code|visual[\s_.-]*studio/, "vscode"],
   [/\bzed\b/, "zed"],
   [/inspector/, "inspector"],

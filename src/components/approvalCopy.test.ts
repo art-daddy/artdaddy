@@ -92,4 +92,11 @@ describe("the price line", () => {
       "Up to 96 credits · you have 30 left",
     );
   });
+
+  // art-daddy/backlog#799, review-225: the person approves against what is left, so it is never shown as more than it is.
+  it("never shows more left than there is", () => {
+    expect(priceLine(96, { ...account, limit: 2000, remaining: 1234.567 })).toBe(
+      "Up to 96 credits · you have 1234.56 left",
+    );
+  });
 });

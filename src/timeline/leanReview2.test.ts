@@ -696,14 +696,21 @@ function canon(plan: Plan, strip: { windows?: boolean; caps?: boolean; loops?: b
 }
 const loopsOf = (plan: Plan): number =>
   Number(JSON.parse(canon(plan, { loops: true })).removedLoops);
-const tailsOf = (plan: Plan): number =>
-  [
+/** The repeats of the held pictures: every `loop` + `settb` tail in the plan's graphs, less the watermark's. The mark is made once and repeated in every build
+ *  alike, lean or not (render.ts, art-daddy/backlog#474), and its repeat ends its own chain (`[wm]`) where a held picture's runs on into the clip's filters. */
+const MARK_TAIL = /loop=loop=-1:size=1:start=0,settb=1\/\d+,setpts=N,trim=duration=[\d.]+\[wm]/g;
+const tailsOf = (plan: Plan): number => {
+  const text = [
     plan.filterComplex,
     ...plan.assFiles.map((f) => f.content),
     ...(plan.steps ?? []).flatMap((s) => s.args),
-  ]
-    .join("\n")
-    .split("loop=loop=-1:size=1:start=0,settb=1/").length - 1;
+  ].join("\n");
+  return (
+    text.split("loop=loop=-1:size=1:start=0,settb=1/").length -
+    1 -
+    (text.match(MARK_TAIL) ?? []).length
+  );
+};
 
 const MIXED_KINDS = ["crossfade", "whip", "wipe-l", "wipe-r", "dip-to-black", "dip-to-white"];
 const knob = fc.option(fc.double({ min: -0.5, max: 0.5, noNaN: true }), { nil: undefined });
@@ -1020,7 +1027,12 @@ describe("Q4: the probe path through buildLeanRenderCommand", () => {
     ]);
     const run = runnerWith("ok");
     const plan = await buildLeanRenderCommand(run.ctx, long, OUT, { engine: "partition-pipes-v1" });
-    expect(run.calls).toHaveLength(2);
+    // The lean paths' questions to ffmpeg (each with its filters): once per distinct (path, pre-scale).
+    expect(run.calls.filter((args) => args.includes("-vf"))).toHaveLength(2);
+    // Besides them, only fix 4's read of the one picture that is by itself on canvas (art-daddy/backlog#474: is it opaque?), once.
+    expect(run.calls.filter((args) => !args.includes("-vf"))).toEqual([
+      expect.arrayContaining(["-show_streams", "/s.jpg"]),
+    ]);
     expect(plan.steps?.length).toBeGreaterThanOrEqual(4);
     for (const step of plan.steps ?? []) {
       const pictures = step.args.filter((a) => /^\/(z1|z2|s)\.jpg$/.test(a));

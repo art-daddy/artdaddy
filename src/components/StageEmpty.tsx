@@ -79,7 +79,7 @@ export default function StageEmpty({ projectId }: { projectId: string }): JSX.El
         <span className="text-sm font-medium text-neutral-200">
           {busy ? "Importing…" : "Upload file"}
         </span>
-        <span className="text-[11px] text-neutral-500">Click to browse, or drop a file here</span>
+        <span className="for-person">Click to browse, or drop a file here</span>
       </button>
 
       <input
@@ -105,7 +105,7 @@ export default function StageEmpty({ projectId }: { projectId: string }): JSX.El
         Record
       </button>
 
-      <p className="text-[11px] text-neutral-600">Or ask the agent to build something.</p>
+      <p className="for-person">Or ask the agent to build something.</p>
     </div>
   );
 }

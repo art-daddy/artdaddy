@@ -13,6 +13,7 @@ vi.mock("../lib/upload", async (orig) => ({
 
 import { useProjectNotice } from "../store/projectNotice";
 import { useRecordPanel } from "../store/recordPanel";
+import { notifyLibraryChanged } from "../tools/import";
 import StageEmpty from "./StageEmpty";
 
 const video = new File([new Uint8Array([1, 2, 3])], "beach.mp4", { type: "video/mp4" });
@@ -22,7 +23,22 @@ let listed = 0;
 const onListed = () => {
   listed += 1;
 };
-beforeEach(() => {
+/** The library announces a change once, after a quiet period, on one timer the whole page shares, so a case that
+ *  ends right after an import leaves its announcement on the way. On a busy PC it landed in the next case and was
+ *  counted there, where a failed import must count none. One more request folds any announcement on its way into
+ *  it (each request restarts the one timer), so waiting for that one leaves nothing behind, however busy the PC. */
+function settleAnnouncements(): Promise<void> {
+  const landed = new Promise<void>((resolve) =>
+    window.addEventListener("artdaddy:files-changed", () => resolve(), { once: true }),
+  );
+  notifyLibraryChanged();
+  return landed;
+}
+/** Three times the library's quiet period (50 ms). Timers run in the order they fall due, so an announcement a case
+ *  caused has gone out by the end of this, and one it wrongly caused would be counted. */
+const pastQuiet = (): Promise<void> => new Promise((r) => setTimeout(r, 150));
+beforeEach(async () => {
+  await settleAnnouncements();
   listed = 0;
   window.addEventListener("artdaddy:files-changed", onListed);
   doors.uploadFiles.mockReset().mockResolvedValue([]);
@@ -88,6 +104,7 @@ describe("dropping a file on the empty stage", () => {
     await waitFor(() =>
       expect(useProjectNotice.getState().message).toBe("Couldn't import: the disk is full"),
     );
+    await pastQuiet();
     expect(listed).toBe(0);
     expect(uploadButton()).not.toBeDisabled();
   });
@@ -113,7 +130,7 @@ describe("clicking Upload file", () => {
     render(<StageEmpty projectId="p1" />);
     fireEvent.click(uploadButton());
     await waitFor(() => expect(uploadButton()).not.toBeDisabled());
-    await new Promise((r) => setTimeout(r, 150)); // past the library's debounce
+    await pastQuiet();
     expect(listed).toBe(0);
     expect(useProjectNotice.getState().message).toBeNull();
   });
@@ -141,6 +158,8 @@ describe("clicking Upload file", () => {
         "Couldn't import: no permission to read that folder",
       ),
     );
+    await pastQuiet();
+    expect(listed).toBe(0);
     expect(uploadButton()).not.toBeDisabled();
   });
 });

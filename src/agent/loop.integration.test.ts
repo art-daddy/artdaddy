@@ -255,7 +255,7 @@ describe("agent loop integration (real registry + applyOp + store)", () => {
         if (
           program === "ffprobe" &&
           args.includes("-select_streams") &&
-          !args.includes("-count_frames")
+          !args.includes("-count_packets")
         ) {
           return {
             code: 0,
@@ -273,6 +273,7 @@ describe("agent loop integration (real registry + applyOp + store)", () => {
                 height: 1920,
                 avg_frame_rate: "30/1",
                 nb_read_frames: 30,
+                nb_read_packets: 30,
                 duration: "1",
               },
             ],
@@ -329,7 +330,7 @@ describe("agent loop integration (real registry + applyOp + store)", () => {
         if (
           program === "ffprobe" &&
           args.includes("-select_streams") &&
-          !args.includes("-count_frames")
+          !args.includes("-count_packets")
         ) {
           return {
             code: 0,
@@ -347,6 +348,7 @@ describe("agent loop integration (real registry + applyOp + store)", () => {
                 height: 1920,
                 avg_frame_rate: "30/1",
                 nb_read_frames: 30,
+                nb_read_packets: 30,
                 duration: "1",
               },
             ],

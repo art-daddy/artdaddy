@@ -71,16 +71,23 @@ vi.mock("./chipTest", async (importOriginal) => ({
   findChip: vi.fn(async () => ({ chip: null, events: [] })),
   markChipSuspect: vi.fn(),
 }));
-// What the PC says about itself, as the decision to start again reads it.
-const pc = vi.hoisted(() => ({ available: null as number | null }));
+// What the PC says about itself, as the decision to start again reads it, and its drives (unknown unless a test says them).
+const pc = vi.hoisted(() => ({
+  available: null as number | null,
+  disk: null as { scratch: number; destination: number; temporaryBudget: number } | null,
+}));
 vi.mock("../platform/host", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../platform/host")>()),
   resolveExportResources: vi.fn(async () => ({
     total_memory_bytes: null,
     available_memory_bytes: pc.available,
-    scratch_free_bytes: null,
-    destination_free_bytes: null,
-    budgets: { memoryBytes: null, temporaryBytes: null, executionSeconds: null },
+    scratch_free_bytes: pc.disk?.scratch ?? null,
+    destination_free_bytes: pc.disk?.destination ?? null,
+    budgets: {
+      memoryBytes: null,
+      temporaryBytes: pc.disk?.temporaryBudget ?? null,
+      executionSeconds: null,
+    },
     adapters: [],
   })),
 }));
@@ -102,10 +109,15 @@ const longProject = async (...args: Parameters<typeof measuredProject>): Promise
   return t;
 };
 
+// Each test plays a whole export through the real queue, with real timers (the settling window of the chat's wake is one). Alone one takes 2 to
+// 4 s; on a PC with every core taken at a pre-push run one took 30 s. The limits name a hang, not a speed.
+vi.setConfig({ testTimeout: 180_000, hookTimeout: 180_000 });
+
 beforeEach(() => {
   reported.length = 0;
   useAuth.setState({ profile: null });
   pc.available = 8 * GIB;
+  pc.disk = null;
   __setExportFlag("faster_x264", false);
   vi.mocked(findChip).mockReset();
   vi.mocked(findChip).mockResolvedValue({ chip: null, events: [] });
@@ -115,9 +127,10 @@ afterEach(async () => {
   vi.useRealTimers();
   __setExportConfirmationForTests(null);
   await resetTestDocuments();
-  // A test that failed half way leaves exports running: they are cancelled, and the wait is bounded.
+  // A test that failed half way leaves exports running: they are cancelled, and the wait is bounded, long enough for a PC with every core
+  // taken (a wait cut short leaves a running export for the next test to meet).
   for (const open of listExports()) cancelExport(open.job_id, "app");
-  await Promise.race([whenExportsSettle(), new Promise((resolve) => setTimeout(resolve, 4_000))]);
+  await Promise.race([whenExportsSettle(), new Promise((resolve) => setTimeout(resolve, 60_000))]);
   __resetExportQueue();
   __resetProjectJobs();
   __resetJobSupervisor();
@@ -127,7 +140,8 @@ afterEach(async () => {
   for (const flag of [...RESTART_FLAGS, "faster_x264" as const]) __setExportFlag(flag, true);
 });
 
-const until = (check: () => void) => vi.waitFor(check, { timeout: 5_000, interval: 20 });
+// The condition is polled until it holds; the bound only ends a wait for something that will never come, so it is the test's limit's order.
+const until = (check: () => void) => vi.waitFor(check, { timeout: 120_000, interval: 20 });
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -208,13 +222,13 @@ const KINDS: readonly Kind[] = [
   {
     name: "the graphics chip fails the check of the finished file",
     phrase: "on the processor",
-    firstErrorHas: "failed verification",
+    firstErrorHas: "failed validation",
     fault: "at the check of the finished file",
   },
   {
     name: "the PC runs short of memory",
     phrase: "on a gentler setting",
-    firstErrorHas: "memory floor",
+    firstErrorHas: "0xc0000017",
     fault: "short of memory",
   },
 ];
@@ -417,8 +431,8 @@ describe("an export the app starts again by itself, and who hears how it ended",
     return { t, heard, firstId: started.job_id as string };
   }
 
-  /** The PC has learned since that the gentler setting would not fit what it has free either: the check before the start would ask the
-   *  person a question, and nobody is there to answer it, so the restart is refused. */
+  /** The drive the export is saved to has filled up since: the check before the start would ask the person about space, and nobody
+   *  is there to answer it, so the restart is refused. (Memory is never asked about: the owner, 16 Dec 2026.) */
   async function questionThenFails(who: Starter) {
     const t = await setupExport();
     const heard = chat();
@@ -430,10 +444,10 @@ describe("an export the app starts again by itself, and who hears how it ended",
       ...descriptor,
       elapsedSeconds: 60,
       finalBytes: 10_000_000,
-      memoryBytes: 6 * GIB,
+      memoryBytes: 1 * GIB,
       temporaryBytes: 1_000_000,
     });
-    pc.available = 3 * GIB;
+    pc.disk = { scratch: 100 * GIB, destination: 1_000_000, temporaryBudget: 18 * GIB };
     t.jobs.exit(started.job_id, -1, MEMORY_SHORT);
     await flush(60);
     expect(t.jobs.submitted, "nothing was started again").toHaveLength(jobsBefore);
@@ -450,7 +464,7 @@ describe("an export the app starts again by itself, and who hears how it ended",
     {
       why: "the check before the start would ask the person a question",
       refused: questionThenFails,
-      firstErrorHas: "memory floor",
+      firstErrorHas: "0xc0000017",
     },
   ])("when the restart is refused at the door because $why", ({ refused, firstErrorHas }) => {
     it("tells the chat the FIRST attempt's failure, once (as it always has)", async () => {

@@ -13,6 +13,7 @@
 // identity it takes from the body.
 import { apiBase } from "./config";
 import { authedFetch, hasSession } from "./auth";
+import { accountFetch, owned, workNow, workOfAccount } from "./sessionGate";
 import {
   lastKnownUser,
   noteFailure,
@@ -27,6 +28,7 @@ import { platform } from "../platform";
 import { hostInfo } from "../platform/host";
 import { useAuth } from "../store/auth";
 import { signedInUser } from "./exportOwner";
+import { scrubPrivateText } from "./privateText";
 import {
   EXPORT_CHIPS,
   EXPORT_ENCODERS,
@@ -47,7 +49,7 @@ import {
   type ExportStarter,
   type TraceEvent,
 } from "./exportVocabulary";
-import { EXPORT_REASON_CODES, reasonOfError, type ExportReasonCode } from "./exportReason";
+import { EXPORT_REASON_CODES, causeOf, reasonOfError, type ExportReasonCode } from "./exportReason";
 
 // What happened to an export (the trace, the run facts) is vocabulary shared with the recorder that
 // builds it; it lives in exportVocabulary.ts and is re-exported so a report's callers have one door.
@@ -141,9 +143,10 @@ export function scrubHardwareIdentity(text: string): string {
 }
 
 /** A failure's text within the bound, keeping both ends: the exit code and cause come first, and
- *  ffmpeg's verdict ("Conversion failed!") last. */
+ *  ffmpeg's verdict ("Conversion failed!") last. A text that carries the app process's own account of the
+ *  failure is sent from that account on (`causeOf`): it names the failure that happened first. */
 function boundedError(error: string | undefined): string {
-  const e = error ?? "";
+  const e = causeOf(error ?? "");
   if (e.length <= MAX_EXPORT_ERROR) return e;
   const marker = " ... ";
   const head = Math.floor(((MAX_EXPORT_ERROR - marker.length) * 3) / 5);
@@ -202,9 +205,10 @@ export function composeBody(input: Record<string, unknown>): ReportBody | null {
     width: Math.round(bounded(input.width, 16_384)),
     height: Math.round(bounded(input.height, 16_384)),
     fps: bounded(input.fps, 1_000),
-    quality: String(input.quality ?? "").slice(0, 20),
+    quality: scrubPrivateText(String(input.quality ?? "")).slice(0, 20),
     warnings: Math.round(bounded(input.warnings, 10_000)),
-    error: boundedError(scrubHardwareIdentity(String(input.error ?? ""))),
+    // Names are taken out BEFORE the text is cut: a cut through a path leaves a piece that no longer reads as one.
+    error: boundedError(scrubHardwareIdentity(scrubPrivateText(String(input.error ?? "")))),
     project_id: String(input.project_id ?? "").slice(0, 200),
     reason_code: oneOf(EXPORT_REASON_CODES, input.reason_code, "unknown"),
     operation: oneOf(EXPORT_OPERATIONS, input.operation, "unknown"),
@@ -340,12 +344,14 @@ async function deliver(report: PendingReport): Promise<Outcome> {
   const user = signedInUser();
   // Another account is signed in on this machine: this report waits for its own.
   if (user && report.owner && user !== report.owner) return "blocked";
+  // With nobody known to have run it, it goes for the sign-in of now: settled here, before the wait for a token.
+  const work = report.owner ? workOfAccount(apiBase(), report.owner) : workNow();
   try {
     // Signed out: there is no account to file the row under and the server would answer 401.
     if (!(await hasSession())) return "blocked";
     const response = await authedFetch(
       `${apiBase()}/telemetry/export`,
-      {
+      owned(work, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -356,7 +362,7 @@ async function deliver(report: PendingReport): Promise<Outcome> {
         }),
         // A background beacon must not be able to hang a shutdown drain on a stalled socket.
         signal: AbortSignal.timeout(10_000),
-      },
+      }),
       (target, request) => {
         // Fetching the session's token takes time, and in it another account can sign in or the
         // session can end: look again as late as possible, at the token this request carries. A
@@ -365,7 +371,7 @@ async function deliver(report: PendingReport): Promise<Outcome> {
         const carried = new Headers(request.headers).has("Authorization");
         const now = signedInUser();
         if (!carried || (now && report.owner && now !== report.owner)) throw new SessionChanged();
-        return fetch(target, request);
+        return accountFetch(target, request);
       },
     );
     return await classify(response);

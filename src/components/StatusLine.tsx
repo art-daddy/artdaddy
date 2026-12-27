@@ -1,30 +1,21 @@
-import { useEffect, useMemo, useState } from "react";
+import { useMemo } from "react";
 
 import { serverQuietMs } from "../api/serverContact";
 import { useLiveWait } from "../store/liveWait";
 import { useModelDownload } from "../store/modelDownload";
+import { useNow } from "./liveClock";
 import { Spinner } from "./ui";
 import { clockText, waitStatus } from "./waitStatus";
 
-/** Re-reads the clock every second while mounted, so an elapsed time advances without the turn
- *  having to say anything. */
-function useNow(everyMs = 1000): number {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    setNow(Date.now());
-    const timer = setInterval(() => setNow(Date.now()), everyMs);
-    return () => clearInterval(timer);
-  }, [everyMs]);
-  return now;
-}
-
 /** The line under a running turn: what it is waiting on, for how long, and after half a minute that
- *  it is still going and Stop is there. */
-export default function StatusLine() {
+ *  it is still going and Stop is there. `waiting`: an approval card for the turn is up, so the line says it waits for
+ *  the person's OK, with no spinner, even when the wait's own record was lost (backlog#840). */
+export default function StatusLine({ waiting = false }: { waiting?: boolean }) {
   const round = useLiveWait((s) => s.round);
   const request = useLiveWait((s) => s.request);
   const calls = useLiveWait((s) => s.calls);
   const approvalSince = useLiveWait((s) => s.approvalSince);
+  const retry = useLiveWait((s) => s.retry);
   const speechWaits = useLiveWait((s) => s.speechWaits);
   const downloadingModel = useModelDownload((s) => s.total > 0);
   const downloadingAnother = useModelDownload((s) => s.total > 0 && s.again);
@@ -35,7 +26,8 @@ export default function StatusLine() {
     request,
     serverQuietMs: serverQuietMs(now),
     calls,
-    approvalSince,
+    approvalSince: waiting ? (approvalSince ?? now) : approvalSince,
+    retry,
     now,
     speechTools,
     downloadingModel,

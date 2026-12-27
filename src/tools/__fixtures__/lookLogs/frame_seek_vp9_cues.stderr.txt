@@ -1,0 +1,133 @@
+11:51:36.309 [Parsed_scale_1 @ 00000269fa878800] [verbose] w:512 h:288 flags:'' interl:0
+11:51:36.311 [Parsed_ass_4 @ 00000269fa851380] [info] libass API version: 0x1705000
+11:51:36.311 [Parsed_ass_4 @ 00000269fa851380] [info] libass source: meson, commit: f61db567e6593df3470e91594bcd4ad2d0473aff
+11:51:36.311 [Parsed_ass_4 @ 00000269fa851380] [verbose] Raster: FreeType 2.14.3
+11:51:36.313 [Parsed_ass_4 @ 00000269fa851380] [info] Shaper: FriBidi 1.0.17 (SIMPLE) HarfBuzz-ng 14.5.0 (COMPLEX)
+11:51:36.313 [Parsed_ass_4 @ 00000269fa851380] [verbose] Initialized
+11:51:36.314 [Parsed_ass_4 @ 00000269fa851380] [info] Loading font file 'fonts\Poppins-Regular.ttf'
+11:51:36.316 [Parsed_ass_4 @ 00000269fa851380] [verbose] File size: 160316
+11:51:36.317 [Parsed_ass_4 @ 00000269fa851380] [info] Using font provider directwrite (with GDI)
+11:51:36.317 [Parsed_ass_4 @ 00000269fa851380] [verbose] File size: 5788
+11:51:36.317 [Parsed_ass_4 @ 00000269fa851380] [verbose] [00000269fa863f10] Style: Line,Poppins,10.3,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1
+11:51:36.317 [Parsed_ass_4 @ 00000269fa851380] [verbose] [00000269fa863f10] Style: Chip,Poppins,10.3,&H00FFFFFF,&H00FFFFFF,&H59000000,&H59000000,-1,0,0,0,100,100,0,0,3,2,0,5,0,0,0,1
+11:51:36.317 [Parsed_ass_4 @ 00000269fa851380] [verbose] [00000269fa863f10] Style: Caption,Poppins,12,&H00FFFFFF,&H00FFFFFF,&H59000000,&H59000000,-1,0,0,0,100,100,0,0,3,3,0,7,0,0,0,1
+11:51:36.318 [Parsed_ass_4 @ 00000269fa851380] [info] Added subtitle file: 'grid.ass' (4 styles, 26 events)
+11:51:36.351 [info] Input #0, matroska,webm, from 'vp9.mkv':
+11:51:36.351 [info]   Metadata:
+11:51:36.352 [info]     ENCODER         : Lavf63.7.101
+11:51:36.352 [info]   Duration: 00:00:20.01, start: 0.000000, bitrate: 1871 kb/s
+11:51:36.352 [info]   Stream #0:0: Video: vp9 (Profile 0), 1 reference frame, yuv420p(tv, progressive), 1280x720, SAR 1:1 DAR 16:9, 30 fps, 30 tbr, 1k tbn
+11:51:36.352 [info]     Metadata:
+11:51:36.352 [info]       ENCODER         : Lavc63.15.100 libvpx-vp9
+11:51:36.352 [info]       DURATION        : 00:00:20.000000000
+11:51:36.352 [info]   Stream #0:1: Audio: opus, 48000 Hz, mono, fltp, delay 312
+11:51:36.352 [info]     Metadata:
+11:51:36.352 [info]       ENCODER         : Lavc63.15.100 libopus
+11:51:36.352 [info]       DURATION        : 00:00:20.008000000
+11:51:36.352 [out#0/image2 @ 00000269fa868c80] [verbose] Adding streams from explicit maps...
+11:51:36.352 [out#0/image2 @ 00000269fa868c80] [verbose] Creating output stream from an explicitly mapped complex filtergraph 0, output [g]
+11:51:36.353 [vost#0:0/mjpeg @ 00000269fa8cae00] [verbose] Created video stream from complex filtergraph 0:[ass:default]
+11:51:36.353 [out#1/rawvideo @ 00000269fa869500] [verbose] Adding streams from explicit maps...
+11:51:36.353 [out#1/rawvideo @ 00000269fa869500] [verbose] Creating output stream from an explicitly mapped complex filtergraph 0, output [k]
+11:51:36.353 [vost#1:0/rawvideo @ 00000269fa8cb8c0] [verbose] Created video stream from complex filtergraph 0:[format:default]
+11:51:36.354 [fc#0 @ 00000269fa841d40] [verbose] Binding input with label '0:v' to input stream 0:0
+11:51:36.355 [info] Stream mapping:
+11:51:36.355 [info]   Stream #0:0 (vp9) -> showinfo:default
+11:51:36.355 [info]   ass:default -> Stream #0:0 (mjpeg)
+11:51:36.355 [info]   format:default -> Stream #1:0 (rawvideo)
+11:51:36.355 [vost#0:0/mjpeg @ 00000269fa8cae00] [verbose] Starting thread...
+11:51:36.356 [vost#1:0/rawvideo @ 00000269fa8cb8c0] [verbose] Starting thread...
+11:51:36.357 [fc#0 @ 00000269fa841d40] [verbose] Starting thread...
+11:51:36.357 [vist#0:0/vp9 @ 00000269fc6f0dc0] [dec:vp9 @ 00000269fa91a440] [verbose] Starting thread...
+11:51:36.357 [in#0/matroska,webm @ 00000269fa878800] [verbose] Starting thread...
+11:51:36.357 [info] Press [q] to stop, [?] for help
+11:51:36.383 [Parsed_scale_1 @ 00000269fa91d880] [verbose] w:512 h:288 flags:'' interl:0
+11:51:36.383 [Parsed_ass_4 @ 00000269fa91cb80] [info] libass API version: 0x1705000
+11:51:36.383 [Parsed_ass_4 @ 00000269fa91cb80] [info] libass source: meson, commit: f61db567e6593df3470e91594bcd4ad2d0473aff
+11:51:36.383 [Parsed_ass_4 @ 00000269fa91cb80] [verbose] Raster: FreeType 2.14.3
+11:51:36.385 [Parsed_ass_4 @ 00000269fa91cb80] [info] Shaper: FriBidi 1.0.17 (SIMPLE) HarfBuzz-ng 14.5.0 (COMPLEX)
+11:51:36.385 [Parsed_ass_4 @ 00000269fa91cb80] [verbose] Initialized
+11:51:36.386 [Parsed_ass_4 @ 00000269fa91cb80] [info] Loading font file 'fonts\Poppins-Regular.ttf'
+11:51:36.386 [Parsed_ass_4 @ 00000269fa91cb80] [verbose] File size: 160316
+11:51:36.387 [Parsed_ass_4 @ 00000269fa91cb80] [info] Using font provider directwrite (with GDI)
+11:51:36.387 [Parsed_ass_4 @ 00000269fa91cb80] [verbose] File size: 5788
+11:51:36.387 [Parsed_ass_4 @ 00000269fa91cb80] [verbose] [00000269fa8e0460] Style: Line,Poppins,10.3,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1
+11:51:36.387 [Parsed_ass_4 @ 00000269fa91cb80] [verbose] [00000269fa8e0460] Style: Chip,Poppins,10.3,&H00FFFFFF,&H00FFFFFF,&H59000000,&H59000000,-1,0,0,0,100,100,0,0,3,2,0,5,0,0,0,1
+11:51:36.387 [Parsed_ass_4 @ 00000269fa91cb80] [verbose] [00000269fa8e0460] Style: Caption,Poppins,12,&H00FFFFFF,&H00FFFFFF,&H59000000,&H59000000,-1,0,0,0,100,100,0,0,3,3,0,7,0,0,0,1
+11:51:36.387 [Parsed_ass_4 @ 00000269fa91cb80] [info] Added subtitle file: 'grid.ass' (4 styles, 26 events)
+11:51:36.388 [graph 0 input from stream 0:0 @ 00000269fa91c980] [verbose] w:1280 h:720 pixfmt:yuv420p tb:1/1000 fr:30/1 sar:1/1 csp:unknown range:tv alpha:unspecified
+11:51:36.390 [auto_scale_0 @ 00000269fa91d280] [verbose] w:iw h:ih flags:'' interl:0
+11:51:36.390 [format @ 00000269fa91e080] [verbose] auto-inserting filter 'auto_scale_0' between the filter 'Parsed_ass_4' and the filter 'format'
+11:51:36.390 [Parsed_showinfo_0 @ 00000269fa91ca80] [info] config in time_base: 1/1000, frame_rate: 30/1
+11:51:36.390 [Parsed_showinfo_0 @ 00000269fa91ca80] [info] config out time_base: 0/0, frame_rate: 0/0
+11:51:36.390 [Parsed_scale_1 @ 00000269fa91d880] [verbose] w:1280 h:720 fmt:yuv420p csp:unknown range:tv sar:1/1 -> w:512 h:288 fmt:gray csp:unknown range:pc sar:1/1 flags:0x00000004
+11:51:36.390 [Parsed_scale_1 @ 00000269fa91d880] [framesync @ 00000269fca8c990] [verbose] Selected 1/1000 time base
+11:51:36.390 [Parsed_scale_1 @ 00000269fa91d880] [framesync @ 00000269fca8c990] [verbose] Sync level 1
+11:51:36.391 [Parsed_setsar_2 @ 00000269fa91c780] [verbose] w:512 h:288 sar:1/1 dar:16/9 -> sar:1/1 dar:16/9
+11:51:36.391 [auto_scale_0 @ 00000269fa91d280] [verbose] w:512 h:288 fmt:gray csp:unknown range:pc sar:1/1 -> w:512 h:288 fmt:yuvj444p csp:unknown range:pc sar:1/1 flags:0x00000004
+11:51:36.392 [auto_scale_0 @ 00000269fa91d280] [framesync @ 00000269fca8aed0] [verbose] Selected 1/1000 time base
+11:51:36.392 [auto_scale_0 @ 00000269fa91d280] [framesync @ 00000269fca8aed0] [verbose] Sync level 1
+11:51:36.392 [graph 0 input from stream 0:0 @ 00000269fa91c980] [verbose] video frame properties congruent with link at pts_time: -2.4
+11:51:36.460 [Parsed_showinfo_0 @ 00000269fa91ca80] [info] n:   0 pts:      0 pts_time:0       duration:     33 duration_time:0.033   fmt:yuv420p cl:unspecified sar:1/1 s:1280x720 i:P iskey:0 type:P 
+11:51:36.460 [Parsed_showinfo_0 @ 00000269fa91ca80] [info] color_range:tv color_space:unknown color_primaries:unknown color_trc:unknown
+11:51:36.470 [Parsed_ass_4 @ 00000269fa91cb80] [info] fontselect: (Poppins, 400, 0) -> Poppins-Regular, 0, Poppins-Regular
+11:51:36.471 [Parsed_ass_4 @ 00000269fa91cb80] [verbose] Parsed drawing with 144 points and 144 segments
+11:51:36.471 [Parsed_ass_4 @ 00000269fa91cb80] [verbose] Parsed drawing with 144 points and 144 segments
+11:51:36.471 [Parsed_ass_4 @ 00000269fa91cb80] [verbose] Parsed drawing with 24 points and 24 segments
+11:51:36.471 [Parsed_ass_4 @ 00000269fa91cb80] [verbose] Parsed drawing with 24 points and 24 segments
+11:51:36.472 [Parsed_ass_4 @ 00000269fa91cb80] [info] fontselect: (Poppins, 700, 0) -> Poppins-Regular, 0, Poppins-Regular
+11:51:36.476 [swscaler @ 00000269fde92280] [warning] deprecated pixel format used, make sure you did set range correctly
+11:51:36.480 [info] Output #0, image2, to 'work/f.tmp.jpg':
+11:51:36.480 [info]   Metadata:
+11:51:36.480 [info]     encoder         : Lavf63.7.101
+11:51:36.480 [info]   Stream #0:0: Video: mjpeg, 1 reference frame, yuvj444p(pc, progressive), 512x288 [SAR 1:1 DAR 16:9], q=2-31, 200 kb/s, 30 fps, 30 tbn
+11:51:36.480 [info]     Metadata:
+11:51:36.480 [info]       encoder         : Lavc63.15.100 mjpeg
+11:51:36.480 [info]     Side data:
+11:51:36.480 [info]       CPB properties: bitrate max/min/avg: 0/0/200000 buffer size: 0 vbv_delay: N/A
+11:51:36.480 [out#0/image2 @ 00000269fa868c80] [verbose] Starting thread...
+11:51:36.480 [vost#0:0/mjpeg @ 00000269fa8cae00] [enc:mjpeg @ 00000269fa849600] [verbose] Encoder thread received EOF
+11:51:36.482 [info] Output #1, rawvideo, to 'work/f.gray.tmp':
+11:51:36.482 [info]   Metadata:
+11:51:36.482 [info]     encoder         : Lavf63.7.101
+11:51:36.482 [info]   Stream #1:0: Video: rawvideo, 1 reference frame (Y800 / 0x30303859), gray(pc, progressive), 512x288 [SAR 1:1 DAR 16:9], q=2-31, 35389 kb/s, 30 fps, 30 tbn
+11:51:36.482 [info]     Metadata:
+11:51:36.482 [info]       encoder         : Lavc63.15.100 rawvideo
+11:51:36.482 [out#1/rawvideo @ 00000269fa869500] [verbose] Starting thread...
+11:51:36.482 [Parsed_showinfo_0 @ 00000269fa91ca80] [info] n:   1 pts:     33 pts_time:0.033   duration:     33 duration_time:0.033   fmt:yuv420p cl:unspecified sar:1/1 s:1280x720 i:P iskey:0 type:P 
+11:51:36.482 [Parsed_showinfo_0 @ 00000269fa91ca80] [info] color_range:tv color_space:unknown color_primaries:unknown color_trc:unknown
+11:51:36.482 [vost#1:0/rawvideo @ 00000269fa8cb8c0] [enc:rawvideo @ 00000269fa84a140] [verbose] Encoder thread received EOF
+11:51:36.482 [vost#1:0/rawvideo @ 00000269fa8cb8c0] [verbose] Terminating thread with success
+11:51:36.482 [out#1/rawvideo @ 00000269fa869500] [verbose] All streams finished
+11:51:36.482 [out#1/rawvideo @ 00000269fa869500] [verbose] Terminating thread with success
+11:51:36.483 [vost#0:0/mjpeg @ 00000269fa8cae00] [verbose] Terminating thread with success
+11:51:36.483 [image2 @ 00000269fc7a0b40] [warning] The specified filename 'work/f.tmp.jpg' does not contain an image sequence pattern or a pattern is invalid.
+11:51:36.483 [image2 @ 00000269fc7a0b40] [warning] Use a pattern such as %03d for an image sequence or use the -update option (with -frames:v 1 if needed) to write a single image.
+11:51:36.484 [AVIOContext @ 00000269fe143380] [verbose] Statistics: 23298 bytes written, 0 seeks, 1 writeouts
+11:51:36.484 [out#0/image2 @ 00000269fa868c80] [verbose] All streams finished
+11:51:36.484 [out#0/image2 @ 00000269fa868c80] [verbose] Terminating thread with success
+11:51:36.485 [fc#0 @ 00000269fa841d40] [verbose] All consumers returned EOF
+11:51:36.489 [fc#0 @ 00000269fa841d40] [verbose] Terminating thread with success
+11:51:36.489 [vist#0:0/vp9 @ 00000269fc6f0dc0] [dec:vp9 @ 00000269fa91a440] [verbose] Decoder returned EOF, finishing
+11:51:36.491 [vist#0:0/vp9 @ 00000269fc6f0dc0] [dec:vp9 @ 00000269fa91a440] [verbose] Terminating thread with success
+11:51:36.492 [vist#0:0/vp9 @ 00000269fc6f0dc0] [verbose] All consumers of this stream are done
+11:51:36.492 [in#0/matroska,webm @ 00000269fa878800] [verbose] All consumers are done
+11:51:36.492 [in#0/matroska,webm @ 00000269fa878800] [verbose] Terminating thread with success
+11:51:36.492 [out#0/image2 @ 00000269fa868c80] [verbose] Output file #0 (work/f.tmp.jpg):
+11:51:36.492 [out#0/image2 @ 00000269fa868c80] [verbose]   Output stream #0:0 (video): 1 frames encoded; 1 packets muxed (23298 bytes); 
+11:51:36.492 [out#0/image2 @ 00000269fa868c80] [verbose]   Total: 1 packets (23298 bytes) muxed
+11:51:36.492 [out#0/image2 @ 00000269fa868c80] [info] video:23KiB audio:0KiB subtitle:0KiB other streams:0KiB global headers:0KiB muxing overhead: unknown
+11:51:36.492 [AVIOContext @ 00000269fa919d00] [verbose] Statistics: 147456 bytes written, 0 seeks, 1 writeouts
+11:51:36.492 [out#1/rawvideo @ 00000269fa869500] [verbose] Output file #1 (work/f.gray.tmp):
+11:51:36.492 [out#1/rawvideo @ 00000269fa869500] [verbose]   Output stream #1:0 (video): 1 frames encoded; 1 packets muxed (147456 bytes); 
+11:51:36.492 [out#1/rawvideo @ 00000269fa869500] [verbose]   Total: 1 packets (147456 bytes) muxed
+11:51:36.492 [out#1/rawvideo @ 00000269fa869500] [info] video:144KiB audio:0KiB subtitle:0KiB other streams:0KiB global headers:0KiB muxing overhead: 0.000000%
+11:51:36.492 [info] frame=    1 fps=0.0 q=4.0 Lq=-0.0 size=N/A time=00:00:00.03 bitrate=N/A speed=0.247x elapsed=0:00:00.13    
+11:51:36.492 [info] bench: utime=0.234s stime=0.078s rtime=0.137s
+11:51:36.492 [info] bench: maxrss=80664KiB
+11:51:36.495 [in#0/matroska,webm @ 00000269fa878800] [verbose] Input file #0 (vp9.mkv):
+11:51:36.495 [in#0/matroska,webm @ 00000269fa878800] [verbose]   Input stream #0:0 (video): 83 packets read (664197 bytes); 77 frames decoded; 0 decode errors; 
+11:51:36.495 [in#0/matroska,webm @ 00000269fa878800] [verbose]   Total: 83 packets (664197 bytes) demuxed
+11:51:36.495 [AVIOContext @ 00000269fa87c200] [verbose] Statistics: 1991702 bytes read, 4 seeks
+11:51:36.495 [verbose] 
+11:51:36.495 [verbose] Exiting with exit code 0

@@ -147,6 +147,48 @@ describe("a voiceover", () => {
     );
     expect(() => decodeVoiceover({} as Any)).toThrow("voiceover synthesis failed");
   });
+
+  // A 3.8 voice's answer (art-daddy/Akaru#38) says how long its samples last (`sample_seconds`) and, apart from that, what was
+  // billed (`audio_seconds`: Google's audio tokens at 25 a second), which need not match. The length the library keeps, and the
+  // file the clip is placed from, are the speech's, live and when the answer is brought back after a restart.
+  it("lasts as long as its speech says, never as long as what was billed", async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.integer({ min: 1, max: 2 * 24_000 }),
+        fc.constantFrom(16_000, 24_000, 48_000),
+        fc.constantFrom(1, 2),
+        fc.integer({ min: 0, max: 400 }),
+        async (frames, rate, channels, audioTokens) => {
+          const sampleSeconds = frames / rate;
+          const answer = {
+            result: {
+              ok: true,
+              pcm_b64: toB64(new Uint8Array(frames * 2 * channels)),
+              mime: `audio/L16;rate=${rate};channels=${channels}`,
+              audio_seconds: audioTokens / 25,
+              sample_seconds: sampleSeconds,
+              input_tokens: 14,
+              output_tokens: audioTokens,
+              audio_tokens: audioTokens,
+            },
+          } as Any;
+          for (const [out] of [
+            decodeVoiceover(answer),
+            await decodeGenerated("generate_voiceover", answer, {
+              store: store(),
+              runner: null,
+              orderId: "0123456789abcdef",
+            }),
+          ]) {
+            expect(out.meta?.duration_s).toBe(Math.round(sampleSeconds * 1000) / 1000);
+            const dv = new DataView(out.bytes.buffer, out.bytes.byteOffset);
+            expect(dv.getUint32(40, true) / dv.getUint32(28, true)).toBeCloseTo(sampleSeconds, 9);
+          }
+        },
+      ),
+      { numRuns: 60 },
+    );
+  });
 });
 
 describe("a music bed", () => {

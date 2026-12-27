@@ -1,0 +1,96 @@
+11:51:37.341 [info] Input #0, concat, from 'work/tiles.txt':
+11:51:37.341 [info]   Duration: N/A, start: 0.000000, bitrate: N/A
+11:51:37.341 [info]   Stream #0:0: Video: png, 1 reference frame, rgb24(pc, gbr/unknown/unknown), 160x90 [SAR 1:1 DAR 16:9], 25 fps, 25 tbr, 25 tbn
+11:51:37.342 [out#0/image2 @ 000001c39dc25e80] [verbose] No explicit maps, mapping streams automatically...
+11:51:37.342 [vost#0:0/mjpeg @ 000001c39dc86a00] [verbose] Created video stream from input stream 0:0
+11:51:37.342 [Parsed_ass_1 @ 000001c39dc0e5c0] [info] libass API version: 0x1705000
+11:51:37.342 [Parsed_ass_1 @ 000001c39dc0e5c0] [info] libass source: meson, commit: f61db567e6593df3470e91594bcd4ad2d0473aff
+11:51:37.343 [Parsed_ass_1 @ 000001c39dc0e5c0] [verbose] Raster: FreeType 2.14.3
+11:51:37.344 [Parsed_ass_1 @ 000001c39dc0e5c0] [info] Shaper: FriBidi 1.0.17 (SIMPLE) HarfBuzz-ng 14.5.0 (COMPLEX)
+11:51:37.344 [Parsed_ass_1 @ 000001c39dc0e5c0] [verbose] Initialized
+11:51:37.345 [Parsed_ass_1 @ 000001c39dc0e5c0] [info] Loading font file 'fonts\Poppins-Regular.ttf'
+11:51:37.345 [Parsed_ass_1 @ 000001c39dc0e5c0] [verbose] File size: 160316
+11:51:37.346 [Parsed_ass_1 @ 000001c39dc0e5c0] [info] Using font provider directwrite (with GDI)
+11:51:37.347 [Parsed_ass_1 @ 000001c39dc0e5c0] [verbose] File size: 5788
+11:51:37.347 [Parsed_ass_1 @ 000001c39dc0e5c0] [verbose] [000001c39dc11b10] Style: Line,Poppins,10.3,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1
+11:51:37.347 [Parsed_ass_1 @ 000001c39dc0e5c0] [verbose] [000001c39dc11b10] Style: Chip,Poppins,10.3,&H00FFFFFF,&H00FFFFFF,&H59000000,&H59000000,-1,0,0,0,100,100,0,0,3,2,0,5,0,0,0,1
+11:51:37.347 [Parsed_ass_1 @ 000001c39dc0e5c0] [verbose] [000001c39dc11b10] Style: Caption,Poppins,12,&H00FFFFFF,&H00FFFFFF,&H59000000,&H59000000,-1,0,0,0,100,100,0,0,3,3,0,7,0,0,0,1
+11:51:37.347 [Parsed_ass_1 @ 000001c39dc0e5c0] [info] Added subtitle file: 'grid.ass' (4 styles, 26 events)
+11:51:37.350 [info] Stream mapping:
+11:51:37.350 [info]   Stream #0:0 -> #0:0 (png (native) -> mjpeg (native))
+11:51:37.350 [vost#0:0/mjpeg @ 000001c39dc86a00] [verbose] Starting thread...
+11:51:37.351 [vf#0:0 @ 000001c39dc87700] [verbose] Starting thread...
+11:51:37.351 [vist#0:0/png @ 000001c39dc89a80] [dec:png @ 000001c39dc9b080] [verbose] Starting thread...
+11:51:37.351 [in#0/concat @ 000001c39dc10fc0] [verbose] Starting thread...
+11:51:37.351 [info] Press [q] to stop, [?] for help
+11:51:37.351 [AVIOContext @ 000001c39dc8a040] [verbose] Statistics: 6071 bytes read, 0 seeks
+11:51:37.356 [in#0/concat @ 000001c39dc03080] [warning] DTS -230584300921369 < 0 out of order
+11:51:37.356 [vist#0:0/png @ 000001c39dc89a80] [warning] DTS -230584300921369, next:40000 st:0 invalid dropping
+11:51:37.356 [vist#0:0/png @ 000001c39dc89a80] [warning] PTS -230584300921369, next:40000 invalid dropping st:0
+11:51:37.357 [Parsed_ass_1 @ 000001c39dc0efc0] [info] libass API version: 0x1705000
+11:51:37.357 [Parsed_ass_1 @ 000001c39dc0efc0] [info] libass source: meson, commit: f61db567e6593df3470e91594bcd4ad2d0473aff
+11:51:37.357 [Parsed_ass_1 @ 000001c39dc0efc0] [verbose] Raster: FreeType 2.14.3
+11:51:37.359 [Parsed_ass_1 @ 000001c39dc0efc0] [info] Shaper: FriBidi 1.0.17 (SIMPLE) HarfBuzz-ng 14.5.0 (COMPLEX)
+11:51:37.359 [Parsed_ass_1 @ 000001c39dc0efc0] [verbose] Initialized
+11:51:37.360 [Parsed_ass_1 @ 000001c39dc0efc0] [info] Loading font file 'fonts\Poppins-Regular.ttf'
+11:51:37.360 [Parsed_ass_1 @ 000001c39dc0efc0] [verbose] File size: 160316
+11:51:37.361 [Parsed_ass_1 @ 000001c39dc0efc0] [info] Using font provider directwrite (with GDI)
+11:51:37.361 [Parsed_ass_1 @ 000001c39dc0efc0] [verbose] File size: 5788
+11:51:37.361 [Parsed_ass_1 @ 000001c39dc0efc0] [verbose] [000001c39e537240] Style: Line,Poppins,10.3,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1
+11:51:37.361 [Parsed_ass_1 @ 000001c39dc0efc0] [verbose] [000001c39e537240] Style: Chip,Poppins,10.3,&H00FFFFFF,&H00FFFFFF,&H59000000,&H59000000,-1,0,0,0,100,100,0,0,3,2,0,5,0,0,0,1
+11:51:37.361 [Parsed_ass_1 @ 000001c39dc0efc0] [verbose] [000001c39e537240] Style: Caption,Poppins,12,&H00FFFFFF,&H00FFFFFF,&H59000000,&H59000000,-1,0,0,0,100,100,0,0,3,3,0,7,0,0,0,1
+11:51:37.361 [Parsed_ass_1 @ 000001c39dc0efc0] [info] Added subtitle file: 'grid.ass' (4 styles, 26 events)
+11:51:37.362 [graph -1 input from stream 0:0 @ 000001c39dc0d4c0] [verbose] w:160 h:90 pixfmt:rgb24 tb:1/25 fr:25/1 sar:1/1 csp:gbr range:pc alpha:unspecified
+11:51:37.362 [auto_scale_0 @ 000001c39dc0ebc0] [verbose] w:iw h:ih flags:'' interl:0
+11:51:37.362 [format @ 000001c39dc0dec0] [verbose] auto-inserting filter 'auto_scale_0' between the filter 'Parsed_ass_1' and the filter 'format'
+11:51:37.363 [auto_scale_0 @ 000001c39dc0ebc0] [verbose] w:320 h:180 fmt:rgb24 csp:gbr range:pc sar:1/1 -> w:320 h:180 fmt:yuv444p csp:unknown range:pc sar:1/1 flags:0x00000004
+11:51:37.363 [auto_scale_0 @ 000001c39dc0ebc0] [framesync @ 000001c39e530650] [verbose] Selected 1/25 time base
+11:51:37.363 [auto_scale_0 @ 000001c39dc0ebc0] [framesync @ 000001c39e530650] [verbose] Sync level 1
+11:51:37.364 [AVIOContext @ 000001c39dc92880] [verbose] Statistics: 6643 bytes read, 0 seeks
+11:51:37.367 [AVIOContext @ 000001c39dc91f00] [verbose] Statistics: 6375 bytes read, 0 seeks
+11:51:37.370 [vist#0:0/png @ 000001c39dc89a80] [warning] DTS -230584300921369, next:40000 st:0 invalid dropping
+11:51:37.370 [vist#0:0/png @ 000001c39dc89a80] [warning] PTS -230584300921369, next:40000 invalid dropping st:0
+11:51:37.371 [in#0/concat @ 000001c39dc10fc0] [verbose] EOF while reading input
+11:51:37.371 [in#0/concat @ 000001c39dc10fc0] [verbose] Terminating thread with success
+11:51:37.371 [vist#0:0/png @ 000001c39dc89a80] [dec:png @ 000001c39dc9b080] [verbose] Decoder thread received EOF packet
+11:51:37.371 [vist#0:0/png @ 000001c39dc89a80] [dec:png @ 000001c39dc9b080] [verbose] Decoder returned EOF, finishing
+11:51:37.371 [Parsed_ass_1 @ 000001c39dc0efc0] [info] fontselect: (Poppins, 400, 0) -> Poppins-Regular, 0, Poppins-Regular
+11:51:37.371 [Parsed_ass_1 @ 000001c39dc0efc0] [verbose] Parsed drawing with 144 points and 144 segments
+11:51:37.371 [Parsed_ass_1 @ 000001c39dc0efc0] [verbose] Parsed drawing with 144 points and 144 segments
+11:51:37.372 [Parsed_ass_1 @ 000001c39dc0efc0] [verbose] Parsed drawing with 24 points and 24 segments
+11:51:37.372 [Parsed_ass_1 @ 000001c39dc0efc0] [verbose] Parsed drawing with 24 points and 24 segments
+11:51:37.372 [Parsed_ass_1 @ 000001c39dc0efc0] [info] fontselect: (Poppins, 700, 0) -> Poppins-Regular, 0, Poppins-Regular
+11:51:37.373 [vist#0:0/png @ 000001c39dc89a80] [dec:png @ 000001c39dc9b080] [verbose] Terminating thread with success
+11:51:37.387 [info] Output #0, image2, to 'work/ov.jpg':
+11:51:37.387 [info]   Metadata:
+11:51:37.387 [info]     encoder         : Lavf63.7.101
+11:51:37.387 [info]   Stream #0:0: Video: mjpeg, 1 reference frame, yuv444p(pc, progressive), 320x180 [SAR 1:1 DAR 16:9], q=2-31, 200 kb/s, 6.25 fps, 6.25 tbn
+11:51:37.387 [info]     Metadata:
+11:51:37.387 [info]       encoder         : Lavc63.15.100 mjpeg
+11:51:37.387 [info]     Side data:
+11:51:37.388 [info]       CPB properties: bitrate max/min/avg: 0/0/200000 buffer size: 0 vbv_delay: N/A
+11:51:37.388 [out#0/image2 @ 000001c39dc25e80] [verbose] Starting thread...
+11:51:37.388 [auto_scale_0 @ 000001c39dc0ebc0] [framesync @ 000001c39e530650] [verbose] Sync level 0
+11:51:37.388 [vf#0:0 @ 000001c39dc87700] [verbose] All consumers returned EOF
+11:51:37.388 [vost#0:0/mjpeg @ 000001c39dc86a00] [enc:mjpeg @ 000001c39dc05a40] [verbose] Encoder thread received EOF
+11:51:37.390 [vost#0:0/mjpeg @ 000001c39dc86a00] [verbose] Terminating thread with success
+11:51:37.390 [image2 @ 000001c39dc865c0] [warning] The specified filename 'work/ov.jpg' does not contain an image sequence pattern or a pattern is invalid.
+11:51:37.390 [image2 @ 000001c39dc865c0] [warning] Use a pattern such as %03d for an image sequence or use the -update option (with -frames:v 1 if needed) to write a single image.
+11:51:37.391 [vf#0:0 @ 000001c39dc87700] [verbose] Terminating thread with success
+11:51:37.392 [AVIOContext @ 000001c39dc92480] [verbose] Statistics: 32262 bytes written, 0 seeks, 1 writeouts
+11:51:37.392 [out#0/image2 @ 000001c39dc25e80] [verbose] All streams finished
+11:51:37.392 [out#0/image2 @ 000001c39dc25e80] [verbose] Terminating thread with success
+11:51:37.392 [out#0/image2 @ 000001c39dc25e80] [verbose] Output file #0 (work/ov.jpg):
+11:51:37.392 [out#0/image2 @ 000001c39dc25e80] [verbose]   Output stream #0:0 (video): 1 frames encoded; 1 packets muxed (32262 bytes); 
+11:51:37.392 [out#0/image2 @ 000001c39dc25e80] [verbose]   Total: 1 packets (32262 bytes) muxed
+11:51:37.392 [out#0/image2 @ 000001c39dc25e80] [info] video:32KiB audio:0KiB subtitle:0KiB other streams:0KiB global headers:0KiB muxing overhead: unknown
+11:51:37.393 [info] frame=    1 fps=0.0 q=5.0 Lsize=N/A time=00:00:00.16 bitrate=N/A speed=3.85x elapsed=0:00:00.04    
+11:51:37.393 [info] bench: utime=0.031s stime=0.062s rtime=0.042s
+11:51:37.393 [info] bench: maxrss=41176KiB
+11:51:37.394 [in#0/concat @ 000001c39dc10fc0] [verbose] Input file #0 (work/tiles.txt):
+11:51:37.394 [in#0/concat @ 000001c39dc10fc0] [verbose]   Input stream #0:0 (video): 4 packets read (25586 bytes); 4 frames decoded; 0 decode errors; 
+11:51:37.395 [in#0/concat @ 000001c39dc10fc0] [verbose]   Total: 4 packets (25586 bytes) demuxed
+11:51:37.395 [AVIOContext @ 000001c39dc92300] [verbose] Statistics: 6497 bytes read, 0 seeks
+11:51:37.395 [AVIOContext @ 000001c39dc23500] [verbose] Statistics: 74 bytes read, 0 seeks
+11:51:37.395 [verbose] 
+11:51:37.395 [verbose] Exiting with exit code 0

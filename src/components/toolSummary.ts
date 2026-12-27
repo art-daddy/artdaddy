@@ -8,6 +8,7 @@
 // tool clamped, coerced or partially applied.
 import type { TranscriptPart } from "../api/types";
 import { isStoppedAnswer } from "../lib/stopped";
+import { displayFolder } from "../timeline/exportQuestions";
 import { SPEECH_NONE } from "../tools/noSpeechReply";
 
 type Args = Record<string, unknown>;
@@ -252,7 +253,10 @@ const PHRASES: Record<string, Phrase> = {
   read_file: {
     bare: "read a file",
     ing: "Reading a file",
-    done: (a) => `Read ${fileName(a.path) || "a file"}`,
+    done: (a, r) =>
+      s(r.kind) === "chat"
+        ? "Read the earlier chat"
+        : `Read ${s(r.file) || fileName(a.path) || "a file"}`,
   },
   video_get_metadata: {
     bare: "read video details",
@@ -357,7 +361,7 @@ const PHRASES: Record<string, Phrase> = {
     done: (_a, r) => {
       const files = Array.isArray(r.exports) ? (r.exports as Array<{ saved_to?: unknown }>) : null;
       if (files && files.length > 1)
-        return `Exporting ${plural(files.length, "file")} to ${s(r.folder) || "your Downloads folder"}`;
+        return `Exporting ${plural(files.length, "file")} to ${displayFolder(s(r.folder)) || "your Downloads folder"}`;
       const name = fileName(files ? files[0]?.saved_to : r.saved_to);
       return r.status === "queued"
         ? `Queued ${name || "the video"} for export`
@@ -479,6 +483,8 @@ export interface ToolCallView {
   name: string;
   args: Args;
   result?: Result;
+  /** The call's id in the turn (its `tool_call` part), which the live record of a running call is keyed by. */
+  callId?: string;
   /** One line, already inflected for running / done / failed. */
   text: string;
   running: boolean;
@@ -489,7 +495,7 @@ export interface ToolCallView {
   /** Answered, but the work is still going in the background and the call can be repeated: neither
    *  done nor failed. */
   pending?: boolean;
-  /** The raw failure, kept for the expanded view rather than the summary line. */
+  /** The raw failure, as the tool replied: the card shows what of it is meant for the person (lib/forThePerson.ts). */
   error?: string;
 }
 
@@ -638,6 +644,7 @@ export function buildRows(
         name,
         args,
         result,
+        ...(s(p.call_id) ? { callId: s(p.call_id) } : {}),
         text,
         running,
         ok,

@@ -40,7 +40,7 @@ export default function SlowBanner({
   const [refusal, setRefusal] = useState<string | null>(null);
   if (view.kind === "none")
     return keptGoing ? (
-      <div data-testid="slow-banner-kept" className="mt-0.5 text-[11px] text-neutral-500">
+      <div data-testid="slow-banner-kept" className="for-person mt-0.5">
         {mayWarnAgain ? KEEP_GOING_NOTE : KEEP_GOING_LAST_NOTE}
       </div>
     ) : null;
@@ -68,13 +68,15 @@ export default function SlowBanner({
       data-testid="slow-banner"
       className="mt-2 rounded-md border border-amber-500/40 bg-amber-500/5 p-2"
     >
-      <div className="font-medium text-neutral-100">{headline}</div>
+      <div className="for-person font-medium">{headline}</div>
       {rest.map((line, index) => (
-        <div key={index} className="mt-0.5 text-neutral-300">
+        <div key={index} className="for-person mt-0.5">
           {line}
         </div>
       ))}
-      {refusal !== null && <div className="mt-1.5 text-amber-300">{refusal}</div>}
+      {refusal !== null && (
+        <div className="for-person mt-1.5 border-l-2 border-amber-400 pl-2">{refusal}</div>
+      )}
       <div className="mt-2 flex flex-wrap items-center gap-2">
         {buttons.map((button) => (
           <button

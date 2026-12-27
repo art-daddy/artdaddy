@@ -4,12 +4,21 @@
   e2e/timing-budgets.json and write a short report.
 
 .DESCRIPTION
-  1. -Refresh first moves this checkout to the newest origin/staging (only when no tracked file is changed),
-     reinstalls the packages from the npm cache when package-lock.json changed, and then, unless -SkipDesktop, runs
-     scripts/fetch-sidecars.mjs: the build the desktop lanes time bundles sidecars git does not hold, and a newer
-     staging can need new ones. It skips what is staged at its pin; when it fails, the desktop lanes are not run.
-     The run itself is the script as it was before the move: a change to this file is pulled by one night's refresh
-     and runs from the next night on.
+  1. -Refresh first moves this checkout to the newest origin/staging (only when no tracked file is changed: a changed
+     checkout, or one that cannot move, is not the candidate, so nothing is timed and the report says NOT RUN), and
+     runs npm ci when package-lock.json changed or node_modules is not what it says (a night whose install failed left
+     the previous packages, and the lock alone would not say so). npm takes what it can from its cache and the rest
+     from the registry. The working node_modules is moved aside first and put back when npm cannot finish (any npm
+     failure but one to get a package is also a problem); a good install deletes the copy.
+     Then, with or without -Refresh, node_modules is compared with package-lock.json (timingBudgets.mjs packages):
+     when any package differs, nothing is timed, and the report says NOT RUN with the packages that differ, since a
+     time taken on other packages is not the candidate's time.
+     Then -Refresh, unless -SkipDesktop, runs scripts/fetch-sidecars.mjs: the build the desktop lanes time bundles
+     sidecars git does not hold, and a newer staging can need new ones. It skips what is staged at its pin; when it
+     fails, the desktop lanes are not run.
+     When the move changes this file, its new copy runs the rest of the night, in the same report folder, so a fix to
+     it takes effect the night it is pulled. The new copy goes on from the move and never moves the checkout again;
+     when it ends with no report, this copy writes one, NOT RUN, and says so.
   2. -ReadyCheck names a gate script that must print READY: a time taken on a busy or battery-powered PC is noise.
   3. Desktop lanes (the timed e2e/desktop/*.desktop.mjs). They start the real app, so the script belongs inside the
      real-app slot (qa skill rule 8; see the examples); -LockFile also takes the older lock file, for a run that
@@ -27,13 +36,25 @@
      package comes from the npm cache, else the registry, else three tarballs of that version in -PackageDir
      (playwright-test-, playwright- and playwright-core-<version>.tgz, made with npm pack; by default
      %LOCALAPPDATA%\ArtDaddyQa\packages\playwright-<version>). When none works, the lane is not run and the report
-     says why. The lane runs once a night, whatever -Runs says: its specs time each wait in Chromium and in WebKit,
-     one round takes about 35 minutes on the lab PC, and nothing else heavy may run while the lanes measure, so it
-     runs once and its one step may take 60 minutes. -Calibrate still runs it -Runs times, since a budget needs 3
-     measurements.
+     says why. The lane runs once a night, whatever -Runs says, in Chromium only (CI runs it in WebKit too): a Chromium
+     round took 43 minutes on the lab PC on 19 Dec 2026, 20 Dec's was stopped unfinished at the old 60-minute limit
+     for the whole lane, and nothing else heavy may run while the lanes measure.
+     Each spec runs under its own time limit (e2e/timing-spec-limits.json): one over it is stopped and the lane goes on
+     with the specs after it, and the lane stops at its own limit (timingBudgets.mjs says how). -Calibrate still runs
+     it -Runs times, since a budget needs 3 measurements.
   5. Compares with the budgets and writes <ReportRoot>\<date_time>\report.txt (also latest.txt and the console), with
-     results.jsonl and run.log beside it.
-  Exit 0 only when every budgeted wait was measured within its budget and every lane ran; 1 otherwise.
+     results.jsonl, results.runs.jsonl (what ran and what did not; the lanes and this script write it) and run.log
+     beside it. Line 1 says PASS, FAIL or NOT RUN; line 2 is the verdict with its reasons.
+  Exit 0 only on PASS: every budgeted wait measured within its budget, and every lane and test run to its end; 1 on
+  FAIL or NOT RUN.
+
+  -EndBy (else ARTDADDY_NIGHTLY_END_BY) is the time the run must have ended by, its report written: the lab's task
+  gives the end of its time limit less a margin, since a run the task stops writes no report at all. The lanes end 5
+  minutes before it, which keeps the time to stop them, compare and write the report. From then on nothing begins (the
+  refresh, Playwright's install, the wait for the lock, the build, a desktop run, a browser spec) and a lane running
+  then is stopped; the report says NOT RUN or STOPPED for each, so the verdict cannot be PASS. A step begun before
+  then is not cut short (npm ci, cargo build): the 5 minutes and the task's margin are for that. An end time that is
+  not a time stops the run, NOT RUN; with none, the run has no end time.
 
   -Calibrate gives each timed wait that has no budget one (the median of -Runs runs plus 20%) instead of only
   comparing; it never changes a budget that exists (scripts/qa/timingBudgets.mjs says why).
@@ -45,6 +66,8 @@
   # Daily at 02:00 as the signed-in user (the app needs a desktop), from a checkout kept for this run, in the slot:
   $a = New-ScheduledTaskAction -Execute python.exe -WorkingDirectory <checkout> -Argument '<wiki>\scripts\dispatch.py slot real-app --item nightly-timing --wait 120 -- powershell.exe -NoProfile -ExecutionPolicy Bypass -File <checkout>\scripts\qa\nightlyTiming.ps1 -Refresh -ReadyCheck <gate script>'
   Register-ScheduledTask -TaskName 'ArtDaddy nightly timing' -Action $a -Trigger (New-ScheduledTaskTrigger -Daily -At 02:00) -Settings (New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Hours 3) -MultipleInstances IgnoreNew)
+  # A script the task starts sets ARTDADDY_NIGHTLY_END_BY to the task's start plus those 3 hours, less a margin, before
+  # the slot: then the night ends with its report even when the slot or the lanes take longer than the task allows.
 #>
 param(
   [ValidateRange(1, 20)][int]$Runs = 3,
@@ -56,6 +79,7 @@ param(
   [ValidateRange(1024, 65535)][int]$ServicePort = 8790,
   [string]$ReportRoot = '',
   [string]$PackageDir = '',
+  [string]$EndBy = $env:ARTDADDY_NIGHTLY_END_BY,
   [switch]$Refresh,
   [switch]$SkipBrowser,
   [switch]$SkipDesktop,
@@ -66,12 +90,20 @@ $ErrorActionPreference = 'Stop'
 
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 if (-not $ReportRoot) { $ReportRoot = Join-Path $repo 'reports\qa\timing' }
-$outDir = Join-Path $ReportRoot (Get-Date -Format 'yyyy-MM-dd_HHmm')
+# A new copy of this script, started by the copy that moved the checkout (below), writes into that copy's folder.
+$restarted = "$env:ARTDADDY_NIGHTLY_RESTARTED".Trim()
+$outDir = if ($restarted) { $restarted } else { Join-Path $ReportRoot (Get-Date -Format 'yyyy-MM-dd_HHmm') }
+# This file as this run began, to tell whether the move changed it.
+$selfHash = (Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 $log = Join-Path $outDir 'run.log'
 $results = Join-Path $outDir 'results.jsonl'
+# What did not run and what went wrong, beside the results: timingBudgets.mjs run writes each test's run there, this
+# script each lane it does not run and each problem, and compare judges all of it with the times.
+$runsFile = Join-Path $outDir 'results.runs.jsonl'
 $utf8 = New-Object System.Text.UTF8Encoding($false)
-$problems = New-Object System.Collections.Generic.List[string]
+# Problems that could not be written to the runs file: the report lists them and the run fails.
+$unrecorded = New-Object System.Collections.Generic.List[string]
 $runSummary = New-Object System.Collections.Generic.List[string]
 
 function Write-Log([string]$Text) {
@@ -99,12 +131,96 @@ function Invoke-Native([string]$Exe, [string[]]$Arguments) {
   return @{ Code = $code; Lines = $lines }
 }
 
+function Add-RunRecord([System.Collections.IDictionary]$Record) {
+  $Record['at'] = Get-Date -Format o
+  [System.IO.File]::AppendAllText($runsFile, ($Record | ConvertTo-Json -Compress -Depth 4) + "`n", $utf8)
+}
+
+# A lane (browser, desktop or all) that is not run, and why: the verdict says NOT RUN or FAIL and names it.
+function Add-LaneRecord([string]$Lane, [string]$Why, [string[]]$Details = @()) {
+  Write-Log "NOT RUN, $(if ($Lane -eq 'all') { 'all lanes' } else { "the $Lane lane" }): $Why"
+  $record = [ordered]@{ type = 'lane'; lane = $Lane; ran = $false; why = $Why }
+  if ($Details.Count) { $record['details'] = @($Details) }
+  try { Add-RunRecord $record } catch { $unrecorded.Add("$Lane lane not run: $Why ($runsFile could not be written: $($_.Exception.Message))") }
+}
+
+# Anything else the run met that a person must look at: it fails the verdict.
+function Add-Problem([string]$Why) {
+  Write-Log "problem: $Why"
+  try { Add-RunRecord ([ordered]@{ type = 'problem'; why = $Why }) } catch { $unrecorded.Add("$Why ($runsFile could not be written: $($_.Exception.Message))") }
+}
+
+# The time the run must have ended by, its report written (-EndBy), and the lanes' end, $reserveMinutes before it: from
+# the lanes' end on nothing begins, which keeps the reserve for stopping what runs, the compare and the report.
+$reserveMinutes = 5
+$endAt = $null
+$lanesEnd = $null
+$badEnd = $null
+if ("$EndBy".Trim()) {
+  $parsed = [DateTimeOffset]::MinValue
+  if ([DateTimeOffset]::TryParse("$EndBy".Trim(), [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$parsed)) {
+    $endAt = $parsed.ToLocalTime()
+    $lanesEnd = $endAt.AddMinutes(-$reserveMinutes)
+  } else {
+    $badEnd = "the end time given (-EndBy or ARTDADDY_NIGHTLY_END_BY) is not a time: $EndBy"
+  }
+}
+
+# The time now, for the end time. A test sets ARTDADDY_NIGHTLY_CLOCK to a file holding a time, which its stand-ins
+# move, to try a night's end in seconds; the lab never sets it.
+function Get-Now {
+  if ($env:ARTDADDY_NIGHTLY_CLOCK) {
+    $text = [System.IO.File]::ReadAllText($env:ARTDADDY_NIGHTLY_CLOCK).Trim()
+    return [DateTimeOffset]::Parse($text, [Globalization.CultureInfo]::InvariantCulture).ToLocalTime()
+  }
+  return [DateTimeOffset]::Now
+}
+
+# Why nothing more may begin, or $null while there is time.
+function Get-TimeUp {
+  if ($null -eq $lanesEnd) { return $null }
+  $now = Get-Now
+  if ($now -lt $lanesEnd) { return $null }
+  $hhmm = { param($Time) $Time.ToString('HH:mm', [Globalization.CultureInfo]::InvariantCulture) }
+  return "not begun: it was $(& $hhmm $now), and the lanes had to end by $(& $hhmm $lanesEnd) " +
+    "(the run ends by $(& $hhmm $endAt), its last $reserveMinutes minutes kept for the report)"
+}
+
+# Throws why when nothing more may begin.
+function Assert-TimeLeft {
+  $late = Get-TimeUp
+  if ($late) { throw $late }
+}
+
+# Past the lanes' end, the lanes still to run are written NOT RUN with the time, and the run goes on to its report.
+function Stop-AtEndTime {
+  if ($script:stopped -or ($script:SkipDesktop -and $script:SkipBrowser)) { return }
+  $late = Get-TimeUp
+  if (-not $late) { return }
+  $lane = if ($script:SkipDesktop) { 'browser' } elseif ($script:SkipBrowser) { 'desktop' } else { 'all' }
+  Add-LaneRecord $lane $late
+  $script:SkipDesktop = $true
+  $script:SkipBrowser = $true
+  $script:stopped = $true
+}
+
 function Invoke-Timing([string[]]$Arguments) {
+  # The lanes end at the lanes' end; timingBudgets.mjs reads the PC's clock, so it gets that time on the PC's clock.
+  if ($null -ne $lanesEnd) { $Arguments += @('--end-by', [DateTimeOffset]::Now.Add($lanesEnd.Subtract((Get-Now))).ToString('o')) }
   $run = Invoke-Native 'node' (@((Join-Path $repo 'scripts\qa\timingBudgets.mjs')) + $Arguments)
   foreach ($line in $run.Lines) {
-    if ($line -match '^(Timed runs:|  FAILED|  NOT RUN|  ADDED|  KEPT|  SKIPPED|Wrote |No budget added)') { $runSummary.Add($line) }
+    if ($line -match '^(Timed runs:|  ADDED|  KEPT|  SKIPPED|Wrote |No budget added)') { $runSummary.Add($line) }
   }
-  if ($run.Code -ne 0) { $problems.Add("timingBudgets $($Arguments[0]) --lanes $($Arguments[2]) exited $($run.Code)") }
+  # 1 is a test that failed or a lane that could not run, which run wrote into the runs file; anything else is the script.
+  if ($run.Code -ne 0 -and $run.Code -ne 1) { Add-Problem "timingBudgets $($Arguments[0]) --lanes $($Arguments[2]) exited $($run.Code)" }
+}
+
+# Whether node_modules is what package-lock.json says (timingBudgets.mjs packages: exit 0 yes, 3 no or it cannot tell,
+# anything else the script failed). With -Results a no is written into the runs file for all lanes, with the list.
+function Test-Packages([string]$Results = '') {
+  $arguments = @((Join-Path $repo 'scripts\qa\timingBudgets.mjs'), 'packages')
+  if ($Results) { $arguments += @('--results', $Results) }
+  return Invoke-Native 'node' $arguments
 }
 
 function Get-ListenerPid([int]$Port) {
@@ -151,6 +267,30 @@ function Get-Reason($Lines, [string]$Server, [string]$First = '') {
     return "the PC could not reach $Server ($why)"
   }
   return $why
+}
+
+# Why npm could not GET a package, from what an npm run printed, or $null when it failed for another reason (a corrupt
+# lock, a disk error, a package's own script). Only npm's own error lines count: ETARGET, ENOTCACHED, ECONNRESET, a TLS
+# or handshake code, an E404 on a fetch, or "request to ... failed".
+function Get-NpmFetchFailure($Lines) {
+  $errors = @($Lines | ForEach-Object { if ("$_" -match '^npm (?:error|ERR!)(?: (.*))?$') { "$($Matches[1])".Trim() } })
+  $code = ''
+  $codeLine = @($errors | Where-Object { $_ -like 'code *' } | Select-Object -First 1)
+  if ($codeLine.Count) { $code = $codeLine[0].Substring(5).Trim() }
+  if ($errors -contains 'command failed' -or $code -match '^\d+$|^ELIFECYCLE$') { return $null }
+  $request = @($errors | Where-Object { $_ -match '\brequest to https?://\S+ failed\b|\b404 Not Found - GET https?://' } | Select-Object -First 1)
+  $fetch = $code -in @('ETARGET', 'ENOTCACHED', 'ECONNRESET') -or
+    $code -match '(?:^|_)(?:SSL|TLS|CERT|HANDSHAKE|SIGNATURE)(?:_|$)|^EPROTO$' -or
+    ($code -eq 'E404' -and ($request.Count -and $request[0] -match '404 Not Found')) -or
+    ($request.Count -and $request[0] -match 'request to')
+  if (-not $fetch) { return $null }
+  $detail = if ($request.Count) { $request[0] } else { @($errors | Where-Object { $_ -and $_ -notmatch '^(code |errno |A complete log)' } | Select-Object -First 1) -join '' }
+  if ($detail.Length -gt 240) { $detail = $detail.Substring(0, 237) + '...' }
+  return "npm error code $code$(if ($detail) { ": $detail" })".Trim()
+}
+
+function Remove-Tree([string]$Path) {
+  if (Test-Path -LiteralPath $Path) { & cmd.exe /c rmdir /s /q "`"$Path`"" 2>&1 | Out-Null }
 }
 
 # One npm i --no-save of Playwright from $From. npm has exited 0 after a failed download, so what counts is the
@@ -230,48 +370,166 @@ Write-Log "nightly timing in $repo, $Runs run(s) per test$(if ($Calibrate) { ', 
 # --- 1. the checkout -------------------------------------------------------------------------------------------
 Push-Location $repo
 try {
-  if ($Refresh) {
-    $changed = (Invoke-Native 'git' @('status', '--porcelain', '--untracked-files=no')).Lines
-    if ($changed.Count) {
-      $problems.Add('refresh: tracked files are changed in this checkout, so it was timed as it is')
+  # Set when this run cannot time the candidate, staging's newest commit on its own packages: nothing is timed, and
+  # the runs file says why, so the verdict is NOT RUN.
+  $stopped = $false
+  if ($badEnd) {
+    $stopped = $true
+    Add-LaneRecord 'all' $badEnd
+  }
+  # From the lanes' end on nothing begins: checked here, before the refresh, and again before each later step.
+  Stop-AtEndTime
+  if ($Refresh -and -not $stopped) {
+    $changed = @()
+    if (-not $restarted) {
+      $changed = @((Invoke-Native 'git' @('status', '--porcelain', '--untracked-files=no')).Lines | Where-Object { "$_".Trim() })
+    }
+    if ($restarted) {
+      # The copy before this one moved the checkout, saw this file change with it and started this copy (below).
+      $lockBefore = "$env:ARTDADDY_NIGHTLY_LOCK_BEFORE"
+      Write-Log 'this new copy of the script goes on from the move'
+    } elseif ($changed.Count) {
+      $stopped = $true
+      $shown = @($changed | Select-Object -First 20 | ForEach-Object { "$_".Trim() })
+      if ($changed.Count -gt 20) { $shown += "... and $($changed.Count - 20) more" }
+      Add-LaneRecord 'all' "tracked files are changed in this checkout, so it was not moved to origin/staging and is not the candidate" $shown
     } else {
       $lockBefore = (Invoke-Native 'git' @('rev-parse', 'HEAD:package-lock.json')).Lines -join ''
       $fetch = Invoke-Native 'git' @('fetch', '--quiet', 'origin', 'staging')
-      $checkout = Invoke-Native 'git' @('checkout', '--quiet', '--detach', 'origin/staging')
-      if ($fetch.Code -ne 0 -or $checkout.Code -ne 0) { $problems.Add('refresh: could not move to origin/staging') }
+      if ($fetch.Code -ne 0) {
+        $stopped = $true
+        Add-LaneRecord 'all' "this checkout could not be moved to the newest origin/staging: git fetch exited $($fetch.Code) ($(Get-Reason $fetch.Lines 'GitHub' '^fatal: '))"
+      } else {
+        $checkout = Invoke-Native 'git' @('checkout', '--quiet', '--detach', 'origin/staging')
+        if ($checkout.Code -ne 0) {
+          $stopped = $true
+          Add-LaneRecord 'all' "this checkout could not be moved to the newest origin/staging: git checkout exited $($checkout.Code) ($(Get-Reason $checkout.Lines 'GitHub' '^(fatal|error): '))"
+        }
+      }
+    }
+    if (-not $stopped -and -not $restarted -and (Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash -ne $selfHash) {
+      # The move changed this file: its new copy runs the rest of the night, in this run's folder, so a fix to it takes
+      # effect the night it is pulled. It goes on from the move and never moves the checkout itself, so it cannot start
+      # a third copy. When it writes no report, this copy writes one, NOT RUN.
+      $movedTo = ((Invoke-Native 'git' @('rev-parse', '--short=12', 'HEAD')).Lines -join '').Trim()
+      Write-Log "this script changed with the move to $($movedTo): its new copy runs the rest of the night"
+      $forward = @()
+      foreach ($bound in $PSBoundParameters.GetEnumerator()) {
+        if ($bound.Value -is [System.Management.Automation.SwitchParameter]) {
+          if ($bound.Value.IsPresent) { $forward += "-$($bound.Key)" }
+        } elseif ("$($bound.Value)") {
+          $forward += @("-$($bound.Key)", "$($bound.Value)")
+        }
+      }
+      $env:ARTDADDY_NIGHTLY_RESTARTED = $outDir
+      $env:ARTDADDY_NIGHTLY_LOCK_BEFORE = $lockBefore
+      $copyLines = New-Object System.Collections.Generic.List[string]
+      $saved = $ErrorActionPreference
+      $ErrorActionPreference = 'Continue'
+      try {
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath @forward 2>&1 | ForEach-Object {
+          $copyLines.Add("$_")
+          Write-Host "$_"
+        }
+        $copyCode = $LASTEXITCODE
+      } finally {
+        $ErrorActionPreference = $saved
+        Remove-Item Env:ARTDADDY_NIGHTLY_RESTARTED, Env:ARTDADDY_NIGHTLY_LOCK_BEFORE -ErrorAction SilentlyContinue
+      }
+      if (Test-Path -LiteralPath (Join-Path $outDir 'report.txt')) { exit $copyCode }
+      $stopped = $true
+      # PowerShell's own error is the last line that is not where it happened ("At ...", "+ ...").
+      $said = @($copyLines | Where-Object { $_.Trim() -and $_ -notmatch '^\s*\+|^At ' } | Select-Object -Last 1)
+      $said = if ($said.Count) { $said[0].Trim() } else { 'it printed nothing' }
+      if ($said.Length -gt 240) { $said = $said.Substring(0, 237) + '...' }
+      Add-LaneRecord 'all' "the new copy of this script, from the move to $movedTo, ended with no report (it exited $($copyCode): $said)"
+    }
+    Stop-AtEndTime
+    if (-not $stopped) {
       $lockAfter = (Invoke-Native 'git' @('rev-parse', 'HEAD:package-lock.json')).Lines -join ''
-      if ($lockBefore -ne $lockAfter) {
-        Write-Log 'package-lock.json changed: npm ci from the cache'
-        $install = Invoke-Native 'cmd.exe' @('/c', 'npm', 'ci', '--os=win32', '--cpu=x64', '--offline')
-        if ($install.Code -ne 0 -or -not (Test-Path (Join-Path $repo 'node_modules\.package-lock.json'))) {
-          $problems.Add('refresh: npm ci did not finish; the lanes ran on the packages that were there')
+      # npm ci when the lock changed, and also when node_modules is not what an unchanged lock says: a night whose
+      # install failed put the previous packages back, and the lock alone would not say so the night after.
+      $reinstall = if ($lockBefore -ne $lockAfter) { 'package-lock.json changed' } else {
+        $before = Test-Packages
+        if ($before.Code -ne 0) { 'node_modules is not what package-lock.json says' }
+      }
+      if ($reinstall) {
+        Write-Log "$($reinstall): npm ci, from the npm cache where it can"
+        # npm ci deletes node_modules first, so the working copy is moved aside and put back when npm cannot finish.
+        $modules = Join-Path $repo 'node_modules'
+        $keep = Join-Path $repo 'node_modules.nightly-keep'
+        if ((Test-Path -LiteralPath $keep) -and (Test-Path -LiteralPath (Join-Path $modules '.package-lock.json'))) {
+          Remove-Tree $keep  # left by a run that died after its install worked
+        }
+        if ((Test-Path -LiteralPath $keep) -and -not (Test-Path -LiteralPath $modules)) {
+          Move-Item -LiteralPath $keep -Destination $modules  # left by a run that died during its install
+          Write-Log 'put back the node_modules an earlier run moved aside'
+        }
+        $haveKeep = $false
+        if (Test-Path -LiteralPath $modules) {
+          Move-Item -LiteralPath $modules -Destination $keep
+          $haveKeep = $true
+        }
+        $install = Invoke-Native 'cmd.exe' @('/c', 'npm', 'ci', '--os=win32', '--cpu=x64', '--prefer-offline', '--no-audit', '--no-fund')
+        if ($install.Code -eq 0 -and (Test-Path -LiteralPath (Join-Path $modules '.package-lock.json'))) {
+          if ($haveKeep) { Remove-Tree $keep }
+        } else {
+          $fetchWhy = Get-NpmFetchFailure $install.Lines
+          if ($haveKeep) {
+            Remove-Tree $modules  # what npm left of its own install
+            if (Test-Path -LiteralPath $modules) {
+              Add-Problem "refresh: npm ci did not finish and its partial node_modules could not be removed; the previous packages are in $keep"
+            } else {
+              Move-Item -LiteralPath $keep -Destination $modules
+              Write-Log 'npm ci did not finish: put the previous node_modules back'
+            }
+          }
+          # When npm could not get a package, the package check below lists what differs and nothing is timed.
+          if ($fetchWhy) { Write-Log "npm could not get a package ($fetchWhy): the package check decides" }
+          else { Add-Problem "refresh: npm ci did not finish ($(Get-Reason $install.Lines 'the npm registry'))" }
         }
       }
-      # The build the desktop lanes time bundles sidecars git does not hold, and the moved checkout can need new ones.
-      # fetch-sidecars.mjs skips what is staged at its pin; when it fails, the desktop lanes are not run.
-      if (-not $SkipDesktop) {
-        Write-Log 'sidecars: node scripts/fetch-sidecars.mjs'
-        $sidecars = Invoke-Native 'node' @((Join-Path $repo 'scripts\fetch-sidecars.mjs'))
-        if ($sidecars.Code -ne 0) {
-          $SkipDesktop = $true
-          $why = Get-Reason $sidecars.Lines 'the sidecar downloads' '\bFAILED\b|MISSING|is not the pinned|unusable'
-          $problems.Add("desktop lanes not run: the sidecars could not be fetched, fetch-sidecars.mjs exited $($sidecars.Code): $why")
-          Write-Log "desktop lanes not run: the sidecars could not be fetched, fetch-sidecars.mjs exited $($sidecars.Code): $why"
-        }
+    }
+  }
+  # A time taken on other packages is not the candidate's time: when node_modules is not what package-lock.json says,
+  # timingBudgets.mjs packages writes the NOT RUN line, with each package that differs, and nothing is timed.
+  if (-not $stopped) {
+    $packages = Test-Packages $results
+    if ($packages.Code -ne 0) {
+      $stopped = $true
+      if ($packages.Code -ne 3) {
+        $last = @($packages.Lines | Where-Object { "$_".Trim() } | Select-Object -Last 1)
+        Add-LaneRecord 'all' "the packages could not be compared with package-lock.json (timingBudgets.mjs packages exited $($packages.Code)$(if ($last.Count) { ": $($last[0].Trim())" }))"
       }
+    }
+  }
+  # The build the desktop lanes time bundles sidecars git does not hold, and the moved checkout can need new ones.
+  # fetch-sidecars.mjs skips what is staged at its pin; when it fails, the desktop lanes are not run.
+  Stop-AtEndTime
+  if ($Refresh -and -not $stopped -and -not $SkipDesktop) {
+    Write-Log 'sidecars: node scripts/fetch-sidecars.mjs'
+    $sidecars = Invoke-Native 'node' @((Join-Path $repo 'scripts\fetch-sidecars.mjs'))
+    if ($sidecars.Code -ne 0) {
+      $SkipDesktop = $true
+      $why = Get-Reason $sidecars.Lines 'the sidecar downloads' '\bFAILED\b|MISSING|is not the pinned|unusable'
+      Add-LaneRecord 'desktop' "the sidecars could not be fetched, fetch-sidecars.mjs exited $($sidecars.Code): $why"
     }
   }
   $commit = ((Invoke-Native 'git' @('rev-parse', 'HEAD')).Lines -join '').Trim()
   $clean = -not (Invoke-Native 'git' @('status', '--porcelain', '--untracked-files=no')).Lines.Count
   $env:ARTDADDY_BUILD = if ($clean) { $commit } else { "$commit+dirty" }
+  if ($stopped) {
+    $SkipDesktop = $true
+    $SkipBrowser = $true
+  }
 
   # The browser lane's Playwright, before anything is timed. When it cannot be installed the lane is not run.
+  Stop-AtEndTime
   if (-not $SkipBrowser) {
     try { $noPlaywright = Install-Playwright } catch { $noPlaywright = $_.Exception.Message }
     if ($noPlaywright) {
       $SkipBrowser = $true
-      $problems.Add("browser lane not run: $noPlaywright")
-      Write-Log "browser lane not run: $noPlaywright"
+      Add-LaneRecord 'browser' $noPlaywright
     }
   }
 
@@ -283,14 +541,15 @@ try {
     if ($ready -match '^READY') { return $null }
     return "the PC is not ready ($ready)"
   }
-  $notReady = Get-NotReady
+  $notReady = if ($stopped) { $null } else { Get-NotReady }
   if ($notReady) {
     $SkipDesktop = $true
     $SkipBrowser = $true
-    $problems.Add("not run: $notReady")
+    Add-LaneRecord 'all' $notReady
   }
 
   # --- 3. desktop lanes, under the real-app lock -----------------------------------------------------------------
+  Stop-AtEndTime
   if (-not $SkipDesktop) {
     $conf = Get-Content (Join-Path $repo 'src-tauri\tauri.conf.json') -Raw | ConvertFrom-Json
     $name = if ($conf.PSObject.Properties['mainBinaryName'] -and $conf.mainBinaryName) { $conf.mainBinaryName } else { $conf.productName }
@@ -313,6 +572,7 @@ try {
           } catch {
             $holder = (Get-Content -LiteralPath $LockFile -ErrorAction SilentlyContinue) -join ' '
             if ((Get-Date) -ge $deadline) { throw "the real-app lock stayed taken for $LockWaitMinutes min ($holder)" }
+            Assert-TimeLeft
             Write-Log "the real-app lock is taken ($holder); trying again in 2 minutes"
             $waited = $true
             Start-Sleep -Seconds 120
@@ -352,6 +612,7 @@ try {
       $env:MSEDGEDRIVER = $driver
 
       if ($CargoTargetDir) { $env:CARGO_TARGET_DIR = $CargoTargetDir }
+      Assert-TimeLeft
       Write-Log "building the dev app into $target under its own identity: $tauriConfig"
       $env:TAURI_CONFIG = $tauriConfig
       try {
@@ -360,6 +621,7 @@ try {
         Remove-Item Env:TAURI_CONFIG -ErrorAction SilentlyContinue
       }
       if ($build.Code -ne 0 -or -not (Test-Path $binary)) { throw "cargo build exited $($build.Code)" }
+      Assert-TimeLeft
       # No model key may reach the app or anything it starts: an AI request must fail, never bill.
       Get-ChildItem Env: | Where-Object { $_.Name -match 'AZURE|GOOGLE|OPENAI|VERTEX|ANTHROPIC' } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
 
@@ -392,8 +654,9 @@ try {
       Write-Log "desktop lanes with $binary"
       Invoke-Timing @($(if ($Calibrate) { 'calibrate' } else { 'run' }), '--lanes', 'desktop', '--runs', "$Runs", '--results', $results)
     } catch {
-      $problems.Add("desktop lanes not run: $($_.Exception.Message)")
-      Write-Log "desktop lanes not run: $($_.Exception.Message)"
+      # A PC that stopped being ready while the desktop lanes waited for the lock keeps the browser lane out too.
+      $why = $_.Exception.Message
+      if ($notReady -and $why -eq $notReady) { Add-LaneRecord 'all' $why } else { Add-LaneRecord 'desktop' $why }
     } finally {
       if ($vite) { Stop-Tree $vite.Id }
       if ($service) { Stop-Tree $service.Id }
@@ -411,35 +674,56 @@ try {
       }
       $linkAfter = Get-SignInLink
       if ($linkAfter -ne $linkBefore) {
-        $problems.Add("the artdaddy:// sign-in link changed during the run (was $linkBefore, now $linkAfter)")
-        Write-Log "the artdaddy:// sign-in link changed during the run (was $linkBefore, now $linkAfter)"
+        Add-Problem "the artdaddy:// sign-in link changed during the run (was $linkBefore, now $linkAfter)"
       }
     }
   }
 
   # --- 4. browser lane ------------------------------------------------------------------------------------------
+  # The desktop lanes have had their turn, so from here the end time can stop only the browser lane.
+  $SkipDesktop = $true
+  Stop-AtEndTime
   if (-not $SkipBrowser) {
     Write-Log 'browser lane'
-    # Once a night, with up to 60 minutes for its one step (the header says why); -Calibrate needs -Runs rounds.
+    # Once a night, each spec under its own time limit and the lane under its own (e2e/timing-spec-limits.json, the
+    # header says why); -Calibrate needs -Runs rounds.
     $browserRuns = if ($Calibrate) { $Runs } else { 1 }
-    Invoke-Timing @($(if ($Calibrate) { 'calibrate' } else { 'run' }), '--lanes', 'browser', '--runs', "$browserRuns", '--timeout-min', '60', '--results', $results)
+    Invoke-Timing @($(if ($Calibrate) { 'calibrate' } else { 'run' }), '--lanes', 'browser', '--runs', "$browserRuns", '--results', $results)
   }
 
   # --- 5. compare and report ------------------------------------------------------------------------------------
+  # compare judges the times together with what ran and what did not (the runs file beside the results): its Verdict
+  # line says PASS, FAIL or NOT RUN, with the reasons, and line 1 of the report says the same word.
   $compare = Invoke-Native 'node' @((Join-Path $repo 'scripts\qa\timingBudgets.mjs'), 'compare', $results)
-  $verdict = if ($compare.Code -eq 0 -and -not $problems.Count) { 'PASS' } else { 'FAIL' }
+  $verdictPattern = '^Verdict[^:]*: (PASS|FAIL|NOT RUN)\b'
+  $verdictLines = @($compare.Lines | Where-Object { $_ -match $verdictPattern } | Select-Object -First 1)
+  if ($verdictLines.Count) {
+    $verdictLine = $verdictLines[0]
+    $verdict = [regex]::Match($verdictLine, $verdictPattern).Groups[1].Value
+  } else {
+    $verdict = 'FAIL'
+    $verdictLine = "Verdict: FAIL (the compare step printed no verdict: it exited $($compare.Code))"
+  }
+  if ($verdict -eq 'PASS' -and $unrecorded.Count) {
+    $verdict = 'FAIL'
+    $verdictLine = "Verdict: FAIL ($($unrecorded.Count) problem(s) the runs file could not take, listed below)"
+  } elseif ($verdict -eq 'PASS' -and $compare.Code -ne 0) {
+    $verdict = 'FAIL'
+    $verdictLine = "Verdict: FAIL (the compare step said PASS but exited $($compare.Code))"
+  }
   $report = New-Object System.Collections.Generic.List[string]
   $report.Add("ArtDaddy nightly timing $(Get-Date -Format 'yyyy-MM-dd HH:mm') on $($env:COMPUTERNAME): $verdict")
+  $report.Add($verdictLine)
   $report.Add("Build: $env:ARTDADDY_BUILD (checkout $repo)")
   $report.Add('')
-  foreach ($line in $compare.Lines) { $report.Add($line) }
+  foreach ($line in $compare.Lines) { if ($line -notmatch $verdictPattern) { $report.Add($line) } }
   if ($runSummary.Count) {
     $report.Add('')
     foreach ($line in $runSummary) { $report.Add($line) }
   }
-  if ($problems.Count) {
+  if ($unrecorded.Count) {
     $report.Add('')
-    foreach ($line in $problems) { $report.Add("Problem: $line") }
+    foreach ($line in $unrecorded) { $report.Add("Problem: $line") }
   }
   $report.Add('')
   $report.Add("Results: $results")

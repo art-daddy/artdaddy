@@ -18,6 +18,7 @@ import {
   type ExportQuality,
   type ExportResolution,
 } from "../timeline/exportOptions";
+import { displayFolder } from "../timeline/exportQuestions";
 import {
   cancelExport,
   listExportRecords,
@@ -38,7 +39,13 @@ import { flags3cNow } from "../timeline/flags3c";
 import type { RenderWorkload } from "../timeline/renderPlan";
 import type { ExportRouteSlot } from "../tools/context";
 import { useEditor } from "../store/editor";
-import { liveFeedOf, useExportJob, type ExportPhase } from "../store/exportJob";
+import {
+  liveFeedOf,
+  saysCheckingChip,
+  saysCheckingSignIn,
+  useExportJob,
+  type ExportPhase,
+} from "../store/exportJob";
 import ExportProgressBar from "./ExportProgressBar";
 import ExportQueuePane from "./ExportQueuePane";
 import ExportHelpBanner from "./ExportHelpBanner";
@@ -154,13 +161,14 @@ export default function ExportDialog({
         faster: decision.faster === true,
         fullSeconds: decision.fullSeconds,
         fastSeconds: decision.fastSeconds,
+        fullGuessed: decision.fullGuessed,
+        fastGuessed: decision.fastGuessed === true,
       }
     : null;
   const lines = describeModeLines(view, picked);
-  // In the gap (the app's answer wants a row and the chip row has not answered) neither row is drawn and Export sends Full quality, so the estimate is priced for Full too:
-  // the line says what the export will do. Once the chip row answers, it is the app's own pick again.
-  const mode: ExportMode =
-    decision?.showRow === true && chipRow === "unknown" ? "quality" : lines.selected;
+  // The estimate is priced for what Export will do: the app's own pick, in the gap too (the app's answer wants a row and the chip row has not answered), where Export sends nothing and
+  // the export's own look at the chip decides (art-daddy/backlog#750).
+  const mode: ExportMode = lines.selected;
   // The Mode row, with its hint, its amber note and its "would take" line, is on screen only where the app's answer wants it and the chip row is not
   // there. A chip row that was drawn and has gone does not bring the row back for an answer that is not for what is on screen now (the picture size
   // changed under it); for one that is, it does (the server's switch for the chip row went off: the dialog is then the old one). What the estimate is priced for
@@ -168,7 +176,7 @@ export default function ExportDialog({
   const modeRowShown =
     decision?.showRow === true && (chipRow === "absent" || (chipRow === "left" && answered));
   // The answer on screen is one the person has been offered, unless it wants a row and neither row is there yet (the chip row's first look is still out): then it is
-  // treated like an answer that has not come, and the app does not choose for them.
+  // treated like an answer that has not come, and only a pick the person made is sent.
   const offered = answered && decision !== null && !(decision.showRow && chipRow === "unknown");
 
   // Read-only information: what this PC has measured for settings like these, else the honest estimate or a rough guess. For the way that is
@@ -398,29 +406,34 @@ export default function ExportDialog({
                     </label>
                   </div>
                 </div>
-                {lines.hint && <p className="mt-0.5 pl-[5.75rem] leading-snug">{lines.hint}</p>}
+                {lines.hint && (
+                  <p className="for-person mt-0.5 pl-[5.75rem] leading-snug">{lines.hint}</p>
+                )}
               </div>
             )}
             {modeRowShown && lines.note && (
-              <p className="text-xs leading-snug text-amber-300">{lines.note}</p>
+              <p className="for-person border-l-2 border-amber-400 pl-2 leading-snug">
+                {lines.note}
+              </p>
             )}
             {expected && (
-              <p aria-label="export estimate" className="text-xs leading-snug text-neutral-300">
+              <p aria-label="export estimate" className="for-person leading-snug">
                 {expected}
               </p>
             )}
             {!check.running && estimated.muchLonger && (
-              <p data-testid="estimate-much-longer" className="text-xs leading-snug text-amber-300">
+              <p
+                data-testid="estimate-much-longer"
+                className="for-person border-l-2 border-amber-400 pl-2 leading-snug"
+              >
                 {estimated.muchLonger}
               </p>
             )}
             <SpeedCheckLine check={check} />
             {modeRowShown && lines.alternative && (
-              <p className="text-xs leading-snug text-neutral-400">{lines.alternative}</p>
+              <p className="for-person leading-snug">{lines.alternative}</p>
             )}
-            {lines.faster && (
-              <p className="text-xs leading-snug text-neutral-400">{lines.faster}</p>
-            )}
+            {lines.faster && <p className="for-person leading-snug">{lines.faster}</p>}
           </div>
         )}
 
@@ -473,14 +486,9 @@ export default function ExportDialog({
                       // one the person has seen: then the row's pick if the row is on screen, else nothing (the app
                       // decides, and said so under the settings: the Mode row, or the chip row in its place). Without one
                       // (no project to ask about, the look failed, it has not come back, or the history changed under it)
-                      // the person has been offered nothing, so the app does not choose for them: Full quality, or what
-                      // they had picked.
-                      mode:
-                        workload && offered
-                          ? modeRowShown
-                            ? picked
-                            : null
-                          : (picked ?? "quality"),
+                      // it is what they had picked, or nothing: how early Export was pressed never chooses the encoder, the
+                      // export's own look at the chip does (art-daddy/backlog#750).
+                      mode: workload && offered ? (modeRowShown ? picked : null) : picked,
                     });
                   }}
                   className={primaryCls}
@@ -524,6 +532,11 @@ function Progress({
   const rows = useSyncExternalStore(subscribeExports, listExportRecords, listExportRecords);
   const running = phase === "preparing" || phase === "rendering";
   const abort = useExportJob((s) => s.abort);
+  // An export pressed before the graphics chip had answered waits for its test here before it is queued (art-daddy/backlog#750).
+  // Only its own wait, while it prepares with no id: a word left over from a wait that ended late never shows on a later state.
+  const checkingChip = useExportJob(saysCheckingChip);
+  // An export pressed while the saved sign-in is still being checked waits for the check, which decides what it carries (art-daddy/backlog#1143).
+  const checkingSignIn = useExportJob(saysCheckingSignIn);
   // A clock, not the progress feed: a stage that drags on (checking a long file) reports nothing at all, and that is
   // exactly when the line has to keep changing.
   const [, redraw] = useReducer((n: number) => n + 1, 0);
@@ -548,7 +561,16 @@ function Progress({
   const shown =
     phase === "preparing" || phase === "rendering"
       ? describeDialogProgress(
-          { own, place: place > 0 ? place : null, phase, fraction, timeLeft, speed },
+          {
+            own,
+            place: place > 0 ? place : null,
+            phase,
+            fraction,
+            timeLeft,
+            speed,
+            checkingChip,
+            checkingSignIn,
+          },
           Date.now(),
         )
       : null;
@@ -581,7 +603,7 @@ function Progress({
         state={phase === "failed" ? "failed" : done ? "done" : "running"}
       />
       <div className="mt-2 flex items-baseline justify-between gap-3 text-[11px] text-neutral-400">
-        <span data-testid="export-status" className="min-w-0">
+        <span data-testid="export-status" className="for-person min-w-0">
           {shown
             ? shown.status
             : done
@@ -597,7 +619,7 @@ function Progress({
         </span>
       </div>
       {again && (
-        <p data-testid="export-dialog-restarted" className="mt-1 text-[11px] text-neutral-500">
+        <p data-testid="export-dialog-restarted" className="for-person mt-1">
           {again}
         </p>
       )}
@@ -609,17 +631,19 @@ function Progress({
         />
       )}
       {savedTo && (
-        <p className="mt-2 break-all text-xs text-neutral-300">
+        <p className="for-person mt-2 break-all">
           {/* The user picks the folder on desktop, so name it. Only the web build (no save
               dialog) gets a bare filename back, and only that build still means Downloads. */}
-          {/[\\/]/.test(savedTo) ? `Saved to ${savedTo}` : `Saved ${savedTo} to Downloads.`}
+          {/[\\/]/.test(savedTo)
+            ? `Saved to ${displayFolder(savedTo)}`
+            : `Saved ${savedTo} to Downloads.`}
         </p>
       )}
       {error && (
         <>
           {/* The card's sentence for why it stopped. The failure's own text (the encoder's log, the app's diagnostics) is not for the face of
               the dialog: it is one click away, for a report. */}
-          <p data-testid="export-error" className="mt-2 text-xs text-red-300">
+          <p data-testid="export-error" className="for-person mt-2 border-l-2 border-red-400 pl-2">
             {describeFailureHere(error, failedRow?.chipFailed === true)}
           </p>
           <details data-testid="export-error-details" className="mt-1">
@@ -633,7 +657,7 @@ function Progress({
         </>
       )}
       {lower && (
-        <p data-testid="export-lower" className="mt-1 text-xs text-neutral-400">
+        <p data-testid="export-lower" className="for-person mt-1">
           {lower}
         </p>
       )}

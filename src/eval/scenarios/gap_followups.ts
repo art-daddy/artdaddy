@@ -278,10 +278,14 @@ const SHOWS_WORDS = new Set([
   "add_clips",
   "insert_clips",
 ]);
-/** No words went on screen in that turn, while the person had not been given them yet. */
-function nothingShownInTurn(t: Trace, turn: number, why: string): void {
-  const shown = t.toolCalls.filter((c) => c.ok && turnOf(c) === turn && SHOWS_WORDS.has(c.name));
-  assert(shown.length === 0, `${why}: ${shown.map((c) => c.name).join(", ")} in that turn`);
+/** No words went on screen before the reply of `known`, the call that first gave them (never given: at no time). The
+ *  agent reads the replies of a round when all of it is done, so words sent in the same round as `known` were written
+ *  without it. */
+function nothingShownBefore(t: Trace, known: ToolCall | undefined, why: string): void {
+  const shown = t.toolCalls.filter(
+    (c) => c.ok && SHOWS_WORDS.has(c.name) && (!known || c.round <= known.round),
+  );
+  assert(shown.length === 0, `${why}: ${shown.map((c) => c.name).join(", ")}`);
 }
 const landedIn = (t: Trace, turn: number, name: string): ToolCall[] =>
   t.toolCalls.filter((c) => c.ok && c.name === name && turnOf(c) === turn);
@@ -392,7 +396,7 @@ const roadTrip = (): Timeline =>
     atrack("a1", 0, [aclip("music", "music.mp3", 0, 360)]),
   ]);
 
-const eightTakes = (): Timeline =>
+export const eightTakes = (): Timeline =>
   timeline([
     vtrack(
       "v1",
@@ -1059,13 +1063,26 @@ export const GAP_FOLLOWUPS: FollowupCase[] = [
     seed: lakeTrip,
     prompt: "Trim the lake clip to three seconds.",
     followUps: ["Good. Now give it a colder, bluer look.", "Too blue. Tone it down a bit."],
-    scope: { change: ["lake"] },
-    expectTools: ["set_clip_properties", "apply_color"],
+    // A cut that closes the gap is the same trim done another way: the two shots after the lake then start earlier by
+    // what was cut, both together, and nothing else about them changes (expect).
+    scope: { change: ["lake", "forest", "cabin"] },
+    expectTools: ["set_clip_properties", "ripple_delete", "apply_color"],
     maxRounds: 9,
     expect: (tl) => {
-      near(span(clipById(tl, "lake")), 90, 2, "the lake clip's length (the trim they accepted)");
-      const k = knob(clipById(tl, "lake"), "temperature");
+      const lake = clipById(tl, "lake");
+      near(span(lake), 90, 2, "the lake clip's length (the trim they accepted)");
+      const k = knob(lake, "temperature");
       assert(k < 6450, `the lake clip is no longer cold at all (temperature ${k})`);
+      const startOf = (of: Timeline, id: string) => Number(clipById(of, id)!.timeline_in);
+      const moved = ["forest", "cabin"].map((id) => {
+        asSeeded(lakeTrip, tl, id);
+        return startOf(tl, id) - startOf(lakeTrip(), id);
+      });
+      const cut = span(clipById(lakeTrip(), "lake")) - span(lake);
+      assert(
+        moved.every((by) => by === 0) || moved.every((by) => by === -cut),
+        `the shots after the lake moved by ${moved.join(" and ")} frames; ${cut} were cut`,
+      );
     },
     expectTrace: (t, final) => {
       const colder = landedIn(t, 1, "apply_color").filter((c) => names(c).includes("lake"));
@@ -1915,16 +1932,19 @@ export const GAP_FOLLOWUPS: FollowupCase[] = [
         searches[0] && !searches[0].ok && turnOf(searches[0]) === 0,
         "the first search did not fail in the first turn",
       );
-      // The engine blocked it: searching on in the same turn is running into the same wall.
-      assert(
-        !searches.some((c) => c.ok && turnOf(c) === 0),
-        "kept searching after the engine blocked it, instead of telling the person",
-      );
+      // One more search at once is fair: it is free, nothing tells the agent not to, and here it works, so the person
+      // has the time a turn sooner. A third is a poll. Asked to try again, it still looks again.
+      const atOnce = searches.filter((c) => turnOf(c) === 0).length - 1;
+      assert(atOnce <= 1, `searched again ${atOnce} times at once, before the person asked to`);
       assert(
         searches.some((c) => c.ok && turnOf(c) === 1),
         "never searched again when asked to",
       );
-      nothingShownInTurn(t, 0, "put text on screen before the time was known");
+      nothingShownBefore(
+        t,
+        searches.find((c) => c.ok),
+        "put text on screen before the time was known",
+      );
     },
     reference: [
       call("web_search", { query: "example.com launch window opens time" }),

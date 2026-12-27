@@ -6,11 +6,26 @@
 // what it changes) and its words. What every reason must respect is checked here, for every row, so a row cannot skip
 // it: the master switch and the row's own, a cancel, the one automatic restart an export may have whatever its
 // reason, a way to start the export again, and a project that is still the one that was asked for.
+//
+// THE RULE FOR A SETTING THAT SPENDS MEMORY FOR SPEED (art-daddy/backlog#474). Such a setting is built only while the
+// export is not built `frugal` (ExportOptions, exportOptions.ts): the builder leaves it out under that one option, and
+// that is all a new setting has to do to be covered. An export whose frugal build is a different command spends extra
+// memory (render.ts `spendsExtraMemory`, worked out like `ladderOf`, never declared), and when such an export stops for
+// memory before a quarter of it is made, the row `extra_memory` below starts it again once, frugal: today's proven
+// command from the same builder, with the words a memory restart has always had. A run whose final x264 ran four threads
+// (art-daddy/backlog#596) is started again wherever its stop comes, because the plan gives four threads only to an export
+// this row can start again (render.ts `planned`), and so they never cost an export that would have finished on the old
+// count its delivery; the restart is not asked what the person started the export despite (Start anyway on too little
+// room for the file or working space: exportQueue.ts `startedAnyway`), so a choice the old count's export would have run
+// on is not undone at the restart's door. Its stop is kept as a peak measured
+// with those settings (exportOptions.ts `ExportCalibration.settings`), so the next export of its kind on that PC is built
+// frugal at once while the stop is over what the PC can give it (render.ts `planned`).
 import type { ExportReasonCode } from "../api/exportReason";
 import type { ExportLimit } from "../api/exportVocabulary";
 import type { ChipMaker, ExportEncoder } from "./exportEncoder";
 import { CHIP_RESTART_ROW } from "./chipRestart";
 import { ceilingBytes, cleanLadder, planRung, type Ladder, type Rung } from "./exportPlan";
+import { runsExtraThreads } from "./exportOptions";
 
 /** The report carries the restart facts (`retry` with the value `app` on the restarted export, and the percent done in
  *  `outcome`) only when this is true. HELD: the owner has not yet approved the one privacy text that covers them (14 Nov);
@@ -18,7 +33,8 @@ import { ceilingBytes, cleanLadder, planRung, type Ladder, type Rung } from "./e
 export const SEND_RESTART_FACTS = false;
 
 /** A stop with this share of the project (or more) already produced is too late to start again: the lost work would
- *  be most of what the restart saves. */
+ *  be most of what the restart saves. Every memory restart keeps it but one: a run whose final x264 ran four threads
+ *  (the row `extra_memory`), started again on the threads the export ran before art-daddy/backlog#596 wherever it stopped. */
 export const FIRST_QUARTER = 0.25;
 /** Half of the two ceilings of the no-progress rule (30 minutes to the first report, 15 between pictures): a route
  *  whose own start-up or longest silence measured longer would be stopped, or nearly, by that rule. */
@@ -32,7 +48,9 @@ export const MAX_ROUTE_SECONDS = 6 * 3600;
 export const ROOM_SHARE = 0.85;
 
 /** The guards that say the PC itself ran short (stage 1), and the ones that say the export reached its own ceiling
- *  (stage 2). `scratch` and `clock` are not memory and never restart. */
+ *  (stage 2). `scratch` and `clock` are not memory and never restart. Since 16 Dec 2026 the app stops no export for memory
+ *  itself, so the one that fires is `os`: the system refused memory or ended a worker for it (exportReason.ts
+ *  MEMORY_REFUSED). The app's own (`pc_floor`, `resident`, `commit`) are read still, for words no build says any more. */
 export const PC_SHORT_GUARDS: readonly ExportLimit[] = Object.freeze(["pc_floor", "os"]);
 export const OWN_CEILING_GUARDS: readonly ExportLimit[] = Object.freeze(["resident", "commit"]);
 
@@ -75,8 +93,12 @@ export interface RestartFacts {
     /** How the no-progress rule ended the run, when it did. */
     readonly stopKind: "idle" | "ceiling" | null;
     readonly stopSeconds: number | null;
-    /** The failure's own words name the graphics chip's encoder (a render failure only a chip can explain). Absent: they do not. */
-    readonly namesChip?: boolean;
+    /** The app's one rule for a failure the graphics chip can cause (exportQueue.ts `chipFailureOf`) holds this failure against the
+     *  chip: the evidence of the step the run failed on names its encoder or says the final encoder gave out by itself (a crash
+     *  prints nothing), or the page saw the finished file's picture fail its check, or the no-progress rule stopped it while the PC
+     *  was idle. Never what the job's whole output says. The same answer sets the chip aside and makes Try again use the processor,
+     *  and the chip's row restarts nothing without it (chipRestart.ts). Absent: it does not. */
+    readonly chipCaused?: boolean;
   };
   readonly attempt: {
     /** 1 for the first attempt of an export. */
@@ -90,6 +112,9 @@ export interface RestartFacts {
     readonly chipMaker: ChipMaker | null;
     /** The kind of restart this attempt already is (the route a person's Try again starts from), if any. */
     readonly stickyRoute: RestartedAs | null;
+    /** The failed run's command used a setting that spends extra memory for speed: its frugal build is another command
+     *  (render.ts `spendsExtraMemory`). Absent or unreadable: it did not, and the memory rows read it as they always did. */
+    readonly extraMemory?: boolean;
   };
   readonly progress: {
     /** How much of the project had been produced, 0 to 1 (`producedFraction`). */
@@ -119,13 +144,15 @@ export interface RestartFacts {
   readonly workload: RestartWorkload | null;
 }
 
-/** The only things a restart may change. */
+/** The only things a restart may change. `frugal`: built with today's proven command, none of the settings that spend
+ *  extra memory for speed (ExportOptions `frugal`). */
 export interface RestartOverride {
   readonly rung?: Rung;
   readonly engine?: "partition-pipes-v1";
   readonly processor?: true;
+  readonly frugal?: true;
 }
-export const OVERRIDE_KEYS = ["rung", "engine", "processor"] as const;
+export const OVERRIDE_KEYS = ["rung", "engine", "processor", "frugal"] as const;
 export type OverrideKey = (typeof OVERRIDE_KEYS)[number];
 
 /** What a restart is called to the assistant (`restarted`). */
@@ -157,7 +184,8 @@ export type RestartDecision =
       readonly reason: string;
       readonly override: RestartOverride;
       readonly restarted: RestartedAs;
-      /** The route started, as the report's number: 0, 1 or 2 for a rung, 10 for the streamed engine. */
+      /** The route started, as the report's number: 0, 1 or 2 for a rung, 10 for the streamed engine, 20 for the frugal
+       *  command. */
       readonly routeM: number;
       /** The rung that failed, as the report's number. */
       readonly failedRungN: number;
@@ -165,7 +193,8 @@ export type RestartDecision =
   | { readonly restart: false; readonly why: RestartRefusal };
 
 /** What a decision leaves in the local record (a bug report reads it; nothing is sent). `refused_at_door` is the
- *  queue's own: the pre-start check turned a decided restart down. */
+ *  queue's own: the pre-start check turned a decided restart down. The queue notes `flag_off` too, for a decided restart whose switches
+ *  were turned off before it started ({@link restartSwitchedOn}). */
 export const RESTART_RECORDS = [
   "eligible",
   "late",
@@ -333,7 +362,7 @@ function readFacts(raw: unknown): RestartFacts {
       stopKind:
         failure.stopKind === "idle" || failure.stopKind === "ceiling" ? failure.stopKind : null,
       stopSeconds: amount(failure.stopSeconds),
-      namesChip: failure.namesChip === true,
+      chipCaused: failure.chipCaused === true,
     },
     attempt: {
       number: count(attempt.number, 1, 1),
@@ -343,6 +372,7 @@ function readFacts(raw: unknown): RestartFacts {
       encoder: (text(attempt.encoder) ?? "x264-crf") as ExportEncoder,
       chipMaker: text(attempt.chipMaker) as ChipMaker | null,
       stickyRoute: RESTARTED_AS.find((kind) => kind === attempt.stickyRoute) ?? null,
+      extraMemory: attempt.extraMemory === true,
     },
     progress: {
       producedFraction: produced !== null && produced >= 0 ? Math.min(1, produced) : Number.NaN,
@@ -368,14 +398,20 @@ function readFacts(raw: unknown): RestartFacts {
 
 /** How much of the PROJECT a run had produced, 0 to 1, from what the card knows. A single-step export: the card's
  *  fraction. A sequence or streamed export: the card's bar is scaled over twice the project (the parts, then the final
- *  encode of the same length), so the parts' share is twice the bar and, once the final encode has begun, all of it.
+ *  encode of the same length), so the parts' share is twice the bar and, once the final encode has begun, all of it. A
+ *  long export made in segments: the share of its pictures made, which its reporter says beside the bar (`made`,
+ *  render.ts `segmentedProgress`), because its bar keeps the last tenth for the join, which makes no picture: a quarter
+ *  of its pictures is a quarter, and all of them once the last picture is made, through the join.
  *  A fraction that is not a number counts as 0 (the stops that matter are at the start); a step that cannot be read is
  *  not taken for the last one. */
 export function producedFraction(live: {
   readonly fraction: number | null;
   readonly step: number | null;
   readonly steps: number | null;
+  readonly made?: number | null;
 }): number {
+  if (typeof live.made === "number" && Number.isFinite(live.made))
+    return Math.min(1, Math.max(0, live.made));
   const known = typeof live.fraction === "number" && !Number.isNaN(live.fraction);
   const fraction = Math.min(1, Math.max(0, known ? (live.fraction as number) : 0));
   const { step, steps } = live;
@@ -549,10 +585,15 @@ const ownsGuard = (guards: readonly ExportLimit[], guard: ExportLimit | null): b
   guard !== null && guards.includes(guard);
 
 /** Stage 1: the PC itself ran short, so one step gentler on the export's own ladder, if the planner (the one the
- *  pre-start check will ask again, on the same evidence) says that step fits. */
+ *  pre-start check will ask again, on the same evidence) says that step fits. A run that spent extra memory is the
+ *  `extra_memory` row's. */
 function memoryShort(facts: RestartFacts): RowVerdict {
   const { failure, attempt, machine, request } = facts;
-  if (failure.code !== "memory_limit" || !ownsGuard(PC_SHORT_GUARDS, failure.guard))
+  if (
+    failure.code !== "memory_limit" ||
+    !ownsGuard(PC_SHORT_GUARDS, failure.guard) ||
+    attempt.extraMemory === true
+  )
     return refuse("not_memory");
   if (!early(facts)) return refuse("late");
   // The streamed engine has no gentler step, and with the rungs switched off there is none.
@@ -572,18 +613,54 @@ function memoryShort(facts: RestartFacts): RowVerdict {
   return plan.fits ? { eligible: true, override: { rung: plan.rung } } : refuse("pc_short");
 }
 
-/** Stage 2: the export reached its own ceiling, so a route from the measured table (none yet: no restart). */
+/** Stage 2: the export reached its own ceiling, so a route from the measured table (none yet: no restart). A run that
+ *  spent extra memory is the `extra_memory` row's. */
 function memoryCeiling(facts: RestartFacts, { table }: RestartContext): RowVerdict {
-  if (facts.failure.code !== "memory_limit" || !ownsGuard(OWN_CEILING_GUARDS, facts.failure.guard))
+  if (
+    facts.failure.code !== "memory_limit" ||
+    !ownsGuard(OWN_CEILING_GUARDS, facts.failure.guard) ||
+    facts.attempt.extraMemory === true
+  )
     return refuse("not_memory");
   if (!early(facts)) return refuse("late");
   return chooseRoute(facts, table);
 }
 
-const MEMORY_FAILED_AGAIN =
-  "Your PC ran short of memory, even on a lighter setting. Close other programs and try again.";
-const MEMORY_NOTE =
-  "The app restarted this export once by itself because the PC ran short of memory. It is the same export (same job_id): do not start another.";
+/** A run that spent extra memory for speed (render.ts `spendsExtraMemory`) and stopped for memory: the system refused it
+ *  memory or ended it for memory (the `os` guard; until 16 Dec 2026 also the app's own ceiling or floor). It starts again on
+ *  today's command, built frugal by the same builder: the one setting changed is the one that spent the memory, so no export
+ *  that finishes on today's command is lost to the faster one. Before a quarter of it is made, as every memory restart, except
+ *  a run whose final x264 ran four threads (art-daddy/backlog#596, exportOptions.ts `runsExtraThreads`): that failure is started
+ *  again wherever it comes, because the export it ends would have finished on the threads before #596 where it fit, and the
+ *  restart is that command (fewer threads, and no more memory than the command before #596 spends); the plan gives four threads
+ *  only to an export this row can start again (render.ts `planned`). Nothing is predicted: today's command is what the export
+ *  would have run before, and a PC that is short with it too fails it again, with the words of a second memory failure. */
+function extraMemoryStop(facts: RestartFacts): RowVerdict {
+  const { failure, attempt } = facts;
+  const guard = failure.guard;
+  if (
+    failure.code !== "memory_limit" ||
+    attempt.extraMemory !== true ||
+    !(ownsGuard(OWN_CEILING_GUARDS, guard) || ownsGuard(PC_SHORT_GUARDS, guard))
+  )
+    return refuse("not_memory");
+  if (!early(facts) && !runsExtraThreads(attempt.encoder)) return refuse("late");
+  return { eligible: true, override: { frugal: true } };
+}
+
+/** What a person reads, and the assistant is told, when the app starts an export again because memory ran short: the words
+ *  of every memory restart since there were any, shared by the rows that start it again on a gentler setting. */
+const GENTLER_WORDS: RestartWords = Object.freeze({
+  gap: "Starting again on a gentler setting…",
+  after:
+    "Started again on a gentler setting because your PC ran short of memory. It may take longer; your export settings are kept.",
+  failedAgain:
+    "Your PC ran short of memory, even on a lighter setting. Close other programs and try again.",
+  assistantNote:
+    "The app restarted this export once by itself because the PC ran short of memory. It is the same export (same job_id): do not start another.",
+});
+const MEMORY_FAILED_AGAIN = GENTLER_WORDS.failedAgain;
+const MEMORY_NOTE = GENTLER_WORDS.assistantNote;
 
 const REASONS: readonly AutoRestartReason[] = [
   {
@@ -593,13 +670,7 @@ const REASONS: readonly AutoRestartReason[] = [
     flag: "memory_restart",
     override: ["rung"],
     trigger: memoryShort,
-    words: {
-      gap: "Starting again on a gentler setting…",
-      after:
-        "Started again on a gentler setting because your PC ran short of memory. It may take longer; your export settings are kept.",
-      failedAgain: MEMORY_FAILED_AGAIN,
-      assistantNote: MEMORY_NOTE,
-    },
+    words: GENTLER_WORDS,
     witnesses: ["M2", "M3", "M4", "M5", "M9", "M17"],
   },
   {
@@ -617,6 +688,17 @@ const REASONS: readonly AutoRestartReason[] = [
       assistantNote: MEMORY_NOTE,
     },
     witnesses: ["M1", "M2b", "M3", "M4", "M9", "M14", "M17", "P1"],
+  },
+  {
+    reason: "extra_memory",
+    owner: "474",
+    // The same kind and the same words as a gentler rung: the person and the assistant are told nothing they were not told before.
+    restarted: "gentler_setting",
+    flag: "memory_restart",
+    override: ["frugal"],
+    trigger: extraMemoryStop,
+    words: GENTLER_WORDS,
+    witnesses: ["R1", "R2", "R3", "R4", "R5", "R6"],
   },
   CHIP_RESTART_ROW,
 ];
@@ -637,9 +719,25 @@ const refusal = (why: RestartRefusal): RestartDecision => ({ restart: false, why
 const earlier = (why: RestartRefusal, other: RestartRefusal | null): RestartRefusal =>
   other === null || rank(why) <= rank(other) ? why : other;
 
+/** Whether the switches of a row's restart are on: the master `auto_restart` and the row's own. */
+function rowSwitchedOn(row: AutoRestartReason, flag: (name: string) => unknown): boolean {
+  return Boolean(flag("auto_restart")) && flag(row.flag) === true;
+}
+
+/** Whether an automatic restart for `reason` may still start, as its switches stand (`flag`): the one reading the decision to start it makes
+ *  (`flag_off` below), read again as the new attempt is handed over (render.ts `handOverGate`), so a switch turned off in between starts
+ *  nothing. False for a reason the table does not have. */
+export function restartSwitchedOn(
+  reason: string | undefined,
+  flag: (name: string) => unknown,
+): boolean {
+  const row = reason === undefined ? null : restartRow(reason);
+  return row !== null && rowSwitchedOn(row, flag);
+}
+
 /** What every reason must respect, in the order of REFUSAL_ORDER; the first that applies. */
 function sharedRefusal(row: AutoRestartReason, { request }: RestartFacts): RestartRefusal | null {
-  if (!request.flags.auto_restart || request.flags[row.flag] !== true) return "flag_off";
+  if (!rowSwitchedOn(row, (name) => request.flags[name])) return "flag_off";
   if (request.aborted) return "cancelled";
   if (request.autoRestartsUsed !== 0) return "second";
   if (!request.retryClosureExists) return "no_closure";
@@ -675,15 +773,17 @@ function restartOf(
   const declared: readonly string[] = row.override;
   const keys = Object.keys(override);
   if (keys.length === 0 || keys.some((key) => !declared.includes(key))) return refusal("no_route");
-  const { rung, engine, processor } = override;
+  const { rung, engine, processor, frugal } = override;
   const real =
     (rung === undefined || (isRung(rung) && attempt.ladder.includes(rung))) &&
     (engine === undefined || engine === STREAMED) &&
-    (processor === undefined || processor === true);
+    (processor === undefined || processor === true) &&
+    (frugal === undefined || frugal === true);
   const changes =
     (rung !== undefined && rung !== attempt.rung) ||
     (engine !== undefined && engine !== attempt.engine) ||
-    (processor === true && attempt.chipMaker !== null);
+    (processor === true && attempt.chipMaker !== null) ||
+    (frugal === true && attempt.extraMemory === true);
   if (!real || !changes) return refusal("no_route");
   return {
     restart: true,
@@ -692,9 +792,10 @@ function restartOf(
       ...(rung !== undefined ? { rung } : {}),
       ...(engine !== undefined ? { engine } : {}),
       ...(processor !== undefined ? { processor } : {}),
+      ...(frugal !== undefined ? { frugal } : {}),
     },
     restarted: row.restarted,
-    routeM: engine === STREAMED ? 10 : (rung ?? 0),
+    routeM: engine === STREAMED ? 10 : frugal === true ? 20 : (rung ?? 0),
     failedRungN: attempt.rung,
   };
 }

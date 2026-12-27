@@ -7,7 +7,10 @@
 // clip the request never mentioned changed. Those are checked here, and FAIL the run. The craft
 // checks (a new gap, a flash frame, a cut inside a word, captions off the speech) are WARNINGS:
 // pointers to read the trace, never a verdict, until they have been seen to agree with people.
+// A case that lists what its reply should say (`replyFacts`) gets one more warning, reply_wording:
+// code does not grade a reply's wording, so the run says so and carries the facts for the judge.
 import { isDestructive, PAID_TOOLS as APP_PAID_TOOLS } from "../agent/loop";
+import { mainVideoTrack, pictureGaps } from "../timeline/gaps";
 import { clipKind, clipSourceSpanSeconds, clipSpanToFrames } from "../timeline/helpers";
 import type { Clip, Timeline, Track } from "../timeline/model";
 import { clipText, compactClip } from "../timeline/shape";
@@ -287,32 +290,7 @@ export function checkCollateral(diff: TimelineDiff, scope?: EditScope): CheckRes
 const framesView = (tl: Timeline): boolean => (tl?.units ?? "frames") === "frames";
 const span = (c: Clip): number => (Number(c.timeline_out) || 0) - (Number(c.timeline_in) || 0);
 
-/** The seed's main video track: the lowest video track that holds a picture. */
-function mainVideoTrack(seed: Timeline): string | null {
-  const candidates = tracksOf(seed).filter(
-    (t) => t.kind === "video" && clipsOfTrack(t).some((c) => clipKind(c) !== "text"),
-  );
-  if (!candidates.length) return null;
-  const lowest = candidates.reduce((a, b) => (Number(b.z ?? 0) < Number(a.z ?? 0) ? b : a));
-  return String(lowest.id);
-}
-
 type Span = [number, number];
-
-/** Frames from 0 to the track's last picture that no picture covers. */
-function gapsOf(track: Track | undefined): Span[] {
-  const pics = clipsOfTrack(track as Track)
-    .filter((c) => clipKind(c) !== "text")
-    .map((c): Span => [Number(c.timeline_in) || 0, Number(c.timeline_out) || 0])
-    .sort((a, b) => a[0] - b[0]);
-  const gaps: Span[] = [];
-  let cursor = 0;
-  for (const [tin, tout] of pics) {
-    if (tin > cursor) gaps.push([cursor, tin]);
-    cursor = Math.max(cursor, tout);
-  }
-  return gaps;
-}
 
 /** `span` minus everything in `cover`. */
 function subtract([s, e]: Span, cover: Span[]): Span[] {
@@ -335,8 +313,10 @@ export function checkMainTrackGap(seed: Timeline, final: Timeline): CheckResult 
   const now = tracksOf(final).find((t) => String(t.id) === id);
   if (!id || !now || !framesView(seed) || !framesView(final))
     return { id: "craft_main_track_gap", verdict: "skip", details: [] };
-  const old = gapsOf(tracksOf(seed).find((t) => String(t.id) === id));
-  const fresh = gapsOf(now).flatMap((g) => subtract(g, old));
+  const gapsOf = (tl: Timeline): Span[] =>
+    pictureGaps(tracksOf(tl).find((t) => String(t.id) === id)).map((g) => [g.start, g.end]);
+  const old = gapsOf(seed);
+  const fresh = gapsOf(final).flatMap((g) => subtract(g, old));
   return fresh.length
     ? {
         id: "craft_main_track_gap",
@@ -466,10 +446,25 @@ export function checkCaptionDrift(
 }
 
 /** What a check needs to know about the case. */
-export type CheckCase = Pick<Scenario, "paidTools" | "mustNotCall" | "scope" | "transcript">;
+export type CheckCase = Pick<
+  Scenario,
+  "paidTools" | "mustNotCall" | "scope" | "transcript" | "replyFacts"
+>;
+
+/** What the reply_wording warning opens with: the run's reply was not graded on its wording, by any check. */
+export const REPLY_WORDING_UNGRADED =
+  "reply wording: ungraded. Code does not check what the reply tells the person; read it against these facts";
+
+/** A case's `replyFacts`, carried on every run as a warning (never a verdict): code cannot grade the reply's wording, so
+ *  the run says so and hands the judge the facts the reply should carry. */
+export function checkReplyWording(facts: readonly string[] = []): CheckResult {
+  if (!facts.length) return { id: "reply_wording", verdict: "skip", details: [] };
+  return { id: "reply_wording", verdict: "warn", details: [REPLY_WORDING_UNGRADED, ...facts] };
+}
 
 /** Every check, in a fixed order, on one run. `seed` is the timeline as the run started (as the
- *  host loaded it), `final` as it ended. */
+ *  host loaded it), `final` as it ended. A case with `replyFacts` gets the reply_wording warning
+ *  last; any other case's checks are unchanged. */
 export function runChecks(
   scenario: CheckCase,
   seed: Timeline,
@@ -486,5 +481,6 @@ export function runChecks(
     checkTinyClips(seed, final),
     checkCutInWord(seed, final, scenario.transcript),
     checkCaptionDrift(seed, final, scenario.transcript),
+    ...(scenario.replyFacts?.length ? [checkReplyWording(scenario.replyFacts)] : []),
   ];
 }

@@ -28,7 +28,7 @@ import { captionWords, pendingCaptionsResult } from "./captionTranscript";
 import { clipNoSpeech, noSpeechCaptionsAnswer, type UncaptionedClip } from "./noSpeechReply";
 import { playedSpan, spanWindows } from "./speechSpans";
 import { FAILURE_ADVICE } from "./speechFailure";
-import { TRANSCRIPT_WAIT_MS } from "./transcribe";
+import { forWords, TRANSCRIPT_WAIT_MS } from "./transcribe";
 import type { InProgressTranscript } from "./transcriptWait";
 import { stoppedAnswer } from "../lib/stopped";
 
@@ -120,6 +120,13 @@ function audioClipsByTrack(timeline: Timeline): Map<string, Clip[]> {
 const num = (v: unknown): number => (Number.isFinite(Number(v)) ? Number(v) : 0);
 
 export async function addCaptionsTool(args: Args, ctx: ClientToolContext | null): Promise<Result> {
+  // A call that transcribes holds its place in the work gate for every clip it waits for, so nothing starts between two
+  // of them; a subtitle file is read, not transcribed.
+  if (!ctx || args.subtitle_media_ref !== undefined) return addCaptions(args, ctx);
+  return forWords(ctx, (held) => addCaptions(args, held));
+}
+
+async function addCaptions(args: Args, ctx: ClientToolContext | null): Promise<Result> {
   if (!ctx) return NOT_READY;
 
   let timeline: Timeline;
@@ -333,7 +340,7 @@ export async function addCaptionsTool(args: Args, ctx: ClientToolContext | null)
         };
       return {
         ok: false,
-        error: `transcription failed for all ${failures.length} audio clip(s) â€” a tool failure, NOT an absence of speech: ${failures[0].error}`,
+        error: `transcription failed for all ${failures.length} audio clip(s) — a tool failure, NOT an absence of speech: ${failures[0].error}`,
         failed: failures,
       };
     }

@@ -265,7 +265,7 @@ describe("generate_voiceover — success", () => {
     expect(r.ok).toBe(true);
     expect(r.status).toBe("generating");
     expect(r.voice).toBe("Charon");
-    expect(r.model).toBe("gemini-3.1-flash-tts-preview");
+    expect(r.model).toBe("gemini-3.8-flash-tts");
     expect(r.style).toBeNull();
     expect(r.language).toBeNull();
     expect(r.media_ref).toBe("media_gen_0");
@@ -285,10 +285,12 @@ describe("generate_voiceover — success", () => {
 
     const { name, body } = lastProxyCall();
     expect(name).toBe("voiceover");
-    expect(body.args.model).toBe("gemini-3.1-flash-tts-preview");
-    expect(body.args.text).toBe("hello world");
-    expect(body.args.voice).toBe("Charon");
-    expect(body.args.language).toBe("");
+    expect(body.args).toEqual({
+      model: "gemini-3.8-flash-tts",
+      text: "hello world",
+      voice: "Charon",
+      language: "",
+    });
   });
 
   it("submits without the turn's abort signal — Stop must not cancel a call already paid for", async () => {
@@ -297,7 +299,7 @@ describe("generate_voiceover — success", () => {
     expect(proxy.mock.calls[0][2]).toBeUndefined();
   });
 
-  it("threads voice, model, style (colon-stripped) and language through", async () => {
+  it("threads voice, model, style and language through, the note apart from the words", async () => {
     proxyResult({ ok: true, pcm_b64: "p", mime: "audio/l16; rate=24000; channels=1" });
     const r = await runTool(
       "generate_voiceover",
@@ -312,15 +314,48 @@ describe("generate_voiceover — success", () => {
     );
     expect(r.ok).toBe(true);
     expect(r.voice).toBe("Puck");
-    expect(r.model).toBe("gemini-2.5-pro-preview-tts");
+    // Google retires 2.5 Pro TTS on 18 Dec 2026: the id runs 3.8 Flash, the voice that replaces it.
+    expect(r.model).toBe("gemini-3.8-flash-tts");
     expect(r.style).toBe("excited:");
     expect(r.language).toBe("en");
     const { body } = lastProxyCall();
-    expect(body.args.model).toBe("gemini-2.5-pro-preview-tts");
-    expect(body.args.text).toBe("excited: read this"); // trailing ":" trimmed then re-joined
-    expect(body.args.voice).toBe("Puck");
-    expect(body.args.language).toBe("en");
+    expect(body.args).toEqual({
+      model: "gemini-3.8-flash-tts",
+      text: "read this", // the words alone: a 3.8 voice would speak a note written in front of them
+      style: "excited:",
+      voice: "Puck",
+      language: "en",
+    });
   });
+
+  it("sends the delivery note only as style, never inside the text", async () => {
+    proxyResult({ ok: true, pcm_b64: "p", mime: "audio/l16; rate=24000; channels=1" });
+    await runTool(
+      "generate_voiceover",
+      { text: "  Welcome back.  ", style: "  calm and reassuring \n" },
+      voiceCtx(),
+    );
+    const { body } = lastProxyCall();
+    expect(body.args.text).toBe("Welcome back.");
+    expect(body.args.style).toBe("calm and reassuring");
+    expect(body.args.text).not.toContain("calm");
+  });
+
+  it.each([undefined, "", "   ", "\n\t \u00a0"])(
+    "sends no style at all for a blank note (%j)",
+    async (style) => {
+      proxyResult({ ok: true, pcm_b64: "p", mime: "audio/l16; rate=24000; channels=1" });
+      const r = await runTool(
+        "generate_voiceover",
+        { text: "hello world", ...(style === undefined ? {} : { style }) },
+        voiceCtx(),
+      );
+      expect(r.style).toBeNull();
+      const { body } = lastProxyCall();
+      expect(Object.keys(body.args).sort()).toEqual(["language", "model", "text", "voice"]);
+      expect(body.args.text).toBe("hello world");
+    },
+  );
 
   it("parses a non-default rate + channel count from the pcm mime", async () => {
     proxyResult({ ok: true, pcm_b64: "p", mime: "audio/l16; rate=48000; channels=2" });

@@ -17,7 +17,11 @@ import {
 } from "./authEvents";
 import { apiBase } from "./config";
 import { SessionRenewalUnavailableError } from "./http";
+import { identityChanged } from "./identity";
 import { noteServerAnswered } from "./serverContact";
+import { sessionEnded } from "./sessionGate";
+import { clearSignInHint } from "./signInHint";
+import { accountOf, claimsOf, type TokenClaims } from "./tokenClaims";
 
 const DESKTOP_AUTH_URL = "https://artdaddy.app/auth";
 const DEEP_LINK_PREFIX = "artdaddy://auth/callback";
@@ -49,11 +53,18 @@ async function withTimeout<T>(work: Promise<T>, ms: number): Promise<T> {
   }
 }
 
-async function fetchWithTimeout(url: string, init: RequestInit, ms: number): Promise<Response> {
+/** `fetch`, then `read` on its answer, within `ms`: headers that arrived do not end the allowance, so a body that stalls
+ *  is given up too, as an abort. */
+async function fetchWithTimeout<T>(
+  url: string,
+  init: RequestInit,
+  ms: number,
+  read: (res: Response) => T | Promise<T>,
+): Promise<T> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), ms);
   try {
-    return await fetch(url, { ...init, signal: controller.signal });
+    return await read(await fetch(url, { ...init, signal: controller.signal }));
   } finally {
     clearTimeout(timer);
   }
@@ -138,6 +149,8 @@ function writePending(key: string, p: Pending | null): void {
 }
 
 let accessToken: string | null = null;
+/** The account of the last token this process took, also once that token is forgotten. Undefined before the first. */
+let lastAccount: string | null | undefined;
 /** When the held token arrived, on both of this PC's clocks, and how long it lives. */
 let tokenLife: { wallAt: number; monoAt: number; lifetimeMs: number } | null = null;
 let desiredRefreshToken: string | null = null;
@@ -146,6 +159,15 @@ let storedSession: boolean | null = null;
 let sessionGeneration = 0;
 let refreshBlocked = false;
 let keychainMutation: Promise<void> = Promise.resolve();
+/** The account an editor opened before its session was confirmed belongs to (src/api/earlyStart.ts), until a session
+ *  becomes current. A renewal that brings back anyone else's session is not taken. */
+let expectedAccount: string | null = null;
+
+/** The editor opened for `account` before its saved session was renewed: the renewal must bring back that account's
+ *  session, or none (art-daddy/backlog#224). */
+export function expectSessionOf(account: string | null): void {
+  expectedAccount = account || null;
+}
 
 function mutateKeychain<T>(run: () => Promise<T>): Promise<T> {
   const started = keychainMutation.then(run, run);
@@ -154,6 +176,14 @@ function mutateKeychain<T>(run: () => Promise<T>): Promise<T> {
     () => undefined,
   );
   return started;
+}
+
+/** Forget the access token, and with it the server's yes to the session it stood for (./sessionGate.ts): nothing of the
+ *  account leaves again before the server's next yes. */
+function dropAccessToken(): void {
+  accessToken = null;
+  tokenLife = null;
+  sessionEnded();
 }
 
 export function getAccessToken(): string | null {
@@ -228,18 +258,8 @@ function lifetimeMs(tokens: { access_token: string; expires_in?: unknown }): num
 /** Claims from the current access token, for Sentry correlation and expiry only — this reads the
  *  JWT payload without verifying its signature, which is fine here since it is never used for
  *  authorization (the backend still verifies the token itself on every request). */
-function claims(): { sub?: string; email?: string; exp?: number; iat?: number } {
+function claims(): TokenClaims {
   return accessToken ? claimsOf(accessToken) : {};
-}
-
-function claimsOf(token: string): { sub?: string; email?: string; exp?: number; iat?: number } {
-  try {
-    const payload = token.split(".")[1];
-    const json = atob(payload.replace(/-/g, "+").replace(/_/g, "/"));
-    return JSON.parse(json) as { sub?: string; email?: string; exp?: number; iat?: number };
-  } catch {
-    return {};
-  }
 }
 
 export function getUserId(): string | null {
@@ -268,6 +288,10 @@ export async function startDesktopSignIn(): Promise<Outcome> {
   // This is the explicit way out of a signed-out state. It invalidates any old refresh result
   // while the browser owns the new authentication attempt.
   sessionGeneration += 1;
+  // Whoever signs in now may be someone else: the next start opens the editor only once a session is confirmed again.
+  expectedAccount = null;
+  clearSignInHint();
+  identityChanged();
   const { verifier, challenge } = await generatePkcePair();
   const state = generateState();
   // Names this try for what is reported about it. The sign-in page reads it back from the address so that the
@@ -385,8 +409,15 @@ async function commitTokens(
     // signOutDesktop increments synchronously before joining this queue. If it started while
     // the keychain write was in flight, it owns the final state and will clear this token next.
     if (sessionGeneration !== expectedGeneration) return false;
+    // Another account's token than the last one: whatever was asked for until this instant was asked for the account
+    // before (src/api/identity.ts), also between a sign-in's code and its token, and also when that account's own token
+    // was forgotten meanwhile (a refused renewal), since the keychain can hold a session another process saved.
+    const account = accountOf(tokens.access_token);
+    if (lastAccount !== undefined && lastAccount !== account) identityChanged();
+    lastAccount = account;
     accessToken = tokens.access_token;
     storedSession = true;
+    expectedAccount = null;
     const life = lifetimeMs(tokens);
     tokenLife =
       life === null ? null : { wallAt: Date.now(), monoAt: performance.now(), lifetimeMs: life };
@@ -456,6 +487,7 @@ async function completeDeepLinkCallback(url: string): Promise<Outcome> {
   // A deliberate sign-in is a new session authority. It supersedes any stale boot refresh
   // before that refresh can clear or commit against the newly authenticated identity.
   const signInGeneration = ++sessionGeneration;
+  identityChanged();
   if (!(await commitTokens(exchanged.tokens, signInGeneration))) {
     return fail("not_saved", "signed in, but the session could not be saved");
   }
@@ -584,9 +616,10 @@ async function refreshDesktopSessionOnce(
     }
     desiredRefreshToken = stored;
     hasStoredSession = true;
-    let res: Response;
+    let answered = false;
+    let reply: { res: Response; tokens: TokenReply };
     try {
-      res = await fetchWithTimeout(
+      reply = await fetchWithTimeout(
         `${apiBase()}/auth/desktop/refresh`,
         {
           method: "POST",
@@ -594,14 +627,22 @@ async function refreshDesktopSessionOnce(
           body: JSON.stringify({ refresh_token: stored }),
         },
         REFRESH_TIMEOUT_MS,
+        async (res) => {
+          answered = true;
+          // Whatever it said, a replica answered: the server is awake (the chat's "waking" line reads this,
+          // api/serverContact.ts).
+          if (sessionGeneration === expectedGeneration) noteServerAnswered();
+          return { res, tokens: (res.ok ? await res.json() : undefined) as TokenReply };
+        },
       );
     } catch (e) {
-      // The 90 s allowance ran out (an abort), or the connection never held.
-      return unavailable(e instanceof Error && e.name === "AbortError" ? "timeout" : "network");
+      // The 90 s allowance ran out, before the answer or inside its body (an abort); else the connection never held, or
+      // the body could not be read.
+      if (e instanceof Error && e.name === "AbortError") return unavailable("timeout");
+      return unavailable(answered ? "error" : "network");
     }
     if (sessionGeneration !== expectedGeneration) return superseded();
-    // Whatever it said, a replica answered: the server is awake (the chat's "waking" line reads this, api/serverContact.ts).
-    noteServerAnswered();
+    const { res, tokens } = reply;
     if (res.status === 401) {
       const cleared = await mutateKeychain(async () => {
         if (sessionGeneration !== expectedGeneration) return false;
@@ -611,27 +652,54 @@ async function refreshDesktopSessionOnce(
         );
         if (current !== stored) return false;
         await withTimeout(invoke("clear_refresh_token", undefined), KEYCHAIN_TIMEOUT_MS);
-        accessToken = null;
-        tokenLife = null;
+        dropAccessToken();
         desiredRefreshToken = null;
         storedSession = false;
         return true;
       });
       if (cleared) {
+        clearSignInHint();
         reportAuthStep("refresh", { ok: false, reason: "rejected" });
         return { status: "invalid", hasStoredSession: false };
       }
       return unavailable("keychain");
     }
     if (!res.ok) return unavailable("server_error");
-    const tokens = (await res.json()) as TokenReply;
-    if (sessionGeneration !== expectedGeneration) return superseded();
+    // The editor opened for one account and this is someone else's session (art-daddy/backlog#224): it is not taken,
+    // so nothing asked for the first account can go out under it, and the sign-in screen comes up. The saved token was
+    // spent by this renewal, so it goes too.
+    const renewedFor = claimsOf(tokens.access_token).sub;
+    if (expectedAccount !== null && renewedFor !== expectedAccount) {
+      clearSignInHint();
+      const dropped = await mutateKeychain(async () => {
+        if (sessionGeneration !== expectedGeneration) return false;
+        dropAccessToken();
+        desiredRefreshToken = null;
+        storedSession = false;
+        try {
+          const current = await withTimeout(
+            invoke("load_refresh_token") as Promise<string | null>,
+            KEYCHAIN_TIMEOUT_MS,
+          );
+          if (current === stored)
+            await withTimeout(invoke("clear_refresh_token", undefined), KEYCHAIN_TIMEOUT_MS);
+        } catch {
+          // What it still holds was spent by this renewal: the next renewal is refused and clears it then.
+        }
+        return true;
+      });
+      if (!dropped) return superseded();
+      reportAuthStep("refresh", { ok: false, reason: "error" });
+      return { status: "invalid", hasStoredSession: false };
+    }
     if (await commitTokens(tokens, expectedGeneration)) {
       // Whoever's session this is has signed in on this machine before, which an app that predates the flag
       // never recorded.
       markSignedInBefore();
       return { status: "refreshed", hasStoredSession: true };
     }
+    // The renewal spent the saved token and its successor could not be saved: the next start is not opened early.
+    clearSignInHint();
     return unavailable("not_saved");
   } catch {
     // Before a saved token was read, this is the keychain (it did not answer, or refused); after, it is a reply
@@ -649,6 +717,11 @@ export async function signOutDesktop(): Promise<void> {
   // keychain write that may already be in flight. Sign-out is the final session mutation.
   refreshBlocked = true;
   sessionGeneration += 1;
+  expectedAccount = null;
+  clearSignInHint();
+  // Whatever was granted to this account (billing, the computer's hash) ends here, before the first await: nothing of
+  // it may run while the sign-out is still clearing the keychain (src/api/identity.ts).
+  identityChanged();
   desiredRefreshToken = null;
   lateAnswer = null;
   storedSession = false;
@@ -666,8 +739,7 @@ export async function signOutDesktop(): Promise<void> {
     } catch {
       stored = null;
     }
-    accessToken = null;
-    tokenLife = null;
+    dropAccessToken();
     try {
       await withTimeout(invoke("clear_refresh_token", undefined), KEYCHAIN_TIMEOUT_MS);
     } catch {
@@ -685,6 +757,7 @@ export async function signOutDesktop(): Promise<void> {
         body: JSON.stringify({ refresh_token: stored }),
       },
       5_000,
+      () => undefined,
     );
   } catch {
     // The local session is already gone; an offline revoke remains best-effort.

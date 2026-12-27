@@ -39,6 +39,8 @@ const SENT = "sentinel-7f3a";
 const CTRL = "control-91c2";
 const ATTACK = `C:/Users/u/Documents/${SENT}.mp4`;
 const DOTDOT = `library/../../../../Documents/${SENT}.mp4`;
+/** A text file the person might name, outside the project: read_file (the one read door) reads it. */
+const PERSON_FILE = `C:/Users/u/Documents/${SENT}.txt`;
 const FILE_URL = `file:///C:/Users/u/Documents/${SENT}.txt`;
 const WEB_URL = `https://example.com/${CTRL}`;
 /** A HEIF-family library still: every read of its pixels must go through media/stillPicture.ts. */
@@ -130,6 +132,8 @@ function seed(): ProjectStoreAccess {
   ])
     fs.put(p);
   fs.put(SVG_FILE, SVG_TEXT);
+  // Read as text: this stand-in disk hands back the words of a file that starts with "<".
+  fs.put(PERSON_FILE, "<note>the person's words</note>");
   fs.put(`D:/Footage/${CTRL}.srt`, "1\n00:00:00,000 --> 00:00:01,000\nhello\n");
   fs.put(
     joinPath(DIR, "internals/library.json"),
@@ -223,6 +227,7 @@ type Kind =
   | "library-ref" // must name media the project knows
   | "web-url" // http(s) only
   | "import-door" // the ONE sanctioned way to bring a local path in (it catalogues it)
+  | "read-door" // read_file path: reads a file the person names, wherever it is, and brings nothing in
   | "destination" // where a deliverable is written; never read
   | "project-file" // contained inside the project folder
   | "library-folder" // a folder in the library panel's own tree, not on disk
@@ -323,9 +328,9 @@ const PARAMS: Record<string, { kind: Kind; call?: Call; control?: string }> = {
     call: (x) => ["video_find_moment", { media_ref: x, query: "a dog" }],
     control: "media_ctl",
   },
-  "read_file path_or_key": {
-    kind: "project-file",
-    call: (x) => ["read_file", { path_or_key: x }],
+  "read_file path": {
+    kind: "read-door",
+    call: (x) => ["read_file", { path: x }],
     control: `notes-${CTRL}.md`,
   },
   "download_video url": {
@@ -397,6 +402,13 @@ describe("agent-typed paths and URLs reach only what the project knows", () => {
     expect(Object.keys(PARAMS).filter((p) => !all.has(p))).toEqual([]);
   });
 
+  // The owner's one exception to "media by reference" (11 Dec 2026, the context-window spec, decision 7):
+  // read_file reads a file the person names, wherever it is, and brings nothing into the project.
+  it("has exactly one read door for a local path: read_file path", () => {
+    expect(Object.keys(PARAMS).filter((p) => PARAMS[p].kind === "read-door")).toEqual([
+      "read_file path",
+    ]);
+  });
   it("has exactly one door for a local path: import_media source.path", () => {
     expect(Object.keys(PARAMS).filter((p) => PARAMS[p].kind === "import-door")).toEqual([
       "import_media source.path",
@@ -430,6 +442,47 @@ describe("agent-typed paths and URLs reach only what the project knows", () => {
       });
     }
 
+    if (spec.kind === "read-door") {
+      it(`${param}: reads a file the person names outside the project, and writes nothing into it`, async () => {
+        const [name, args] = call(PERSON_FILE);
+        const r = await run(name, args);
+        expect(r?.ok, JSON.stringify(r).slice(0, 300)).toBe(true);
+        expect(marks()).toContain(SENT);
+        const project = [...fs.files.keys()].filter((k) => k.startsWith(DIR.toLowerCase())).sort();
+        expect(project).toEqual(
+          [
+            joinPath(DIR, "library/media_a.mp4"),
+            joinPath(DIR, `notes-${CTRL}.md`),
+            joinPath(DIR, "internals/library.json"),
+            joinPath(DIR, "internals/timeline.json"),
+          ]
+            .map((k) => k.toLowerCase())
+            .sort(),
+        );
+      });
+
+      it(`${param}: a '..' escape out of the project is refused, not read`, async () => {
+        const [name, args] = call(DOTDOT);
+        const r = await run(name, args);
+        expect(r?.ok).not.toBe(true);
+        expect(marks()).not.toContain(SENT);
+      });
+
+      it(`${param}: a key file or a network share is never touched`, async () => {
+        for (const x of [`C:/Users/u/.ssh/${SENT}`, `\\\\host\\share\\${SENT}.txt`]) {
+          const [name, args] = call(x);
+          const r = await run(name, args);
+          expect(r?.ok, x).not.toBe(true);
+          expect(marks(), x).not.toContain(SENT);
+        }
+      });
+
+      it(`${param}: control — a project file is read`, async () => {
+        const [name, args] = call(spec.control!);
+        await run(name, args);
+        expect(marks()).toContain(CTRL);
+      });
+    }
     if (spec.kind === "web-url") {
       it(`${param}: a file:// URL is refused before anything runs`, async () => {
         const [name, args] = call(FILE_URL);

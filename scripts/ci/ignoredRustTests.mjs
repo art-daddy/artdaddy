@@ -27,6 +27,10 @@ export const IGNORED_IN_CI = [
     systems: ["linux", "darwin", "win32"],
   },
   {
+    test: "jobs::stream::tests::a_real_export_on_a_pc_short_of_memory_runs_to_its_end",
+    systems: ["linux", "darwin", "win32"],
+  },
+  {
     test: "jobs::resources::tests::actual_kernel_snapshot_retains_its_process_and_directory_identity",
     systems: ["linux"],
   },

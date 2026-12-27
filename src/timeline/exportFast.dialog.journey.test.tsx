@@ -26,6 +26,7 @@ import {
   commandOf,
   keysOf,
   observe,
+  onThreads,
   outputOf,
   pic,
   recordOf,
@@ -35,6 +36,7 @@ import {
   textOf,
   withoutPreset,
   world,
+  x264ThreadsOf,
   type Any,
   type Canvas,
   type Picture,
@@ -496,7 +498,14 @@ describe("A and B. the dialog's pick, through the real export tool, is the expor
             expect(viaDialog.command, where).toEqual(byHand.command);
             expect([viaDialog.codec, byHand.codec], where).toEqual(["h264_amf", "h264_amf"]);
           } else {
-            expect(withoutPreset(viaDialog.command), where).toEqual(byHand.command);
+            const threads = x264ThreadsOf(engine, row.want);
+            expect(
+              [after(viaDialog.command, "-threads:v"), after(byHand.command, "-threads:v")],
+              where,
+            ).toEqual(threads);
+            expect(onThreads(withoutPreset(viaDialog.command), threads[1]), where).toEqual(
+              byHand.command,
+            );
             expect(after(viaDialog.command, "-preset"), where).toBe("veryfast");
             expect(after(byHand.command, "-preset"), where).toBeUndefined();
             expect([viaDialog.codec, byHand.codec], where).toEqual(["libx264", "libx264"]);
@@ -764,13 +773,13 @@ describe("E. the chat and MCP doors never take Fast", () => {
 });
 
 describe("G. before the app has answered about the encoder (no project figures for the dialog)", () => {
-  it("Quality asks for Full quality as the 0.28.0 dialog does, Fast leaves the encoder to the app and still takes the chip", async () => {
+  it("Quality leaves the encoder to the app as Fast does, and both still take the chip (art-daddy/backlog#750: how early Export is pressed never decides the way)", async () => {
     const quality = await dialogGives(UHD60, ["quality"], { workload: false });
     expect(quality).toStrictEqual({
       resolution: "source",
       quality: "medium",
       fps: null,
-      mode: "quality",
+      mode: null,
     });
     const fast = await dialogGives(UHD60, ["fast"], { workload: false });
     expect(fast.mode).toBeNull();
@@ -780,7 +789,7 @@ describe("G. before the app has answered about the encoder (no project figures f
     });
     const chosen = callOf(quality);
     const plain = await observe({ canvas: UHD60, ...chosen, chip: true });
-    expect([plain.codec, plain.output]).toEqual(["libx264", pic(3840, 2160, 60)]);
+    expect([plain.codec, plain.output]).toEqual(["h264_amf", pic(3840, 2160, 60)]);
     expect(plain.running).not.toHaveProperty("route");
     const taken = callOf(fast);
     const viaChip = await observe({ canvas: UHD60, ...taken, chip: true });

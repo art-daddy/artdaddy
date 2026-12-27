@@ -60,6 +60,11 @@ vi.mock("../preview/resolve", () => ({ clearSourceUrlCache }));
 vi.mock("../tools/transcribe", () => ({
   ensureTranscript,
   ensureTranscripts,
+  // A long file is one run here: how it is heard in parts is indexCoordinatorParts.test.ts's.
+  hearNextPart: async (ctx: unknown, ref: string, language?: string) => {
+    await ensureTranscript(ctx, ref, undefined, language);
+    return null;
+  },
   runWhisper,
   isSpeechEngineUnavailable,
   adoptTranscriptions,
@@ -73,6 +78,7 @@ const makeRunner = async () => runner as Any;
 const fakeStore = (): Any => ({
   projectDir: "C:/p",
   listClips: vi.fn(async () => []),
+  readClips: vi.fn(async () => []),
   resolveRef: vi.fn(async (r: string) => (/^[A-Za-z]:\//.test(r) ? r : `C:/p/${r}`)),
   offlineMedia: vi.fn(async () => null),
 });

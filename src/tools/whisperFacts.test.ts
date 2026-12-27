@@ -658,10 +658,15 @@ describe("the maker of the graphics chip a run used", () => {
     const FIVE_MB = 5 * 1024 * 1024;
     const FILLER = "whisper_init_state: compute buffer (conv)   =   23.38 MB\n";
     const bulk = FILLER.repeat(Math.ceil(FIVE_MB / FILLER.length / 2));
+    // The rule is the reading's own cost, so it is timed by the processor time this process spent,
+    // not the wall clock: on a busy PC the wall clock also counts the time it waited for a core
+    // (0.32.0's release lane read 2220 ms for blank lines, which take under one second alone). A
+    // reading that went quadratic on five megabytes would still spend minutes of processor time.
     const timed = <T>(read: () => T): [T, number] => {
-      const start = performance.now();
+      const start = process.cpuUsage();
       const result = read();
-      return [result, performance.now() - start];
+      const { user, system } = process.cpuUsage(start);
+      return [result, (user + system) / 1000];
     };
 
     it("is read in a fraction of a second: five megabytes of lines with one device line in them", () => {

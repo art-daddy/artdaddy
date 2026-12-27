@@ -10,6 +10,8 @@
 // nothing about whatever id the UI invented, so the path is the one thing both ends already share.
 import { create } from "zustand";
 
+import { holdLibraryAnnouncements } from "../tools/libraryAnnounce";
+
 export interface ImportJob {
   path: string;
   name: string;
@@ -103,12 +105,16 @@ let lastBatch = 0;
 /** When each batch last made progress: it started, or one of its files settled. A batch is shown while it has made progress within IMPORT_ROW_MAX_MS, so a long
  *  batch that keeps landing files is never cut off in the middle, and one that has stopped moving is. */
 const progressAt = new Map<number, number>();
+/** Each running batch's hold on the library's announcements, so forgetting a batch lets go of its hold too. */
+const holding = new Map<number, () => void>();
 const dirKey = (dir: string): string => norm(dir).replace(/\/+$/, "").toLowerCase();
 const shown = (r: BatchRow, now: number): boolean =>
   now - (progressAt.get(r.batch) ?? Number.NEGATIVE_INFINITY) <= IMPORT_ROW_MAX_MS;
 
 /** Register every path of a batch, run `work`, and take exactly those rows out again when it ends. The registration is SYNCHRONOUS: it has happened when this
  *  returns its promise, before the caller's first await. No project directory (the web build, a project that is not open) or no paths: nothing to register.
+ *  While it runs, the library's announcements are held to one a second (tools/libraryAnnounce.ts): every file's catalog write announced on its own, and each
+ *  announcement re-reads the project in the editor, the library panel and the chat (backlog#740).
  *  `now` is the clock (a fixed time or a function; tests only). */
 export async function withImportBatch<R>(
   projectDir: string | null | undefined,
@@ -136,9 +142,13 @@ export async function withImportBatch<R>(
       if (progressAt.has(batch)) progressAt.set(batch, clock());
     }
   };
+  const release = holdLibraryAnnouncements();
+  holding.set(batch, release);
   try {
     return await work(file);
   } finally {
+    release();
+    holding.delete(batch);
     rows = rows.filter((r) => r.batch !== batch);
     progressAt.delete(batch);
   }
@@ -162,8 +172,10 @@ export function importingRows(
   return out;
 }
 
-/** Tests only: forget every batch. */
+/** Tests only: forget every batch, and let go of their holds on the library's announcements. */
 export function resetImportBatches(): void {
   rows = [];
   progressAt.clear();
+  for (const release of holding.values()) release();
+  holding.clear();
 }

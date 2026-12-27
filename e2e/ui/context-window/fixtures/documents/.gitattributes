@@ -1,0 +1,2 @@
+# Fixture bytes are asserted by sha256 (manifest.json): git must not convert line endings or BOMs.
+* -text

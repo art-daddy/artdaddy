@@ -5,6 +5,7 @@
 import type { BusyPart } from "../timeline/exportActivity";
 import type { Timeline } from "../timeline/model";
 import type { Mention } from "../timeline/mentions";
+import type { CaseDocuments } from "./documents";
 import type { Footage } from "./footage";
 import type { ReferenceStep } from "./reference";
 
@@ -130,6 +131,9 @@ export interface TurnContext {
   /** Editor refs the person @mentioned in this message, as the composer builds them
    *  (timeline/mentions.ts). */
   mentions?: readonly Mention[];
+  /** Files the person tried to attach or import before this message that did not come through (refused or failed), by
+   *  their own names: the app tells the agent so with the message (store/notArrived.ts, agent/importNote.ts). */
+  notArrived?: readonly string[];
   /** A change the person made in the editor after the previous answer and before this message. */
   editedBefore?: OutsideEdit;
 }
@@ -225,7 +229,8 @@ export type CheckId =
   | "craft_main_track_gap"
   | "craft_tiny_clip"
   | "craft_cut_in_word"
-  | "craft_caption_drift";
+  | "craft_caption_drift"
+  | "reply_wording";
 
 /** One check's verdict on a run. `fail` fails the run; `warn` is a signal to read the trace,
  *  never a verdict; `skip` means the check had nothing to judge. */
@@ -262,6 +267,58 @@ export interface RecoveryEvidence {
   violations: string[];
 }
 
+/** A tool call the agent made in the conversation before a case's request, and what it returned. */
+export interface PriorCall {
+  name: string;
+  args: Record<string, unknown>;
+  /** The tool's reply, as the model saw it. */
+  result: Record<string, unknown>;
+}
+
+/** One exchange of the conversation before a case's request (Scenario.priorChat). */
+export interface PriorTurn {
+  /** What the person typed. */
+  message: string;
+  /** The tool calls the agent made for it, one list per model round, in order. */
+  rounds?: readonly (readonly PriorCall[])[];
+  /** The agent's reply that ended the exchange. */
+  reply: string;
+}
+
+/** One compaction the app's gate ran before a model round (agent/compactor.ts): in a chat that would fill the window,
+ *  which is a case's prior chat. */
+export interface CompactionRecord {
+  /** The user turn it ran in (0 = the request) and how many model rounds had been sent before it. */
+  turn: number;
+  afterRounds: number;
+  trigger: "auto" | "manual" | "retry";
+  /** How it ended (agent/compactor.ts CompactionOutcome), or "stopped" when it threw. */
+  outcome: "compacted" | "nothing" | "too_large" | "failed" | "stopped";
+  /** What it did when it compacted: wrote a summary, or only cleared old reads (free, no call). */
+  method?: "summary" | "cleared";
+  /** The app's estimates of the next request before and after, in tokens. */
+  before_tokens?: number;
+  after_tokens?: number;
+  /** How many old tool outputs it stopped sending. */
+  cleared?: number;
+  /** What the summary call reported (absent when no call answered): its tokens and cost as a round reports them,
+   *  the credits the server booked, and the server's own counts of the request before and after. */
+  usage?: {
+    input_tokens: number;
+    output_tokens: number;
+    reasoning_tokens: number;
+    cached_tokens: number;
+    cost_usd: number | null;
+  };
+  credits?: number | null;
+  server_before_tokens?: number;
+  server_after_tokens?: number;
+  ms: number;
+  /** The first model round whose request opened with this summary; absent when none did. */
+  summarySentInRound?: number;
+  error?: string;
+}
+
 /** The full trace of one driven scenario (what the model did + what it cost). */
 export interface Trace {
   toolCalls: ToolCall[];
@@ -296,6 +353,33 @@ export interface Trace {
    *  the edit, so a judge reading the trace does not have to infer it from the tool calls. */
   diff?: TimelineDiff;
   checks?: CheckResult[];
+  /** The compactions the app's gate ran before the run's rounds: a case with a prior chat's, and any other run's that met
+   *  one (none expected). Their summary calls are counted in `usage` too. */
+  compactions?: CompactionRecord[];
+  /** A case with `jobs`: its background work as it landed or failed (jobs.ts JobBoard.ended), in that order. The record
+   *  that a deferred result happened and, for a failed generation, whether its words reached the agent (`delivered`). */
+  jobs?: JobEnd[];
+}
+
+/** A background job as it landed or failed: the tool that started it, the refs it made, how it ended, why it failed as the
+ *  app has it (a generation's words, an export's failure code), and the user turn at whose start it ended. */
+export interface JobEnd {
+  tool: string;
+  refs: string[];
+  state: "done" | "failed";
+  error?: string;
+  turn: number;
+  /** A failed generation's words reached the agent: how they first did (whole, in a user message such as the app's note
+   *  that the job failed, or in a tool's reply), in which user turn, and, where the lane numbers the rounds it sends, the
+   *  model round whose input first carried them. The lane records it from what the model was actually sent (harness.ts:
+   *  each round's request). Absent when no round carried them, or the lane records no such evidence. */
+  delivered?: JobDelivery;
+}
+
+export interface JobDelivery {
+  via: "message" | "tool_reply";
+  turn: number;
+  round?: number;
 }
 
 /** Friction signals mined from the trace — fire EVEN when the task passes. */
@@ -404,7 +488,7 @@ interface ScenarioBase {
   /** Intent: escape-hatch tools whose use signals a capability gap. */
   flagTools?: string[];
   /** Multi-turn: extra user messages sent SEQUENTIALLY after the first prompt
-   *  completes, on the SAME session (timeline + provider continuity carry over).
+   *  completes, on the SAME session (the timeline and the conversation carry over).
    *  The grader runs on the FINAL timeline after all turns. */
   followUps?: string[];
   /** Which tool surface the harness registers. "timeline" (default) is the
@@ -423,6 +507,11 @@ interface ScenarioBase {
    *  check that needs both (which clip holds a file is only in the trace when the app names
    *  media by their bytes); absent where a test grades the trace alone. */
   expectTrace?: (trace: Trace, final?: Timeline) => void;
+  /** What the final reply should tell the person, in words code cannot grade: no list of phrases binds a fact to its
+   *  subject, unit or amount. Code never passes or fails a run on these; every run carries them in a `reply_wording`
+   *  warning that says the wording is ungraded (checks.ts checkReplyWording), for the judge to read the reply against.
+   *  A check of the reply kept in `expectTrace` is necessary, never sufficient. */
+  replyFacts?: readonly string[];
   /** Inefficiency threshold (rounds). Default derived if omitted. */
   maxRounds?: number;
   /** Tool errors allowed before Tier 0 fails. DEFAULT 0 — a wasted call is itself a
@@ -453,6 +542,9 @@ interface ScenarioBase {
   /** The case's own library of clips with known content (footage.ts), on the "studio" surface: the
    *  library, look, speech and caption stand-ins answer from it, and the probe knows its files. */
   footage?: Footage;
+  /** Files the person keeps on their computer, outside the project, by the absolute path the prompt names (a PDF, a Word
+   *  file, subtitles): read_file reads them with the real tool (documents.ts). Built from our own fixtures. */
+  documents?: CaseDocuments;
   /** Generations and exports run past the turn that starts them, as in the app, and land when a later user turn begins
    *  (src/eval/jobs.ts). Studio cases only. Without it the studio stand-ins land everything at once. */
   jobs?: JobPlan;
@@ -478,6 +570,13 @@ interface ScenarioBase {
    *  case that has one. The client's own runners ignore it, and the case still needs its
    *  reference. */
   inAppOnly?: string;
+  /** The conversation before the case's request, pre-filled: no model built it. Every case's rounds go out as the
+   *  app's do (store/chat.ts, agent/compactor.ts): the whole conversation, through the gate that compacts a chat that
+   *  would fill most of the model's window (POST /inference/compact). A case with one starts with these exchanges in
+   *  its conversation, and the harness also offers read_file where its surface has none, with the chat file it reads
+   *  ("chat"). Before the first round the window is the one the chat's last round would have reported
+   *  (harness.ts EVAL_CHAT_WINDOW). Only the in-app harness keeps a conversation, so a case with one is `inAppOnly`. */
+  priorChat?: () => readonly PriorTurn[];
 }
 
 export type Scenario = ScenarioBase &

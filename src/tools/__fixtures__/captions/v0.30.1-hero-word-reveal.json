@@ -1,0 +1,179 @@
+{
+  "made_by": "The captions a project saved by ArtDaddy 0.30.1 holds: the v0.30.1 tag\u0027s own add_captions (hero \u0027longest\u0027, animation preset \u0027word-reveal\u0027 with emphasis colour #FFD400) over src/tools/__fixtures__/speech/spoken.ogg through the shipped speech engine, on a 640x360 30 fps project, saved by that build\u0027s store (internals/timeline.json); the caption track copied from it unchanged. Made 8 Dec 2026 for the QA of art-daddy/artdaddy#145 (art-daddy/backlog#480).",
+  "canvas": {
+    "width": 640,
+    "height": 360,
+    "fps": 30
+  },
+  "track": {
+    "id": "captions",
+    "kind": "text",
+    "z": 2,
+    "clips": [
+      {
+        "id": "txt_5eae4f6f",
+        "kind": "text",
+        "timeline_in": 17,
+        "timeline_out": 131,
+        "content": [
+          {
+            "text": "Captions",
+            "t_in": 0,
+            "t_out": 0.5666666666666667,
+            "emphasis": true
+          },
+          {
+            "text": "should",
+            "t_in": 0.5666666666666667,
+            "t_out": 1.4333333333333333
+          },
+          {
+            "text": "follow",
+            "t_in": 1.4333333333333333,
+            "t_out": 1.7333333333333332
+          },
+          {
+            "text": "the",
+            "t_in": 2.3,
+            "t_out": 2.7
+          },
+          {
+            "text": "voice.",
+            "t_in": 2.7,
+            "t_out": 3.8
+          }
+        ],
+        "caption_group": "cap_b71f16bf",
+        "transform": {
+          "position": {
+            "x": 0.5,
+            "y": 0.9
+          }
+        },
+        "animation": {
+          "preset": "word-reveal",
+          "emphasis": {
+            "kind": "color",
+            "color": "#FFD400"
+          }
+        }
+      },
+      {
+        "id": "txt_97cc4afc",
+        "kind": "text",
+        "timeline_in": 150,
+        "timeline_out": 253,
+        "content": [
+          {
+            "text": "Every",
+            "t_in": 0,
+            "t_out": 0
+          },
+          {
+            "text": "word",
+            "t_in": 0.13333333333333375,
+            "t_out": 0.5333333333333332
+          },
+          {
+            "text": "appears",
+            "t_in": 0.5333333333333332,
+            "t_out": 1.4333333333333336,
+            "emphasis": true
+          },
+          {
+            "text": "while",
+            "t_in": 1.4333333333333336,
+            "t_out": 1.666666666666667
+          },
+          {
+            "text": "it",
+            "t_in": 2.0999999999999996,
+            "t_out": 2.3666666666666663
+          },
+          {
+            "text": "is",
+            "t_in": 2.3666666666666663,
+            "t_out": 2.5999999999999996
+          },
+          {
+            "text": "spoken.",
+            "t_in": 2.6333333333333337,
+            "t_out": 3.4333333333333336
+          }
+        ],
+        "caption_group": "cap_b71f16bf",
+        "transform": {
+          "position": {
+            "x": 0.5,
+            "y": 0.9
+          }
+        },
+        "animation": {
+          "preset": "word-reveal",
+          "emphasis": {
+            "kind": "color",
+            "color": "#FFD400"
+          }
+        }
+      },
+      {
+        "id": "txt_c2bf2817",
+        "kind": "text",
+        "timeline_in": 253,
+        "timeline_out": 325,
+        "content": [
+          {
+            "text": "The",
+            "t_in": 0,
+            "t_out": 0.16666666666666607
+          },
+          {
+            "text": "picture",
+            "t_in": 0.5333333333333332,
+            "t_out": 0.5333333333333332
+          },
+          {
+            "text": "and",
+            "t_in": 0.6999999999999993,
+            "t_out": 0.6999999999999993
+          },
+          {
+            "text": "the",
+            "t_in": 0.7333333333333325,
+            "t_out": 0.8666666666666671
+          },
+          {
+            "text": "sound",
+            "t_in": 0.8666666666666671,
+            "t_out": 1.1333333333333329
+          },
+          {
+            "text": "stay",
+            "t_in": 1.1333333333333329,
+            "t_out": 1.333333333333334
+          },
+          {
+            "text": "together.",
+            "t_in": 1.333333333333334,
+            "t_out": 1.9000000000000004,
+            "emphasis": true
+          }
+        ],
+        "caption_group": "cap_b71f16bf",
+        "transform": {
+          "position": {
+            "x": 0.5,
+            "y": 0.9
+          }
+        },
+        "animation": {
+          "preset": "word-reveal",
+          "emphasis": {
+            "kind": "color",
+            "color": "#FFD400"
+          }
+        }
+      }
+    ]
+  }
+}

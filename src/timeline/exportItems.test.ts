@@ -25,7 +25,7 @@ import {
   ExportRequestError,
 } from "./exportQueue";
 import { describeExpected } from "./exportWords";
-import { totalExpectation, type Expectation } from "./exportOptions";
+import { FEW_EXPORTS, totalExpectation, type Expectation } from "./exportOptions";
 import { ExportStory } from "./exportTrace";
 import { exportTool, MAX_EXPORT_MOVES, runWithMoves } from "./exportItems";
 import { addClipsTool, addTextClipsTool } from "./placement";
@@ -33,7 +33,10 @@ import { ProjectStoreAccess, joinPath } from "../tools/store";
 import { __resetJobNotes, pendingJobNotes } from "../store/jobNotes";
 import { setClerkTokenProvider } from "../api/auth";
 import { __setHeldOffByBuild } from "../api/exportFlags";
+import { __testing as gate, workNow } from "../api/sessionGate";
+import { signInAs } from "../test/signInKit";
 import { useAuth } from "../store/auth";
+import { useBrandingSwitches } from "../store/brandingSwitches";
 import { __setExportConfirmationForTests } from "../lib/confirm";
 import { useExportJob } from "../store/exportJob";
 import * as host from "../platform/host";
@@ -70,6 +73,7 @@ afterEach(async () => {
   await resetTestDocuments();
   setClerkTokenProvider(null);
   useAuth.setState({ status: "checking", profile: null });
+  useBrandingSwitches.setState({ saved: {} });
   vi.unstubAllGlobals();
 });
 
@@ -197,7 +201,7 @@ async function project(
           stderr: "",
         };
       }
-      if (program === "ffprobe" && args.includes("-count_frames")) {
+      if (program === "ffprobe" && args.includes("-count_packets")) {
         const command = ffmpeg.find((command) => command.at(-1) === args.at(-1));
         const graph = command?.[command.indexOf("-filter_complex") + 1] ?? "";
         const canvas = /color=(?:c=)?[^:;]+:s=(\d+)x(\d+):r=([\d.]+):d=([\d.]+)/.exec(graph);
@@ -218,6 +222,7 @@ async function project(
                 height: Number(canvas?.[2] ?? 1080),
                 avg_frame_rate: `${fps}/1`,
                 nb_read_frames: String(frames),
+                nb_read_packets: String(frames),
                 duration: String(frames / fps),
               },
             ],
@@ -269,8 +274,9 @@ async function project(
  *  `elapsedSeconds` of 0). The fake encode here finishes that fast, so an earlier export is held for this long in real time, which is many times a millisecond. */
 const EARLIER_EXPORT_TAKES_MS = 30;
 
-/** This PC has exported something like `args` once before. What it measured is made a time of one and a half times each export's own length: a time that
- *  asks no heads-up of any door (nothing is slow, nothing is long), and which every export of the same shape is then expected to take in proportion. */
+/** This PC has exported something like `args` before, as often as makes its time sure (exportOptions.ts `FEW_EXPORTS`; once is a rough guess,
+ *  art-daddy/backlog#366). What it measured is made a time of one and a half times each export's own length: a time that asks no heads-up of
+ *  any door (nothing is slow, nothing is long), and which every export of the same shape is then expected to take in proportion. */
 async function exportedBefore(p: Setup, args: Record<string, unknown>): Promise<void> {
   useExportJob.setState({ calibrations: [] });
   const gate = p.hold.gate;
@@ -284,10 +290,12 @@ async function exportedBefore(p: Setup, args: Record<string, unknown>): Promise<
     "the earlier export left a measurement",
   ).toBeGreaterThan(0);
   useExportJob.setState((state) => ({
-    calibrations: state.calibrations.map((c) => ({
-      ...c,
-      elapsedSeconds: c.workload.durationSeconds * 1.5,
-    })),
+    calibrations: state.calibrations.flatMap((c) =>
+      Array.from({ length: FEW_EXPORTS }, () => ({
+        ...c,
+        elapsedSeconds: c.workload.durationSeconds * 1.5,
+      })),
+    ),
   }));
 }
 
@@ -334,6 +342,58 @@ describe("export delivers separate files into a folder", () => {
       expect(String(reply.note)).not.toMatch(/carries the ArtDaddy watermark/i);
     },
   );
+
+  it("draws a paid plan's smaller mark on each clip, and none once the person turns the watermark off (art-daddy/backlog#12)", async () => {
+    setClerkTokenProvider(async () => "account-token");
+    useAuth.setState({
+      status: "unlocked",
+      profile: { user_id: "user_paid", email: "", display_name: "", image_url: "", metered: true },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              user_id: "user_paid",
+              watermark: true,
+              end_card: true,
+              watermark_scale: 0.5,
+              watermark_optional: true,
+              end_card_optional: true,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+      ),
+    );
+    const setup = await project();
+    const marked = (await exportTool(
+      { clip_ids: [setup.clips.a, setup.clips.b], output_dir: "paid clips" },
+      setup.ctx,
+    )) as Any;
+    expect(marked.ok, marked.error).toBe(true);
+    await whenExportsSettle();
+    expect(setup.ffmpeg).toHaveLength(2);
+    for (const args of setup.ffmpeg) {
+      const graph = args[args.indexOf("-filter_complex") + 1];
+      const canvas = /color=(?:c=)?[^:;]+:s=(\d+)x(\d+)/.exec(graph);
+      const mark = /]scale=(\d+):(\d+):out_range=tv,format=yuva420p/.exec(graph);
+      expect(mark?.slice(1).map(Number), graph).toEqual(canvas?.slice(1).map((n) => Number(n) / 2));
+      expect(args.some((arg) => /endcard-/.test(arg))).toBe(false);
+    }
+    expect(String(marked.note)).toMatch(/carries the ArtDaddy watermark/i);
+
+    useBrandingSwitches.getState().set("user_paid", { watermark: false });
+    const plain = (await exportTool(
+      { clip_ids: [setup.clips.a], output_dir: "plain clips" },
+      setup.ctx,
+    )) as Any;
+    expect(plain.ok, plain.error).toBe(true);
+    await whenExportsSettle();
+    expect(setup.ffmpeg).toHaveLength(3);
+    expect(setup.ffmpeg[2].some((arg) => /watermark-|endcard-/.test(arg))).toBe(false);
+    expect(String(plain.note)).not.toMatch(/watermark/i);
+  });
 
   it("copies library files byte for byte into a folder made in Downloads, numbered as asked", async () => {
     const p = await project();
@@ -1045,6 +1105,61 @@ describe("export delivers separate files into a folder", () => {
   });
 });
 
+// An export waits before it starts (for its project, for the person's answer, for its plan), and another account can sign in meanwhile
+// (art-daddy/backlog#224). It stays the export of whoever asked for it.
+describe("an export asked for before another account signed in", () => {
+  const bSignsIn = async () => {
+    await signInAs("user_b");
+    useAuth.setState({
+      status: "unlocked",
+      profile: { user_id: "user_b", email: "", display_name: "", image_url: "", metered: true },
+    });
+  };
+  /** Every report sent of an export: how it ended, and whose it is said to be. */
+  const reports = () => exportBeacon.mock.calls.map(([report]) => [report.status, report.owner]);
+  afterEach(() => gate.reset());
+
+  it.each([
+    ["a library file", (_: Setup) => ({ media_refs: ["media_aaa"] })],
+    ["a timeline clip", (p: Setup) => ({ clip_ids: [p.clips.a] })],
+  ])(
+    "is reported and told to the chat as theirs, and nothing is asked about the other account's plan: %s",
+    async (_, args) => {
+      const server = vi.fn(async (_url: string) => new Response("{}", { status: 200 }));
+      vi.stubGlobal("fetch", server);
+      const p = await project({ origin: true });
+      await signInAs("user_a");
+      const work = workNow();
+      await bSignsIn();
+      const r = (await exportTool(args(p), { ...p.ctx, work })) as Any;
+      expect(r.ok, r.error).toBe(true);
+      await whenExportsSettle();
+      await whenExportTelemetrySettles();
+      expect(reports()).toEqual([["done", "user_a"]]);
+      expect(pendingJobNotes(DIR).map((note) => [note.status, note.work?.account])).toEqual([
+        ["done", "user_a"],
+      ]);
+      expect(server.mock.calls.filter(([url]) => url.includes("/exports/policy"))).toEqual([]);
+    },
+  );
+
+  it("is reported as theirs when it is refused", async () => {
+    const p = await project();
+    await signInAs("user_a");
+    const labels = agentEventContext();
+    const registry = new ClientToolRegistry();
+    registry.register("export", async (input) => {
+      await bSignsIn();
+      return exportTool(input, p.ctx);
+    });
+    const args = { media_refs: ["not-in-the-library"] };
+    const trace = createToolTrace("export", args, labels, "call_refused");
+    expect(((await registry.run("export", args, trace.context, trace)) as Any).ok).toBe(false);
+    await whenExportTelemetrySettles();
+    expect(reports()).toEqual([["blocked", "user_a"]]);
+  });
+});
+
 describe("one export call wakes the agent once", () => {
   it("after its LAST file lands, even when that is the first one asked for", async () => {
     const p = await project({ origin: true });
@@ -1185,10 +1300,10 @@ describe("starting again where the person chose (Save to)", () => {
     await runWithMoves(async (placed) => {
       seen.push(placed?.waived);
       if (seen.length === 1)
-        throw new ExportMoveRequest("E:/One", undefined, undefined, ["memory"]);
+        throw new ExportMoveRequest("E:/One", undefined, undefined, ["working_space"]);
       return { ok: true };
     });
-    expect(seen).toEqual([undefined, ["memory"]]);
+    expect(seen).toEqual([undefined, ["working_space"]]);
   });
 
   it("carries the story of the request that moved into the report of the export that starts at the folder", async () => {

@@ -37,7 +37,7 @@ describe("App routing", () => {
     expect(screen.getByText("shell:p1")).toBeInTheDocument();
   });
 
-  it("shows a question an export asks (not enough memory, say) in a dialog over the whole app", async () => {
+  it("shows a question an export asks (not enough space for the file, say) in a dialog over the whole app", async () => {
     render(
       <MemoryRouter initialEntries={["/"]}>
         <App />
@@ -46,13 +46,11 @@ describe("App routing", () => {
     const [question] = planQuestions({
       via: "chat",
       count: 1,
-      reasons: new Set(["memory_shortage"]),
-      memoryNeededBytes: 3.2e9,
-      memoryUsableBytes: 1.9e9,
-      spaceNeededBytes: null,
-      destinationFreeBytes: null,
-      scratchFreeBytes: null,
-      destinationShort: false,
+      reasons: new Set(["disk_shortage"]),
+      spaceNeededBytes: 3.4e9,
+      destinationFreeBytes: 1.2e9,
+      scratchFreeBytes: 90e9,
+      destinationShort: true,
       scratchShort: false,
       drive: null,
       movable: false,
@@ -61,7 +59,9 @@ describe("App routing", () => {
       executionLimitSeconds: null,
     });
     const outcome = askQuestion(question, { projectDir: "p" });
-    const dialog = await screen.findByRole("dialog", { name: "Not enough free memory" });
+    const dialog = await screen.findByRole("dialog", {
+      name: "Not enough space for the exported file",
+    });
     fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
     expect(await outcome).toMatchObject({ answer: "cancel", by: "dialog" });
   });

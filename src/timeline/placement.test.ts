@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 
 import { INTERNAL_DIR, joinPath, type LibraryClip, type ProjectStoreAccess } from "../tools/store";
+import { SAVED_NO_GRANT_REFUSAL } from "../test/savedRefusals";
 import { audioRunner, makeRunner, seededCtx, videoRunner } from "../test/timelineKit";
 import { loadTimeline } from "./engine";
 import { clipKind } from "./helpers";
@@ -653,7 +654,8 @@ describe("a placed clip is never longer than its media", () => {
     )) as Any;
     expect(r.ok).toBe(true);
     expect(await span(store, "v1")).toEqual([30, 90, 0, 60]);
-    const note = String((r.notes ?? []).join(" "));
+    // The clip's own note: the black before it on an empty track is said too (art-daddy/backlog#1109).
+    const note = String((r.notes ?? [])[0]);
     expect(note).toContain("60"); // how long the media is
     expect(note).toContain("90"); // where the clip now ends
     // ...and nothing about loop or stretch, which a video cannot take (it would be refused).
@@ -1052,6 +1054,33 @@ describe("placing media that is still being generated: the length it can have", 
       expect(String(r.error), door).toMatch(/failed to generate/);
       expect(String(r.error), door).toContain("content filter");
       expect(String(r.error), door).toMatch(/do not retry this ref/);
+      await nothingPlaced(store);
+    }
+  });
+
+  // A generation refused for credits whose row an earlier build saved (src/test/savedRefusals.ts): the refusal's own
+  // sentences follow the ref's, and neither door offers to generate it again after its "Do NOT retry".
+  it("a generation refused for credits, saved by an earlier build, places nothing and is not offered again", async () => {
+    for (const door of ["add_clips", "insert_clips"] as const) {
+      const { runner } = probing();
+      const { ctx, store } = await seededCtx(runner);
+      await catalog(store, [
+        { id: "media_gen_bad", kind: "video", status: "failed", error: SAVED_NO_GRANT_REFUSAL },
+      ]);
+      const r = (await (door === "add_clips"
+        ? addClipsTool(
+            { entries: [{ media_ref: "media_gen_bad", timeline_in: 0, duration: 60 }] },
+            ctx,
+          )
+        : insertClipsTool(
+            { entries: [{ media_ref: "media_gen_bad", duration: 60 }], at: 0 },
+            ctx,
+          ))) as Any;
+      expect(r.ok, door).toBe(false);
+      expect(String(r.error), door).toContain(
+        `'media_gen_bad' failed to generate, so it cannot be placed. ${SAVED_NO_GRANT_REFUSAL}`,
+      );
+      expect(String(r.error), door).not.toMatch(/Generate it again|do not retry this ref/);
       await nothingPlaced(store);
     }
   });

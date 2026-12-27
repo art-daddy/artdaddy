@@ -8,11 +8,14 @@
 // so a case's messages follow the app if its wording changes.
 //
 // The lab's Copilot host sends a case's messages itself: it must build each one with
-// `composeTurn`, apply each `editedBefore` with `applyOutsideEdit` before the message it comes
-// with, and grade against `gradingBaseline`, exactly as the harness does.
+// `composeTurn` (passing the project's timeline as it is when a follow-up goes out, so its
+// @mentions are read as the app reads them), apply each `editedBefore` with `applyOutsideEdit`
+// before the message it comes with, and grade against `gradingBaseline`, exactly as the harness does.
 import { composeModelText } from "../agent/compose";
+import { notArrivedNote } from "../agent/importNote";
 import { attachmentsFromUploads } from "../components/chatMedia";
 import { applyOp, applyTimelineTransition } from "../timeline/engine";
+import { mentionsNow, type Mention } from "../timeline/mentions";
 import type { Timeline } from "../timeline/model";
 import type { ProjectStoreAccess } from "../tools/store";
 import { footageClip, type FootageClip } from "./footage";
@@ -45,20 +48,35 @@ export function attachedFiles(scenario: Scenario, turn: number): FootageClip[] {
   });
 }
 
+/** The editor refs user turn `turn` goes out with, read as the app reads them when it sends the message
+ *  (timeline/mentions.ts `mentionsNow`): against `timeline`, the project as it is then, or for the prompt, with no
+ *  timeline given, against the case's seed. A clip moved or deleted after it was mentioned is said to be so. */
+export function turnMentions(scenario: Scenario, turn: number, timeline?: Timeline): Mention[] {
+  const mentions = [...(turnContextOf(scenario, turn)?.mentions ?? [])];
+  return mentionsNow(mentions, timeline ?? (turn === 0 ? scenario.seed() : null));
+}
+
+/** What the app tells the agent with user turn `turn` about files that did not come through before it
+ *  (agent/importNote.ts `notArrivedNote`), if any. */
+export function turnNotArrivedNote(scenario: Scenario, turn: number): string | undefined {
+  return notArrivedNote(turnContextOf(scenario, turn)?.notArrived ?? []) ?? undefined;
+}
+
 /** The text the model gets for user turn `turn`: its words, then what the composer and the editor
  *  add, worded by the app's own code. `timelineChanged` says the person edited the timeline since
- *  the agent's last look; a state block (the app's own read of the project) replaces that note. */
+ *  the agent's last look; a state block (the app's own read of the project) replaces that note.
+ *  `timeline` is the project as it is when the message goes out (see `turnMentions`). */
 export function composeTurn(
   scenario: Scenario,
   turn: number,
   text: string,
-  opts: { timelineChanged?: boolean; stateBlock?: string } = {},
+  opts: { timelineChanged?: boolean; stateBlock?: string; timeline?: Timeline } = {},
 ): string {
-  const ctx = turnContextOf(scenario, turn);
   const attachments = attachmentsFromUploads(attachedFiles(scenario, turn).map(uploadOf));
-  return composeModelText(text, attachments, [...(ctx?.mentions ?? [])], {
+  return composeModelText(text, attachments, turnMentions(scenario, turn, opts.timeline), {
     timelineChanged: opts.timelineChanged === true,
     stateBlock: opts.stateBlock,
+    notArrivedNote: turnNotArrivedNote(scenario, turn),
   });
 }
 

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 
 import { ignorePlayRejection } from "../media/playRejection";
 import { beginSessionActivity } from "../observability/crashWatch";
+import { sourceFile } from "../preview/proxyPaths";
 import { onSourceUrlsChanged, resolvePreviewUrl } from "../preview/resolve";
 import { kindOf } from "../media/formats";
 import { useEditor } from "../store/editor";
@@ -120,10 +121,6 @@ export default function SourceMonitor({ mediaRef }: { mediaRef: string }) {
   const [resolved, setResolved] = useState<string>("");
 
   useEffect(() => {
-    return onSourceUrlsChanged(() => setAttempt((value) => value + 1));
-  }, []);
-
-  useEffect(() => {
     setUrl(null);
     setResolved("");
   }, [ref, store]);
@@ -135,14 +132,31 @@ export default function SourceMonitor({ mediaRef }: { mediaRef: string }) {
       return;
     }
     let cancelled = false;
+    // News of another file's picture or copy changes nothing here, and a look at this one costs a read of the library.
+    // Which file is this tab's is itself looked up, and what is shown may already be older than news that arrives
+    // meanwhile, so such news is kept and judged once the file is known.
+    let file = "";
+    const early = new Set<string>();
+    const again = () => setAttempt((value) => value + 1);
+    const unsubscribe = onSourceUrlsChanged((what) => {
+      if (!what || what.refs.includes(ref) || what.file === file) again();
+      else if (!file) early.add(what.file);
+    });
     void resolvePreviewUrl(store, ref).then((u) => {
       if (!cancelled) setUrl(u ?? "");
     });
-    void store.resolveRef(ref).then((p) => {
-      if (!cancelled) setResolved(p ?? ref);
-    });
+    void store
+      .resolveRef(ref)
+      .catch(() => null)
+      .then((p) => {
+        if (cancelled) return;
+        setResolved(p ?? ref);
+        file = sourceFile(p ?? ref);
+        if (early.has(file)) again();
+      });
     return () => {
       cancelled = true;
+      unsubscribe();
     };
   }, [ref, store, attempt]);
 
@@ -155,13 +169,13 @@ export default function SourceMonitor({ mediaRef }: { mediaRef: string }) {
         {url === null ? (
           <p className="text-xs text-neutral-600">Loading…</p>
         ) : url === "" ? (
-          <p className="text-xs text-neutral-600">Couldn't resolve this file.</p>
+          <p className="for-person">Couldn't resolve this file.</p>
         ) : kind === "video" || kind === "audio" ? (
           <AVPlayer key={url} url={url} kind={kind} />
         ) : kind === "image" ? (
           <img key={url} src={url} alt={name} className="max-h-full max-w-full object-contain" />
         ) : (
-          <p className="text-xs text-neutral-600">No preview for this file type.</p>
+          <p className="for-person">No preview for this file type.</p>
         )}
       </div>
     </div>

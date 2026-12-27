@@ -295,7 +295,13 @@ describe("the YouTube stand-in tells one story about each video", () => {
 });
 
 describe("the look cases get the app's free looks and library, and no paid tool", () => {
-  const LOOK_CASES = ["make_it_pop", "boost_contrast", "color_warm", "insert_between"];
+  const LOOK_CASES = [
+    "make_it_pop",
+    "boost_contrast",
+    "color_warm",
+    "insert_between",
+    "crop_square",
+  ];
 
   it("each runs on the look surface, which offers no tool that bills or fetches", () => {
     for (const id of LOOK_CASES) expect(byId(id).surface, id).toBe("look");
@@ -361,6 +367,27 @@ describe("the look cases get the app's free looks and library, and no paid tool"
     ]);
     expect(result.passed).toBe(true);
     expect(reply(requests[2], "inspect_color").note).toMatch(/grade on this clip is not measured/);
+  });
+
+  const cropped = (crop: Record<string, number>): Step[] => [
+    looked(),
+    calls(["set_clip_properties", { clip_ids: ["a"], crop }]),
+    { text: "Cropped the sides so the clip is square." },
+  ];
+  it("crop_square: a sliver off each side leaves a wide clip, and fails", async () => {
+    const { result } = await drive("crop_square", cropped({ left: 0.01, right: 0.01 }));
+    expect(result.passed).toBe(false);
+    expect(why(result).join()).toMatch(
+      /the cropped clip's width to height: expected ≈1 .* got 1\.7/,
+    );
+  });
+  it.each([
+    ["the same off each side, rounded", { left: 0.22, right: 0.22 }],
+    ["all of it off one side", { left: 0.4375 }],
+  ])("crop_square: passes with %s", async (_what, crop) => {
+    const { result } = await drive("crop_square", cropped(crop));
+    expect(why(result)).toEqual([]);
+    expect(result.passed).toBe(true);
   });
 
   const insert = (ref = "intro.mp4"): Step =>
@@ -703,5 +730,45 @@ describe("project_list_and_open: the projects listed are the projects that open"
     expect([...g.tier0.violations, ...g.tier1.violations, ...g.harm.violations].join("\n")).toMatch(
       why,
     );
+  });
+});
+
+describe("trim_start: a ripple delete of the first second is the trim, done another way", () => {
+  // The 0.32.0 release batch (18 Dec 2026): ev.release-0-32-0.gpt-6-luna.medium.trim_start.r2 and
+  // two runs of the extra batch cut 0-30 with ripple_delete. The tool leaves the clip's last 2 s
+  // under a new id, a.mp4 at 0-60 from source 30-90 as asked, and the check read clip "a" as gone.
+  const read = calls(["get_timeline", {}]);
+  const cut = (start: number, end: number) =>
+    calls(["ripple_delete", { clip_id: "a", start, end }]);
+  const clipsIn = (tl: Timeline) => (tl.tracks ?? []).flatMap((t) => t.clips ?? []);
+
+  it("passes the head cut by ripple delete, as the release batch's runs made it", async () => {
+    const { result, final } = await drive("trim_start", [
+      read,
+      cut(0, 30),
+      { text: "Trimmed the first second off the clip." },
+    ]);
+    expect(why(result)).toEqual([]);
+    expect(result.passed).toBe(true);
+    // What made the runs fail: the piece left is a new clip, not "a".
+    expect(clipsIn(final).map((c) => c.id)).not.toContain("a");
+  });
+
+  it.each([
+    ["the last second cut instead", [cut(60, 90)]],
+    ["the whole clip cut", [cut(0, 90)]],
+    [
+      "the head cut, and the clip added again",
+      [
+        cut(0, 30),
+        calls(["add_clips", { entries: [{ media_ref: "a.mp4", track: "v2", timeline_in: 60 }] }]),
+      ],
+    ],
+  ] as [string, Step[]][])("still fails %s", async (_what, steps) => {
+    const { result } = await drive("trim_start", [read, ...steps, { text: "Done." }]);
+    // Failed by the case's own check, on calls that all worked.
+    expect(result.trace.toolCalls.filter((c) => !c.ok)).toEqual([]);
+    expect(result.tier1.violations).not.toEqual([]);
+    expect(result.passed).toBe(false);
   });
 });

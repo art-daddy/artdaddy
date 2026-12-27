@@ -10,7 +10,7 @@ import { hangs, HANGING_WORDS } from "../agent-and-models/fixtures/replies/hangs
 import { plainText } from "../agent-and-models/fixtures/replies/plainText";
 import type { Round } from "../agent-and-models/lib/reply";
 import { startTimer } from "../../lib/timing";
-import { expect, knownBug, test, waitName, type GenRig } from "./lib/gen";
+import { expect, test, waitName, type GenRig } from "./lib/gen";
 import type { SavedTimeline } from "../agent-and-models/lib/qa";
 
 const clipsOf = (tl: SavedTimeline | null): Array<Record<string, unknown>> =>
@@ -77,11 +77,7 @@ test.describe("a generation after its turn", () => {
     expect(clipsOf(await qa.savedTimeline(id))).toEqual([clip]);
     expect(await gen.fileOf((await gen.row(ref, id))!)).toEqual(STILL_PNG);
     expect(gen.desk.calls()).toHaveLength(1);
-    // And the clip shows the picture now that it exists (a reopen shows it; the live clip should too).
-    knownBug(
-      "art-daddy/backlog#152: A picture placed while it was being made stays blank on the timeline after it lands, until the project is reopened",
-      /the placed clip shows its picture once it has landed/,
-    );
+    // And the clip shows the picture now that it exists, without a reopen (art-daddy/backlog#152).
     await expect
       .poll(() => onTimeline.locator("img").count(), {
         message: "the placed clip shows its picture once it has landed",

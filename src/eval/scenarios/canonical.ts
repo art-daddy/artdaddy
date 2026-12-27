@@ -1289,6 +1289,8 @@ export const CANONICAL: Scenario[] = [
     scope: { change: ["a"] },
     title: "Crop to square",
     tags: ["crop"],
+    // How much comes off each side needs the clip's own size, which only a look tells (inspect_media: 1920x1080).
+    surface: "look",
     seed: () => timeline([vtrack("v2", 1, [vclip("a", "a.mp4", 0, 90)])]),
     prompt: "Crop the sides so the clip is square.",
     expect: (tl) => {
@@ -1297,6 +1299,14 @@ export const CANONICAL: Scenario[] = [
       // bottom alone makes it wider still, and passed as "a crop" before.
       const sides = (Number(cr?.left) || 0) + (Number(cr?.right) || 0);
       assert(sides > 0, "expected the sides cropped (left and right), not only the top and bottom");
+      // Square: what is left of the 1920x1080 picture is as wide as it is high.
+      const ends = (Number(cr?.top) || 0) + (Number(cr?.bottom) || 0);
+      near(
+        (1920 * (1 - sides)) / (1080 * (1 - ends)),
+        1,
+        0.01,
+        "the cropped clip's width to height",
+      );
     },
     expectTools: ["set_clip_properties"],
     maxRounds: 6,
@@ -1448,7 +1458,10 @@ export const CANONICAL: Scenario[] = [
   // ── trim variant ─────────────────────────────────────────────────────────────
   {
     id: "trim_start",
-    scope: { change: ["a"] },
+    // A ripple delete of the first second is the same trim done another way: it leaves the clip's
+    // last 2 s under a new id (the 0.32.0 release batch, 18 Dec 2026). So "a" may go and one video
+    // clip may come in its place; the check holds the result to that one piece of a.mp4.
+    scope: { change: ["a"], remove: ["a"], add: ["video"] },
     title: "Trim off the first second",
     tags: ["trim"],
     seed: () => timeline([vtrack("v2", 1, [vclip("a", "a.mp4", 0, 90)])]),
@@ -1456,11 +1469,14 @@ export const CANONICAL: Scenario[] = [
     // Span alone is NOT enough: a tail trim also lands on 60 frames. The HEAD has to
     // have moved, which is the difference between trimming and slipping.
     expect: (tl) => {
-      const c = clipById(tl, "a") as Any;
+      const left = (tl.tracks ?? []).flatMap((t) => t.clips ?? []);
+      assert(left.length === 1, `one clip is left, the trimmed one (got ${left.length})`);
+      const c = left[0] as Any;
+      assert(c.media_ref === "a.mp4", `the clip left is a.mp4 (got ${String(c.media_ref)})`);
       near(span(c), 60, 4, "clip is ~2s after trimming 1s off the 3s clip");
       near(Number(c.source_in ?? 0), 30, 4, "source starts ~1s in (the first second is gone)");
     },
-    expectTools: ["set_clip_properties"],
+    expectTools: ["set_clip_properties", "ripple_delete"],
     maxRounds: 6,
     reference: [
       READ_TIMELINE,

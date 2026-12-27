@@ -63,14 +63,23 @@ test.describe("when the turn cannot happen", () => {
     // connection. Playwright's WebKit ends a cut stream as if it were complete, so the app only sees
     // a stream that ended without its result, which has no sentence of its own and reads as
     // "couldn't tell why" (reported as a bug; which one macOS WebKit gives is on the run's report).
+    // Either is said once, in the turn's reply after its "⚠ " (art-daddy/backlog#844), so neither
+    // sentence is anchored at the start.
+    const UNKNOWN = /That didn't work, and we couldn't tell why\./;
     const lost = qa.pane.getByText(CANT_REACH).first();
-    const unknown = qa.pane.getByText(/^That didn't work, and we couldn't tell why\./).first();
+    const unknown = qa.pane.getByText(UNKNOWN).first();
     await expect(lost.or(unknown)).toBeVisible({ timeout: 15_000 });
     const said = (await lost.isVisible()) ? "lost connection" : "couldn't tell why";
     test
       .info()
       .annotations.push({ type: "cut stream reads", description: `${browserName}: ${said}` });
     if (browserName === "chromium") expect(said).toBe("lost connection");
+    const sentence = qa.pane.getByText(said === "lost connection" ? CANT_REACH : UNKNOWN);
+    await expect(sentence).toHaveCount(1);
+    // And that one is the reply's own, not the strip above the message box.
+    await expect(
+      qa.turnOf("Describe my project").getByText(said === "lost connection" ? CANT_REACH : UNKNOWN),
+    ).toHaveCount(1);
     await qa.idle();
     // The round had begun (in production its tokens were already spent): no silent second try.
     await qa.page.waitForTimeout(2500);
@@ -117,17 +126,14 @@ test.describe("when the turn cannot happen", () => {
   }) => {
     qa.server.script(modelNotAllowed());
     await qa.openProject();
-    const model = qa.pane
-      .locator("select")
-      .filter({ has: qa.page.locator('option[value="gpt-6.1-sol"]') });
-    await model.selectOption("gpt-6.1-sol");
+    await qa.pickModel("GPT-6.1 Sol");
     await qa.send("Hello");
     await expect(
       qa.pane.getByText(/The AI model you picked isn't available right now/).first(),
     ).toBeVisible({ timeout: 15_000 });
     await qa.idle();
     await expect(tryAgain(qa)).toHaveCount(0);
-    await expect(model).toHaveValue("gpt-6.1-sol");
+    await expect(qa.modelButton).toHaveAccessibleName("Model: GPT-6.1 Sol");
     await qa.page.waitForTimeout(1500);
     const rounds = qa.server.modelRounds();
     expect(rounds).toHaveLength(1);

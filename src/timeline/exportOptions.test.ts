@@ -8,8 +8,10 @@ import {
   EXPORT_SPEED_REVISION,
   LONG_EXPORT_SECONDS,
   assessExport,
+  CHIP_ONE_PASS_MAX_CLIPS,
   crfFor,
   DECODER_FRAME_THREAD_BUDGET,
+  decisionForDialog,
   decoderThreads,
   describeExportSize,
   describeExportTime,
@@ -19,7 +21,9 @@ import {
   exceedsFileSequencePicture,
   exceedsOnePass,
   expectationOf,
+  extraMemoryPeaks,
   FILE_SEQUENCE_MAX_PIXELS,
+  finalEncoderKind,
   finalEncoderPolicy,
   FRAME_THREADED_INPUTS_MAX,
   guessExportSeconds,
@@ -30,15 +34,19 @@ import {
   promiseLineOf,
   promiseMultipleOf,
   resolutionChoices,
+  runsExtraThreads,
+  shownEstimate,
+  STREAMED_PART_SECONDS,
   totalExpectation,
   usableCanvas,
+  type CalibrationEngine,
   type ExportCalibration,
   type ExportEncoder,
   type ExportEstimates,
   type ExportPreflightReason,
   type ExportResolution,
 } from "./exportOptions";
-import { CHIP_CAUTIOUS_GAIN, FASTER_X264_GAIN } from "./exportEncoder";
+import { CHIP_CAUTIOUS_GAIN, ENCODER_IDS, FASTER_X264_GAIN, sizeClassOf } from "./exportEncoder";
 import { UNMEASURED_RESERVE_BYTES, planRung } from "./exportPlan";
 import type { RenderWorkload } from "./renderPlan";
 
@@ -167,9 +175,9 @@ describe("export preflight assessment", () => {
         (reason) => reason.startsWith("memory"),
       );
 
-    it("is exactly today's verdict when there is no plan", () => {
+    it("says only whether anything was measured when there is no plan, however much the export needs", () => {
       expect(reasons(undefined)).toEqual([]);
-      expect(reasons(undefined, { memoryBytes: 5e9 })).toEqual(["memory_shortage"]);
+      expect(reasons(undefined, { memoryBytes: 5e9 })).toEqual([]);
       expect(reasons(undefined, { memoryBytes: null })).toEqual(["memory_unknown"]);
     });
 
@@ -179,10 +187,11 @@ describe("export preflight assessment", () => {
       expect(reasons(plan, { memoryBytes: 3.52 * GIB })).toEqual([]);
     });
 
-    it("asks when even the gentlest rung does not fit, and when a first export has less than the reserve", () => {
-      expect(reasons(planFor(0.5 * GIB, [[0, 3.52 * GIB]]))).toEqual(["memory_shortage"]);
+    // The owner, 16 Dec 2026: no export is held for memory ("dont pause exports on low memory, let the pc handle it").
+    it("raises nothing when even the gentlest rung does not fit, nor for a first export with less than the reserve", () => {
+      expect(reasons(planFor(0.5 * GIB, [[0, 3.52 * GIB]]))).toEqual([]);
       expect(reasons(planFor(UNMEASURED_RESERVE_BYTES - 1), { memoryBytes: null })).toEqual([
-        "memory_shortage",
+        "memory_unknown",
       ]);
     });
 
@@ -270,8 +279,6 @@ describe("export preflight assessment", () => {
     const scenario: Record<ExportPreflightReason, () => ReturnType<typeof assessExport>> = {
       outside_promise: () =>
         assessExport({ ...workload, peakVisualLayers: 9 }, resources, estimates, budgets),
-      memory_shortage: () =>
-        assessExport(workload, resources, { ...estimates, memoryBytes: 5e9 }, budgets),
       disk_shortage: () =>
         assessExport(
           workload,
@@ -296,7 +303,6 @@ describe("export preflight assessment", () => {
     // Written out, not derived from isKnownProblem, so this pins which reasons ask.
     const asked: Record<ExportPreflightReason, "warning" | "notice" | "none"> = {
       outside_promise: "warning",
-      memory_shortage: "warning",
       disk_shortage: "warning",
       temporary_limit: "warning",
       execution_limit: "warning",
@@ -346,7 +352,8 @@ describe("export preflight assessment", () => {
   it("does not let a guess hide a known problem the resources show", () => {
     const guessed = { ...estimates, seconds: 30, secondsGuessed: true };
     expect(
-      assessExport(workload, resources, { ...guessed, memoryBytes: 5e9 }, budgets).severity,
+      assessExport(workload, { ...resources, destination_free_bytes: 1.05e9 }, guessed, budgets)
+        .severity,
     ).toBe("warning");
   });
 
@@ -377,14 +384,13 @@ describe("export preflight assessment", () => {
       assessExport(workload, { ...resources, destination_free_bytes: 1.05e9 }, estimates, budgets),
     ).toMatchObject({ severity: "warning", reasons: ["disk_shortage"] });
     expect(
-      assessExport(workload, resources, { ...estimates, memoryBytes: 5e9 }, budgets).reasons,
-    ).toContain("memory_shortage");
-    expect(
       assessExport(workload, resources, { ...estimates, temporaryBytes: 19e9 }, budgets).reasons,
     ).toContain("temporary_limit");
   });
 
-  it("never downgrades a fit warning when available memory or storage decreases", () => {
+  // The owner, 16 Dec 2026: memory never holds an export ("dont pause exports on low memory, let the pc handle it"); a drive too
+  // small for the file still warns.
+  it("warns when a drive is too small, whatever the PC's free memory, and never because of memory", () => {
     fc.assert(
       fc.property(
         fc.integer({ min: 0, max: 8_000_000_000 }),
@@ -396,11 +402,9 @@ describe("export preflight assessment", () => {
             estimates,
             budgets,
           );
-          if (
-            memory < estimates.memoryBytes! ||
-            disk < estimates.temporaryBytes! + estimates.finalBytes!
-          )
-            expect(result.severity).toBe("warning");
+          expect(result.severity === "warning").toBe(
+            disk < estimates.temporaryBytes! + estimates.finalBytes!,
+          );
         },
       ),
       { numRuns: 200 },
@@ -550,9 +554,9 @@ describe("local measured export estimates", () => {
   });
 
   it("cannot use old or late encoder-policy measurements for a different policy", () => {
-    const profiles = (["x264-crf", "x264-crf-threads2", "chip-amd"] as const).map(
-      (encoder, index) => ({ ...sample, encoder, elapsedSeconds: (index + 1) * 10 }),
-    );
+    const profiles = (
+      ["x264-crf", "x264-crf-threads2", "x264-crf-threads4", "chip-amd"] as const
+    ).map((encoder, index) => ({ ...sample, encoder, elapsedSeconds: (index + 1) * 10 }));
     for (const profile of profiles) {
       const foreign = profiles.filter((entry) => entry.encoder !== profile.encoder);
       expect(
@@ -813,6 +817,42 @@ describe("the estimate an export gets: measured when there is history, a guess w
     }
   });
 
+  // The time a person reads for the same exports (art-daddy/backlog#366): the estimate above, its time corrected by this PC's own exports. What
+  // the app decides with stays the estimate above, number for number (review of art-daddy/artdaddy#303, F1 and F2).
+  describe("the time a person reads", () => {
+    const shown = (history: readonly ExportCalibration[], encoder?: ExportEncoder) =>
+      shownEstimate(workload, output, "medium", "partition-pipes-v1", history, encoder);
+
+    it("scales measurements of the same kind by the work the guess gives each, and keeps its sizes and memory", () => {
+      // Three of its kind (FEW_EXPORTS), each ten seconds to start, then the length: 20 x 7210 / 110, where the decision scales by the
+      // length alone (1440).
+      const three = [sample, sample, sample];
+      expect(shown(three)).toEqual({ ...estimate(three), seconds: 1311, basis: "same-kind" });
+      // One is a rough guess (review of art-daddy/artdaddy#303, round 2, B2), and 20 s for 100 s is 5.5 times quicker than the guess
+      // (7210), so it is held at a third of the guess (FEW_EXPORTS_REACH), where the decision says the one run is a measurement.
+      expect(shown([sample])).toEqual({
+        ...estimate([sample]),
+        seconds: 2404,
+        secondsGuessed: true,
+        basis: "few-of-kind",
+      });
+    });
+
+    it("is the guess at the pace of this PC's other exports, claims nothing else they measured, and the guess alone with none", () => {
+      // Three exports at another quality, each 20 s for 100 s: none of them a measurement of this one, so the time is a rough guess at
+      // their pace, held at a third of the guess (7210 / 3).
+      const other = shown([1, 2, 3].map(() => ({ ...sample, quality: "high" })));
+      expect(other).toMatchObject({ seconds: 2404, secondsGuessed: true, basis: "pc-scaled" });
+      expect([other.memoryBytes, other.temporaryBytes, other.finalBytes]).toEqual([
+        null,
+        null,
+        null,
+      ]);
+      for (const history of [[], [{ ...sample, revision: EXPORT_SPEED_REVISION - 1 }]])
+        expect(shown(history)).toEqual({ ...estimate(history), basis: "guess" });
+    });
+  });
+
   it("stays unknown where it cannot guess", () => {
     expect(
       estimateExport(
@@ -893,6 +933,51 @@ describe("the estimate an export gets: measured when there is history, a guess w
       ).toBe(Math.ceil(900 / FASTER_X264_GAIN));
     });
 
+    it("reads the faster setting on the streamed engine from the processor's run on the threads it runs itself, never from the four-thread run (art-daddy/backlog#596)", () => {
+      // The faster setting keeps one thread up to 1080p (four gained it nothing where it was measured); the normal setting runs four there.
+      const { encoder } = finalEncoderPolicy(output, "partition-pipes-v1", "quality", {
+        faster: true,
+      });
+      const run = (processor: ExportEncoder) => ({
+        ...measured,
+        engine: "partition-pipes-v1" as const,
+        encoder: processor,
+        elapsedSeconds: 500,
+      });
+      const faster = (history: readonly ExportCalibration[]) =>
+        estimateExport(workload, output, "medium", "partition-pipes-v1", history, encoder);
+      expect(faster([run("x264-crf")])).toMatchObject({
+        seconds: Math.ceil(500 / FASTER_X264_GAIN),
+        secondsGuessed: true,
+      });
+      // The normal setting on four threads is faster than on one: its time would promise the faster setting more than it gives.
+      expect(faster([run("x264-crf-threads4")]).seconds).toBe(
+        guessExportSeconds(workload, output, encoder),
+      );
+    });
+
+    it("lets the time a person reads take a four-thread run's pace for the faster setting only carried by 1.65, the most one thread took longer in a measured pair (art-daddy/backlog#366)", () => {
+      const { encoder } = finalEncoderPolicy(output, "partition-pipes-v1", "quality", {
+        faster: true,
+      });
+      // Runs of the whole export at 5000 s, so what they say stays within the reach of a rough time from the faster setting's guess
+      // (ceil(7210 / 2.1) = 3434, FEW_EXPORTS_REACH) and the carry is what moves it.
+      const runs = (processor: ExportEncoder): ExportCalibration[] =>
+        [1, 2, 3].map(() => ({
+          ...measured,
+          engine: "partition-pipes-v1" as const,
+          encoder: processor,
+          elapsedSeconds: 5000,
+        }));
+      const shown = (history: readonly ExportCalibration[]) =>
+        shownEstimate(workload, output, "medium", "partition-pipes-v1", history, encoder);
+      // 5000 x 1.65 / 2.1, so it never promises the faster setting what a run on its own threads would (5000 / 2.1).
+      const fromFour = shown(runs("x264-crf-threads4"));
+      expect(fromFour).toMatchObject({ seconds: 3929, secondsGuessed: true, basis: "pc-scaled" });
+      expect(shown(runs("x264-crf"))).toMatchObject({ seconds: 2381, basis: "pc-scaled" });
+      expect(fromFour.seconds!).toBeGreaterThanOrEqual(1.6 * shown(runs("x264-crf")).seconds!);
+    });
+
     it("is the processor's guess divided by the gain, as before, when the processor has no measurement either", () => {
       expect(one("chip-amd", []).seconds).toBe(guessExportSeconds(workload, output, "chip-amd"));
       expect(one("chip-amd", []).secondsGuessed).toBe(true);
@@ -913,10 +998,150 @@ describe("the estimate an export gets: measured when there is history, a guess w
       );
     });
   });
+
+  // Found by a journey (13 Dec 2026): since art-daddy/backlog#596 the normal setting's streamed final runs four threads and is remembered under
+  // its own id, so the first such export on a PC that had exported the same project before read nothing and was told a guess from the size
+  // ("about 25 min (a rough guess ...)") where it had been told what the PC measured.
+  describe("for the normal setting on the streamed engine's four threads, before they ran on this PC (art-daddy/backlog#596)", () => {
+    const fourThreads = (picture: { width: number; height: number }) =>
+      finalEncoderPolicy(picture, "partition-pipes-v1").encoder;
+    // The same export built frugal: the threads the final had before #596, one up to 1080p and two above.
+    const before = (picture: { width: number; height: number }) =>
+      finalEncoderPolicy(picture, "partition-pipes-v1", "quality", { frugal: true }).encoder;
+    const run = (
+      encoder: ExportEncoder,
+      over: Partial<ExportCalibration> = {},
+    ): ExportCalibration => ({ ...sample, encoder, temporaryBytes: 3_000_000, ...over });
+
+    it("says what this PC measured for the same export on the threads it had before (four never took longer) and its sizes, never its memory", () => {
+      expect([fourThreads(output), before(output)]).toEqual(["x264-crf-threads4", "x264-crf"]);
+      const history = [run(before(output))];
+      const then = estimate(history, before(output));
+      expect(then.seconds).toBe(1440);
+      expect(then.secondsGuessed).toBeUndefined();
+      // Four threads hold more frames than one: a peak measured on fewer is not claimed for them.
+      expect(estimate(history, fourThreads(output))).toEqual({ ...then, memoryBytes: null });
+    });
+
+    it("reads the two threads the final had at 4K", () => {
+      const big = { ...workload, width: 3840, height: 2160 };
+      const bigOut = { width: 3840, height: 2160, fps: 30 };
+      const at4k = (history: readonly ExportCalibration[], encoder: ExportEncoder) =>
+        estimateExport(big, bigOut, "medium", "partition-pipes-v1", history, encoder);
+      expect([fourThreads(bigOut), before(bigOut)]).toEqual([
+        "x264-crf-threads4",
+        "x264-crf-threads2",
+      ]);
+      const history = [
+        run("x264-crf-threads2", {
+          workload: { ...big, durationSeconds: 100 },
+          output: bigOut,
+          elapsedSeconds: 45,
+        }),
+      ];
+      expect(at4k(history, fourThreads(bigOut)).seconds).toBe(3240); // 45 s for 100 s, scaled to 7200 s
+      expect(at4k(history, fourThreads(bigOut))).toEqual({
+        ...at4k(history, before(bigOut)),
+        memoryBytes: null,
+      });
+    });
+
+    it("says its own measurement once it has one, and the run before only for a time a later export disproved", () => {
+      const own = run(fourThreads(output), { elapsedSeconds: 12, memoryBytes: 1_400_000_000 });
+      const history = [run(before(output)), own];
+      expect(estimate(history, fourThreads(output))).toEqual(estimate([own], fourThreads(output)));
+      expect(estimate(history, fourThreads(output))).toMatchObject({
+        seconds: 864,
+        memoryBytes: 1_400_000_000,
+      });
+      const disproved = estimate(
+        [run(before(output)), { ...own, timing: "disproved" }],
+        fourThreads(output),
+      );
+      expect(disproved).toMatchObject({ seconds: 1440, memoryBytes: 1_400_000_000 });
+      expect(disproved.secondsGuessed).toBeUndefined();
+    });
+
+    it("never the other way: an export built frugal is not estimated from a four-thread run, which was faster", () => {
+      const frugal = estimate([run(fourThreads(output), { elapsedSeconds: 12 })], before(output));
+      expect(frugal.seconds).toBe(guessExportSeconds(workload, output));
+      expect(frugal.secondsGuessed).toBe(true);
+    });
+
+    it("gives the time a person reads from the same runs, each scaled by the guess's work and never its memory (art-daddy/backlog#366)", () => {
+      const shown = (history: readonly ExportCalibration[], encoder: ExportEncoder) =>
+        shownEstimate(workload, output, "medium", "partition-pipes-v1", history, encoder);
+      const three = (one: ExportCalibration) => [one, one, one];
+      // Three runs of its kind, 20 s for 100 s, scaled by the guess's work, ten seconds to start and then the length: 20 x 7210 / 110.
+      const then = shown(three(run(before(output))), before(output));
+      expect(then).toMatchObject({ seconds: 1311, basis: "same-kind" });
+      expect(then.secondsGuessed).toBeUndefined();
+      // For the four threads they are runs of another kind: a rough guess at their pace, never their memory, and as they are 5.5 times
+      // quicker than the guess, held at a third of it (7210 / 3, FEW_EXPORTS_REACH).
+      expect(shown(three(run(before(output))), fourThreads(output))).toEqual({
+        ...then,
+        memoryBytes: null,
+        seconds: 2404,
+        secondsGuessed: true,
+        basis: "pc-scaled",
+      });
+      // At 4K, the guess's work is four times 1080p30's pixels: 300 x 28810 / 410, within the reach of the guess (28810).
+      const big = { ...workload, width: 3840, height: 2160 };
+      const bigOut = { width: 3840, height: 2160, fps: 30 };
+      const at4k = [
+        run("x264-crf-threads2", {
+          workload: { ...big, durationSeconds: 100 },
+          output: bigOut,
+          elapsedSeconds: 300,
+        }),
+      ];
+      expect(
+        shownEstimate(big, bigOut, "medium", "partition-pipes-v1", at4k, fourThreads(bigOut)),
+      ).toMatchObject({ seconds: 21081, secondsGuessed: true, basis: "pc-scaled" });
+      // Its own runs once it has them, sure from three (12 x 7210 / 110) and a rough guess from one, and the run before only where a
+      // later export disproved its own.
+      const own = run(fourThreads(output), { elapsedSeconds: 12, memoryBytes: 1_400_000_000 });
+      expect(shown([run(before(output)), ...three(own)], fourThreads(output))).toMatchObject({
+        seconds: 787,
+        memoryBytes: 1_400_000_000,
+        basis: "same-kind",
+      });
+      expect(shown([run(before(output)), own], fourThreads(output))).toMatchObject({
+        seconds: 2404,
+        secondsGuessed: true,
+        basis: "few-of-kind",
+      });
+      expect(
+        shown([run(before(output)), { ...own, timing: "disproved" }], fourThreads(output)),
+      ).toMatchObject({
+        seconds: 2404,
+        memoryBytes: 1_400_000_000,
+        secondsGuessed: true,
+        basis: "pc-scaled",
+      });
+    });
+
+    it("never the other way for the time a person reads: a four-thread run's pace is carried by 1.65 to an export built frugal (art-daddy/backlog#366)", () => {
+      // Runs of 61 s for 100 s, so what they say stays within the reach of a rough time from the guess (7210, FEW_EXPORTS_REACH) and
+      // the carry is what moves it.
+      const runs = (encoder: ExportEncoder) =>
+        [1, 2, 3].map(() => run(encoder, { elapsedSeconds: 61 }));
+      const shown = (history: readonly ExportCalibration[]) =>
+        shownEstimate(workload, output, "medium", "partition-pipes-v1", history, before(output));
+      // No measurement of its own: a rough guess at the four-thread runs' pace times the most one thread took longer in a measured
+      // pair, 61 x 1.65 x 7210 / 110, so never less than 1.6 times what the same runs on its own threads say (61 x 7210 / 110).
+      const frugal = shown(runs(fourThreads(output)));
+      expect(frugal).toMatchObject({ seconds: 6598, secondsGuessed: true, basis: "pc-scaled" });
+      expect(shown(runs(before(output)))).toMatchObject({ seconds: 3999, basis: "same-kind" });
+      expect(frugal.seconds!).toBeGreaterThanOrEqual(1.6 * shown(runs(before(output))).seconds!);
+    });
+  });
 });
 
 // The engine rule moved into one function (the planner and the export dialog both read it). The planner's
-// old inline rule is frozen here, word for word, so the move is proven to change nothing.
+// old inline rule is frozen here, word for word, so the move is proven to change nothing for the processor;
+// the graphics chip lifts only its picture term, and only for a project of few clips that the streamed engine draws in one
+// part (art-daddy/backlog#474, fix 2).
 describe("one rule for what leaves the one-pass encoder", () => {
   const legacy = (
     w: { width: number; height: number; peakVisualLayers: number; peakMediaLayers: number },
@@ -926,39 +1151,235 @@ describe("one rule for what leaves the one-pass encoder", () => {
     (w.width * w.height > 1920 * 1080 && w.peakMediaLayers > 1) ||
     exceedsFileSequencePicture(c);
 
-  it("answers exactly as the planner's own rule did, for every project shape", () => {
+  it("answers exactly as the planner's own rule did, for every project shape, when the processor encodes", () => {
     fc.assert(
       fc.property(
         fc.integer({ min: 2, max: 8192 }),
         fc.integer({ min: 2, max: 8192 }),
         fc.integer({ min: 0, max: 12 }),
         fc.integer({ min: 0, max: 12 }),
+        fc.integer({ min: 0, max: 40 }),
         fc.integer({ min: -1, max: 1 }),
-        (width, height, visual, media, nudge) => {
-          const workload = { width, height, peakVisualLayers: visual, peakMediaLayers: media };
+        fc.integer({ min: 1, max: 40_000 }),
+        fc.constantFrom(1, 23.976, 24, 25, 29.97, 30, 50, 59.94, 60),
+        (width, height, visual, media, clips, nudge, frames, fps) => {
+          const workload = {
+            width,
+            height,
+            peakVisualLayers: visual,
+            peakMediaLayers: media,
+            visualClips: clips,
+            durationSeconds: frames / fps,
+            fps,
+          };
           const composite = { width: width + nudge, height };
-          expect(exceedsOnePass(workload, composite)).toBe(legacy(workload, composite));
+          // The length decides nothing for the processor.
+          expect(exceedsOnePass(workload, composite, "processor")).toBe(
+            legacy(workload, composite),
+          );
         },
       ),
       { numRuns: 500 },
     );
   });
 
-  it("pins the edges: five layers, more than one layer above 1080p, and a picture over 2560x1440", () => {
-    const plain = { width: 1920, height: 1080, peakVisualLayers: 4, peakMediaLayers: 4 };
-    expect(exceedsOnePass(plain, plain)).toBe(false);
-    expect(exceedsOnePass({ ...plain, peakVisualLayers: 5 }, plain)).toBe(true);
-    // 1080x1920 has the pixels of 1920x1080 (not above them): a vertical canvas is no heavier.
-    expect(exceedsOnePass({ ...plain, width: 1080, height: 1920, peakMediaLayers: 3 }, plain)).toBe(
-      false,
+  it("lets the picture decide nothing when the graphics chip encodes a project of few clips the streamed engine draws in one part at a whole frame rate, and everything it did otherwise; never streamed where the processor is not", () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 2, max: 8192 }),
+        fc.integer({ min: 2, max: 8192 }),
+        fc.integer({ min: 0, max: 12 }),
+        fc.integer({ min: 0, max: 12 }),
+        fc.integer({ min: 0, max: 40 }),
+        fc.integer({ min: -1, max: 1 }),
+        fc.integer({ min: 1, max: 8_000 }),
+        fc.constantFrom(1, 23.976, 24, 25, 29.97, 30, 50, 59.94, 60),
+        (width, height, visual, media, clips, nudge, frames, fps) => {
+          const workload = {
+            width,
+            height,
+            peakVisualLayers: visual,
+            peakMediaLayers: media,
+            visualClips: clips,
+            durationSeconds: frames / fps,
+            fps,
+          };
+          const composite = { width: width + nudge, height };
+          const onChip = exceedsOnePass(workload, composite, "chip");
+          // One part: the streamed engine cuts a span of more than a minute of its whole frames a second (render.ts `segmentedRenderPlan`).
+          const onePart = frames <= Math.trunc(fps) * 60;
+          // Few clips in one part at a whole rate: the layers alone (the old rule asked of a picture that fits one pass). Otherwise: the
+          // old rule itself.
+          expect(onChip).toBe(
+            clips <= CHIP_ONE_PASS_MAX_CLIPS && onePart && Number.isInteger(fps)
+              ? legacy(workload, { width: 2, height: 2 })
+              : legacy(workload, composite),
+          );
+          if (onChip) expect(exceedsOnePass(workload, composite, "processor")).toBe(true);
+          if (!exceedsFileSequencePicture(composite))
+            expect(onChip).toBe(exceedsOnePass(workload, composite, "processor"));
+        },
+      ),
+      { numRuns: 500 },
     );
-    expect(exceedsOnePass({ ...plain, width: 2560, height: 1440, peakMediaLayers: 1 }, plain)).toBe(
-      false,
-    );
-    expect(exceedsOnePass({ ...plain, width: 2560, height: 1440, peakMediaLayers: 2 }, plain)).toBe(
+  });
+
+  it("pins the edges: five layers, more than one layer above 1080p, a picture over 2560x1440 for the processor, and for the chip past eight clips or one streamed part, or at a rate that is not whole", () => {
+    const plain = {
+      width: 1920,
+      height: 1080,
+      peakVisualLayers: 4,
+      peakMediaLayers: 4,
+      visualClips: 40,
+      durationSeconds: 600,
+      fps: 30,
+    };
+    for (const encoder of ["processor", "chip"] as const) {
+      expect(exceedsOnePass(plain, plain, encoder)).toBe(false);
+      expect(exceedsOnePass({ ...plain, peakVisualLayers: 5 }, plain, encoder)).toBe(true);
+      // 1080x1920 has the pixels of 1920x1080 (not above them): a vertical canvas is no heavier.
+      expect(
+        exceedsOnePass({ ...plain, width: 1080, height: 1920, peakMediaLayers: 3 }, plain, encoder),
+      ).toBe(false);
+      expect(
+        exceedsOnePass({ ...plain, width: 2560, height: 1440, peakMediaLayers: 1 }, plain, encoder),
+      ).toBe(false);
+      expect(
+        exceedsOnePass({ ...plain, width: 2560, height: 1440, peakMediaLayers: 2 }, plain, encoder),
+      ).toBe(true);
+    }
+    const uhd = { width: 3840, height: 2160 };
+    const cut = {
+      ...uhd,
+      peakVisualLayers: 1,
+      peakMediaLayers: 1,
+      visualClips: 1,
+      durationSeconds: 30,
+      fps: 30,
+    };
+    expect(exceedsOnePass(plain, uhd, "processor")).toBe(true);
+    expect(exceedsOnePass(cut, uhd, "processor")).toBe(true);
+    // A 4K cut with a caption over it, on the chip: one pass; a crossfade (two media layers) or five layers: streamed.
+    expect(exceedsOnePass({ ...cut, peakVisualLayers: 2 }, uhd, "chip")).toBe(false);
+    expect(exceedsOnePass({ ...cut, peakMediaLayers: 2, peakVisualLayers: 2 }, uhd, "chip")).toBe(
       true,
     );
-    expect(exceedsOnePass(plain, { width: 3840, height: 2160 })).toBe(true);
+    expect(exceedsOnePass({ ...cut, peakVisualLayers: 5 }, uhd, "chip")).toBe(true);
+    expect(exceedsOnePass(cut, { width: 7680, height: 4320 }, "chip")).toBe(false);
+    // Eight 4K cuts on the chip: one pass; a ninth: streamed, as the processor's (one command opens every input at once).
+    expect(exceedsOnePass({ ...cut, visualClips: 8 }, uhd, "chip")).toBe(false);
+    expect(exceedsOnePass({ ...cut, visualClips: 9 }, uhd, "chip")).toBe(true);
+    // A minute of frames on the chip: one part of the streamed engine, so one pass; a frame more: two parts, streamed.
+    expect(exceedsOnePass({ ...cut, durationSeconds: 60 }, uhd, "chip")).toBe(false);
+    expect(exceedsOnePass({ ...cut, durationSeconds: 1801 / 30 }, uhd, "chip")).toBe(true);
+    expect(exceedsOnePass({ ...cut, durationSeconds: 62 }, uhd, "chip")).toBe(true);
+    // At a rate that is not whole the streamed engine's window of the timeline is its own count of frames: streamed on the chip, however
+    // short (a second of 29.97 or 59.94: the narrow check's projects); the same frames at the whole rate are one pass.
+    expect(exceedsOnePass({ ...cut, fps: 29.97, durationSeconds: 30 / 29.97 }, uhd, "chip")).toBe(
+      true,
+    );
+    expect(exceedsOnePass({ ...cut, fps: 59.94, durationSeconds: 60 / 59.94 }, uhd, "chip")).toBe(
+      true,
+    );
+    expect(exceedsOnePass({ ...cut, fps: 30, durationSeconds: 1 }, uhd, "chip")).toBe(false);
+    expect(exceedsOnePass({ ...cut, fps: 60, durationSeconds: 1 }, uhd, "chip")).toBe(false);
+    // A length that is not a number is not one part.
+    expect(exceedsOnePass({ ...cut, durationSeconds: Number.NaN }, uhd, "chip")).toBe(true);
+    // At or below 2560x1440 the clips decide nothing for either encoder.
+    expect(exceedsOnePass({ ...cut, visualClips: 40 }, { width: 2560, height: 1440 }, "chip")).toBe(
+      false,
+    );
+  });
+});
+
+describe("the encoder the engine rule is decided for", () => {
+  const uhd30 = { width: 3840, height: 2160, fps: 30 };
+  it("is the graphics chip only for Fast with a chip named, on a picture one of the chip's size classes stands for", () => {
+    expect(finalEncoderKind(uhd30, "fast", { chip: "amd" })).toBe("chip");
+    expect(finalEncoderKind({ ...uhd30, fps: 60 }, "fast", { chip: "nvidia" })).toBe("chip");
+    expect(
+      finalEncoderKind({ width: 1920, height: 1080, fps: 30 }, "fast", { chip: "intel" }),
+    ).toBe("chip");
+    // Full quality, a Fast request with no chip, and no request at all: the processor.
+    expect(finalEncoderKind(uhd30, "quality", { chip: "amd" })).toBe("processor");
+    expect(finalEncoderKind(uhd30, "fast", {})).toBe("processor");
+    expect(finalEncoderKind(uhd30, "fast", { chip: null })).toBe("processor");
+    expect(finalEncoderKind(uhd30, undefined, { chip: "amd" })).toBe("processor");
+    // A picture no size class stands for (8K, 4K at 120 frames, a broken size) is never the chip's: the processor's, and above 4096 x 4096
+    // the processor's large picture, which x264 encodes on one thread looking at most 10 frames ahead on either engine.
+    expect(finalEncoderKind({ width: 7680, height: 4320, fps: 30 }, "fast", { chip: "amd" })).toBe(
+      "processor-large",
+    );
+    expect(finalEncoderKind({ ...uhd30, fps: 120 }, "fast", { chip: "amd" })).toBe("processor");
+    expect(finalEncoderKind({ ...uhd30, fps: Number.NaN }, "fast", { chip: "amd" })).toBe(
+      "processor",
+    );
+  });
+
+  it("is the processor's large picture exactly above 4096 x 4096 wherever the chip does not encode, and the engine rule reads it as the chip's only for a composite that large (art-daddy/backlog#599)", () => {
+    for (const mode of ["quality", "fast", undefined] as const) {
+      expect(finalEncoderKind({ width: 4096, height: 4096, fps: 30 }, mode)).toBe("processor");
+      expect(finalEncoderKind({ width: 4098, height: 4096, fps: 30 }, mode)).toBe(
+        "processor-large",
+      );
+      expect(finalEncoderKind({ width: 4096, height: 4098, fps: 30 }, mode)).toBe(
+        "processor-large",
+      );
+      expect(finalEncoderKind({ width: 8192, height: 4096, fps: 60 }, mode)).toBe(
+        "processor-large",
+      );
+    }
+    // One minute of one 8K clip at 30 frames a second: one part, a whole rate, one picture at a time.
+    const eightK: RenderWorkload = {
+      width: 7680,
+      height: 4320,
+      fps: 30,
+      durationSeconds: 60,
+      visualClips: 1,
+      captionClips: 0,
+      audioClips: 1,
+      peakVisualLayers: 1,
+      peakMediaLayers: 1,
+    };
+    const composite = { width: 7680, height: 4320 };
+    expect(exceedsOnePass(eightK, composite, "processor-large")).toBe(false);
+    expect(exceedsOnePass(eightK, composite, "processor")).toBe(true);
+    // Never delivered larger than it is drawn, so a composite at or below the bound reads it as the processor's.
+    expect(exceedsOnePass(eightK, { width: 4096, height: 4096 }, "processor-large")).toBe(true);
+    expect(exceedsOnePass(eightK, { width: 3840, height: 2160 }, "processor-large")).toBe(true);
+    // The chip's limits: more clips than one command opens at once, two parts, a rate that is not whole, two pictures at once, five layers.
+    for (const [why, workload] of [
+      ["nine clips", { ...eightK, visualClips: CHIP_ONE_PASS_MAX_CLIPS + 1 }],
+      ["two parts", { ...eightK, durationSeconds: STREAMED_PART_SECONDS + 1 }],
+      ["29.97 frames a second", { ...eightK, fps: 29.97 }],
+      ["two pictures at once", { ...eightK, peakMediaLayers: 2, peakVisualLayers: 2 }],
+      ["five layers", { ...eightK, peakVisualLayers: 5 }],
+    ] as const)
+      expect(exceedsOnePass(workload, composite, "processor-large"), why).toBe(true);
+  });
+
+  it("says the chip exactly where the encoder policy runs the chip, inside the size classes", () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 2, max: 8192 }),
+        fc.integer({ min: 2, max: 8192 }),
+        fc.constantFrom(24, 25, 30, 50, 60, 120),
+        fc.constantFrom("quality", "fast", undefined),
+        fc.constantFrom("amd", "nvidia", "intel", null, undefined),
+        fc.constantFrom("file-sequence-v1", "partition-pipes-v1"),
+        (width, height, fps, mode, chip, engine) => {
+          const output = { width, height, fps };
+          const policy = finalEncoderPolicy(output, engine as never, mode as never, { chip });
+          const kind = finalEncoderKind(output, mode as never, { chip });
+          if (kind === "chip") expect(policy.encoder.startsWith("chip-")).toBe(true);
+          if (!policy.encoder.startsWith("chip-"))
+            expect(kind).toBe(width * height > 4096 * 4096 ? "processor-large" : "processor");
+          if (sizeClassOf(width, height, fps) !== null)
+            expect(kind === "chip").toBe(policy.encoder.startsWith("chip-"));
+        },
+      ),
+      { numRuns: 400 },
+    );
   });
 });
 
@@ -989,11 +1410,28 @@ describe("what the export dialog says before the click", () => {
     ...over,
   });
 
-  it("gives the measured time and file size of an earlier export like this one, and says so by not calling it a guess", () => {
-    expect(estimateForDialog(project, settings, [measuredSample()])).toEqual({
+  // Three of exactly its kind make its time sure (FEW_EXPORTS); with fewer the line a person reads is a rough guess, while the app decides
+  // with the same runs as measurements, as before (review of art-daddy/artdaddy#303, round 2, B2).
+  const three = (sample: ExportCalibration): ExportCalibration[] => [sample, sample, sample];
+
+  it("gives the measured time and file size of earlier exports like this one, and calls the time sure only from three of them", () => {
+    expect(estimateForDialog(project, settings, three(measuredSample()))).toEqual({
       seconds: 150,
       guessed: false,
       finalBytes: 48_000_000,
+      basis: "same-kind",
+    });
+    expect(estimateForDialog(project, settings, [measuredSample()])).toEqual({
+      seconds: 150,
+      guessed: true,
+      finalBytes: 48_000_000,
+      basis: "few-of-kind",
+    });
+    expect(decisionForDialog(project, settings, [measuredSample()])).toEqual({
+      seconds: 150,
+      guessed: false,
+      finalBytes: 48_000_000,
+      basis: "same-kind",
     });
   });
 
@@ -1025,32 +1463,223 @@ describe("what the export dialog says before the click", () => {
   });
 
   it("looks for the measurement of the engine and encoder the planner would choose", () => {
-    // Five layers: the streamed engine, whose final encoder is the two-thread one above 1080p only.
+    // Five layers: the streamed engine, whose final encoder runs on four threads up to DCI 4K (art-daddy/backlog#596).
     const heavy: RenderWorkload = { ...project, peakVisualLayers: 5 };
     const streamed = measuredSample({
       workload: heavy,
       engine: "partition-pipes-v1",
-      encoder: "x264-crf",
+      encoder: "x264-crf-threads4",
       elapsedSeconds: 400,
     });
-    expect(estimateForDialog(heavy, settings, [streamed]).seconds).toBe(400);
+    expect(estimateForDialog(heavy, settings, three(streamed))).toMatchObject({
+      seconds: 400,
+      guessed: false,
+    });
     // A measurement from the other engine is not this export's measurement.
     expect(
       estimateForDialog(heavy, settings, [{ ...streamed, engine: "file-sequence-v1" }]).guessed,
     ).toBe(true);
-    // Above 1080p the streamed engine's encoder is the two-thread one.
+    // Until four threads have run here, the one-thread encoder the streamed engine ran at 1080p before speaks for them (it was never
+    // faster): the app decides with its time as a measurement, and the person reads it as a rough guess from this PC's other exports.
+    const before = three({ ...streamed, encoder: "x264-crf" });
+    expect(decisionForDialog(heavy, settings, before)).toEqual({
+      seconds: 400,
+      guessed: false,
+      finalBytes: 48_000_000,
+      basis: "same-kind",
+    });
+    expect(estimateForDialog(heavy, settings, before)).toEqual({
+      seconds: 400,
+      guessed: true,
+      finalBytes: 48_000_000,
+      basis: "pc-scaled",
+    });
+    // At 4K the streamed engine's encoder is the four-thread one too, and the two-thread one it ran there before speaks for it the same
+    // way; a one-thread run is none the streamed engine made at 4K.
     const big: RenderWorkload = { ...heavy, width: 3840, height: 2160 };
     const bigSample = measuredSample({
       workload: big,
       output: { width: 3840, height: 2160, fps: 30 },
       engine: "partition-pipes-v1",
-      encoder: "x264-crf-threads2",
+      encoder: "x264-crf-threads4",
       elapsedSeconds: 900,
     });
-    expect(estimateForDialog(big, settings, [bigSample]).seconds).toBe(900);
+    expect(estimateForDialog(big, settings, three(bigSample))).toMatchObject({
+      seconds: 900,
+      guessed: false,
+    });
+    const twoThreads = [{ ...bigSample, encoder: "x264-crf-threads2" as const }];
+    expect(decisionForDialog(big, settings, twoThreads)).toMatchObject({
+      seconds: 900,
+      guessed: false,
+    });
+    expect(estimateForDialog(big, settings, twoThreads)).toMatchObject({
+      seconds: 900,
+      guessed: true,
+      basis: "pc-scaled",
+    });
     expect(estimateForDialog(big, settings, [{ ...bigSample, encoder: "x264-crf" }]).guessed).toBe(
       true,
     );
+    expect(decisionForDialog(big, settings, [{ ...bigSample, encoder: "x264-crf" }]).guessed).toBe(
+      true,
+    );
+  });
+
+  it("assumes one pass for a picture above 1440p that the graphics chip encodes, and the streamed engine where the processor does (art-daddy/backlog#474)", () => {
+    // A minute of 4K cuts: one part of the streamed engine.
+    const cut: RenderWorkload = {
+      ...project,
+      width: 3840,
+      height: 2160,
+      durationSeconds: 60,
+      peakVisualLayers: 1,
+      peakMediaLayers: 1,
+    };
+    const output = { width: 3840, height: 2160, fps: 30 };
+    const fast = { ...settings, mode: "fast" } as const;
+    const onePass = measuredSample({
+      workload: cut,
+      output,
+      engine: "file-sequence-v1",
+      encoder: "chip-amd",
+      elapsedSeconds: 45,
+    });
+    const streamed = { ...onePass, engine: "partition-pipes-v1" as const, elapsedSeconds: 110 };
+    expect(
+      estimateForDialog(cut, fast, [streamed, ...three(onePass)], { chip: "amd" }),
+    ).toMatchObject({
+      seconds: 45,
+      guessed: false,
+    });
+    expect(decisionForDialog(cut, fast, [streamed, onePass], { chip: "amd" })).toMatchObject({
+      seconds: 45,
+      guessed: false,
+    });
+    // A measurement of the streamed engine is not this export's measurement any more.
+    expect(estimateForDialog(cut, fast, [streamed], { chip: "amd" }).guessed).toBe(true);
+    // The processor keeps the streamed engine and its four-thread encoder at 4K (art-daddy/backlog#596).
+    const x264 = measuredSample({
+      workload: cut,
+      output,
+      engine: "partition-pipes-v1",
+      encoder: "x264-crf-threads4",
+      elapsedSeconds: 260,
+    });
+    const x264OnePass = {
+      ...x264,
+      engine: "file-sequence-v1" as const,
+      encoder: "x264-crf" as const,
+    };
+    expect(estimateForDialog(cut, settings, [x264OnePass, ...three(x264)])).toMatchObject({
+      seconds: 260,
+      guessed: false,
+    });
+    // Two media layers at once (a crossfade) stream on the chip too.
+    const fade: RenderWorkload = { ...cut, peakMediaLayers: 2, peakVisualLayers: 2 };
+    expect(
+      estimateForDialog(fade, fast, three({ ...streamed, workload: fade }), { chip: "amd" }),
+    ).toMatchObject({ seconds: 110, guessed: false });
+    // A chip named for a picture none of its size classes stands for is the processor's. Above 4096x4096 x264 runs on one thread looking at
+    // most 10 frames ahead on either engine (art-daddy/backlog#599), so an export the streamed engine would draw in one part is drawn in one
+    // command: its measurement is the one read, the chip's first estimate inferred from it.
+    const big: RenderWorkload = { ...cut, width: 7680, height: 4320 };
+    const bigOut = { width: 7680, height: 4320, fps: 30 };
+    const bigX264 = {
+      ...x264OnePass,
+      workload: big,
+      output: bigOut,
+      elapsedSeconds: 700,
+    };
+    expect(estimateForDialog(big, fast, [bigX264], { chip: "amd" })).toMatchObject({
+      seconds: Math.ceil(700 / CHIP_CAUTIOUS_GAIN),
+      guessed: true,
+    });
+    // A measurement of the streamed engine is no measurement of it any more, nor one of the two-thread final it had before that: the app
+    // decides as if this PC had measured nothing, as before, and what a person reads is a guess, the guess from its size at the pace this
+    // PC kept (art-daddy/backlog#366), claiming no file size.
+    for (const other of [
+      { ...bigX264, engine: "partition-pipes-v1" as const },
+      { ...bigX264, engine: "partition-pipes-v1" as const, encoder: "x264-crf-threads2" as const },
+    ]) {
+      expect(decisionForDialog(big, fast, [other], { chip: "amd" })).toEqual(
+        decisionForDialog(big, fast, [], { chip: "amd" }),
+      );
+      expect(estimateForDialog(big, fast, [other], { chip: "amd" })).toMatchObject({
+        guessed: true,
+        basis: "pc-scaled",
+        finalBytes: null,
+      });
+    }
+    // Two minutes of it: the streamed engine draws it in two parts, so it keeps the streamed engine, and its one-thread final's measurement.
+    const bigLong: RenderWorkload = { ...big, durationSeconds: 120 };
+    expect(
+      estimateForDialog(
+        bigLong,
+        fast,
+        [
+          { ...bigX264, workload: bigLong, elapsedSeconds: 300 },
+          { ...bigX264, workload: bigLong, engine: "partition-pipes-v1", elapsedSeconds: 1500 },
+        ],
+        { chip: "amd" },
+      ),
+    ).toMatchObject({ seconds: Math.ceil(1500 / CHIP_CAUTIOUS_GAIN), guessed: true });
+    // Two minutes: the streamed engine draws it in two parts, so the chip does not take it in one pass (one command drawing two parts' sources is
+    // not always their pictures), and the AMD chip draws those parts in segments (exportSegments.ts): the dialog reads segmented runs, not one
+    // pass's and not the streamed engine's (review of #170, S4).
+    const long: RenderWorkload = { ...cut, durationSeconds: 120 };
+    const segmented = {
+      ...onePass,
+      workload: long,
+      engine: "segments-v1" as const,
+      elapsedSeconds: 80,
+    };
+    expect(
+      estimateForDialog(
+        long,
+        fast,
+        [{ ...streamed, workload: long }, { ...onePass, workload: long }, ...three(segmented)],
+        { chip: "amd" },
+      ),
+    ).toMatchObject({ seconds: 80, guessed: false });
+    // With no segmented run on this PC it reads the streamed export it replaces (its time; never one pass's measurement): the app as a
+    // measurement, and the person as a rough guess, as it is another kind of export (review of art-daddy/artdaddy#303, round 2, B2).
+    const replaced = [...three({ ...streamed, workload: long }), { ...onePass, workload: long }];
+    expect(decisionForDialog(long, fast, replaced, { chip: "amd" })).toMatchObject({
+      seconds: 110,
+      guessed: false,
+    });
+    expect(estimateForDialog(long, fast, replaced, { chip: "amd" })).toMatchObject({
+      seconds: 110,
+      guessed: true,
+      basis: "pc-scaled",
+    });
+    expect(
+      estimateForDialog(long, fast, [{ ...onePass, workload: long }], { chip: "amd" }).guessed,
+    ).toBe(true);
+    // On a chip whose joins were not measured (NVIDIA), it keeps the streamed engine: its measurement.
+    expect(
+      estimateForDialog(
+        long,
+        fast,
+        [
+          ...three({ ...streamed, workload: long, encoder: "chip-nvidia" }),
+          { ...onePass, workload: long, encoder: "chip-nvidia" },
+          { ...segmented, encoder: "chip-nvidia" },
+        ],
+        { chip: "nvidia" },
+      ),
+    ).toMatchObject({ seconds: 110, guessed: false });
+    // Nine clips on the chip keep the streamed engine (one command would open every input at once): its measurement, not one pass's.
+    const nine: RenderWorkload = { ...cut, visualClips: CHIP_ONE_PASS_MAX_CLIPS + 1 };
+    expect(
+      estimateForDialog(
+        nine,
+        fast,
+        [...three({ ...streamed, workload: nine }), { ...onePass, workload: nine }],
+        { chip: "amd" },
+      ),
+    ).toMatchObject({ seconds: 110, guessed: false });
   });
 
   it("tells Fast from Full only where there is a chip to run Fast on, and then guesses it cautiously", () => {
@@ -1067,7 +1696,7 @@ describe("what the export dialog says before the click", () => {
       finalBytes: 9_000_000,
     });
     expect(
-      estimateForDialog(project, { ...settings, mode: "fast" }, [measured], { chip: "amd" }),
+      estimateForDialog(project, { ...settings, mode: "fast" }, three(measured), { chip: "amd" }),
     ).toMatchObject({ seconds: 33, guessed: false, finalBytes: 9_000_000 });
     expect(estimateForDialog(project, settings, [measured]).guessed).toBe(true);
     // The faster setting is estimated under its own history too.
@@ -1199,12 +1828,25 @@ describe("what an export is expected to take, as a fact", () => {
       memoryBytes: null,
       temporaryBytes: null,
     };
-    for (const history of [[measured], []]) {
-      const dialog = estimateForDialog(project, settings, history);
-      const admitted = expectationOf(
-        estimateExport(project, output, "medium", "file-sequence-v1", history, "x264-crf"),
-      );
-      expect(admitted).toEqual(dialog);
+    // What the card and the assistant expect is the shown estimate, the dialog's line; what the app decides with is the decision estimate,
+    // the encoder choice's (art-daddy/backlog#366; review of art-daddy/artdaddy#303, F1 and F2).
+    for (const history of [
+      [measured, measured, measured],
+      [measured],
+      [],
+      [{ ...measured, quality: "high" }],
+    ]) {
+      const read = (by: typeof estimateExport) =>
+        by(project, output, "medium", "file-sequence-v1", history, "x264-crf");
+      const { basis, ...dialog } = estimateForDialog(project, settings, history);
+      expect(expectationOf(read(shownEstimate))).toEqual(dialog);
+      // And what the dialog says its time was made from is what the export's estimate was made from.
+      expect(basis).toBe(read(shownEstimate).basis);
+      expect(basis === "same-kind").toBe(!dialog.guessed);
+      expect(expectationOf(read(estimateExport))).toEqual({
+        ...decisionForDialog(project, settings, history),
+        basis: undefined,
+      });
     }
   });
 
@@ -1513,23 +2155,25 @@ describe("outputFps", () => {
   });
 });
 
-// Phase 3, S4: which encoder an export is estimated and recorded under. Today's exports keep today's ids.
+// Phase 3, S4: which encoder an export is estimated and recorded under. Today's exports keep today's ids, except the streamed engine's
+// final x264, whose thread count art-daddy/backlog#596 raised: its id names the count, so its own runs are told apart from the slower ones
+// before it (which speak for it only until it has run: the estimate's tests above).
 describe("the encoder an export runs and is remembered under", () => {
   const phone = { width: 1080, height: 1920 };
   const fourK = { width: 3840, height: 2160 };
 
-  it("is today's, id for id, for every export that uses neither the chip nor the faster setting", () => {
+  it("is today's, id for id, for every one-pass export that uses neither the chip nor the faster setting, and names the streamed engine's four x264 threads", () => {
     expect(finalEncoderPolicy(phone, "file-sequence-v1")).toEqual({
       encoder: "x264-crf",
       threads: null,
     });
     expect(finalEncoderPolicy(phone, "partition-pipes-v1")).toEqual({
-      encoder: "x264-crf",
-      threads: 1,
+      encoder: "x264-crf-threads4",
+      threads: 4,
     });
     expect(finalEncoderPolicy(fourK, "partition-pipes-v1")).toEqual({
-      encoder: "x264-crf-threads2",
-      threads: 2,
+      encoder: "x264-crf-threads4",
+      threads: 4,
     });
     expect(finalEncoderPolicy(fourK, "file-sequence-v1", "quality")).toEqual({
       encoder: "x264-crf",
@@ -1567,9 +2211,318 @@ describe("the encoder an export runs and is remembered under", () => {
       encoder: "x264-fast-threads2",
       threads: 2,
     });
+    // The faster setting keeps the threads it had on the streamed engine where the normal setting runs four (art-daddy/backlog#596).
+    expect(finalEncoderPolicy(phone, "partition-pipes-v1", "quality", { faster: true })).toEqual({
+      encoder: "x264-fast",
+      threads: 1,
+    });
     // The chip wins over the faster setting: they are never combined.
     expect(
       finalEncoderPolicy(phone, "file-sequence-v1", "fast", { chip: "amd", faster: true }).encoder,
     ).toBe("chip-amd");
+  });
+
+  it("is one thread above 4096x4096 on the streamed engine, at either setting, so an 8K export fits a 16 GB PC's memory (art-daddy/backlog#599)", () => {
+    for (const output of [
+      { width: 4098, height: 4096 },
+      { width: 6144, height: 3456 },
+      { width: 7680, height: 4320 },
+      { width: 8192, height: 4096 },
+    ]) {
+      const what = `${output.width}x${output.height}`;
+      expect(finalEncoderPolicy(output, "partition-pipes-v1"), what).toEqual({
+        encoder: "x264-crf",
+        threads: 1,
+      });
+      expect(
+        finalEncoderPolicy(output, "partition-pipes-v1", "quality", { faster: true }),
+        what,
+      ).toEqual({ encoder: "x264-fast", threads: 1 });
+      // The standard engine never set the thread count, and does not now.
+      expect(finalEncoderPolicy(output, "file-sequence-v1"), what).toEqual({
+        encoder: "x264-crf",
+        threads: null,
+      });
+    }
+    // Up to 4096x4096 (every canvas up to 5K) the streamed engine keeps its two threads in a frugal build, and at the normal setting above
+    // DCI 4K (up to DCI 4K the normal setting runs four, art-daddy/backlog#596).
+    for (const output of [fourK, { width: 5120, height: 2880 }, { width: 4096, height: 4096 }]) {
+      const what = `${output.width}x${output.height}`;
+      expect(
+        finalEncoderPolicy(output, "partition-pipes-v1", "quality", { frugal: true }),
+        what,
+      ).toEqual({ encoder: "x264-crf-threads2", threads: 2 });
+      expect(finalEncoderPolicy(output, "partition-pipes-v1"), what).toEqual(
+        output.width * output.height <= 4096 * 2160
+          ? { encoder: "x264-crf-threads4", threads: 4 }
+          : { encoder: "x264-crf-threads2", threads: 2 },
+      );
+    }
+  });
+});
+
+// art-daddy/backlog#596. The streamed engine's final x264 ran on one thread up to 1080p and on two above it, while the PCs it runs on (no chip
+// that encodes) had more to give. The normal setting runs four up to DCI 4K. Its frugal build (exportRestart.ts, the row `extra_memory`) keeps
+// the counts it had, so a stop for memory starts again on today's command, and so does the faster setting, which four threads made no faster
+// where it was measured (x264 veryfast spends little of an export's time). Above DCI 4K nothing was measured, and the count stays: two, and one
+// above 4096x4096 since art-daddy/backlog#599.
+describe("the streamed engine's final x264 thread count (art-daddy/backlog#596)", () => {
+  const streamed = "partition-pipes-v1" as const;
+  /** [width, height, threads, threads before]: written from the rule, not read from exportOptions.ts. "Before" is the count it ran before
+   *  art-daddy/backlog#596 (one above 4096x4096 since art-daddy/backlog#599): what a frugal build and the faster setting run. */
+  const SIZES: [number, number, 1 | 2 | 4, 1 | 2][] = [
+    [62, 62, 4, 1],
+    [1280, 720, 4, 1],
+    [720, 1280, 4, 1],
+    [1080, 1920, 4, 1],
+    [1920, 1080, 4, 1],
+    [1920, 1082, 4, 2],
+    [2560, 1440, 4, 2],
+    [3840, 2160, 4, 2],
+    [2160, 3840, 4, 2],
+    [4096, 2160, 4, 2],
+    [4098, 2160, 2, 2],
+    [5120, 2880, 2, 2],
+    [4096, 4096, 2, 2],
+    [4098, 4096, 1, 1],
+    [7680, 4320, 1, 1],
+  ];
+  const idOf = (faster: boolean, threads: number) =>
+    `${faster ? "x264-fast" : "x264-crf"}${threads === 1 ? "" : `-threads${threads}`}`;
+
+  it("is four up to DCI 4K and the count it had before above it; the frugal build and the faster setting keep that count: one up to 1080p, two above and one above 4096x4096", () => {
+    for (const [width, height, threads, before] of SIZES)
+      for (const faster of [false, true]) {
+        const what = `${width}x${height}${faster ? ", faster" : ""}`;
+        const picture = { width, height };
+        const normal = faster ? before : threads;
+        expect(finalEncoderPolicy(picture, streamed, "quality", { faster }), what).toEqual({
+          encoder: idOf(faster, normal),
+          threads: normal,
+        });
+        expect(
+          finalEncoderPolicy(picture, streamed, "quality", { faster, frugal: true }),
+          `${what}, frugal`,
+        ).toEqual({ encoder: idOf(faster, before), threads: before });
+        // Fast with no chip to run on is the processor's, exactly as Full is.
+        expect(finalEncoderPolicy(picture, streamed, "fast", { faster }), what).toEqual(
+          finalEncoderPolicy(picture, streamed, "quality", { faster }),
+        );
+      }
+  });
+
+  it("leaves the one-pass engine's count to ffmpeg and the chip's what it was, frugal or not", () => {
+    for (const [width, height] of SIZES)
+      for (const frugal of [false, true]) {
+        const what = `${width}x${height}${frugal ? ", frugal" : ""}`;
+        const picture = { width, height };
+        expect(
+          finalEncoderPolicy(picture, "file-sequence-v1", "quality", { frugal }),
+          what,
+        ).toEqual({ encoder: "x264-crf", threads: null });
+        expect(
+          finalEncoderPolicy(picture, streamed, "fast", { chip: "nvidia", frugal }),
+          what,
+        ).toEqual({ encoder: "chip-nvidia", threads: 1 });
+        expect(
+          finalEncoderPolicy(picture, "file-sequence-v1", "fast", { chip: "amd", frugal }),
+          what,
+        ).toEqual({ encoder: "chip-amd", threads: null });
+      }
+  });
+
+  it("never runs more threads frugal than not nor more than four, gives the faster setting the count it had before, and names the count it runs in its id (property)", () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 1, max: 8192 }),
+        fc.integer({ min: 1, max: 8192 }),
+        fc.constantFrom("quality" as const, "fast" as const),
+        fc.constantFrom(null, "amd" as const, "nvidia" as const, "intel" as const),
+        fc.boolean(),
+        fc.constantFrom("file-sequence-v1" as const, streamed),
+        (width, height, mode, chip, faster, engine) => {
+          const picture = { width, height };
+          const normal = finalEncoderPolicy(picture, engine, mode, { chip, faster });
+          const frugal = finalEncoderPolicy(picture, engine, mode, { chip, faster, frugal: true });
+          if (engine !== streamed) {
+            expect(normal.threads).toBeNull();
+            expect(frugal).toEqual(normal);
+            return;
+          }
+          if (mode === "fast" && chip !== null) {
+            expect(normal).toEqual({ encoder: `chip-${chip}`, threads: 1 });
+            expect(frugal).toEqual(normal);
+            return;
+          }
+          const pixels = width * height;
+          const before = pixels <= 1920 * 1080 || pixels > 4096 * 4096 ? 1 : 2;
+          expect(normal.threads).toBe(faster ? before : pixels <= 4096 * 2160 ? 4 : before);
+          expect(frugal.threads).toBe(before);
+          expect(frugal.threads!).toBeLessThanOrEqual(normal.threads!);
+          for (const { encoder, threads } of [normal, frugal])
+            expect(encoder).toBe(idOf(faster, threads!));
+        },
+      ),
+      { numRuns: 500 },
+    );
+  });
+
+  it("says a run's id is the four threads exactly where its final x264 runs more threads than its frugal build, which a memory stop starts again on (property)", () => {
+    let more = 0;
+    const idSaysSo = (
+      width: number,
+      height: number,
+      mode: "quality" | "fast",
+      chip: "amd" | "nvidia" | "intel" | null,
+      faster: boolean,
+      engine: "file-sequence-v1" | typeof streamed,
+    ) => {
+      const picture = { width, height };
+      const normal = finalEncoderPolicy(picture, engine, mode, { chip, faster });
+      const frugal = finalEncoderPolicy(picture, engine, mode, { chip, faster, frugal: true });
+      const extra = (normal.threads ?? 0) > (frugal.threads ?? 0);
+      if (extra) more++;
+      expect(runsExtraThreads(normal.encoder), `${width}x${height}`).toBe(extra);
+      // a frugal build is never the four threads: its stop has nothing leaner to start again on
+      expect(runsExtraThreads(frugal.encoder)).toBe(false);
+    };
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 1, max: 8192 }),
+        fc.integer({ min: 1, max: 8192 }),
+        fc.constantFrom("quality" as const, "fast" as const),
+        fc.constantFrom(null, "amd" as const, "nvidia" as const, "intel" as const),
+        fc.boolean(),
+        fc.constantFrom("file-sequence-v1" as const, streamed),
+        idSaysSo,
+      ),
+      { numRuns: 800 },
+    );
+    // Only some of the runs above are on more threads, now and then 50 or fewer: every run below is.
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 1, max: 4096 }),
+        fc.integer({ min: 1, max: 2160 }),
+        fc.constantFrom("quality" as const, "fast" as const),
+        fc.constant(null),
+        fc.constant(false),
+        fc.constant(streamed),
+        idSaysSo,
+      ),
+      { numRuns: 100 },
+    );
+    expect(more, "runs on more threads than their frugal build were drawn").toBeGreaterThan(50);
+    for (const encoder of ENCODER_IDS)
+      expect(runsExtraThreads(encoder), encoder).toBe(encoder === "x264-crf-threads4");
+    expect(runsExtraThreads(undefined)).toBe(false);
+    expect(runsExtraThreads(null)).toBe(false);
+  });
+});
+
+describe("a long export drawn in segments reads its own runs (review of #170, S4)", () => {
+  const workload: RenderWorkload = {
+    width: 3840,
+    height: 2160,
+    fps: 30,
+    durationSeconds: 120,
+    visualClips: 6,
+    captionClips: 0,
+    audioClips: 1,
+    peakVisualLayers: 1,
+    peakMediaLayers: 1,
+  };
+  const output = { width: 3840, height: 2160, fps: 30 };
+  const run = (
+    engine: CalibrationEngine,
+    over: Partial<ExportCalibration> = {},
+  ): ExportCalibration => ({
+    workload,
+    output,
+    quality: "medium",
+    engine,
+    encoder: "chip-amd",
+    revision: EXPORT_SPEED_REVISION,
+    elapsedSeconds: 100,
+    finalBytes: 100_000_000,
+    memoryBytes: 2_000_000_000,
+    temporaryBytes: 500_000_000,
+    ...over,
+  });
+
+  it("reads its own run's time, file and memory once it has one, and no other population's", () => {
+    const own = run("segments-v1", {
+      elapsedSeconds: 60,
+      finalBytes: 90_000_000,
+      memoryBytes: 3e9,
+    });
+    const history = [
+      run("partition-pipes-v1"),
+      run("file-sequence-v1", { elapsedSeconds: 40 }),
+      own,
+    ];
+    expect(
+      estimateExport(workload, output, "medium", "segments-v1", history, "chip-amd"),
+    ).toMatchObject({
+      seconds: 60,
+      finalBytes: 90_000_000,
+      memoryBytes: 3e9,
+    });
+    expect(
+      peakSamples(workload, output, "medium", "segments-v1", history, "chip-amd").map(
+        (peak) => peak.bytes,
+      ),
+    ).toEqual([3e9]);
+  });
+
+  it("until it has one, the streamed export's time and file, and no memory: another population's peak never speaks for its segments", () => {
+    const history = [
+      run("partition-pipes-v1"),
+      run("file-sequence-v1", { elapsedSeconds: 40, memoryBytes: 1e9 }),
+      run("partition-pipes-v1", {
+        settings: "extra_memory",
+        stopped: true,
+        elapsedSeconds: 0,
+        finalBytes: 0,
+      }),
+    ];
+    const estimate = estimateExport(workload, output, "medium", "segments-v1", history, "chip-amd");
+    expect(estimate).toMatchObject({
+      seconds: 100,
+      finalBytes: 100_000_000,
+      memoryBytes: null,
+      temporaryBytes: null,
+    });
+    expect(estimate.secondsGuessed).toBeUndefined();
+    expect(peakSamples(workload, output, "medium", "segments-v1", history, "chip-amd")).toEqual([]);
+    expect(
+      extraMemoryPeaks(workload, output, "medium", "segments-v1", history, "chip-amd"),
+    ).toEqual([]);
+    // With nothing of the streamed export either, the guess every unmeasured chip export gets.
+    expect(
+      estimateExport(workload, output, "medium", "segments-v1", [], "chip-amd").secondsGuessed,
+    ).toBe(true);
+  });
+
+  it("until it has one, with only the processor's streamed run of it, the chip's first time is inferred as the streamed export's is: from the two-thread final's run (art-daddy/backlog#599)", () => {
+    // The processor (x264) has run this 4K export streamed, its final on two threads; nothing has run on the chip.
+    const processor = run("partition-pipes-v1", {
+      encoder: "x264-crf-threads2",
+      elapsedSeconds: 300,
+    });
+    const segmented = estimateExport(
+      workload,
+      output,
+      "medium",
+      "segments-v1",
+      [processor],
+      "chip-amd",
+    );
+    expect(segmented).toEqual(
+      estimateExport(workload, output, "medium", "partition-pipes-v1", [processor], "chip-amd"),
+    );
+    expect(segmented).toMatchObject({
+      seconds: Math.ceil(300 / CHIP_CAUTIOUS_GAIN),
+      secondsGuessed: true,
+    });
   });
 });

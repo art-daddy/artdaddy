@@ -5,9 +5,11 @@ import {
   activateChatProject,
   deactivateChatProject,
   isChatExecutionCurrent,
+  noteChatProjectHolders,
   quiesceChatProject,
   resumeChatProject,
   saveProjectSessionNow,
+  sealChatProject,
   whenChatQuiescent,
 } from "../store/chat";
 import { activateEditorProject, deactivateEditorProject, useEditor } from "../store/editor";
@@ -30,20 +32,24 @@ import { ProjectDocumentRegistry } from "./ProjectDocumentRegistry";
 import { setOpenDocumentResolver } from "./openDocuments";
 import type { ProjectId } from "./types";
 
-/** Warn when another machine already has this project open, then claim it, then clear what a
- *  writer that died left in it (projectTemps.ts: a crash skips the close that would have). The
- *  sweep goes after the claim and only when nobody else held the project: the claim replaces
- *  another machine's lock, after which nothing here could tell its writers were there. Best-effort
- *  and never blocks the open: a project on a shared drive is the only way the lock fires, and the
- *  answer to a stale lock has to be "you can still work". */
+/** Warn when another machine already has this project open (and tell the chat whether one does),
+ *  then claim it, then clear what a writer that died left in it (projectTemps.ts: a crash skips
+ *  the close that would have). The sweep goes after the claim and only when nobody else held the
+ *  project: the claim replaces another machine's lock, after which nothing here could tell its
+ *  writers were there. Best-effort and never blocks the open: a project on a shared drive is the
+ *  only way the lock fires, and the answer to a stale lock has to be "you can still work". */
 async function noteAndClaimProjectLock(id: ProjectId): Promise<void> {
   let store: Awaited<ReturnType<typeof storeForProject>> | null = null;
   let held: Awaited<ReturnType<typeof foreignProjectLock>> = null;
+  // Until the lock reads free, another copy may hold the project, and a reopened turn keeps to the generic line even
+  // where its note is sealed (store/chat.ts noteHolders). The lock never proves a note; it only holds one back.
+  let heldElsewhere = true;
   try {
     store = await storeForProject(id);
     if (!store) return;
     const fs = store.fsForProjectRegistry();
     held = await foreignProjectLock(fs, store.projectDir);
+    heldElsewhere = held !== null;
     if (held)
       useProjectNotice
         .getState()
@@ -53,6 +59,12 @@ async function noteAndClaimProjectLock(id: ProjectId): Promise<void> {
     await claimProjectLock(fs, store.projectDir);
   } catch (e) {
     captureError(e, { scope: "project.open.lock" });
+  } finally {
+    try {
+      noteChatProjectHolders(id, heldElsewhere);
+    } catch (e) {
+      captureError(e, { scope: "project.open.chat" });
+    }
   }
   if (!store || held) return;
   try {
@@ -91,6 +103,16 @@ export function makeProjectChildren(id: ProjectId): ProjectChildren {
       return saveProjectSessionNow(id);
     },
     dispose: async () => {
+      // The close is committed (a confirmed save, or Discard): a card it put down can never be answered now. Where
+      // the close's own save of the chat was confirmed, the chat seals its note, so the reopened turn may say what was
+      // waiting (store/chat.ts sealChatProject); after a Discard it does not. Before the lock is let go, so the write
+      // cannot land on a chat another copy has opened since. Best-effort: unsealed, the reopened turn says only that it
+      // was cut short.
+      try {
+        await sealChatProject(id);
+      } catch (e) {
+        captureError(e, { scope: "project.dispose.chat-note" });
+      }
       // Release BEFORE teardown: dispose is guaranteed to run, and a lock left behind makes
       // the next open of a Dropbox project warn about a session that ended cleanly.
       try {

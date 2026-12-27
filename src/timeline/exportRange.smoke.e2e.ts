@@ -390,7 +390,7 @@ beforeAll(async () => {
   );
   src.stereo = path.join(dir, "stereo.wav");
   await wav("stereo.wav", `aevalsrc=0.10*sin(2*PI*440*t)|0.08*sin(2*PI*880*t):s=${RATE}:d=14`);
-});
+}, 180_000);
 
 afterAll(async () => {
   __setExportConfirmationForTests(null);
@@ -451,7 +451,7 @@ describe("streaming delivery settings conformance", () => {
       "-",
     ]);
     expect(referencePixels.length).toBe((3840 * 2160 * 3) / 2);
-  });
+  }, 180_000);
 
   afterAll(() => {
     if (qualityOutcomes.size === (schema.properties.quality.enum as string[]).length) {
@@ -590,7 +590,7 @@ describe("streaming caption preset conformance", () => {
       plain.frames.every((frame) => frame.equals(plain.frames[0])),
       "caption motion control must actually be static",
     ).toBe(true);
-  });
+  }, 180_000);
 
   afterAll(() => {
     if (stylePictures.size > 1)
@@ -689,7 +689,29 @@ describe("streaming caption preset conformance", () => {
   );
 });
 
+/** The effect and authored-animation catalogs render two or three times a case: with ffmpeg here, and once streamed through the native program, whose own
+ *  wait for a render to end (ARTDADDY_QA_RENDER_WAIT_MS, two minutes by default) is CATALOG_RENDER_WAIT_MS while they run. In the release lanes of 0.30.0
+ *  to 0.32.1 their cases took 6-111 s (7-42 s on average), and two ran past 180 s on a busy PC (0.30.0 'video'/'motion', 0.31.0 'scale'/''/'linear';
+ *  art-daddy/backlog#402). Both waits are the harness's, long enough that only a hang reaches them, and the native one ends first, so a hung render is
+ *  reported with the progress it reached. */
+const CATALOG_RENDER_WAIT_MS = 5 * 60_000;
+const CATALOG_CASE_MS = 2 * CATALOG_RENDER_WAIT_MS;
+
+/** Gives the native program CATALOG_RENDER_WAIT_MS while the describe that calls this runs (exportFast.smoke.e2e.ts sets its own the same way). */
+function catalogRenderWait(): void {
+  let before: string | undefined;
+  beforeAll(() => {
+    before = process.env.ARTDADDY_QA_RENDER_WAIT_MS;
+    process.env.ARTDADDY_QA_RENDER_WAIT_MS = String(CATALOG_RENDER_WAIT_MS);
+  });
+  afterAll(() => {
+    if (before === undefined) delete process.env.ARTDADDY_QA_RENDER_WAIT_MS;
+    else process.env.ARTDADDY_QA_RENDER_WAIT_MS = before;
+  });
+}
+
 describe("streaming effect catalog conformance", () => {
+  catalogRenderWait();
   const cases = (["video", "audio"] as const).flatMap((kind) =>
     typesFor(kind).map((type) => ({ kind, type })),
   );
@@ -740,7 +762,7 @@ describe("streaming effect catalog conformance", () => {
       topBand(plain.frames[0]).equals(topBand(plain.frames[2])),
       "visible background control is inert",
     ).toBe(false);
-  });
+  }, 180_000);
 
   it.each(cases)(
     "$kind/$type preserves actual frames and floating stereo across partitions",
@@ -841,7 +863,7 @@ describe("streaming effect catalog conformance", () => {
       if (kind === "video") expect(visualChange, `${type} emitted no changed pixels`).toBe(true);
       else expect(reference.pcm.equals(plain.pcm), `${type} emitted no changed sound`).toBe(false);
     },
-    180_000,
+    CATALOG_CASE_MS,
   );
 });
 
@@ -867,7 +889,7 @@ describe("streaming transition conformance", () => {
     hardCut = await decoded(
       await renderLossless(make(), "transition-hard-cut", {}, false, "pcm_s16le"),
     );
-  });
+  }, 180_000);
 
   it("preserves the complete unquantized audio oracle before integer codec conversion", async () => {
     const referenceFile = await renderLossless(
@@ -1116,7 +1138,7 @@ describe("streaming colour catalog conformance", () => {
       await renderLossless(make({}), "colour-neutral", {}, false, "pcm_f64le"),
       "f64le",
     );
-  });
+  }, 180_000);
 
   it.each(parameters)(
     "$key preserves actual colour pixels across native partitions",
@@ -1322,6 +1344,7 @@ describe("streaming colour catalog conformance", () => {
 });
 
 describe("streaming authored animation conformance", () => {
+  catalogRenderWait();
   const schema = paramSchema("set_keyframes")!;
   const properties = (schema.properties!.property as { enum: string[] }).enum;
   const easings = (schema.properties!.keyframes.items!.properties!.ease as { enum: string[] }).enum;
@@ -1346,7 +1369,7 @@ describe("streaming authored animation conformance", () => {
     videoRef = await libRef(authoredContext, src.a, "video");
     otherVideoRef = await libRef(authoredContext, src.b, "video");
     audioRef = await libRef(authoredContext, src.stereo, "audio");
-  });
+  }, 180_000);
   afterAll(async () => {
     await resetE2EDocuments();
   });
@@ -1511,7 +1534,7 @@ describe("streaming authored animation conformance", () => {
         ).toBe(false);
       }
     },
-    180_000,
+    CATALOG_CASE_MS,
   );
 });
 
@@ -1986,7 +2009,7 @@ describe("a clip exported on its own is the whole export over its span", () => {
     expect(await resolveClipSources(ctx, tl), "nothing unresolved").toEqual([]);
     whole = await decoded(await renderLossless(tl, "whole"));
     expect(whole.frames.length).toBe(390);
-  });
+  }, 180_000);
 
   it("the span of a clip that opens on a crossfade, under a caption and a sticker", async () => {
     await expectSpanOfWhole(whole, tl, 150, 300, "clipB");

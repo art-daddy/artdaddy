@@ -10,13 +10,19 @@
 //
 // An order is never given up on the app's own authority. A dropped connection, an unreachable server, a lapsed sign-in all mean
 // "ask again later", because the order goes on without us; only the server's verdict (failed, expired, not found) ends the wait.
+//
+// It is also asked about, collected and confirmed only for the account that placed it (`work`, ./sessionGate.ts). With another
+// account signed in nothing about it is sent (`OrderOwnerAwayError`), and whoever waits for it leaves it for its owner.
 import { ArtDaddyError } from "../lib/errors";
 import { ClientUpdateRequiredError } from "../update/updater";
 import { fetchCompatibleClient } from "../update/compatibility";
 import { authedFetch, notifyAuthFailure } from "./auth";
 import { apiBase } from "./config";
-import { RateLimitError } from "./http";
-import { CreditLimitError } from "./usage";
+import { creditWallWords } from "./creditWall";
+import { RateLimitError, SessionExpiredError } from "./http";
+import { identityEpoch } from "./identity";
+import { owned, transferFetch, workNow, type Work } from "./sessionGate";
+import { balanceSeqOf, CreditLimitError } from "./usage";
 
 /** The numbers the server accepts: the same rule as its `ORDER_ID`. */
 export const ORDER_ID = /^[A-Za-z0-9_-]{16,64}$/;
@@ -32,13 +38,15 @@ export interface OrderResultLink {
 }
 
 /** What the server says about the balance when it refused an order for lack of credit: the credit amounts and which pool ran out,
- *  exactly as the live call's 402 carries them. Only finite, non-negative numbers and a known scope are ever kept. */
+ *  exactly as the live call's 402 carries them, with the server's number on that verdict (`balance_seq`, ./usage.ts). Only finite,
+ *  non-negative numbers and a known scope are ever kept. */
 export interface CreditRefusalDetail {
   scope?: "user" | "global";
   used?: number;
   limit?: number;
   requested?: number;
   remaining?: number;
+  balance_seq?: number;
 }
 
 export interface OrderFailure {
@@ -56,6 +64,8 @@ export interface OrderView {
   updated_at: number;
   result?: OrderResultLink;
   charged_credits?: number;
+  /** Delivered while its bill is not settled yet: `charged_credits` is only what has been booked so far. */
+  bill_pending?: true;
   error?: OrderFailure;
 }
 
@@ -140,6 +150,19 @@ export class OrderWaitSuspended extends ArtDaddyError {
   }
 }
 
+/** The account this order belongs to is not the one signed in now, so nothing about it was sent. The order goes on without us,
+ *  and is asked about again once that account is back. */
+export class OrderOwnerAwayError extends ArtDaddyError {
+  readonly code = "order_owner_away";
+  readonly expected = true;
+  constructor() {
+    super(
+      "The account that asked for this is no longer signed in, so its result was not collected.",
+    );
+    this.name = "OrderOwnerAwayError";
+  }
+}
+
 /** The finished result could not be read as a result: what the server holds is broken, so asking again cannot help. */
 export class OrderResultUnreadableError extends ArtDaddyError {
   readonly code = "order_result_unreadable";
@@ -161,7 +184,8 @@ export class OrderResultUnavailableError extends Error {
 
 /** The server's own word on an order: the only things that end a job once the server has taken the order. Anything else that goes
  *  wrong afterwards (a dropped connection, a link that ran out, a full disk) is the app's own trouble, and the result, which has
- *  been charged for, is still there to be collected. The rate and credit limits are verdicts too, as the tools translate them. */
+ *  been charged for, is still there to be collected. The rate and credit limits are verdicts too, as the tools translate them; a
+ *  refusal for credits is the credit wall wherever the app hears it (failedOrder). */
 export function isOrderVerdict(e: unknown): boolean {
   return (
     e instanceof OrderFailedError ||
@@ -212,6 +236,7 @@ export const orderPolling = {
 export function __resetOrderPolling(): void {
   orderPolling.sleep = abortableSleep;
   accepted.clear();
+  delivered.clear();
 }
 
 /** How long to wait before asking about a still-running order again (``attempt`` counts the answers so far): quick at first,
@@ -248,7 +273,8 @@ const isString = (v: unknown): v is string => typeof v === "string";
 
 const CREDIT_NUMBERS = ["used", "limit", "requested", "remaining"] as const;
 
-/** The numbers of a credit refusal, or nothing when there is nothing usable in what the server sent. */
+/** The numbers of a credit refusal, or nothing when there is nothing usable in what the server sent. The server's number on the
+ *  verdict is kept with them, never alone: by itself it says nothing about the balance. */
 function parseCreditDetail(raw: unknown): CreditRefusalDetail | undefined {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
   const r = raw as Record<string, unknown>;
@@ -258,7 +284,10 @@ function parseCreditDetail(raw: unknown): CreditRefusalDetail | undefined {
     if (isNumber(value) && value >= 0) detail[key] = value;
   }
   if (r.scope === "user" || r.scope === "global") detail.scope = r.scope;
-  return Object.keys(detail).length > 0 ? detail : undefined;
+  if (Object.keys(detail).length === 0) return undefined;
+  const seq = balanceSeqOf(r);
+  if (seq !== null) detail.balance_seq = seq;
+  return detail;
 }
 
 /** An order as the server says it, or an error when what came back is not one. */
@@ -310,6 +339,7 @@ export function parseOrderView(raw: unknown): OrderView {
       ...(detail ? { detail } : {}),
     };
   }
+  if (view.charged_credits !== undefined && o.bill_pending === true) view.bill_pending = true;
   return view;
 }
 
@@ -318,14 +348,21 @@ function orderUrl(orderId: string, suffix = ""): string {
 }
 
 /** Where an order stands, right now. */
-export async function getOrder(orderId: string, signal?: AbortSignal): Promise<OrderView> {
+export async function getOrder(
+  orderId: string,
+  signal?: AbortSignal,
+  work: Work | undefined = workNow(),
+): Promise<OrderView> {
   let res: Response;
   try {
-    res = await authedFetch(orderUrl(orderId), { method: "GET" }, (u, i) =>
-      fetchCompatibleClient(u, { ...i, signal }),
+    res = await authedFetch(
+      orderUrl(orderId),
+      owned(work, { method: "GET", signal }),
+      fetchCompatibleClient,
     );
   } catch (e) {
     if (e instanceof ClientUpdateRequiredError || signal?.aborted) throw e;
+    if (work && e instanceof SessionExpiredError) throw new OrderOwnerAwayError();
     throw new OrderUnreachableError(e instanceof Error ? e.message : String(e), "server");
   }
   if (res.status === 426) throw new ClientUpdateRequiredError();
@@ -354,7 +391,23 @@ export async function getOrder(orderId: string, signal?: AbortSignal): Promise<O
   } catch {
     throw unreadable();
   }
-  return parseOrderView(body);
+  const view = parseOrderView(body);
+  if (view.charged_credits !== undefined)
+    delivered.set(view.order_id, view.bill_pending ? null : view.charged_credits);
+  return view;
+}
+
+/** What each order the app has seen delivered (ready, collected or expired) was charged: its credits, or null while the
+ *  server says its bill is not settled yet. Every answer about an order passes through `getOrder`, so this is the server's
+ *  own figure, never an estimate. */
+const delivered = new Map<string, number | null>();
+
+/** The charge the server reported for an order the app saw delivered, taken from the record so it is read once; undefined
+ *  when the app never saw it delivered. */
+export function takeDeliveredCharge(orderId: string): number | null | undefined {
+  const charge = delivered.get(orderId);
+  delivered.delete(orderId);
+  return charge;
 }
 
 /** Whether a 404 is the server saying, in its own words, that it has no such order. */
@@ -369,13 +422,18 @@ async function isOrderNotFoundAnswer(res: Response): Promise<boolean> {
 
 /** Ask about an order until the server answers, however long that takes: an unreachable server or a dropped connection is waited
  *  out with a growing pause, and a lapsed session asks the person to sign in once and is then asked again every so often. Throws
- *  only what means something about the order (`OrderNotFoundError`) or the build (`OrderWaitSuspended`). */
-async function askUntilAnswered(orderId: string, signal?: AbortSignal): Promise<OrderView> {
+ *  only what means something about the order (`OrderNotFoundError`), its owner (`OrderOwnerAwayError`) or the build
+ *  (`OrderWaitSuspended`). */
+async function askUntilAnswered(
+  orderId: string,
+  signal: AbortSignal | undefined,
+  work: Work | undefined,
+): Promise<OrderView> {
   let failures = 0;
   let toldToSignIn = false;
   for (;;) {
     try {
-      return await getOrder(orderId, signal);
+      return await getOrder(orderId, signal, work);
     } catch (e) {
       if (e instanceof ClientUpdateRequiredError) throw new OrderWaitSuspended();
       if (!(e instanceof OrderUnreachableError)) throw e;
@@ -397,42 +455,72 @@ async function askUntilAnswered(orderId: string, signal?: AbortSignal): Promise<
  *  may only have been slow, and an order that appears later would be paid for with nobody waiting for it. */
 export const LOST_SUBMIT_GRACE_MS = 5000;
 
+/** `askUntilAnswered` for an order whose submit may still be on its way to the server: a first "no such order" is no verdict,
+ *  and is believed only when a second ask, a little later, says it again. */
+async function askPastGrace(
+  orderId: string,
+  signal: AbortSignal | undefined,
+  work: Work | undefined,
+): Promise<OrderView> {
+  try {
+    return await askUntilAnswered(orderId, signal, work);
+  } catch (e) {
+    if (!(e instanceof OrderNotFoundError)) throw e;
+  }
+  await orderPolling.sleep(LOST_SUBMIT_GRACE_MS, signal);
+  return askUntilAnswered(orderId, signal, work);
+}
+
 /** Whether the server has this order, asking until it can say. For a submit whose answer was lost: the order exists if the
  *  request got there, and sending it again would be a second attempt at something that may already be running. Not having it is
  *  said only after one more ask, a little later, because the request may still have been on its way. */
-export async function orderKnownToServer(orderId: string, signal?: AbortSignal): Promise<boolean> {
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      await askUntilAnswered(orderId, signal);
-      return true;
-    } catch (e) {
-      if (!(e instanceof OrderNotFoundError)) throw e;
-      if (attempt > 0) return false;
-      await orderPolling.sleep(LOST_SUBMIT_GRACE_MS, signal);
-    }
+export async function orderKnownToServer(
+  orderId: string,
+  signal?: AbortSignal,
+  work: Work | undefined = workNow(),
+): Promise<boolean> {
+  try {
+    await askPastGrace(orderId, signal, work);
+    return true;
+  } catch (e) {
+    if (e instanceof OrderNotFoundError) return false;
+    throw e;
   }
 }
 
-/** Wait for an order to be ready and give it back. Throws the server's verdict if it failed, expired or was already collected,
- *  or `OrderNotFoundError`; throws `OrderWaitSuspended` when this build may no longer ask. Otherwise it keeps asking: nothing
- *  that only means the server is out of reach ends it. */
+/** The error a failed order ends with. A refusal for credits heard for an order the app took over (after a restart, or from a
+ *  call whose answer never came in time) or after its result was ready is the credit wall's words, so no caller can show the
+ *  agent the server's bare words, which name no way to more credits (art-daddy/backlog#848); the balance takes it only when the
+ *  server numbered it above the verdict shown, for the identity it was heard for (`heardUnder`; ./creditWall.ts
+ *  creditWallWords). Heard `live`, for the call this run sent and waits on, the server's failure is given as it is: that caller
+ *  reads a refusal for credits itself, into the balance, as it always has (./ai.ts). A refusal with nothing usable in it, and
+ *  any other failure, is the server's own. */
+function failedOrder(error: OrderFailure, live: boolean, heardUnder: number): Error {
+  if (!live && error.code === "credit_limit_reached" && error.detail)
+    return creditWallWords(error.detail, heardUnder);
+  return new OrderFailedError(error.message, error.code, error.retryable, error.detail);
+}
+
+/** Wait for an order to be ready and give it back. Throws the server's verdict if it failed (see failedOrder), expired or was
+ *  already collected, or `OrderNotFoundError`; throws `OrderWaitSuspended` when this build may no longer ask, and
+ *  `OrderOwnerAwayError` when the account it is waited for is not the one signed in. Otherwise it keeps asking: nothing that only
+ *  means the server is out of reach ends it. `live` is for the call this run sent (./ai.ts). `work` is whose order it is, by
+ *  default whoever is signed in when the wait begins. `mayStillArrive` is for an order the server may never have said it has:
+ *  its first "no such order" is asked again after LOST_SUBMIT_GRACE_MS, as for a lost submit. */
 export async function waitForOrder(
   orderId: string,
-  opts: { signal?: AbortSignal } = {},
+  opts: { signal?: AbortSignal; live?: boolean; work?: Work; mayStillArrive?: boolean } = {},
 ): Promise<ReadyOrder> {
-  const { signal } = opts;
+  const { signal, live = false, work = workNow(), mayStillArrive = false } = opts;
   for (let answers = 0; ; answers += 1) {
-    const view = await askUntilAnswered(orderId, signal);
+    const heardUnder = identityEpoch();
+    const ask = mayStillArrive && answers === 0 ? askPastGrace : askUntilAnswered;
+    const view = await ask(orderId, signal, work);
     switch (view.state) {
       case "ready":
         return view as ReadyOrder;
       case "failed":
-        throw new OrderFailedError(
-          view.error!.message,
-          view.error!.code,
-          view.error!.retryable,
-          view.error!.detail,
-        );
+        throw failedOrder(view.error!, live, heardUnder);
       case "expired":
         throw new OrderExpiredError();
       case "collected":
@@ -457,13 +545,19 @@ type Attempt =
   | { kind: "refused"; status: number };
 
 /** One try at the private link. The link carries its own permission, so no account token goes to it; and the build compatibility
- *  gate, which guards calls to our own server, does not apply to reading a file that has already been paid for. */
-async function attemptDownload(url: string, signal?: AbortSignal): Promise<Attempt> {
+ *  gate, which guards calls to our own server, does not apply to reading a file that has already been paid for. It is still the
+ *  owner's file: it is read only while they are the one signed in. */
+async function attemptDownload(
+  url: string,
+  signal: AbortSignal | undefined,
+  work: Work | undefined,
+): Promise<Attempt> {
   let res: Response;
   try {
-    res = await fetch(url, { method: "GET", signal });
+    res = await transferFetch(url, owned(work, { method: "GET", signal }));
   } catch (e) {
     if (signal?.aborted) throw e;
+    if (work && e instanceof SessionExpiredError) throw new OrderOwnerAwayError();
     return { kind: "retry" };
   }
   if (res.ok) {
@@ -501,12 +595,13 @@ async function attemptDownload(url: string, signal?: AbortSignal): Promise<Attem
 export async function downloadOrderResult(
   ready: ReadyOrder,
   signal?: AbortSignal,
+  work: Work | undefined = workNow(),
 ): Promise<unknown> {
   let view = ready;
   let failures = 0;
   let refreshes = 0;
   for (;;) {
-    const attempt = await attemptDownload(view.result.url, signal);
+    const attempt = await attemptDownload(view.result.url, signal, work);
     if (attempt.kind === "done") return attempt.body;
     if (attempt.kind === "refused")
       throw new Error(`The finished result could not be downloaded (${attempt.status}).`);
@@ -522,32 +617,33 @@ export async function downloadOrderResult(
       if (refreshes > 1) await orderPolling.sleep(1000, signal);
     }
     // The server's answer decides whether this is still worth trying (a fresh link) or over (it says so).
-    const fresh = await askUntilAnswered(view.order_id, signal);
+    const heardUnder = identityEpoch();
+    const fresh = await askUntilAnswered(view.order_id, signal, work);
     if (fresh.state === "ready") view = fresh as ReadyOrder;
     else if (fresh.state === "collected") throw new OrderCollectedError();
     else if (fresh.state === "expired") throw new OrderExpiredError();
-    else if (fresh.state === "failed")
-      throw new OrderFailedError(
-        fresh.error!.message,
-        fresh.error!.code,
-        fresh.error!.retryable,
-        fresh.error!.detail,
-      );
+    else if (fresh.state === "failed") throw failedOrder(fresh.error!, false, heardUnder);
     // "running" cannot follow "ready"; were it to, the old link is simply tried again
   }
 }
 
 /** Tell the server the app has the file, so it can delete it. Never throws: the file is simply kept until it expires if this
- *  cannot be said. An order the server never had has nothing to confirm. */
-export async function ackOrder(orderId: string): Promise<boolean> {
+ *  cannot be said, as when its owner is no longer signed in. An order the server never had has nothing to confirm. */
+export async function ackOrder(
+  orderId: string,
+  work: Work | undefined = workNow(),
+): Promise<boolean> {
   for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
-      const res = await authedFetch(orderUrl(orderId, "/ack"), { method: "POST" }, (u, i) =>
-        fetchCompatibleClient(u, i),
+      const res = await authedFetch(
+        orderUrl(orderId, "/ack"),
+        owned(work, { method: "POST" }),
+        fetchCompatibleClient,
       );
       await res.body?.cancel().catch(() => undefined);
       if (res.ok || res.status === 404) return true;
-    } catch {
+    } catch (e) {
+      if (work && e instanceof SessionExpiredError) return false;
       /* a dropped connection: try again */
     }
     await orderPolling.sleep(1000 * (attempt + 1)).catch(() => undefined);
@@ -570,7 +666,10 @@ export function isAcceptedOrder(orderId: string): boolean {
 }
 
 /** Confirm receipt of an order this process submitted, if the server took it as one. */
-export async function acknowledgeAcceptedOrder(orderId: string): Promise<void> {
+export async function acknowledgeAcceptedOrder(
+  orderId: string,
+  work: Work | undefined = workNow(),
+): Promise<void> {
   if (!accepted.has(orderId)) return;
-  if (await ackOrder(orderId)) accepted.delete(orderId);
+  if (await ackOrder(orderId, work)) accepted.delete(orderId);
 }

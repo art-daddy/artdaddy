@@ -1,5 +1,5 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { UsageState } from "../api/usage";
 
@@ -10,6 +10,7 @@ const mocks = vi.hoisted(() => {
     markLocked: vi.fn(),
     verify: vi.fn(),
     refreshUsage: vi.fn(),
+    fetchExportPolicy: vi.fn(async (): Promise<unknown> => null),
     usage,
     auth: {
       status: "unlocked" as "unlocked" | "offline",
@@ -25,6 +26,10 @@ const mocks = vi.hoisted(() => {
 });
 
 vi.mock("../api/desktopAuth", () => ({ signOutDesktop: mocks.signOutDesktop }));
+vi.mock("../api/auth", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../api/auth")>()),
+  fetchExportPolicy: mocks.fetchExportPolicy,
+}));
 vi.mock("../api/usage", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../api/usage")>()),
   getUsage: () => mocks.usage,
@@ -52,9 +57,66 @@ afterEach(() => {
   mocks.auth.status = "unlocked";
   mocks.usage = { metered: true, used: 40, limit: 100, remaining: 60, over: false };
   vi.clearAllMocks();
+  mocks.fetchExportPolicy.mockResolvedValue(null);
 });
 
 describe("ProfilePage", () => {
+  // The watermark and end card switches moved to the Settings page, which this page's Settings button opens while paid plans are open
+  // (art-daddy/backlog#910, the owner's decisions of 19 Dec 2026). The page itself draws and asks nothing of them.
+  it("opens the Settings page from its Settings button while paid plans are open, and has no branding switches of its own", async () => {
+    mocks.usage = { ...mocks.usage, billing: "live" };
+    mocks.fetchExportPolicy.mockResolvedValue({
+      user_id: "user_abc",
+      watermark: true,
+      end_card: true,
+      watermark_scale: 0.5,
+      watermark_optional: true,
+      end_card_optional: true,
+    });
+    function Where() {
+      return <div data-testid="where">{useLocation().pathname}</div>;
+    }
+    render(
+      <MemoryRouter initialEntries={["/profile"]}>
+        <Routes>
+          <Route path="/profile" element={<ProfilePage />} />
+          <Route path="/settings" element={<h1>the settings page</h1>} />
+        </Routes>
+        <Where />
+      </MemoryRouter>,
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(mocks.fetchExportPolicy).not.toHaveBeenCalled();
+    expect(screen.queryAllByRole("checkbox")).toEqual([]);
+    expect(screen.queryByRole("region", { name: "Export branding" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+    expect(screen.getByTestId("where").textContent).toBe("/settings");
+    expect(screen.getByRole("heading", { name: "the settings page" })).toBeInTheDocument();
+  });
+
+  // The owner, 19 Dec 2026: "settings - show a gear icon beside it". The icon is decoration, so the button is still found by its name.
+  it("shows a gear icon before the word Settings, hidden from screen readers so the button's name stays Settings", () => {
+    mocks.usage = { ...mocks.usage, billing: "live" };
+    renderPage();
+    const button = screen.getByRole("button", { name: "Settings" });
+    const icon = button.querySelector("svg");
+    expect(icon).not.toBeNull();
+    expect(icon?.getAttribute("aria-hidden")).toBe("true");
+    expect(button.firstElementChild).toBe(icon);
+    expect(button.textContent).toBe("Settings");
+  });
+
+  it("has no Settings button while paid plans are closed", async () => {
+    renderPage();
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.queryByRole("button", { name: "Settings" })).toBeNull();
+    expect(mocks.fetchExportPolicy).not.toHaveBeenCalled();
+  });
+
   it("shows who is signed in", () => {
     renderPage();
     expect(screen.getByText("Alice Example")).toBeInTheDocument();

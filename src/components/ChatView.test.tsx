@@ -19,16 +19,21 @@ vi.mock("../lib/upload", async (importOriginal) => {
   const real = await importOriginal<typeof import("../lib/upload")>();
   return {
     uploadFiles: vi.fn(),
-    importViaDialog: vi.fn(async () => null), // web by default: callers fall back to the input
     importPaths: vi.fn(async () => []),
     importFootage: vi.fn(async () => []),
     filesFromItems: vi.fn(() => []),
     MEDIA_RE: real.MEDIA_RE,
     acceptDroppedPaths: real.acceptDroppedPaths,
     acceptDroppedFiles: real.acceptDroppedFiles,
+    leaveOutAppleDouble: real.leaveOutAppleDouble,
   };
 });
 vi.mock("../lib/files", () => ({ listProjectFiles: () => Promise.resolve([]) }));
+// The paperclip's OS dialog: web (no dialog) unless a test picks files in it.
+const attachDialog = vi.hoisted(() => ({
+  pickAttachPaths: vi.fn(async (): Promise<string[] | null> => null),
+}));
+vi.mock("./attachDialog", () => ({ pickAttachPaths: attachDialog.pickAttachPaths }));
 // What a drop turns away is reported (the editor stream and the funnel marker): captured here, not sent.
 vi.mock("../api/editorEvents", async (orig) => ({
   ...(await orig<typeof import("../api/editorEvents")>()),
@@ -46,6 +51,7 @@ const usageMock = vi.hoisted(() => ({
   metered: true,
   over: false,
   globalPaused: undefined as true | undefined,
+  billing: undefined as "live" | "test" | undefined,
   used: 10,
   limit: 100,
   remaining: 1_500_000,
@@ -58,19 +64,45 @@ vi.mock("../api/usage", async (importOriginal) => ({
   refreshUsage: vi.fn(),
 }));
 
+// The PDF reader's parse is pdf.js on this machine's time: 13 s and more under load (art-daddy/backlog#784), and
+// it runs in this thread, so a wait set against the clock ran out while it worked. The test that drops a PDF holds
+// the reader instead: `opened` says the dropped file's bytes reached it, `gate` is what it waits for, and `returned`
+// says it has answered, so the test orders the drop, the read and what the person sees. What pdf.js makes of a
+// real file is tools/read/pdf.test.ts's, and a real PDF read by the reference an attach gave it is
+// tools/read/readFile.test.ts's ("reads an attached PDF by its reference").
+const pdfReader = vi.hoisted(() => ({
+  gate: Promise.resolve() as Promise<void>,
+  opened: (_bytes: Uint8Array) => {},
+  returned: () => {},
+  reads: [] as { bytes: Uint8Array; pages: string | undefined }[],
+}));
+vi.mock("../tools/read/pdf", () => ({
+  pdfFacts: async (bytes: Uint8Array) => {
+    pdfReader.opened(bytes);
+    await pdfReader.gate;
+    pdfReader.returned();
+    return { pages: 12, outline: [] };
+  },
+  pdfPageTexts: async () => ({ error: "this test's reader gives no page text" }),
+  readPdf: async (bytes: Uint8Array, req: { pages?: string }) => {
+    pdfReader.reads.push({ bytes, pages: req.pages });
+    return {
+      shown: `page ${req.pages} of 12`,
+      totals: { pages: 12 },
+      content: `[Page ${req.pages}] the line of page ${req.pages}.`,
+    };
+  },
+}));
 const startDesktopSignIn = vi.hoisted(() => vi.fn());
 vi.mock("../api/desktopAuth", () => ({ startDesktopSignIn }));
 
-import {
-  uploadFiles,
-  importViaDialog,
-  importPaths,
-  importFootage,
-  filesFromItems,
-} from "../lib/upload";
+import { uploadFiles, importPaths, importFootage, filesFromItems } from "../lib/upload";
 import { recordImport } from "../api/editorEvents";
+import { identityChanged, identityEpoch } from "../api/identity";
 import { refusedNotice } from "../agent/refusedFrames";
+import { CONTINUE_PROMPT, CONTINUED_NOTE, CUT_LINE } from "../agent/cutReply";
 import { DISCORD_URL } from "../lib/community";
+import { __resetBillingRequests, takeBillingRequest } from "../billing/returnLink";
 import { toUserMessage } from "../lib/errors";
 import {
   peekFirstFootage,
@@ -90,9 +122,23 @@ import {
   type Settled,
 } from "../store/speechWakeHost";
 import ChatView from "./ChatView";
+import { closeCompactDialog } from "../store/compactDialog";
+import { __resetDocumentReader, provideDocumentReader } from "../store/documentReader";
+import { useProjectNotice } from "../store/projectNotice";
 import { resetLiveWait, useLiveWait } from "../store/liveWait";
+import type { TurnStatus } from "../store/chatTranscript";
 import { STARTER_PROMPTS } from "./starterPrompts";
 import { useCompatibility } from "../update/compatibility";
+import { composeModelText } from "../agent/compose";
+import { __resetDocuments } from "../agent/documents";
+import type { Attachment } from "../api/types";
+import { endBilling, grantBilling } from "../test/billingKit";
+import { makePdf } from "../test/pdfWriter";
+import { ProjectDisk } from "../test/projectDisk";
+import { SAVED_NO_GRANT_REFUSAL } from "../test/savedRefusals";
+import { agentToolContext } from "../tools/agentStore";
+import { readFileTool } from "../tools/read/readFile";
+import { ProjectStoreAccess } from "../tools/store";
 
 function baseState() {
   return {
@@ -116,6 +162,7 @@ function baseState() {
     clearMentions: vi.fn(),
     canContinue: false,
     continueRun: vi.fn(),
+    continueReply: vi.fn(),
     canRetry: false,
     retry: vi.fn(),
     setControls: vi.fn(),
@@ -134,6 +181,8 @@ function baseState() {
     cancelRewind: vi.fn(),
     stop: vi.fn(),
     sendFeedback: vi.fn(async () => true),
+    compactBlocked: null,
+    setAside: null,
   };
 }
 
@@ -146,6 +195,7 @@ beforeEach(() => {
   useCompatibility.setState({ status: "allowed" });
   usageMock.over = false;
   usageMock.globalPaused = undefined;
+  usageMock.billing = undefined;
   usageMock.remaining = 1_500_000;
   usageMock.used = 10;
   usageMock.limit = 100;
@@ -153,6 +203,8 @@ beforeEach(() => {
   vi.mocked(importPaths).mockResolvedValue([]);
   vi.mocked(importFootage).mockResolvedValue([]);
   vi.mocked(filesFromItems).mockReturnValue([]);
+  attachDialog.pickAttachPaths.mockReset().mockResolvedValue(null);
+  __resetDocumentReader();
   useEditor.setState({ projectId: null, store: null });
 });
 
@@ -222,6 +274,36 @@ describe("ChatView", () => {
     expect(state.send).toHaveBeenCalledTimes(1);
   });
 
+  // The editor can open before its saved sign-in is confirmed (art-daddy/backlog#224), so the start screen can make a
+  // project while the check is out. If the sign-in is refused instead, whoever signs in next may be someone else: the
+  // prompt waits in the box for them to send, and nothing goes out by itself under their account.
+  it.each([
+    "while its project was being made",
+    "before its chat is open",
+    "while its chat waits for the sign-in",
+  ] as const)(
+    "does not send the start-screen prompt by itself once the account changed %s; it waits in the box",
+    (when) => {
+      __resetComposer();
+      const pressedStart = identityEpoch();
+      if (when === "while its project was being made") act(() => identityChanged());
+      setFirstPrompt("p1", "Make my reel", [], pressedStart);
+      authState.status = "checking";
+      if (when === "before its chat is open") act(() => identityChanged());
+      const view = render(<ChatView />);
+      if (when === "while its chat waits for the sign-in") act(() => identityChanged());
+      authState.status = "locked";
+      view.rerender(<ChatView />);
+      authState.status = "unlocked";
+      view.rerender(<ChatView />);
+      expect(state.send).not.toHaveBeenCalled();
+      expect(screen.getByPlaceholderText(/Message the editor/)).toHaveValue("Make my reel");
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+      expect(state.send).toHaveBeenCalledWith("Make my reel", []);
+      expect(state.send).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it("never gives the queued first prompt to another project", () => {
     setFirstPrompt("created-project", "Make my reel");
     const view = render(<ChatView />);
@@ -284,6 +366,17 @@ describe("ChatView", () => {
     expect(screen.getByPlaceholderText("Message the editor…")).toBeDisabled();
   });
 
+  // An editor opened before its saved sign-in was confirmed (art-daddy/backlog#224): while the check runs there is nobody
+  // to sign in yet, so the box says what is happening instead of sending the person to sign in in the browser.
+  it("says the sign-in is being checked, with nothing to sign in with, while a saved session is confirmed", () => {
+    authState.status = "checking";
+    render(<ChatView />);
+    expect(screen.getByText("Checking your sign-in…")).toBeInTheDocument();
+    expect(screen.queryByText(/sign in to use ai/i)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Sign in" })).not.toBeInTheDocument();
+    expect(screen.getByPlaceholderText("Message the editor…")).toBeDisabled();
+  });
+
   it("shows the empty-state prompt", () => {
     render(<ChatView />);
     expect(screen.getByText(/Ask anything, or start with/)).toBeInTheDocument();
@@ -298,13 +391,67 @@ describe("ChatView", () => {
     expect(state.send).toHaveBeenCalledWith("do it", []);
   });
 
+  // The owner's message box (11 Dec 2026): attach and @ on its top row, the model and the "Effort · Window" button on
+  // its bottom row, Send on the right, all inside the box; the permission mode, the MCP chip and the ring below it.
+  it("holds attach, @, the text, the model, Effort · Window and Send in the box, in that order, and the mode and the ring below it", () => {
+    render(<ChatView />);
+    const box = screen.getByRole("group", { name: "Message box" });
+    const inBox = [
+      screen.getByTitle("Attach"),
+      screen.getByTitle(/^Add editor context/),
+      screen.getByPlaceholderText("Message the editor…"),
+      screen.getByRole("button", { name: "Model: GPT-6 Luna" }),
+      screen.getByRole("button", { name: "Effort and context size: Medium · 272K" }),
+      screen.getByRole("button", { name: "Send" }),
+    ];
+    const follows = (a: Element, b: Element) =>
+      Boolean(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
+    for (const el of inBox) expect(box).toContainElement(el);
+    for (let i = 1; i < inBox.length; i++) expect(follows(inBox[i - 1], inBox[i])).toBe(true);
+    const below = [
+      screen.getByRole("button", { name: "Permissions: Ask" }),
+      screen.getByText("Connect your own agent/MCP"),
+      screen.getByRole("button", { name: /^Context window:/ }),
+    ];
+    for (const el of below) {
+      expect(box).not.toContainElement(el);
+      expect(follows(box, el)).toBe(true);
+    }
+    for (let i = 1; i < below.length; i++) expect(follows(below[i - 1], below[i])).toBe(true);
+  });
+
+  it("shows a document handed back to the box with its own mark, beside attach and @", async () => {
+    state.turns = [
+      {
+        id: "t1",
+        userText: "read this",
+        attachments: [],
+        parts: [],
+        status: "done",
+        checkpoint: true,
+      },
+    ];
+    state.restoreTo = vi.fn(async () => ({
+      text: "read this",
+      attachments: [{ path: "doc_0123456789ab", kind: "document", caption: "script.pdf" }],
+    }));
+    render(<ChatView />);
+    fireEvent.click(screen.getByRole("button", { name: /Restore Checkpoint/ }));
+    const box = screen.getByRole("group", { name: "Message box" });
+    const name = await within(box).findByText("script.pdf");
+    expect(name.parentElement?.textContent).toContain("\uD83D\uDCC4");
+    fireEvent.click(within(box).getByRole("button", { name: "remove attachment" }));
+    expect(within(box).queryByText("script.pdf")).toBeNull();
+  });
+
   it("uploads a picked file and sends it as an attachment", async () => {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     (uploadFiles as any).mockResolvedValue([
       {
-        path: "/proj/library/pic_abc.png",
+        path: "/proj/library/media_0a1b2c3d4e5f.png",
         name: "pic.png",
-        rel: "library/pic_abc.png",
+        rel: "library/media_0a1b2c3d4e5f.png",
+        id: "media_0a1b2c3d4e5f",
       },
     ]);
     const { container } = render(<ChatView />);
@@ -316,36 +463,52 @@ describe("ChatView", () => {
       target: { value: "look" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    // By its library ref, the one the tools take (art-daddy/backlog#80).
     expect(state.send).toHaveBeenCalledWith("look", [
-      { path: "library/pic_abc.png", kind: "image", caption: "pic.png" },
+      { path: "media_0a1b2c3d4e5f", kind: "image", caption: "pic.png" },
     ]);
   });
 
   // On macOS a file input never opens its dialog while the window keeps native drag-drop, so the
   // desktop path must go through the OS dialog and must NOT fall back to clicking the input.
   it("attaches through the OS dialog on desktop, without touching the file input", async () => {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    (importViaDialog as any).mockResolvedValue([
-      { path: "/m/library/shot.mp4", name: "shot.mp4", rel: "library/shot.mp4" },
+    attachDialog.pickAttachPaths.mockResolvedValue(["/Users/user/Shoot/shot.mp4"]);
+    // Linked where it is: the library keeps its path on disk (lib/upload.ts importFileByReference).
+    vi.mocked(importPaths).mockResolvedValue([
+      {
+        path: "/Users/user/Shoot/shot.mp4",
+        name: "shot.mp4",
+        rel: "/Users/user/Shoot/shot.mp4",
+        id: "media_5a5a5a5a5a5a",
+      },
     ]);
     const { container } = render(<ChatView />);
     const input = container.querySelector('input[type="file"]') as HTMLInputElement;
     const clicked = vi.spyOn(input, "click");
 
-    fireEvent.click(screen.getByTitle("Attach images, video, or audio"));
+    fireEvent.click(screen.getByTitle("Attach"));
 
     expect(await screen.findByText("shot.mp4")).toBeInTheDocument();
+    expect(importPaths).toHaveBeenCalledWith("p1", ["/Users/user/Shoot/shot.mp4"]);
     expect(clicked).not.toHaveBeenCalled();
+    // The message carries the file's library ref and its own name, never where it is (art-daddy/backlog#80).
+    fireEvent.change(screen.getByPlaceholderText(/Message the editor/), {
+      target: { value: "use this" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(state.send).toHaveBeenCalledWith("use this", [
+      { path: "media_5a5a5a5a5a5a", kind: "video", caption: "shot.mp4" },
+    ]);
+    expect(JSON.stringify(state.send.mock.calls)).not.toContain("/Users/");
   });
 
   it("still falls back to the file input on web", async () => {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    (importViaDialog as any).mockResolvedValue(null); // web
+    attachDialog.pickAttachPaths.mockResolvedValue(null); // web
     const { container } = render(<ChatView />);
     const input = container.querySelector('input[type="file"]') as HTMLInputElement;
     const clicked = vi.spyOn(input, "click");
 
-    fireEvent.click(screen.getByTitle("Attach images, video, or audio"));
+    fireEvent.click(screen.getByTitle("Attach"));
 
     await waitFor(() => expect(clicked).toHaveBeenCalled());
   });
@@ -485,6 +648,121 @@ describe("ChatView", () => {
     expect(state.stop).toHaveBeenCalled();
   });
 
+  // art-daddy/backlog#70: "Continue" under a reply the server cut at its length limit asks the agent to carry on.
+  describe("Continue under a reply cut at its length limit", () => {
+    const capped = {
+      kind: "text",
+      text: "The plan: the hook, then",
+      finish_reason: "max_output_tokens",
+    };
+    const doneTurn = (id: string, parts: unknown[], extra: Record<string, unknown> = {}) => ({
+      id,
+      userText: "plan a reel",
+      attachments: [],
+      parts,
+      status: "done",
+      ...extra,
+    });
+    const continueButton = () => screen.queryByRole("button", { name: "Continue" });
+
+    it("is offered under the cut line and asks the agent to carry on, never sending words as the person's", () => {
+      state.turns = [doneTurn("t1", [capped])];
+      render(<ChatView />);
+      expect(screen.getByText(CUT_LINE)).toBeInTheDocument();
+      const button = continueButton();
+      expect(button).toBeEnabled();
+      fireEvent.click(button!);
+      expect(state.continueReply).toHaveBeenCalledTimes(1);
+      expect(state.send).not.toHaveBeenCalled();
+      expect(state.retry).not.toHaveBeenCalled();
+    });
+
+    it("is offered on the chat's newest reply only, and goes once anything else is sent", () => {
+      state.turns = [doneTurn("t1", [capped]), doneTurn("t2", [{ kind: "text", text: "Sure." }])];
+      const view = render(<ChatView />);
+      expect(screen.getByText(CUT_LINE)).toBeInTheDocument();
+      expect(continueButton()).toBeNull();
+      // The person's next message has just gone: no answer yet, and still no Continue on the cut reply above it.
+      state.streaming = true;
+      state.turns = [doneTurn("t1", [capped]), { ...doneTurn("t2", []), status: "streaming" }];
+      view.rerender(<ChatView />);
+      expect(continueButton()).toBeNull();
+      // The carried-on reply was cut again: Continue moves under it, one button only.
+      state.streaming = false;
+      state.turns = [
+        doneTurn("t1", [capped]),
+        doneTurn("t2", [capped], { system: true, userText: CONTINUE_PROMPT }),
+      ];
+      view.rerender(<ChatView />);
+      expect(screen.getAllByRole("button", { name: "Continue" })).toHaveLength(1);
+      expect(screen.getAllByText(CUT_LINE)).toHaveLength(2);
+    });
+
+    it.each([
+      ["a whole reply", doneTurn("t1", [{ kind: "text", text: "Done.", finish_reason: "stop" }])],
+      [
+        "the text a failed round kept",
+        {
+          ...doneTurn("t1", [
+            { kind: "text", text: "Here is the cut", cut: true },
+            { kind: "error", error: "The connection was lost before the answer came back." },
+          ]),
+          status: "error",
+        },
+      ],
+      [
+        "a reply still arriving",
+        { ...doneTurn("t1", [{ ...capped, partial: true }]), status: "streaming" },
+      ],
+    ])("is not offered under %s", (_what, turn) => {
+      state.turns = [turn];
+      render(<ChatView />);
+      expect(continueButton()).toBeNull();
+    });
+
+    it.each([
+      ["a turn or a compaction runs", () => void (state.streaming = true)],
+      ["the chat is closing", () => void (state.closing = true)],
+      ["the assistant is signed out", () => void (authState.status = "locked")],
+    ])("stays in place but cannot be pressed while %s", (_what, arrange) => {
+      state.turns = [doneTurn("t1", [capped])];
+      arrange();
+      render(<ChatView />);
+      const button = continueButton();
+      expect(button).toBeDisabled();
+      fireEvent.click(button!);
+      expect(state.continueReply).not.toHaveBeenCalled();
+    });
+
+    it("shows the message it sent as the app's short note, never as the person's words", () => {
+      state.turns = [
+        doneTurn("t1", [capped]),
+        doneTurn("t2", [{ kind: "text", text: "the music, then the end card." }], {
+          system: true,
+          userText: CONTINUE_PROMPT,
+        }),
+      ];
+      render(<ChatView />);
+      expect(screen.getByText(CONTINUED_NOTE)).toBeInTheDocument();
+      expect(screen.queryByText(CONTINUE_PROMPT)).toBeNull();
+      expect(screen.getByText("the music, then the end card.")).toBeInTheDocument();
+      expect(continueButton()).toBeNull();
+    });
+
+    it("comes back under the cut reply when the turn it started is restored away", () => {
+      state.turns = [
+        doneTurn("t1", [capped]),
+        doneTurn("t2", [{ kind: "text", text: "the music" }], {
+          system: true,
+          userText: CONTINUE_PROMPT,
+          undone: true,
+        }),
+      ];
+      render(<ChatView />);
+      expect(continueButton()).toBeEnabled();
+    });
+  });
+
   describe("a turn that failed", () => {
     const failedTurn = (id: string) => ({
       id,
@@ -523,6 +801,70 @@ describe("ChatView", () => {
       state.canRetry = true;
       render(<ChatView />);
       expect(screen.getByText("Report this problem")).toBeInTheDocument();
+    });
+
+    // Review of #184, round 1: the answer that stopped part-way, and its card, stay in the turn while the round is tried
+    // again, and stay after an attempt that did not end in an answer.
+    const CUT = "Here is the plan for the teaser. First the hook";
+    const paidCard = {
+      kind: "error",
+      error: "This chat has grown too long for the AI model to finish its answer.",
+      error_code: "context_too_long",
+      ran: true,
+      credits: 2.35,
+    };
+
+    it("offers Try again, not Compact and retry, when the round sent again after the card failed for another reason", () => {
+      state.canRetry = true;
+      state.turns = [
+        {
+          ...failedTurn("t1"),
+          parts: [
+            { kind: "text", text: CUT, cut: true },
+            paidCard,
+            { kind: "error", error: "The connection was lost before the answer came back." },
+          ],
+        },
+      ];
+      render(<ChatView />);
+      expect(screen.getByText(CUT)).toBeInTheDocument();
+      expect(screen.getByText(/stopped part-way/)).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Compact and retry" })).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: /Try again/ }));
+      expect(state.retry).toHaveBeenCalledTimes(1);
+    });
+
+    it("keeps the paid answer out of view while the round is tried again, as an answer would replace it, and shows it after", () => {
+      const preview = { kind: "text", text: "The whole plan: ", partial: true };
+      const tryingAgain = (parts: unknown[]) => [
+        { ...failedTurn("t1"), status: "streaming", parts },
+      ];
+      // The attempt began: its card is out of view, the text it showed is still there until new words come.
+      state.streaming = true;
+      state.turns = tryingAgain([{ kind: "text", text: CUT, cut: true }, paidCard]);
+      state.setAside = { turnId: "t1", text: false };
+      const view = render(<ChatView />);
+      expect(screen.getByText(CUT)).toBeInTheDocument();
+      expect(screen.queryByText(/stopped part-way/)).toBeNull();
+      // New words came: they take the text's place on screen.
+      state.turns = tryingAgain([{ kind: "text", text: CUT, cut: true }, paidCard, preview]);
+      state.setAside = { turnId: "t1", text: true };
+      view.rerender(<ChatView />);
+      expect(screen.queryByText(CUT)).toBeNull();
+      expect(screen.getByText(/The whole plan/)).toBeInTheDocument();
+      // Stopped before an answer came: the preview goes, and the paid answer and its card are back.
+      state.streaming = false;
+      state.turns = [
+        {
+          ...failedTurn("t1"),
+          status: "done",
+          parts: [{ kind: "text", text: CUT, cut: true }, paidCard],
+        },
+      ];
+      state.setAside = null;
+      view.rerender(<ChatView />);
+      expect(screen.getByText(CUT)).toBeInTheDocument();
+      expect(screen.getByText(/stopped part-way/)).toBeInTheDocument();
     });
   });
 
@@ -563,10 +905,85 @@ describe("ChatView", () => {
     });
 
     it("says it is waiting for the person when the turn is waiting for their OK", () => {
+      state.pending = [{ call_id: "c2", name: "video_ask", arguments: {} }];
       state.turns = [runningTurn("awaiting")];
       useLiveWait.getState().approvalAsked(Date.now());
       render(<ChatView />);
       expect(screen.getByTestId("status-line").textContent).toContain("Waiting for your OK…");
+    });
+
+    it("puts the running call's own time and progress on its row, as the look reports frames", () => {
+      vi.useFakeTimers();
+      try {
+        state.streaming = true;
+        state.turns = [
+          {
+            id: "t1",
+            userText: "look at it",
+            attachments: [],
+            parts: [{ kind: "tool_call", call_id: "c1", name: "inspect_media", args: {} }],
+            status: "streaming",
+          },
+        ];
+        useLiveWait.getState().callStarted("c1", "inspect_media", Date.now() - 13_000);
+        render(<ChatView />);
+        const row = screen.getByRole("button", { name: /Looking at media/ });
+        expect(row.textContent).toContain("0:13");
+        expect(screen.queryByTestId("tool-progress")).toBeNull();
+        act(() => {
+          useLiveWait.getState().callProgress("c1", { done: 1, total: 4, unit: "frames" });
+          vi.advanceTimersByTime(2_000);
+        });
+        expect(screen.getByTestId("tool-progress").textContent).toBe("1 of 4 frames");
+        expect(row.textContent).toContain("0:15");
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("shows the same time on the call's row as on the line under the turn, whichever started its clock first", () => {
+      // Seen in the real app: each with a timer of its own, the row read "0:04" over a line that read "0:03".
+      vi.useFakeTimers();
+      try {
+        state.streaming = true;
+        const turn = (parts: unknown[]) => ({
+          id: "t1",
+          userText: "look at it",
+          attachments: [],
+          parts,
+          status: "streaming",
+        });
+        state.turns = [turn([{ kind: "reasoning", text: "Looking first." }])];
+        useLiveWait.getState().roundStarted(Date.now());
+        const { rerender } = render(<ChatView />);
+        act(() => vi.advanceTimersByTime(400));
+        // The call starts 0.4 s after the line's clock did, and has been running 2.6 s by its own start time.
+        act(() => {
+          useLiveWait.getState().roundEnded();
+          useLiveWait.getState().callStarted("c1", "inspect_media", Date.now() - 2_600);
+        });
+        state.turns = [
+          turn([
+            { kind: "reasoning", text: "Looking first." },
+            { kind: "tool_call", call_id: "c1", name: "inspect_media", args: {} },
+          ]),
+        ];
+        rerender(<ChatView />);
+        const rowClock = () => screen.queryByTestId("tool-clock")?.textContent ?? null;
+        const lineClock = () =>
+          screen.getByTestId("status-line").querySelector(".tabular-nums")?.textContent ?? null;
+        const seen = new Set<string | null>();
+        for (let i = 0; i < 8; i++) {
+          act(() => vi.advanceTimersByTime(300));
+          expect(rowClock(), `after ${(0.4 + 0.3 * (i + 1)).toFixed(1)} s`).toBe(lineClock());
+          seen.add(rowClock());
+        }
+        // Not two blanks: both clocks were drawn, and they moved.
+        expect(seen.has("0:03")).toBe(true);
+        expect(seen.has("0:04")).toBe(true);
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it("is not shown for a turn that has finished, even if a stale record is left behind", () => {
@@ -574,6 +991,201 @@ describe("ChatView", () => {
       useLiveWait.getState().callStarted("c1", "add_captions", Date.now());
       render(<ChatView />);
       expect(screen.queryByTestId("status-line")).toBeNull();
+    });
+
+    // backlog#840: the store ends a reply a new message replaced, and one paused for Continue; the line is drawn only
+    // while something runs.
+    it("is not shown for a reply a new message replaced, nor beside Continue, and is for a tool that runs", () => {
+      const notRun = "You sent a new message, so I did not run this.";
+      state.turns = [
+        {
+          id: "t1",
+          userText: "what is in the beach clip?",
+          attachments: [],
+          parts: [
+            { kind: "tool_call", call_id: "c1", name: "video_ask", args: {} },
+            {
+              kind: "tool_result",
+              call_id: "c1",
+              name: "video_ask",
+              ok: false,
+              error: "cancelled",
+              not_run: true,
+            },
+            { kind: "notice", code: "not_run", text: notRun },
+          ],
+          status: "done",
+        },
+        { id: "t2", userText: "trim it", attachments: [], parts: [], status: "done" },
+      ];
+      const replaced = render(<ChatView />);
+      expect(screen.getByText(notRun)).toBeInTheDocument();
+      expect(screen.queryByTestId("status-line")).toBeNull();
+      replaced.unmount();
+
+      state.canContinue = true;
+      state.turns = [runningTurn("done")];
+      const paused = render(<ChatView />);
+      expect(screen.getByRole("button", { name: /Continue/ })).toBeInTheDocument();
+      expect(screen.queryByTestId("status-line")).toBeNull();
+      paused.unmount();
+
+      state.canContinue = false;
+      state.streaming = true;
+      state.turns = [runningTurn("streaming")];
+      useLiveWait.getState().callStarted("c1", "add_captions", Date.now());
+      render(<ChatView />);
+      expect(screen.getByTestId("status-line").textContent).toContain("Captioning the audio…");
+    });
+
+    // backlog#840: what a reply's status says is not enough; the line under it follows what the chat does. Every status
+    // the chat knows is walked through every situation it can be in, the ones where a reply said "working…" with
+    // nothing running among them: a reply a new message replaced, one paused at Continue, and one whose other card was
+    // answered (that answer's own run wiped the record of the wait). The table is typed by the status, so a status added
+    // later fails to compile here until it is placed: tsc reads the tests in the build and before a push, vitest does not.
+    describe("says working only while the chat runs the reply, for every status in every situation", () => {
+      const MAY_SAY: Record<TurnStatus, "working" | "waiting" | null> = {
+        streaming: "working",
+        awaiting: "waiting",
+        done: null,
+        error: null,
+        interrupted: null,
+      };
+      const card = { call_id: "c9", name: "video_find_moment", arguments: {} };
+      const thinking = () => {
+        useLiveWait.getState().roundStarted(Date.now());
+        useLiveWait.getState().roundSent();
+      };
+      const asking = () => {
+        state.pending = [card];
+        useLiveWait.getState().approvalAsked(Date.now());
+      };
+      const situations: {
+        name: string;
+        /** The chat runs the last reply: the busy flag, which Stop is drawn from. */
+        runs?: true;
+        /** An approval card is up. */
+        cardUp?: true;
+        /** A new message replaced the reply, and the new reply does this. */
+        newer?: "streaming" | "awaiting";
+        enter: () => void;
+      }[] = [
+        {
+          name: "the chat runs it",
+          runs: true,
+          enter: () => {
+            state.streaming = true;
+            thinking();
+          },
+        },
+        { name: "its card is up", cardUp: true, enter: asking },
+        {
+          name: "its card is up and the record of the wait was lost",
+          cardUp: true,
+          enter: () => {
+            state.pending = [card];
+          },
+        },
+        {
+          name: "it is paused at Continue",
+          enter: () => {
+            state.canContinue = true;
+          },
+        },
+        { name: "nothing runs", enter: () => {} },
+        {
+          name: "a new message replaced it and runs",
+          newer: "streaming",
+          enter: () => {
+            state.streaming = true;
+            thinking();
+          },
+        },
+        { name: "a new message replaced it and asks first", newer: "awaiting", enter: asking },
+      ];
+      const reply = (id: string, userText: string, status: TurnStatus, parts: unknown[]) => ({
+        id,
+        userText,
+        attachments: [],
+        parts,
+        status,
+      });
+      // Found by its own words: the chat's title shows what the person wrote, never what the reply said.
+      const replyOf = (words: string): HTMLElement => {
+        const group = screen.getByText(words).closest<HTMLElement>(".group");
+        if (!group) throw new Error(`no reply that says "${words}"`);
+        return group;
+      };
+      const expectLine = (group: HTMLElement, says: "working" | "waiting" | null) => {
+        const line = within(group).queryByTestId("status-line");
+        if (says === null) {
+          expect(line).toBeNull();
+          // nor a call with no answer drawn as running
+          expect(group.querySelector(".animate-spin")).toBeNull();
+          expect(group.textContent).not.toContain("working…");
+          return;
+        }
+        expect(line).not.toBeNull();
+        if (says === "waiting") {
+          expect(line!.textContent).toContain("Waiting for your OK…");
+          expect(line!.querySelector(".animate-spin")).toBeNull();
+        } else {
+          expect(line!.querySelector(".animate-spin")).not.toBeNull();
+          expect(line!.textContent).not.toContain("Waiting for your OK");
+        }
+      };
+
+      for (const status of Object.keys(MAY_SAY) as TurnStatus[])
+        for (const s of situations) {
+          const says = s.newer
+            ? null
+            : MAY_SAY[status] === "working" && s.runs
+              ? "working"
+              : MAY_SAY[status] === "waiting" && s.cardUp
+                ? "waiting"
+                : null;
+          it(`a reply that is ${status} when ${s.name}: ${says ?? "says nothing"}`, () => {
+            state.turns = [
+              reply("t1", "caption it", status, [
+                { kind: "text", text: "Looking at the beach clip." },
+                { kind: "tool_call", call_id: "c1", name: "add_captions", args: {} },
+              ]),
+              ...(s.newer
+                ? [reply("t2", "trim it", s.newer, [{ kind: "text", text: "Trimming it." }])]
+                : []),
+            ];
+            s.enter();
+            const { container } = render(<ChatView />);
+            expectLine(replyOf("Looking at the beach clip."), says);
+            if (s.newer)
+              expectLine(replyOf("Trimming it."), s.newer === "streaming" ? "working" : "waiting");
+            // One line at most in the whole chat, and no spinner anywhere while nothing runs.
+            expect(screen.queryAllByTestId("status-line")).toHaveLength(
+              (says ? 1 : 0) + (s.newer ? 1 : 0),
+            );
+            if (!s.runs && s.newer !== "streaming")
+              expect(container.querySelector(".animate-spin")).toBeNull();
+          });
+        }
+
+      // The reply's row (its avatar) is drawn with its line, not from its status: a reply that waits at a card before it
+      // has words of its own still says so, and one with no words that nothing runs shows no row saying "working…".
+      it("a reply that waits at a card before it has words of its own says it waits", () => {
+        state.turns = [reply("t1", "caption it", "awaiting", [])];
+        asking();
+        const { container } = render(<ChatView />);
+        expect(screen.getAllByTestId("status-line")).toHaveLength(1);
+        expect(screen.getByTestId("status-line").textContent).toContain("Waiting for your OK…");
+        expect(container.querySelector(".animate-spin")).toBeNull();
+      });
+
+      it("a reply with no words that nothing runs says nothing, whatever its status says", () => {
+        state.turns = [reply("t1", "caption it", "streaming", [])];
+        const { container } = render(<ChatView />);
+        expect(screen.queryByTestId("status-line")).toBeNull();
+        expect(container.querySelector(".animate-spin")).toBeNull();
+        expect(container.textContent).not.toContain("working…");
+      });
     });
   });
 
@@ -590,10 +1202,11 @@ describe("ChatView", () => {
     expect(live.container.querySelector(".halo-on")).not.toBeNull();
   });
 
-  it("changing the mode selector calls setControls", () => {
+  it("choosing Auto under the message box sets the autopilot mode, by its new name", () => {
     render(<ChatView />);
-    const selects = screen.getAllByRole("combobox");
-    fireEvent.change(selects[2], { target: { value: "autopilot" } });
+    expect(screen.queryByText(/Default permissions|Autopilot/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Permissions: Ask" }));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "Auto" }));
     expect(state.setControls).toHaveBeenCalledWith({ mode: "autopilot" });
   });
 
@@ -654,7 +1267,522 @@ describe("ChatView", () => {
     open.mockRestore();
   });
 
-  it("undo/redo call the store when enabled", () => {
+  // A note an earlier build saved keeps the refusal it was written with (src/test/savedRefusals.ts): it still says out of
+  // credits and carries the way out, the Discord or, where paid plans are open, the plans screen.
+  it("reads a background job's refusal saved with the marker an earlier build wrote as out of credits, with the offer", () => {
+    state.turns = [
+      {
+        id: "t1",
+        system: true,
+        userText: `Background work you started earlier has finished:\n- an image FAILED: ${SAVED_NO_GRANT_REFUSAL}`,
+        attachments: [],
+        parts: [],
+        status: "done",
+      },
+    ];
+    const view = render(<ChatView />);
+    expect(screen.getByText(/an image failed — out of credits/)).toBeInTheDocument();
+    expect(screen.queryByText(/do not retry|no free credits/i)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /join our discord/i })).toBeInTheDocument();
+    usageMock.billing = "live";
+    view.rerender(<ChatView />);
+    expect(screen.getByText(/an image failed — out of credits/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Get more credits" })).toBeInTheDocument();
+  });
+
+  // With paid plans open (art-daddy/backlog#612): each note says the case its refusal was made for, the credit limit or
+  // free AI paused for everyone, and its way out is the plans screen, which also keeps working during the pause. A note
+  // keeps the words it was written with (art-daddy/backlog#798): whatever the balance says when it is shown, a pause that
+  // starts or ends later changes nothing in either. The REAL errors, made under the balance a /usage reply set.
+  it("with paid plans open, each background job's note says the case it was refused for, offers the plans screen, and keeps its words when a pause for everyone starts or ends", async () => {
+    const usage = await vi.importActual<typeof import("../api/usage")>("../api/usage");
+    const refusedWhile = async (reply: Record<string, unknown>, detail: unknown) => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () =>
+            new Response(
+              JSON.stringify({
+                metered: true,
+                used: 500,
+                limit: 500,
+                remaining: 0,
+                over: true,
+                pause_scope: "user",
+                billing: "live",
+                ...reply,
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            ),
+        ),
+      );
+      await usage.refreshUsage();
+      return new usage.CreditLimitError(detail).message;
+    };
+    try {
+      const whilePaused = await refusedWhile(
+        { used: 120, remaining: 380, pause_scope: "global" },
+        { scope: "global", used: 9000, limit: 9000 },
+      );
+      const atTheLimit = await refusedWhile({}, { used: 500, limit: 500 });
+      state.turns = [
+        {
+          id: "t1",
+          system: true,
+          userText: `Background work you started earlier has finished:\n- an image FAILED: ${whilePaused}`,
+          attachments: [],
+          parts: [],
+          status: "done",
+        },
+        {
+          id: "t2",
+          system: true,
+          userText: `Background work you started earlier has finished:\n- a clip FAILED: ${atTheLimit}`,
+          attachments: [],
+          parts: [],
+          status: "done",
+        },
+      ];
+      usageMock.billing = "live";
+      usageMock.over = true;
+      const view = render(<ChatView />);
+      const said = () => {
+        expect(
+          screen.getByText(/an image failed — Free AI is paused for everyone right now/),
+        ).toBeInTheDocument();
+        expect(screen.getByText(/a clip failed — credit limit reached/)).toBeInTheDocument();
+        expect(screen.queryByText(/out of credits/i)).not.toBeInTheDocument();
+        expect(screen.getAllByRole("button", { name: "Get more credits" })).toHaveLength(2);
+        expect(screen.queryByRole("button", { name: /discord/i })).not.toBeInTheDocument();
+      };
+      said();
+      usageMock.globalPaused = true; // a pause for everyone starts
+      view.rerender(<ChatView />);
+      said();
+      usageMock.globalPaused = undefined; // and ends
+      usageMock.over = false;
+      view.rerender(<ChatView />);
+      said();
+    } finally {
+      usage.clearUsage();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  // The banner shows the REAL error's sentence as the error says it where paid plans are open: the credit limit, or
+  // free AI paused for everyone, each with the way to the plans screen.
+  it.each([
+    ["user", "Credit limit reached."],
+    ["global", "Free AI is paused for everyone right now."],
+  ])(
+    "with paid plans open, the banner for %s credits says the case and offers the plans screen",
+    async (scope, said) => {
+      const usage = await vi.importActual<typeof import("../api/usage")>("../api/usage");
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () =>
+            new Response(
+              JSON.stringify({
+                metered: true,
+                used: 500,
+                limit: 500,
+                remaining: 0,
+                over: true,
+                pause_scope: scope,
+                billing: "live",
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            ),
+        ),
+      );
+      try {
+        await usage.refreshUsage();
+        usageMock.billing = "live";
+        usageMock.over = true;
+        if (scope === "global") usageMock.globalPaused = true;
+        state.error = toUserMessage(new usage.CreditLimitError({ scope, used: 500, limit: 500 }));
+        render(<ChatView />);
+        expect(screen.getByText(said)).toBeInTheDocument();
+        expect(screen.queryByText(/out of credits/i)).not.toBeInTheDocument();
+        expect(screen.getByRole("button", { name: "Get more credits" })).toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: /discord/i })).not.toBeInTheDocument();
+      } finally {
+        usage.clearUsage();
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
+  // A request that needed more credits than were left (art-daddy/backlog#846): the note says the words the refusal gives
+  // the person, and beside them the way to more, the plans screen. A note that also says credits ran out keeps the one
+  // offer it had.
+  it("with paid plans open, a background job refused for not enough credits offers Get more credits beside the words", async () => {
+    const usage = await vi.importActual<typeof import("../api/usage")>("../api/usage");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              metered: true,
+              used: 460,
+              limit: 500,
+              remaining: 40,
+              over: false,
+              billing: "live",
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+      ),
+    );
+    const note = (id: string, ...lines: string[]) => ({
+      id,
+      system: true,
+      userText: `Background work you started earlier has finished:\n${lines.join("\n")}`,
+      attachments: [],
+      parts: [],
+      status: "done" as const,
+    });
+    try {
+      await usage.refreshUsage();
+      usageMock.billing = "live";
+      const notEnough = new usage.CreditLimitError({
+        scope: "user",
+        used: 460,
+        limit: 500,
+        remaining: 40,
+        requested: 200,
+      }).message;
+      state.turns = [note("t1", `- a 4s video FAILED: ${notEnough}`)];
+      const view = render(<ChatView />);
+      const said = screen.getByText(
+        /a 4s video failed — You don't have enough credits for this\. It needs up to 200 and you have 40 left\. Get more credits on the Credits page$/,
+      );
+      fireEvent.click(within(said).getByRole("button", { name: "Get more credits" }));
+      expect(takeBillingRequest()).toMatchObject({ kind: "open" });
+      expect(screen.queryByRole("button", { name: /discord/i })).not.toBeInTheDocument();
+      view.unmount();
+
+      const outOf = new usage.CreditLimitError({ used: 500, limit: 500 }).message;
+      state.turns = [
+        note("t2", `- an image FAILED: ${outOf}`, `- a 4s video FAILED: ${notEnough}`),
+      ];
+      render(<ChatView />);
+      expect(screen.getAllByRole("button", { name: /get more credits/i })).toHaveLength(1);
+    } finally {
+      usage.clearUsage();
+      __resetBillingRequests();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  // The owner's words of 19 Dec (art-daddy/backlog#846, round 4): "put the "Get more credits" button in the agent's
+  // response as well instead of pointing like: bottom right, top right etc. show the same button as on the top right
+  // within the chat itself". Under the agent's reply to a refusal for credits, once the reply has finished; never where
+  // paid plans are closed. Through the REAL refusals' words.
+  describe("Get more credits under the agent's reply to a refusal for credits", () => {
+    const OFFER = { name: "Get more credits" };
+    const REPLY = "You've run out of credits, so I couldn't make the picture.";
+    /** A turn in which a paid tool was refused with `error`, and the agent replied. */
+    const refusedTurn = (error: string, status = "done") => ({
+      id: "t1",
+      userText: "make an opening picture of a paper boat",
+      attachments: [],
+      parts: [
+        { kind: "tool_call", call_id: "c1", name: "generate_image", args: { prompt: "a boat" } },
+        { kind: "tool_result", call_id: "c1", name: "generate_image", ok: false, error },
+        { kind: "text", text: REPLY },
+      ],
+      status,
+    });
+    /** Every offer on the screen, and the last of them, which comes after the reply's words. */
+    const offersUnderTheReply = () => {
+      const offers = screen.getAllByRole("button", OFFER);
+      const last = offers[offers.length - 1];
+      expect(
+        screen.getByText(REPLY).compareDocumentPosition(last) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+      return { offers, last };
+    };
+
+    afterEach(() => {
+      endBilling();
+      __resetBillingRequests();
+    });
+
+    it("credits used up: the top bar's button under the reply, as well as the tool card's, and it opens the plans screen", async () => {
+      const { CreditLimitError } =
+        await vi.importActual<typeof import("../api/usage")>("../api/usage");
+      grantBilling("live");
+      usageMock.billing = "live";
+      usageMock.over = true;
+      state.turns = [refusedTurn(new CreditLimitError({ used: 500, limit: 500 }).message)];
+      render(<ChatView />);
+      const { offers, last } = offersUnderTheReply();
+      expect(offers).toHaveLength(2);
+      expect(last).toHaveTextContent(/^Get more credits$/);
+      fireEvent.click(last);
+      expect(takeBillingRequest()).toMatchObject({ kind: "open" });
+    });
+
+    it("a request that needed more credits than were left: the same", async () => {
+      const usage = await vi.importActual<typeof import("../api/usage")>("../api/usage");
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () =>
+            new Response(
+              JSON.stringify({
+                metered: true,
+                used: 460,
+                limit: 500,
+                remaining: 40,
+                over: false,
+                billing: "live",
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            ),
+        ),
+      );
+      try {
+        await usage.refreshUsage();
+        usageMock.billing = "live";
+        const notEnough = new usage.CreditLimitError({
+          scope: "user",
+          used: 460,
+          limit: 500,
+          remaining: 40,
+          requested: 200,
+        }).message;
+        state.turns = [refusedTurn(notEnough)];
+        render(<ChatView />);
+        const { offers, last } = offersUnderTheReply();
+        expect(offers).toHaveLength(2);
+        fireEvent.click(last);
+        expect(takeBillingRequest()).toMatchObject({ kind: "open" });
+      } finally {
+        usage.clearUsage();
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it("a background job refused for credits: under the agent's reply to its note, as well as the note's own", async () => {
+      const { CreditLimitError } =
+        await vi.importActual<typeof import("../api/usage")>("../api/usage");
+      grantBilling("live");
+      usageMock.billing = "live";
+      usageMock.over = true;
+      const error = new CreditLimitError({ used: 500, limit: 500 }).message;
+      state.turns = [
+        {
+          id: "t1",
+          system: true,
+          userText: `Background work you started earlier has finished:\n- an image FAILED: ${error}`,
+          attachments: [],
+          parts: [{ kind: "text", text: REPLY }],
+          status: "done",
+        },
+      ];
+      render(<ChatView />);
+      const { offers, last } = offersUnderTheReply();
+      expect(offers).toHaveLength(2);
+      fireEvent.click(last);
+      expect(takeBillingRequest()).toMatchObject({ kind: "open" });
+    });
+
+    it("not while the reply is still being written, not for a failure that is not about credits, and never with paid plans closed", async () => {
+      const { CreditLimitError } =
+        await vi.importActual<typeof import("../api/usage")>("../api/usage");
+      const outOf = new CreditLimitError({ used: 500, limit: 500 }).message;
+      usageMock.billing = "live";
+      usageMock.over = true;
+      state.turns = [refusedTurn(outOf, "streaming")];
+      const writing = render(<ChatView />);
+      expect(screen.getAllByRole("button", OFFER)).toHaveLength(1); // the tool card's own
+      writing.unmount();
+
+      state.turns = [refusedTurn("The image model could not make this picture.")];
+      const other = render(<ChatView />);
+      expect(screen.queryByRole("button", OFFER)).toBeNull();
+      other.unmount();
+
+      usageMock.billing = undefined;
+      state.turns = [refusedTurn(outOf)];
+      render(<ChatView />);
+      expect(screen.queryByRole("button", OFFER)).toBeNull();
+    });
+  });
+
+  // Review of art-daddy/artdaddy#235: Get more credits opens the Credits screen in place of the project, which takes the
+  // chat box with it, and Back brings a new box. What the person had typed and attached is there again (the chips are
+  // the chat's: store/chatSessions.test.ts).
+  it("keeps an unsent draft across Get more credits and Back: the text and a file attached", async () => {
+    const usage = await vi.importActual<typeof import("../api/usage")>("../api/usage");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              metered: true,
+              used: 460,
+              limit: 500,
+              remaining: 40,
+              over: false,
+              billing: "live",
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+      ),
+    );
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (uploadFiles as any).mockResolvedValue([{ id: "media_x", name: "x.png" }]);
+    const draft = "Keep the lighthouse shot, but put the title behind it.";
+    try {
+      await usage.refreshUsage();
+      usageMock.billing = "live";
+      const notEnough = new usage.CreditLimitError({
+        scope: "user",
+        used: 460,
+        limit: 500,
+        remaining: 40,
+        requested: 200,
+      }).message;
+      state.turns = [
+        {
+          id: "t1",
+          system: true,
+          userText: `Background work you started earlier has finished:\n- a 4s video FAILED: ${notEnough}`,
+          attachments: [],
+          parts: [],
+          status: "done" as const,
+        },
+      ];
+      const project = render(<ChatView />);
+      const input = project.container.querySelector('input[type="file"]') as HTMLInputElement;
+      fireEvent.change(input, {
+        target: { files: [new File(["x"], "x.png", { type: "image/png" })] },
+      });
+      expect(await screen.findByText("x.png")).toBeInTheDocument();
+      fireEvent.change(screen.getByPlaceholderText(/Message the editor/), {
+        target: { value: draft },
+      });
+      fireEvent.click(
+        within(
+          screen.getByText(
+            /a 4s video failed — You don't have enough credits for this\. It needs up to 200 and you have 40 left\./,
+          ),
+        ).getByRole("button", { name: "Get more credits" }),
+      );
+      expect(takeBillingRequest()).toMatchObject({ kind: "open" });
+      // The plans screen replaces the project's: the box goes, and Back makes the project's screen again.
+      project.unmount();
+
+      render(<ChatView />);
+      expect(screen.getByPlaceholderText(/Message the editor/)).toHaveValue(draft);
+      expect(screen.getByText("x.png")).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+      expect(state.send).toHaveBeenCalledWith(draft, [
+        expect.objectContaining({ path: "media_x", caption: "x.png" }),
+      ]);
+    } finally {
+      usage.clearUsage();
+      __resetBillingRequests();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  // art-daddy/backlog#921: what the person typed and has not sent stays in the box until they send it or clear it. The
+  // profile and Back, or the Assistant hidden and shown, make the box again as the Credits screen does, and paid plans
+  // need not be open: the box starts from what it held.
+  it("keeps what was typed and attached when the box is made again any other way, with paid plans not open", async () => {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (uploadFiles as any).mockResolvedValue([{ id: "media_x", name: "x.png" }]);
+    const box = () => screen.getByPlaceholderText(/Message the editor/);
+    const typed = "  Put the title behind the lighthouse,\nthen fade out ";
+    const first = render(<ChatView />);
+    fireEvent.change(first.container.querySelector('input[type="file"]') as HTMLInputElement, {
+      target: { files: [new File(["x"], "x.png", { type: "image/png" })] },
+    });
+    expect(await screen.findByText("x.png")).toBeInTheDocument();
+    fireEvent.change(box(), { target: { value: typed } });
+    first.unmount();
+
+    render(<ChatView />);
+    expect(box()).toHaveValue(typed);
+    expect(screen.getByText("x.png")).toBeInTheDocument();
+    expect(useComposer.getState().hasDraft, "the wake sees the draft again").toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(state.send).toHaveBeenCalledWith(typed, [
+      expect.objectContaining({ path: "media_x", caption: "x.png" }),
+    ]);
+  });
+
+  it("gives each project's box back its own draft, and keeps nothing once it is sent", () => {
+    const box = () => screen.getByPlaceholderText(/Message the editor/);
+    const first = render(<ChatView />);
+    fireEvent.change(box(), { target: { value: "Trim the intro to five seconds" } });
+    first.unmount();
+    state.projectId = "p2";
+    state.transcriptId = "chat-p2";
+    const other = render(<ChatView />);
+    expect(box(), "another project's box starts empty").toHaveValue("");
+    fireEvent.change(box(), { target: { value: "Make the titles bigger" } });
+    other.unmount();
+
+    state.projectId = "p1";
+    state.transcriptId = "chat-p1";
+    const again = render(<ChatView />);
+    expect(box(), "each project's box keeps its own").toHaveValue("Trim the intro to five seconds");
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(state.send).toHaveBeenCalledWith("Trim the intro to five seconds", []);
+    expect(box()).toHaveValue("");
+    again.unmount();
+    const last = render(<ChatView />);
+    expect(box(), "a sent message does not come back as a draft").toHaveValue("");
+    state.projectId = "p2";
+    state.transcriptId = "chat-p2";
+    last.rerender(<ChatView />);
+    expect(box(), "the other project's draft is still its own").toHaveValue(
+      "Make the titles bigger",
+    );
+  });
+
+  it("does not put the prompt from Home back over what was typed in its place when the box is made again", () => {
+    setFirstPrompt("p1", "Make my reel");
+    authState.status = "checking"; // not signed in yet: the prompt waits in the box
+    const box = () => screen.getByPlaceholderText(/Message the editor/);
+    const first = render(<ChatView />);
+    expect(box()).toHaveValue("Make my reel");
+    fireEvent.change(box(), { target: { value: "Make my reel, thirty seconds long" } });
+    first.unmount();
+    render(<ChatView />);
+    expect(box()).toHaveValue("Make my reel, thirty seconds long");
+    expect(state.send).not.toHaveBeenCalled();
+  });
+
+  it("puts a file that comes in after the box went into the box made again", async () => {
+    let land!: (uploaded: { id: string; name: string }[]) => void;
+    vi.mocked(uploadFiles).mockReturnValueOnce(
+      new Promise((resolve) => {
+        land = resolve;
+      }) as never,
+    );
+    const first = render(<ChatView />);
+    fireEvent.change(first.container.querySelector('input[type="file"]') as HTMLInputElement, {
+      target: { files: [new File(["x"], "x.png", { type: "image/png" })] },
+    });
+    first.unmount();
+    await act(async () => land([{ id: "media_x", name: "x.png" }]));
+    render(<ChatView />);
+    expect(screen.getByText("x.png")).toBeInTheDocument();
+  });
+
+  // The owner, 11 Dec 2026: the composer's undo and redo are dropped; the per-message Restore Checkpoint and Undo
+  // restore stay. A chat saved with a turn the old composer Undo hid (no restore record) shows neither button, and the
+  // hidden turn is still offered back by Undo restore.
+  it("offers no Undo or Redo of its own; a turn the old Undo hid comes back through Undo restore", () => {
     state.session = {
       can_undo: true,
       can_redo: true,
@@ -666,11 +1794,31 @@ describe("ChatView", () => {
       finished: true,
       pending: false,
     };
+    state.turns = [
+      { id: "t1", userText: "hi", attachments: [], parts: [], status: "done", checkpoint: true },
+      {
+        id: "t2",
+        userText: "make the intro shorter",
+        attachments: [],
+        parts: [],
+        status: "done",
+        checkpoint: true,
+        undone: true,
+      },
+    ];
+    state.restored = null;
     render(<ChatView />);
-    fireEvent.click(screen.getByRole("button", { name: /Undo/ }));
-    fireEvent.click(screen.getByRole("button", { name: /Redo/ }));
-    expect(state.undo).toHaveBeenCalled();
-    expect(state.redo).toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: /^(Undo|Redo)$/ })).toBeNull();
+    expect(screen.queryByText(/^[↶↷]$/)).toBeNull();
+    expect(screen.queryByText("make the intro shorter")).toBeNull();
+    const bar = screen.getByRole("button", { name: "Undo restore" }).closest("[role=status]");
+    expect(bar).toHaveTextContent("Went back to before “make the intro shorter”");
+    fireEvent.click(screen.getByRole("button", { name: "Undo restore" }));
+    expect(state.undoRestore).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: /Restore Checkpoint/ }));
+    expect(state.restoreTo).toHaveBeenCalledWith("t1");
+    expect(state.undo).not.toHaveBeenCalled();
+    expect(state.redo).not.toHaveBeenCalled();
   });
 
   it("does not send blank text", () => {
@@ -784,41 +1932,51 @@ describe("ChatView", () => {
     expect(state.removeMention).toHaveBeenCalled();
   });
 
-  it("changes model and effort selectors", () => {
+  it("changes the model from the box's model menu and the effort from its Effort · Window panel", () => {
     render(<ChatView />);
-    const selects = screen.getAllByRole("combobox");
-    fireEvent.change(selects[0], { target: { value: "gpt-6.1-sol" } });
+    fireEvent.click(screen.getByRole("button", { name: "Model: GPT-6 Luna" }));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "GPT-6.1 Sol" }));
     expect(state.setControls).toHaveBeenCalledWith({ model: "gpt-6.1-sol" });
-    fireEvent.change(selects[1], { target: { value: "low" } });
+    fireEvent.click(
+      screen.getByRole("button", { name: /^Effort and context size: Medium · 272K$/ }),
+    );
+    const efforts = screen.getByRole("radiogroup", { name: "Effort" });
+    fireEvent.click(within(efforts).getByRole("radio", { name: "Low" }));
     expect(state.setControls).toHaveBeenCalledWith({ effort: "low" });
   });
 
-  it("offers the two served models, Luna first", () => {
+  it("offers the two served models by name, Luna first", () => {
     render(<ChatView />);
-    const models = [...(screen.getAllByRole("combobox")[0] as HTMLSelectElement).options].map(
-      (o) => o.value,
-    );
-    expect(models).toEqual(["gpt-6-luna", "gpt-6.1-sol"]);
+    fireEvent.click(screen.getByRole("button", { name: /^Model:/ }));
+    const models = within(screen.getByRole("menu", { name: "Model" }))
+      .getAllByRole("menuitemradio")
+      .map((item) => item.textContent?.replace("✓", ""));
+    expect(models).toEqual(["GPT-6 Luna", "GPT-6.1 Sol"]);
   });
 
   // gpt-6.1-sol 400s on effort "none"; Luna accepts it. Both directions, or a filter that hid
   // "none" everywhere would pass.
   it("never offers Sol an effort it rejects, and Luna keeps it", () => {
-    const efforts = () =>
-      [...(screen.getAllByRole("combobox")[1] as HTMLSelectElement).options].map((o) => o.value);
+    const efforts = () => {
+      fireEvent.click(screen.getByRole("button", { name: /^Effort and context size:/ }));
+      return within(screen.getByRole("radiogroup", { name: "Effort" }))
+        .getAllByRole("radio")
+        .map((r) => r.textContent);
+    };
     state.model = "gpt-6.1-sol";
     const { unmount } = render(<ChatView />);
-    expect(efforts()).not.toContain("none");
+    expect(efforts()).not.toContain("None");
     unmount();
     state.model = "gpt-6-luna";
     render(<ChatView />);
-    expect(efforts()).toContain("none");
+    expect(efforts()).toContain("None");
   });
 
   it("switching to Sol at effort none lands on low instead of a value Sol rejects", () => {
     state.effort = "none";
     render(<ChatView />);
-    fireEvent.change(screen.getAllByRole("combobox")[0], { target: { value: "gpt-6.1-sol" } });
+    fireEvent.click(screen.getByRole("button", { name: /^Model:/ }));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "GPT-6.1 Sol" }));
     expect(state.setControls).toHaveBeenCalledWith({ model: "gpt-6.1-sol", effort: "low" });
   });
 
@@ -855,9 +2013,7 @@ describe("ChatView", () => {
     // No phantom chip for media that never landed...
     await waitFor(() => expect(screen.queryByText("bad.png")).not.toBeInTheDocument());
     // ...and the button is usable again rather than stuck on its uploading spinner.
-    await waitFor(() =>
-      expect(screen.getByTitle("Attach images, video, or audio")).not.toBeDisabled(),
-    );
+    await waitFor(() => expect(screen.getByTitle("Attach")).not.toBeDisabled());
   });
 
   it("survives an import that rejects outright", async () => {
@@ -869,9 +2025,7 @@ describe("ChatView", () => {
       target: { files: [new File(["x"], "bad.png", { type: "image/png" })] },
     });
     // The composer must not be left permanently disabled by a throw.
-    await waitFor(() =>
-      expect(screen.getByTitle("Attach images, video, or audio")).not.toBeDisabled(),
-    );
+    await waitFor(() => expect(screen.getByTitle("Attach")).not.toBeDisabled());
   });
 
   describe("starter prompts", () => {
@@ -943,13 +2097,27 @@ describe("ChatView drop", () => {
 
   it("attaches the PATHS Tauri delivers, linked in place", async () => {
     platformName = "tauri";
+    // Linked where it is: the library keeps its path on disk (lib/upload.ts importFileByReference).
     vi.mocked(importPaths).mockResolvedValue([
-      { path: "/Users/me/clip.mov", name: "clip.mov", rel: "library/clip.mov", id: "media_c" },
+      {
+        path: "/Users/user/clip.mov",
+        name: "clip.mov",
+        rel: "/Users/user/clip.mov",
+        id: "media_c0c0c0c0c0c0",
+      },
     ]);
     render(<ChatView />);
-    osDrop({ paths: ["/Users/me/clip.mov"], target: "chat" });
+    osDrop({ paths: ["/Users/user/clip.mov"], target: "chat" });
     expect(await screen.findByText("clip.mov")).toBeInTheDocument();
-    expect(importPaths).toHaveBeenCalledWith("p1", ["/Users/me/clip.mov"]);
+    expect(importPaths).toHaveBeenCalledWith("p1", ["/Users/user/clip.mov"]);
+    // The message carries the file's library ref and its own name, never where it is (art-daddy/backlog#80).
+    fireEvent.change(screen.getByPlaceholderText(/Message the editor/), {
+      target: { value: "add it" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(state.send).toHaveBeenCalledWith("add it", [
+      { path: "media_c0c0c0c0c0c0", kind: "video", caption: "clip.mov" },
+    ]);
   });
 
   it("leaves a drop aimed at another zone alone", async () => {
@@ -959,10 +2127,10 @@ describe("ChatView drop", () => {
     await waitFor(() => expect(importPaths).not.toHaveBeenCalled());
   });
 
-  it("ignores a dropped path that is not media, and says it turned it away", async () => {
+  it("ignores a dropped path that is neither media nor a document, and says it turned it away", async () => {
     platformName = "tauri";
     render(<ChatView />);
-    osDrop({ paths: ["/Users/me/notes.pdf"], target: "chat" });
+    osDrop({ paths: ["/Volumes/Shoot/notes.zip"], target: "chat" });
     await waitFor(() => expect(importPaths).not.toHaveBeenCalled());
     // Not a dead window: one word, and the path handed only to recordImport, which sends nothing of it in this build and,
     // once the build tells them, only the file's own name and type (editorEvents.importNames.test.ts).
@@ -973,17 +2141,214 @@ describe("ChatView drop", () => {
         reason: "unsupported_type",
         media: "unknown",
         via: "reference",
-        name: "/Users/me/notes.pdf",
+        name: "/Volumes/Shoot/notes.zip",
       },
       "p1",
     ]);
+  });
+
+  // Documents (the scrum master, 11 Dec 2026): a PDF dragged from Explorer attaches. Reading it is the read_file
+  // change's (store/documentReader.ts); what the agent is sent is the reader's reference, never the file's path
+  // (art-daddy/backlog#80). The view provides read_file's own reader when it mounts; a test that holds the message
+  // box's side of the seam on its own puts its reader in place after that (the newest reader wins).
+  describe("documents", () => {
+    const REF = { path: "doc_0123456789ab", kind: "document", caption: "notes.pdf" };
+    const reading = () => screen.queryByRole("status", { name: /^Reading / });
+
+    beforeEach(() => {
+      platformName = "tauri";
+      useProjectNotice.getState().clear();
+    });
+
+    it("hands a dropped document to the reader and sends the reference it gives back, never the file's path", async () => {
+      const attach = vi.fn(async () => ({ ok: true as const, attachment: { ...REF } }));
+      render(<ChatView />);
+      provideDocumentReader({ extensions: ["pdf", "docx"], attach });
+      osDrop({ paths: ["/Volumes/Shoot/notes.pdf", "/Volumes/Shoot/clip.mov"], target: "chat" });
+
+      await waitFor(() => expect(screen.getByText("notes.pdf")).toBeInTheDocument());
+      await waitFor(() => expect(reading()).toBeNull());
+      expect(attach).toHaveBeenCalledWith("/Volumes/Shoot/notes.pdf", { projectId: "p1" });
+      // The media beside it goes into the library as before; the document is neither imported nor turned away.
+      expect(importPaths).toHaveBeenCalledWith("p1", ["/Volumes/Shoot/clip.mov"]);
+      expect(recordImport).not.toHaveBeenCalled();
+
+      fireEvent.change(screen.getByPlaceholderText(/Message the editor/), {
+        target: { value: "summarise it" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+      expect(state.send).toHaveBeenCalledWith("summarise it", [REF]);
+      expect(JSON.stringify(state.send.mock.calls)).not.toContain("/Volumes/Shoot");
+    });
+
+    it("says why the reader could not attach a document, and leaves no chip for it", async () => {
+      render(<ChatView />);
+      provideDocumentReader({
+        extensions: ["pdf"],
+        attach: async () => ({
+          ok: false as const,
+          reason: "notes.pdf is locked with a password.",
+        }),
+      });
+      osDrop({ paths: ["/Volumes/Shoot/notes.pdf"], target: "chat" });
+
+      await waitFor(() =>
+        expect(useProjectNotice.getState().message).toBe("notes.pdf is locked with a password."),
+      );
+      await waitFor(() => expect(reading()).toBeNull());
+      expect(screen.queryByText("notes.pdf")).toBeNull();
+      expect(recordImport).not.toHaveBeenCalled();
+    });
+
+    it("shows a document on its chip while it is read, and sends nothing before it is attached", async () => {
+      let finish: (v: { ok: true; attachment: typeof REF }) => void = () => {};
+      render(<ChatView />);
+      provideDocumentReader({
+        extensions: ["pdf"],
+        attach: () =>
+          new Promise((resolve) => {
+            finish = resolve;
+          }),
+      });
+      osDrop({ paths: ["/Volumes/Shoot/notes.pdf"], target: "chat" });
+      expect(await screen.findByRole("status", { name: "Reading notes.pdf" })).toBeInTheDocument();
+      const box = screen.getByPlaceholderText(/Message the editor/);
+      fireEvent.change(box, { target: { value: "summarise it" } });
+      expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+      fireEvent.keyDown(box, { key: "Enter", shiftKey: false });
+      expect(state.send).not.toHaveBeenCalled();
+
+      await act(async () => finish({ ok: true, attachment: { ...REF } }));
+      await waitFor(() => expect(screen.getByRole("button", { name: "Send" })).toBeEnabled());
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+      expect(state.send).toHaveBeenCalledWith("summarise it", [REF]);
+    });
+
+    it("hands what the paperclip picked to its door: a document to the reader, media to the library", async () => {
+      const attach = vi.fn(async () => ({
+        ok: true as const,
+        attachment: { ...REF, caption: "brief.pdf" },
+      }));
+      attachDialog.pickAttachPaths.mockResolvedValue(["C:\\clips\\a.mp4", "C:\\docs\\brief.pdf"]);
+      vi.mocked(importPaths).mockResolvedValue([
+        { path: "C:\\clips\\a.mp4", name: "a.mp4", rel: "library/a.mp4", id: "media_a" },
+      ]);
+      render(<ChatView />);
+      provideDocumentReader({ extensions: ["pdf"], attach });
+      fireEvent.click(screen.getByTitle("Attach"));
+
+      await waitFor(() => expect(screen.getByText("brief.pdf")).toBeInTheDocument());
+      expect(screen.getByText("a.mp4")).toBeInTheDocument();
+      expect(importPaths).toHaveBeenCalledWith("p1", ["C:\\clips\\a.mp4"]);
+      expect(attach).toHaveBeenCalledWith("C:\\docs\\brief.pdf", { projectId: "p1" });
+    });
+
+    it("gives a project left while a document was read none of it", async () => {
+      let finish: (v: { ok: true; attachment: typeof REF }) => void = () => {};
+      const view = render(<ChatView />);
+      provideDocumentReader({
+        extensions: ["pdf"],
+        attach: () =>
+          new Promise((resolve) => {
+            finish = resolve;
+          }),
+      });
+      osDrop({ paths: ["/Volumes/Shoot/notes.pdf"], target: "chat" });
+      expect(await screen.findByRole("status", { name: "Reading notes.pdf" })).toBeInTheDocument();
+      state.projectId = "p2";
+      view.rerender(<ChatView />);
+      await act(async () => finish({ ok: true, attachment: { ...REF } }));
+      await waitFor(() => expect(reading()).toBeNull());
+      expect(screen.queryByText("notes.pdf")).toBeNull();
+    });
+
+    // The whole path, with no reader of the test's own: the view's reader (agent/documents.ts) attaches a PDF dropped on
+    // the chat, the agent is told to read it with read_file by its reference, and read_file reads that reference.
+    // The PDF reader is the one the test holds (see pdfReader above): the drop, the read and what the person sees
+    // come in the order the test gives them, however long a real parse would take on a busy machine.
+    it("offers a PDF dropped on the chat to read_file, by a reference read_file reads", async () => {
+      __resetDocuments();
+      const disk = new ProjectDisk();
+      const pdfBytes = makePdf({
+        pages: Array.from({ length: 12 }, (_, i) => [`Scene ${i + 1}: the line of page ${i + 1}.`]),
+      });
+      disk.put("/Volumes/Shoot/notes.pdf", pdfBytes);
+      const store = new ProjectStoreAccess("/Volumes/Projects/p1", disk);
+      useEditor.setState({ projectId: "p1", store });
+      pdfReader.reads.length = 0;
+      let release: () => void = () => {};
+      pdfReader.gate = new Promise<void>((resolve) => (release = resolve));
+      const opened = new Promise<Uint8Array>((resolve) => (pdfReader.opened = resolve));
+      const answered = new Promise<void>((resolve) => (pdfReader.returned = resolve));
+      render(<ChatView />);
+      osDrop({ paths: ["/Volumes/Shoot/notes.pdf"], target: "chat" });
+
+      // The reader has the dropped file and is not done: the person sees it being read, and nothing is attached.
+      let bytesOpened: Uint8Array | undefined;
+      await act(async () => {
+        bytesOpened = await opened;
+      });
+      expect(bytesOpened).toEqual(pdfBytes);
+      expect(reading()).not.toBeNull();
+
+      // The read settles: only now does the status line go and the document stand attached.
+      await act(async () => {
+        release();
+        await answered;
+      });
+      await waitFor(() => expect(reading()).toBeNull());
+      expect(screen.getByText("notes.pdf")).toBeInTheDocument();
+      expect(importPaths).not.toHaveBeenCalled();
+      expect(recordImport).not.toHaveBeenCalled();
+      fireEvent.change(screen.getByPlaceholderText(/Message the editor/), {
+        target: { value: "what does page 11 say?" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+      expect(state.send).toHaveBeenCalledTimes(1);
+      const sent = state.send.mock.calls[0][1] as Attachment[];
+      expect(sent).toEqual([
+        {
+          path: expect.stringMatching(/^doc_[0-9a-f]{12}$/),
+          kind: "document",
+          caption: "notes.pdf",
+        },
+      ]);
+
+      const told = composeModelText("what does page 11 say?", sent, []);
+      expect(told).toContain(`read_file with path="${sent[0].path}"`);
+      expect(told).toContain("PDF, 12 pages");
+      expect(told).not.toContain("/Volumes/Shoot");
+
+      const reply = (await readFileTool(
+        { path: sent[0].path, pages: "11" },
+        {
+          ...agentToolContext({
+            store,
+            runner: { run: async () => ({ code: 0, stdout: "", stderr: "" }) },
+          }),
+          surface: "app",
+        },
+      )) as Record<string, unknown>;
+      expect(reply).toMatchObject({ ok: true, source: "attachment", kind: "pdf" });
+      // read_file turned the reference back into the dropped file, and asked its reader for page 11 of it.
+      expect(pdfReader.reads).toHaveLength(1);
+      expect(pdfReader.reads[0].bytes).toEqual(pdfBytes);
+      expect(pdfReader.reads[0].pages).toBe("11");
+      expect(String(reply.content)).toContain("the line of page 11");
+      __resetDocuments();
+    });
   });
 
   it("attaches what the clipboard actually carried, by the shared reader", async () => {
     const pasted = new File(["x"], "clip.mov", { type: "video/quicktime" });
     vi.mocked(filesFromItems).mockReturnValue([pasted]);
     vi.mocked(uploadFiles).mockResolvedValue([
-      { path: "/p/library/clip.mov", name: "clip.mov", rel: "library/clip.mov", id: "media_v" },
+      {
+        path: "/p/library/media_7e7e7e7e7e7e.mov",
+        name: "clip.mov",
+        rel: "library/media_7e7e7e7e7e7e.mov",
+        id: "media_7e7e7e7e7e7e",
+      },
     ]);
     render(<ChatView />);
     fireEvent.paste(screen.getByPlaceholderText(/Message the editor/), {
@@ -991,6 +2356,14 @@ describe("ChatView drop", () => {
     });
     expect(await screen.findByText("clip.mov")).toBeInTheDocument();
     expect(uploadFiles).toHaveBeenCalledWith("p1", [pasted]);
+    // A pasted file is copied in, and named by its library ref like any other (art-daddy/backlog#80).
+    fireEvent.change(screen.getByPlaceholderText(/Message the editor/), {
+      target: { value: "add it" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(state.send).toHaveBeenCalledWith("add it", [
+      { path: "media_7e7e7e7e7e7e", kind: "video", caption: "clip.mov" },
+    ]);
   });
 });
 
@@ -1011,14 +2384,16 @@ describe("ChatView first prompt with start-screen footage", () => {
     { name: "a.mp4", path: "C:/v/a.mp4" },
     { name: "b.mov", path: "C:/v/b.mov" },
   ];
+  // Linked where they are (lib/upload.ts importFootage, through importFileByReference): the library keeps each one's path.
   const pool = [
-    { path: "C:/v/a.mp4", name: "a.mp4", rel: "library/a.mp4", id: "media_a" },
-    { path: "C:/v/b.mov", name: "b.mov", rel: "library/b.mov", id: "media_b" },
-    { path: "C:/v/c.mp3", name: "c.mp3", rel: "library/c.mp3", id: "media_c" },
+    { path: "C:/v/a.mp4", name: "a.mp4", rel: "C:/v/a.mp4", id: "media_aaaaaaaaaaaa" },
+    { path: "C:/v/b.mov", name: "b.mov", rel: "C:/v/b.mov", id: "media_bbbbbbbbbbbb" },
+    { path: "C:/v/c.mp3", name: "c.mp3", rel: "C:/v/c.mp3", id: "media_cccccccccccc" },
   ];
   const kinds: Record<string, string> = { "a.mp4": "video", "b.mov": "video", "c.mp3": "audio" };
+  // Each by its library ref and its own name, never where it is (art-daddy/backlog#80).
   const attachedFor = (landed: typeof pool) =>
-    landed.map((u) => ({ path: u.rel, kind: kinds[u.name], caption: u.name }));
+    landed.map((u) => ({ path: u.id, kind: kinds[u.name], caption: u.name }));
   const openProject = (id = "p1") =>
     act(() => {
       useEditor.setState({ projectId: id, store: {} as never });
@@ -1229,13 +2604,11 @@ describe("ChatView: the export card", () => {
       const [question] = planQuestions({
         via: "chat",
         count: 1,
-        reasons: new Set(["memory_shortage"]),
-        memoryNeededBytes: 3.2e9,
-        memoryUsableBytes: 1.9e9,
-        spaceNeededBytes: null,
-        destinationFreeBytes: null,
-        scratchFreeBytes: null,
-        destinationShort: false,
+        reasons: new Set(["disk_shortage"]),
+        spaceNeededBytes: 3.4e9,
+        destinationFreeBytes: 1.2e9,
+        scratchFreeBytes: 90e9,
+        destinationShort: true,
         scratchShort: false,
         drive: null,
         movable: false,
@@ -1252,7 +2625,7 @@ describe("ChatView: the export card", () => {
       expect(screen.queryByRole("group", { name: "export question" })).toBeNull();
       act(() => void setQuestionHidden(useExportQuestions.getState().open!.id, true));
       const box = await screen.findByRole("group", { name: "export question" });
-      expect(within(box).getByText("Not enough free memory")).toBeVisible();
+      expect(within(box).getByText("Not enough space for the exported file")).toBeVisible();
       // It sits with the message box, above it.
       expect(
         box.compareDocumentPosition(screen.getByPlaceholderText(/Message the editor/)) &
@@ -1594,13 +2967,20 @@ describe("ChatView: chats of a project", () => {
       expect(state.undoRestore).toHaveBeenCalledTimes(1);
     });
 
-    it("is not there when nothing was restored, or when the turn it names is gone", () => {
+    it("is there only while turns are hidden at the chat's end: not before any, and not once a message followed them", () => {
       state.turns = [turn("t1", "hi")];
-      render(<ChatView />);
+      const view = render(<ChatView />);
       expect(screen.queryByRole("button", { name: "Undo restore" })).toBeNull();
+      // A record that names no turn hidden at the chat's end is not what is offered: the hidden turn itself is.
       restoredState();
       state.restored = { turnId: "no-such-turn", before: null, hid: [] };
-      render(<ChatView />);
+      view.rerender(<ChatView />);
+      expect(
+        screen.getByRole("button", { name: "Undo restore" }).closest("[role=status]"),
+      ).toHaveTextContent("Went back to before “make the intro much shorter and punchier…”");
+      // A message sent after them moves the chat on: what they were is gone for good.
+      state.turns = [...state.turns, turn("t3", "something else")];
+      view.rerender(<ChatView />);
       expect(screen.queryByRole("button", { name: "Undo restore" })).toBeNull();
     });
 
@@ -1631,6 +3011,18 @@ describe("ChatView: chats of a project", () => {
 
     it("takes the prompt the restore put in the composer out again: it is back in the chat, and sent twice otherwise", async () => {
       const composer = await restoreThen(render(<ChatView />));
+      fireEvent.click(screen.getByRole("button", { name: "Undo restore" }));
+      await waitFor(() => expect(state.undoRestore).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(composer).toHaveValue(""));
+    });
+
+    it("takes it out again when the box was made again in between (the profile and Back): it would be sent twice", async () => {
+      const view = render(<ChatView />);
+      await restoreThen(view);
+      view.unmount();
+      render(<ChatView />);
+      const composer = screen.getByPlaceholderText(/Message the editor/);
+      expect(composer).toHaveValue("make it shorter"); // what the restore handed back is kept like anything typed
       fireEvent.click(screen.getByRole("button", { name: "Undo restore" }));
       await waitFor(() => expect(state.undoRestore).toHaveBeenCalledTimes(1));
       await waitFor(() => expect(composer).toHaveValue(""));
@@ -1691,16 +3083,21 @@ describe("ChatView: chats of a project", () => {
     });
   });
 
-  describe("a long chat", () => {
+  describe("the context ring under the box", () => {
     const withContext = (tokens: number) => {
       state.turns = [turn("t1", "hello")];
       state.session = { context_tokens: tokens, cost_usd: 0 };
     };
+    const ring = () => screen.getByRole("button", { name: /^Context window:/ });
+    const openRing = () => {
+      fireEvent.click(ring());
+      return screen.getByRole("dialog", { name: "Context window" });
+    };
 
-    it("offers a new chat once the conversation is long, and explains why", () => {
+    it("offers a new chat from its details, and explains why a long chat is worth one", () => {
       withContext(100_000);
       render(<ChatView />);
-      const link = screen.getByRole("button", { name: "Start a new chat" });
+      const link = within(openRing()).getByRole("button", { name: "Start a new chat" });
       expect(link).toHaveAttribute(
         "title",
         expect.stringContaining("slower and uses more credits"),
@@ -1709,10 +3106,106 @@ describe("ChatView: chats of a project", () => {
       expect(state.newChat).toHaveBeenCalledTimes(1);
     });
 
-    it("says nothing about it in a chat that is not long yet", () => {
-      withContext(99_999);
+    // The server's own count of the window (the round's `context`), never the app's guess: 104K of 272K is 38%.
+    it("reads the server's count of the window when the round gave one, and the app's estimate as about otherwise", () => {
+      state.turns = [turn("t1", "hello")];
+      state.session = {
+        cost_usd: 0.2,
+        context_tokens: 150_000,
+        context: { window: 272_000, reply_reserve: 32_768, input_tokens: 104_213 },
+        credits: 38.6,
+      };
+      const { unmount } = render(<ChatView />);
+      expect(ring()).toHaveAccessibleName("Context window: 104K of 272K used (38%)");
+      expect(within(openRing()).getByText("38.6")).toBeInTheDocument();
+      unmount();
+      withContext(150_000);
       render(<ChatView />);
-      expect(screen.queryByRole("button", { name: "Start a new chat" })).toBeNull();
+      expect(ring()).toHaveAccessibleName("Context window: about 150K of 272K used (55%)");
+    });
+
+    it("hands Compact now to the compaction flow: the dialog that asks what to keep opens", () => {
+      withContext(200_000);
+      try {
+        render(<ChatView />);
+        fireEvent.click(within(openRing()).getByRole("button", { name: "Compact now" }));
+        // ChatView provides the compaction flow's opener to the ring's seam (store/compactNow.ts).
+        expect(
+          screen.getByRole("dialog", { name: "Compact the conversation" }),
+        ).toBeInTheDocument();
+      } finally {
+        closeCompactDialog();
+      }
+    });
+
+    // QA row G2 (art-daddy/artdaddy#183): on a server known to be older the chat cannot be compacted. The dialog says
+    // so and offers a new chat, never a Compact that cannot work; nor does the "Too long" card offer Compact and retry.
+    it("says plainly, where the chat's server cannot compact it, what can be done instead", () => {
+      const WHY = "This chat can't be compacted on this server. Start a new chat to carry on.";
+      withContext(200_000);
+      state.compactBlocked = WHY;
+      state.compactNow = vi.fn(async () => true);
+      state.canRetry = true;
+      state.turns = [
+        {
+          ...turn("t1", "Read the whole interview."),
+          status: "error",
+          parts: [
+            {
+              kind: "error",
+              error: "too long",
+              error_code: "context_too_long",
+              input_tokens: 291_000,
+              window: 272_000,
+            },
+          ],
+        },
+      ];
+      try {
+        render(<ChatView />);
+        expect(screen.queryByRole("button", { name: "Compact and retry" })).toBeNull();
+        fireEvent.click(within(openRing()).getByRole("button", { name: "Compact now" }));
+        const asked = screen.getByRole("dialog", { name: "Compact the conversation" });
+        expect(asked).toHaveAccessibleDescription(WHY);
+        expect(within(asked).queryByRole("button", { name: "Compact" })).toBeNull();
+        fireEvent.click(within(asked).getByRole("button", { name: "Start a new chat" }));
+        expect(state.newChat).toHaveBeenCalledTimes(1);
+        expect(state.compactNow).not.toHaveBeenCalled();
+      } finally {
+        closeCompactDialog();
+      }
+    });
+
+    // Review of #182, finding 1: a compaction never runs over an approval. The dialog was opened while the chat was idle,
+    // then a background job's turn stopped to ask the person: its Compact can no longer be pressed, and says why.
+    it("cannot compact from a dialog left open when an approval comes in", () => {
+      withContext(200_000);
+      state.compactNow = vi.fn(async () => true);
+      try {
+        const view = render(<ChatView />);
+        fireEvent.click(within(openRing()).getByRole("button", { name: "Compact now" }));
+        state.pending = [
+          { call_id: "g1", name: "generate_image", arguments: { prompt: "a cup of espresso" } },
+        ];
+        view.rerender(<ChatView />);
+        const compact = within(
+          screen.getByRole("dialog", { name: "Compact the conversation" }),
+        ).getByRole("button", { name: "Compact" });
+        expect(compact).toBeDisabled();
+        expect(compact).toHaveAttribute("title", "Available when the assistant is done");
+        fireEvent.click(compact);
+        expect(state.compactNow).not.toHaveBeenCalled();
+      } finally {
+        closeCompactDialog();
+      }
+    });
+
+    it("offers neither action in a chat with nothing in it", () => {
+      state.session = { context_tokens: 0, cost_usd: 0 };
+      render(<ChatView />);
+      const details = openRing();
+      for (const name of ["Compact now", "Start a new chat"])
+        expect(within(details).getByRole("button", { name })).toBeDisabled();
     });
 
     it.each([
@@ -1723,7 +3216,12 @@ describe("ChatView: chats of a project", () => {
       withContext(250_000);
       Object.assign(state, patch);
       render(<ChatView />);
-      expect(screen.queryByRole("button", { name: "Start a new chat" })).toBeNull();
+      const details = openRing();
+      for (const name of ["Compact now", "Start a new chat"]) {
+        const button = within(details).getByRole("button", { name });
+        expect(button).toBeDisabled();
+        expect(button).toHaveAttribute("title", "Available when the assistant is done");
+      }
     });
   });
 

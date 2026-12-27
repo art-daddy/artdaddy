@@ -3,6 +3,7 @@
 // list_models has NO external call at all — it's a pure client-side catalog.
 import { callAiProxy, toB64 } from "../api/ai";
 import { RateLimitError } from "../api/http";
+import { RATE_LIMITED_TOLD } from "../lib/forThePerson";
 import type { ClientToolContext } from "./context";
 import {
   audioModelsInfo,
@@ -43,7 +44,7 @@ const extOfFile = (path: string): string => /\.[a-z0-9]+$/i.exec(path)?.[0].toLo
  *  rest of the session and the agent was never told (art-daddy/backlog#151). */
 function rateLimited(id: string, kind: "image" | "video"): RateLimitError {
   return new RateLimitError(
-    `${id} is rate-limited / out of quota right now (429). Do NOT retry the same model — either switch to a DIFFERENT ${kind} model (call list_models for options), or if none is available, tell the user it's rate-limited and to try again shortly.`,
+    `${id} ${RATE_LIMITED_TOLD}. Do NOT retry the same model — either switch to a DIFFERENT ${kind} model (call list_models for options), or if none is available, tell the user it's rate-limited and to try again shortly.`,
   );
 }
 
@@ -192,7 +193,9 @@ async function generateImage(
     source: { origin: "generated", model: m.id, prompt },
     origin: ctx.origin,
     model: m.id,
-    // No ctx.signal on purpose: Stop and project-close must not cancel a call already paid for.
+    work: ctx.work,
+    signal: ctx.signal,
+    // No ctx.signal in the call itself, on purpose: Stop and project-close must not cancel one already paid for.
     run: async (order) => {
       let dto;
       try {
@@ -204,7 +207,7 @@ async function generateImage(
             order_id: order.orderId,
           },
           undefined,
-          { onOrder: order.orderAccepted },
+          { onOrder: order.orderAccepted, work: order.work },
         );
       } catch (e) {
         if (e instanceof RateLimitError) throw rateLimited(m.id, "image");
@@ -332,7 +335,9 @@ async function generateVideo(
     source: { origin: "generated", model: m.id, prompt },
     origin: ctx.origin,
     model: m.id,
-    // No ctx.signal on purpose: Stop and project-close must not cancel a call already paid for.
+    work: ctx.work,
+    signal: ctx.signal,
+    // No ctx.signal in the call itself, on purpose: Stop and project-close must not cancel one already paid for.
     run: async (order) => {
       let dto;
       try {
@@ -343,6 +348,7 @@ async function generateVideo(
           controls?: unknown;
         }>("generate_video", { args: provArgs, media, order_id: order.orderId }, undefined, {
           onOrder: order.orderAccepted,
+          work: order.work,
         });
       } catch (e) {
         if (e instanceof RateLimitError) throw rateLimited(m.id, "video");

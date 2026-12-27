@@ -109,6 +109,7 @@ function rig(nFiles: number, end: (spec: JobSpec, nth: number) => Ending | "tran
   const store = {
     projectDir: DIR,
     listClips: vi.fn(async () => clips),
+    readClips: vi.fn(async () => clips),
     resolveRef: vi.fn(async (r: string) => (/^[A-Za-z]:\//.test(r) ? r : `${DIR}/${r}`)),
     offlineMedia: vi.fn(async () => null),
     fileIdentity: async (src: string) => `file:${src}`,

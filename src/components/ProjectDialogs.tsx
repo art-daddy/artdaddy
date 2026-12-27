@@ -96,7 +96,7 @@ export function NewProjectDialog({
         </div>
       </div>
       {failed && (
-        <p role="alert" className="mt-3 text-xs text-red-400">
+        <p role="alert" className="for-person mt-3 border-l-2 border-red-400 pl-2">
           Could not create the project: {failed}
         </p>
       )}
@@ -155,9 +155,7 @@ export function OpenProjectDialog({
   return (
     <Overlay title="Open Project" onClose={onClose}>
       <div className="max-h-[50vh] overflow-y-auto">
-        {projects.length === 0 && (
-          <p className="px-1 py-4 text-xs text-neutral-500">No projects yet.</p>
-        )}
+        {projects.length === 0 && <p className="for-person px-1 py-4">No projects yet.</p>}
         {projects.map((p: ProjectListEntry) => (
           <div
             key={p.id}

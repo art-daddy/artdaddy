@@ -77,6 +77,9 @@ export const api = {
   // model round; the client executes every tool locally.
   inferenceUrl: () => `${apiBase()}/inference`,
 
+  // A long chat's summary, on the chat's own model (POST /inference/compact, art-daddy/backlog#229).
+  compactUrl: () => `${apiBase()}/inference/compact`,
+
   // The same round, streamed. Additive: a server that predates it 404s and the
   // caller falls back to inferenceUrl(), so the app works against either.
   inferenceStreamUrl: () => `${apiBase()}/inference/stream`,

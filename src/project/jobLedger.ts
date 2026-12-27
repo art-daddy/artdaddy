@@ -61,6 +61,9 @@ export interface JobRecord {
   api?: string;
   /** Who asked: only "chat" wakes the conversation when the job lands, and that has to survive a restart. */
   started_by?: "chat" | "elsewhere";
+  /** What a settled generation was charged, in credits, as its order said (null: not known to the app). Absent while it runs,
+   *  and on a record from before it was kept. The chat's "Credits used by this chat" adds it (agent/toolCredits.ts). */
+  charged_credits?: number | null;
   error?: string;
   /** Bounded process output for diagnosing background failures after the originating turn ended. */
   stderr_tail?: string;
@@ -275,6 +278,7 @@ export class JobLedger {
       error?: string;
       stderr_tail?: string;
       media_refs?: string[];
+      charged_credits?: number | null;
     },
   ): Promise<boolean> {
     const rec = this.records.find((r) => r.id === id);
@@ -284,6 +288,7 @@ export class JobLedger {
     if (patch.error !== undefined) rec.error = patch.error;
     if (patch.stderr_tail !== undefined) rec.stderr_tail = patch.stderr_tail;
     if (patch.media_refs !== undefined) rec.media_refs = patch.media_refs;
+    if (patch.charged_credits !== undefined) rec.charged_credits = patch.charged_credits;
     await this.persist();
     return true;
   }

@@ -1,8 +1,11 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { jobNoteSummary } from "./jobNoteSummary";
-import { CreditLimitError } from "../api/usage";
+import { clearUsage, CreditLimitError, refreshUsage } from "../api/usage";
+import { PLANS_SCREEN } from "../lib/outOfCredits";
 import { jobWakePrompt } from "../store/chat";
 import type { SettledJob } from "../store/jobNotes";
+import { samples } from "../test/billingKit";
+import { SAVED_NO_GRANT_REFUSAL } from "../test/savedRefusals";
 
 const job = (over: Partial<SettledJob> = {}): SettledJob => ({
   id: "j1",
@@ -50,6 +53,129 @@ describe("job note summary", () => {
       jobWakePrompt([job({ status: "failed", error, media_refs: undefined })]),
     );
     expect(out).toBe("an image failed — out of credits");
+  });
+
+  // A job's refusal an earlier build saved (src/test/savedRefusals.ts) still reads as out of credits, never as the words
+  // it told the agent to say.
+  it("reports a refusal saved with the marker an earlier build wrote as out of credits", () => {
+    const out = jobNoteSummary(
+      jobWakePrompt([
+        job({ status: "failed", error: SAVED_NO_GRANT_REFUSAL, media_refs: undefined }),
+      ]),
+    );
+    expect(out).toBe("an image failed — out of credits");
+  });
+
+  // A failure for credits is the case its refusal was written for: where paid plans were open the credit limit, free AI
+  // paused for everyone (art-daddy/backlog#612), or out of credits for an account the server gives no free credits, which
+  // reached no limit (#800). Each from the REAL error made under the balance a /usage reply set, and none of them changes
+  // with the balance of the moment (#798). Every other failure reads as it always did; billing off is the test above.
+  it("says a failure for credits as the case it was refused for, and nothing else changes", async () => {
+    const balance = async (reply: Record<string, unknown>) => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () =>
+            new Response(
+              JSON.stringify({
+                metered: true,
+                used: 500,
+                limit: 500,
+                remaining: 0,
+                over: true,
+                pause_scope: "user",
+                ...reply,
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            ),
+        ),
+      );
+      await refreshUsage();
+    };
+    const refusedWhile = async (reply: Record<string, unknown>, detail: unknown) => {
+      await balance(reply);
+      return new CreditLimitError(detail).message;
+    };
+    try {
+      const failed = (id: string, label: string, error: string) =>
+        job({ id, label, status: "failed", error, media_refs: undefined });
+      const wake = jobWakePrompt([
+        failed(
+          "j1",
+          "an image",
+          await refusedWhile(
+            { billing: "live", used: 120, remaining: 380, pause_scope: "global" },
+            { scope: "global", used: 9000, limit: 9000 },
+          ),
+        ),
+        failed("j2", "a clip", await refusedWhile({ billing: "live" }, { used: 500, limit: 500 })),
+        failed(
+          "j3",
+          "a video",
+          await refusedWhile(
+            samples.usage_no_free_credits_device_claimed,
+            (samples.refused_402_no_free_credits_device_claimed.body as { detail: unknown }).detail,
+          ),
+        ),
+        failed("j4", "a song", "nope"),
+        job({ id: "j5", label: "a bed" }),
+      ]);
+      const said =
+        "a bed ready · an image failed — Free AI is paused for everyone right now · a clip failed — credit limit " +
+        "reached · a video failed — out of credits · a song failed — nope";
+      expect(jobNoteSummary(wake)).toBe(said);
+      // The pause for everyone ends; the note was written before, and keeps its words.
+      await balance({ billing: "live", used: 120, limit: 500, remaining: 380, over: false });
+      expect(jobNoteSummary(wake)).toBe(said);
+    } finally {
+      clearUsage();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  // One request that needs more credits than are left, where paid plans are open (art-daddy/backlog#612): the agent is
+  // told the words to say, and the person reads those words, never the instructions around them. With billing off the
+  // line is what it always was.
+  it("shows a request that needs more credits than are left as the words the agent says, where plans are open", async () => {
+    const refusal = { scope: "user", used: 460, limit: 500, remaining: 40, requested: 200 };
+    const wakeFor = (error: string) =>
+      jobWakePrompt([
+        job({ label: "a video", status: "failed", error, media_refs: undefined }),
+        job({ id: "j2", label: "a bed" }),
+      ]);
+    const offWake = wakeFor(new CreditLimitError(refusal).message);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              metered: true,
+              used: 460,
+              limit: 500,
+              remaining: 40,
+              over: false,
+              billing: "live",
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+      ),
+    );
+    try {
+      await refreshUsage();
+      const out = jobNoteSummary(wakeFor(new CreditLimitError(refusal).message));
+      expect(out).toBe(
+        "a bed ready · a video failed — You don't have enough credits for this. It needs up to 200 and you have 40 " +
+          `left. Get more credits on the ${PLANS_SCREEN} page`,
+      );
+      expect(out).not.toMatch(/tell the user|do not retry|credit limit/i);
+    } finally {
+      clearUsage();
+      vi.unstubAllGlobals();
+    }
+    expect(jobNoteSummary(offWake)).toBe(
+      `a bed ready · a video failed — ${new CreditLimitError(refusal).message}`,
+    );
   });
 
   it("shows ready and failed together", () => {

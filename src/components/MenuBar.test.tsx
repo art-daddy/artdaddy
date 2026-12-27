@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -70,6 +70,13 @@ import { plainFailure } from "../timeline/exportWords";
 import { __setExportFlag } from "../api/exportFlags";
 import { SECTIONS, SHORTCUTS, shortcutLabels } from "../timeline/shortcuts";
 import { useChat } from "../store/chat";
+import { creditWallFromBody } from "../api/creditWall";
+import { identityEpoch } from "../api/identity";
+import { clearUsage, refreshUsage } from "../api/usage";
+import BillingNavigator from "../billing/BillingNavigator";
+import { __resetBillingRequests } from "../billing/returnLink";
+import { useBilling } from "../billing/store";
+import { samples } from "../test/billingKit";
 
 type ToolReply = {
   ok: boolean;
@@ -336,8 +343,67 @@ describe("MenuBar", () => {
       whenExportEnds.mockResolvedValue({ state: "done", destPath: "D:/films/alpha.mp4" });
       await startExport();
 
-      await waitFor(() => expect(useExportJob.getState().savedTo).toBe("D:/films/alpha.mp4"));
+      await waitFor(() => expect(useExportJob.getState().savedTo).toBe("D:\\films\\alpha.mp4"));
     });
+
+    // Between the Save As and the tool's answer the queue holds nothing, yet the export is under way: a quit asks first, and its Quit stops the
+    // export here (review round 1 of art-daddy/artdaddy#295). One the queue admitted as it stopped is the quit's to cancel, not the dialog's too.
+    it("holds the export as preparing until the tool answers, and a quit's stop reaches the tool's call", async () => {
+      const { exportsInFlight } = await import("../timeline/exportQueue");
+      const { stopPreparations } = await import("../timeline/exportPreparation");
+      cancelExport.mockClear();
+      let answer: (reply: ToolReply) => void = () => undefined;
+      let signal: AbortSignal | undefined;
+      runTool.mockImplementationOnce(
+        (_name: string, _args: Record<string, unknown>, ctx?: { signal?: AbortSignal }) => {
+          signal = ctx?.signal;
+          return new Promise<ToolReply>((resolve) => (answer = resolve));
+        },
+      );
+      await startExport();
+      await waitFor(() => expect(signal).toBeDefined());
+      expect(exportsInFlight()).toBe(true);
+      const stopped = stopPreparations();
+      expect(signal?.aborted).toBe(true);
+      answer({ ok: true, job_id: "j1", saved_to: "alpha.mp4" });
+      await stopped;
+      expect(exportsInFlight()).toBe(false);
+      await waitFor(() => expect(useExportJob.getState().phase).toBe("cancelled"));
+      expect(cancelExport).not.toHaveBeenCalled();
+    });
+  });
+
+  // An Export pressed before the app's look at the graphics chip has answered waits for that look (art-daddy/backlog#750). With the
+  // dialog closed, the top bar is what is left of the export: it says what the export is waiting for, and goes back to the
+  // export's own progress once the look has answered.
+  it("with the dialog closed, the top bar says the export is waiting for the chip look, then goes back to its progress (art-daddy/backlog#750)", () => {
+    renderBar("/p/test");
+    act(() => {
+      useExportJob.getState().begin(() => {});
+      useExportJob.getState().setCheckingChip(true);
+    });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    const badge = screen.getByRole("button", { name: "export progress" });
+    expect(badge).toHaveTextContent("Checking this PC's graphics chip\u2026");
+
+    act(() => useExportJob.getState().setCheckingChip(false));
+    expect(badge).toHaveTextContent("Exporting\u2026");
+    expect(badge).not.toHaveTextContent("graphics chip");
+  });
+
+  it("with the dialog closed, the top bar says the export is waiting for the sign-in check, then goes back to its progress (art-daddy/backlog#1143)", () => {
+    renderBar("/p/test");
+    act(() => {
+      useExportJob.getState().begin(() => {});
+      useExportJob.getState().setCheckingSignIn(true);
+    });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    const badge = screen.getByRole("button", { name: "export progress" });
+    expect(badge).toHaveTextContent("Checking your sign-in\u2026");
+
+    act(() => useExportJob.getState().setCheckingSignIn(false));
+    expect(badge).toHaveTextContent("Exporting\u2026");
+    expect(badge).not.toHaveTextContent("sign-in");
   });
 
   it("sends the chosen delivery settings, not the defaults", async () => {
@@ -513,6 +579,17 @@ describe("MenuBar", () => {
     expect(screen.queryByText(/AI video editor/)).not.toBeInTheDocument();
   });
 
+  it("Help → About → Open-source licenses shows the licenses in place of About, and Close leaves both", () => {
+    renderBar();
+    fireEvent.click(screen.getByRole("button", { name: "Help" }));
+    fireEvent.click(screen.getByText(`About ${BRAND.displayName}`));
+    fireEvent.click(screen.getByRole("button", { name: "Open-source licenses" }));
+    expect(screen.getByRole("heading", { name: "Open-source licenses" })).toBeInTheDocument();
+    expect(screen.queryByText(/AI video editor/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(screen.queryByRole("heading", { name: "Open-source licenses" })).not.toBeInTheDocument();
+  });
+
   // The MCP panel's own Close used to clear another dialog's flag and do nothing: only Esc or a click outside closed it.
   it("the Connect an AI agent dialog's Close button closes it", async () => {
     useMcpPanel.setState({ open: true });
@@ -684,5 +761,234 @@ describe("Help → Report a Problem…", () => {
     renderBar("/");
     fireEvent.click(screen.getByRole("button", { name: "Help" }));
     expect(screen.getByText("Report a Problem…").closest("button")).toBeDisabled();
+  });
+});
+
+// The way to more credits beside the profile button (art-daddy/backlog#846). The owner's words of 19 Dec (round 4): "if a
+// user doesn't have an active subscription, then the "Get more credits" button stays permanently on the top right bar. If
+// there is an active subscription, then the button only shows up if the user runs out of credits". An active subscription
+// is what the account says (`can_topup`: a plan that is active, or whose renewal is being retried); running out is the
+// credits used up, free AI paused, or a request refused for needing more than is left, until the credits rise again. Never
+// while paid plans are closed. Through the REAL balance as /usage sets it and the REAL account as /billing/state says it,
+// from the payloads the server produced.
+describe("Get more credits beside the profile button", () => {
+  const OFFER = { name: "Get more credits" };
+  const FREE = samples.usage_free_account;
+  const USED_UP = { ...FREE, used: 750, remaining: 0, over: true, pause_scope: "user" };
+  const PAUSED = { ...FREE, used: 120, remaining: 630, over: true, pause_scope: "global" };
+  const SOME_LEFT = { ...FREE, used: 710, remaining: 40 };
+  const SUBSCRIBER = samples.usage_subscriber;
+  const NO_PAID = { frozen: false, plan: 0, spendable: 0, topup: 0 };
+  // A paid account's limit is its free credits and what its wallet can spend, so it falls as paid credits are used.
+  const SUB_USED_UP = {
+    ...SUBSCRIBER,
+    used: 750,
+    limit: 750,
+    remaining: 0,
+    over: true,
+    pause_scope: "user",
+    wallet: NO_PAID,
+  };
+  const SUB_SOME_LEFT = {
+    ...SUBSCRIBER,
+    used: 750,
+    limit: 790,
+    remaining: 40,
+    wallet: { frozen: false, plan: 40, spendable: 40, topup: 0 },
+  };
+
+  /** The account /billing/state answers with; null answers with an error. */
+  let account: Record<string, unknown> | null = null;
+  let reply: Record<string, unknown> = FREE;
+  const asked: string[] = [];
+
+  const json = (body: unknown) =>
+    new Response(JSON.stringify(body), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+
+  beforeEach(() => {
+    account = null;
+    asked.length = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input instanceof Request ? input.url : input);
+        asked.push(url);
+        if (url.endsWith("/billing/state"))
+          return account === null ? new Response("{}", { status: 503 }) : json(account);
+        return json(reply);
+      }),
+    );
+  });
+
+  afterEach(() => {
+    act(() => clearUsage());
+    useBilling.getState().reset();
+    __resetBillingRequests();
+    vi.unstubAllGlobals();
+    authState.profile = null;
+  });
+
+  const settle = () =>
+    act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    });
+
+  async function balance(next: Record<string, unknown>): Promise<void> {
+    reply = next;
+    await act(async () => {
+      await refreshUsage();
+    });
+    await settle();
+  }
+
+  /** The server refuses one request for needing 200 credits with `remaining` left. */
+  function refuse(used: number, limit: number, remaining: number): void {
+    act(
+      () =>
+        void creditWallFromBody(
+          JSON.stringify({
+            detail: {
+              error: "credit_limit_reached",
+              scope: "user",
+              used,
+              limit,
+              remaining,
+              requested: 200,
+            },
+          }),
+          identityEpoch(),
+        ),
+    );
+  }
+
+  const accountReads = () => asked.filter((url) => url.includes("/billing")).length;
+
+  it.each([
+    ["no plan, with credits", FREE, samples.state_new, null, true],
+    ["no plan, its credits used up", USED_UP, samples.state_new, null, true],
+    [
+      "no plan, refused a request for needing more than is left",
+      SOME_LEFT,
+      samples.state_new,
+      [710, 750, 40],
+      true,
+    ],
+    ["free AI paused for everyone", PAUSED, samples.state_new, null, true],
+    ["a plan, with credits", SUBSCRIBER, samples.state_subscribed, null, false],
+    ["a plan, its credits used up", SUB_USED_UP, samples.state_subscribed, null, true],
+    [
+      "a plan, refused a request for needing more than is left",
+      SUB_SOME_LEFT,
+      samples.state_subscribed,
+      [750, 790, 40],
+      true,
+    ],
+    [
+      "a plan whose renewal is being retried, with credits",
+      SUBSCRIBER,
+      samples.state_past_due,
+      null,
+      false,
+    ],
+    ["paid plans closed", samples.usage_billing_off, samples.state_new, null, false],
+  ] as const)("%s: shown is %s", async (_, usage, state, refused, shown) => {
+    account = state;
+    await balance(usage);
+    renderBar();
+    await settle();
+    if (refused) refuse(refused[0], refused[1], refused[2]);
+    expect(screen.queryByRole("button", OFFER) !== null).toBe(shown);
+    // Signed out: nothing of it stays.
+    act(() => clearUsage());
+    expect(screen.queryByRole("button", OFFER)).toBeNull();
+  });
+
+  it("sits left of the profile button and opens the plans screen", async () => {
+    authState.status = "unlocked";
+    authState.profile = {
+      display_name: "QA Person",
+      email: "qa@example.com",
+      image_url: "",
+      user_id: "u1",
+    };
+    account = samples.state_new;
+    await balance(FREE);
+    render(
+      <MemoryRouter initialEntries={["/p/test"]}>
+        <MenuBar />
+        <BillingNavigator />
+        <Loc />
+      </MemoryRouter>,
+    );
+    const offer = await screen.findByRole("button", OFFER);
+    expect(offer.nextElementSibling).toContainElement(
+      screen.getByRole("button", { name: /QA Person/ }),
+    );
+    fireEvent.click(offer);
+    await waitFor(() => expect(screen.getByTestId("loc")).toHaveTextContent("/billing"));
+  });
+
+  it("never with paid plans closed, for every balance the server sends, and the account is never asked for", async () => {
+    account = samples.state_new;
+    const replies = {
+      ...Object.fromEntries(Object.entries(samples).filter(([name]) => name.startsWith("usage_"))),
+      used_up: USED_UP,
+      paused: PAUSED,
+      some_left: SOME_LEFT,
+    };
+    for (const [name, open] of Object.entries(replies)) {
+      const closed = Object.fromEntries(
+        Object.entries(open).filter(([key]) => !["billing", "wallet", "free_grant"].includes(key)),
+      );
+      await balance(closed);
+      const top = renderBar();
+      await settle();
+      expect(screen.queryByRole("button", OFFER), name).toBeNull();
+      top.unmount();
+    }
+    expect(accountReads()).toBe(0);
+  });
+
+  it("a plan's refusal for needing more than is left keeps it there until the credits rise", async () => {
+    account = samples.state_subscribed;
+    await balance(SUB_SOME_LEFT);
+    renderBar();
+    await settle();
+    expect(screen.queryByRole("button", OFFER)).toBeNull();
+    refuse(750, 790, 40);
+    expect(screen.getByRole("button", OFFER)).toBeInTheDocument();
+    await balance({ ...SUB_SOME_LEFT, used: 760, remaining: 30 }); // a little more spent: still short
+    expect(screen.getByRole("button", OFFER)).toBeInTheDocument();
+    await balance({ ...SUB_SOME_LEFT, limit: 1290, remaining: 540 }); // credits bought: more than before
+    expect(screen.queryByRole("button", OFFER)).toBeNull();
+  });
+
+  it("follows the account: a plan bought hides it, and a plan that ended brings it back", async () => {
+    account = samples.state_new;
+    await balance(FREE);
+    renderBar();
+    expect(await screen.findByRole("button", OFFER)).toBeInTheDocument();
+    account = samples.state_subscribed; // paid for in the browser: the balance shows the plan's credits
+    await balance(SUBSCRIBER);
+    expect(screen.queryByRole("button", OFFER)).toBeNull();
+    account = samples.state_returning; // the plan ended: its credits went with it
+    await balance({ ...SUBSCRIBER, limit: 750, remaining: 750, wallet: NO_PAID });
+    expect(screen.getByRole("button", OFFER)).toBeInTheDocument();
+  });
+
+  it("is not shown before the account is known, and a read that failed is tried again with the next balance", async () => {
+    account = null;
+    await balance(FREE);
+    renderBar();
+    await settle();
+    expect(accountReads()).toBe(1);
+    expect(screen.queryByRole("button", OFFER)).toBeNull();
+    account = samples.state_new;
+    await balance({ ...FREE, used: 1, remaining: 749 });
+    expect(accountReads()).toBe(2);
+    expect(screen.getByRole("button", OFFER)).toBeInTheDocument();
   });
 });

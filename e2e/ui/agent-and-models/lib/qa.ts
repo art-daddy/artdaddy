@@ -13,12 +13,16 @@
 //
 // When a test ends, the requests the server saw and the commands the shell answered are attached
 // to its report, and a model round that came with no reply scripted fails it: an extra round the
-// app sent (a duplicate after a failure, a retry nobody asked for) cannot pass unnoticed.
+// app sent (a duplicate after a failure, a retry nobody asked for) cannot pass unnoticed. So does a
+// request to a route the fake server does not model (fakeServer.ts), and a path on the shell's disk
+// that Windows could not open (qaHome.ts).
 import { readFileSync } from "node:fs";
 
 import { test as base, expect, type Locator, type Page, type TestInfo } from "@playwright/test";
 
+import { openApp, testStarted } from "./appReady";
 import { FakeArtDaddy } from "./fakeServer";
+import { claimQaHome, watchPaths } from "./qaHome";
 import { QaShell } from "./qaShell";
 
 /** What a saved transcript (`internals/transcript.json`) holds, as far as these tests read it. */
@@ -107,6 +111,153 @@ export class AgentRig {
     return this.pane.getByText(text);
   }
 
+  // The message box's controls (the owner's design of 11 Dec 2026): the model and the "Effort ·
+  // Window" button inside the box, the permission mode and the context ring under it. Each opens a
+  // menu or a panel above it that covers part of the box, Send included: the helpers close what they
+  // open.
+
+  /** The model picker: a button that names the model ("Model: GPT-6 Luna"). */
+  get modelButton(): Locator {
+    return this.pane.getByRole("button", { name: /^Model: / });
+  }
+
+  /** The "Effort · Window" button beside it ("Effort and context size: Medium · 272K"). */
+  get effortButton(): Locator {
+    return this.pane.getByRole("button", { name: /^Effort and context size: / });
+  }
+
+  /** The permission mode under the box ("Permissions: Ask"). */
+  get modeButton(): Locator {
+    return this.pane.getByRole("button", { name: /^Permissions: / });
+  }
+
+  /** The effort and context size panel, while it is open. */
+  get effortPanel(): Locator {
+    return this.pane.getByRole("dialog", { name: "Effort and context size", exact: true });
+  }
+
+  /** One effort in the panel's Effort row ("None", "Low", "Medium", "High", "Extra high"). */
+  effortChoice(label: string): Locator {
+    return this.effortPanel
+      .getByRole("radiogroup", { name: "Effort", exact: true })
+      .getByRole("radio", { name: label, exact: true });
+  }
+
+  /** Open the model menu (unless it is open) and return it. */
+  async openModelMenu(): Promise<Locator> {
+    return this.openMenu(this.modelButton, "Model");
+  }
+
+  /** Choose a model by the name the menu shows ("GPT-6.1 Sol"): the menu closes, and the button
+   *  names it. */
+  async pickModel(label: string): Promise<void> {
+    const menu = await this.openModelMenu();
+    await menu.getByRole("menuitemradio", { name: label, exact: true }).click();
+    await expect(menu).toHaveCount(0);
+    await expect(this.modelButton).toHaveAccessibleName(`Model: ${label}`);
+  }
+
+  /** Choose a permission mode by its name ("Ask", "Auto"): the menu closes, and the button names it. */
+  async pickMode(label: string): Promise<void> {
+    const menu = await this.openMenu(this.modeButton, "Permissions");
+    await menu.getByRole("menuitemradio", { name: label, exact: true }).click();
+    await expect(menu).toHaveCount(0);
+    await expect(this.modeButton).toHaveAccessibleName(`Permissions: ${label}`);
+  }
+
+  /** Open the effort and context size panel (unless it is open) and return it. */
+  async openEffortPanel(): Promise<Locator> {
+    if (!(await this.effortPanel.isVisible())) await this.effortButton.click();
+    await expect(this.effortPanel).toBeVisible();
+    return this.effortPanel;
+  }
+
+  /** Close the effort panel with Escape. */
+  async closeEffortPanel(): Promise<void> {
+    await this.page.keyboard.press("Escape");
+    await expect(this.effortPanel).toHaveCount(0);
+  }
+
+  /** Choose an effort in the panel ("High"), then close the panel: the button names the effort. */
+  async pickEffort(label: string): Promise<void> {
+    await this.openEffortPanel();
+    await this.effortChoice(label).click();
+    await expect(this.effortChoice(label)).toBeChecked();
+    await this.closeEffortPanel();
+    await expect(this.effortButton).toHaveAccessibleName(
+      new RegExp(`^Effort and context size: ${escapeRegExp(label)} · `),
+    );
+  }
+
+  /** The context ring ("Context window: about 120K of 272K used (44%)"); it shows the percent. */
+  get contextRing(): Locator {
+    return this.pane.getByRole("button", { name: /^Context window: / });
+  }
+
+  /** The ring's details, while they are open. */
+  get contextDetails(): Locator {
+    return this.pane.getByRole("dialog", { name: "Context window", exact: true });
+  }
+
+  /** What the open details say this chat has used, in credits ("1.6"; "—" when it is not known). */
+  get chatCredits(): Locator {
+    return this.contextDetails
+      .getByText("Credits used by this chat", { exact: true })
+      .locator("xpath=following-sibling::*[1]");
+  }
+
+  /** Open the ring's details with a click (unless they are open) and return them. */
+  async openContextRing(): Promise<Locator> {
+    if (!(await this.contextDetails.isVisible())) await this.contextRing.click();
+    await expect(this.contextDetails).toBeVisible();
+    return this.contextDetails;
+  }
+
+  /** Close the ring's details with Escape. */
+  async closeContextRing(): Promise<void> {
+    await this.page.keyboard.press("Escape");
+    await expect(this.contextDetails).toHaveCount(0);
+  }
+
+  /** The turn of the message `text` in the chat: the message, its Restore Checkpoint and the reply under it (every
+   *  message sent with a project open has a checkpoint). */
+  turnOf(text: string): Locator {
+    return this.pane
+      .getByText(text, { exact: true })
+      .locator("xpath=ancestor::div[.//button[contains(., 'Restore Checkpoint')]][1]");
+  }
+
+  /** The "⟲ Restore Checkpoint" above the message `text` in the chat. */
+  checkpointOf(text: string): Locator {
+    return this.turnOf(text).getByRole("button", { name: "Restore Checkpoint" });
+  }
+
+  /** "Undo restore", in the bar above the box from a Restore Checkpoint until the next message. */
+  get undoRestoreButton(): Locator {
+    return this.pane.getByRole("button", { name: "Undo restore", exact: true });
+  }
+
+  /** Go back to before the message `text` with its Restore Checkpoint, as a person does, and wait until
+   *  the chat offers Undo restore: the timeline has been put back by then. */
+  async restoreCheckpoint(text: string): Promise<void> {
+    await this.checkpointOf(text).click();
+    await expect(this.undoRestoreButton).toBeVisible({ timeout: 15_000 });
+  }
+
+  /** Undo the last Restore Checkpoint from the bar above the box, and wait until the bar has gone. */
+  async undoRestore(): Promise<void> {
+    await this.undoRestoreButton.click();
+    await expect(this.undoRestoreButton).toHaveCount(0, { timeout: 15_000 });
+  }
+
+  /** Open a message-box menu named `name` with its button (unless it is open) and return it. */
+  private async openMenu(button: Locator, name: string): Promise<Locator> {
+    const menu = this.pane.getByRole("menu", { name, exact: true });
+    if (!(await menu.isVisible())) await button.click();
+    await expect(menu).toBeVisible();
+    return menu;
+  }
+
   /** The id of the open project, from the route (`/p/<id>`). */
   projectId(): string {
     const m = /\/p\/([^/?#]+)/.exec(this.page.url());
@@ -114,16 +265,17 @@ export class AgentRig {
     return decodeURIComponent(m[1]);
   }
 
-  /** Start the app and wait until its chrome is up. A cold dev server transforms for a while. */
+  /** Start the app and wait until the editor is up (appReady.ts). A cold dev server transforms for a while. */
   async open(): Promise<void> {
-    await this.page.goto("/");
-    await expect(this.page.getByRole("button", { name: "File", exact: true })).toBeVisible({
-      timeout: 90_000,
-    });
+    await openApp(this.page, "/", "editor");
   }
 
-  /** File > New Project, as a person does it, then wait for the assistant to be ready. */
+  /** File > New Project, as a person does it, then wait for the new project's assistant to be ready. */
   async newProject(name = "sweep_qa_agent"): Promise<string> {
+    // With a project open, the app closes it before it goes to the new one. Until then the address and the enabled
+    // box are the old project's, so wait for a new address and for the old box to go (art-daddy/backlog#614).
+    const from = this.page.url();
+    const closing = await this.composer.elementHandles();
     await this.page.getByRole("button", { name: "File", exact: true }).click();
     await this.page
       .getByRole("button", { name: /New Project/i })
@@ -131,7 +283,10 @@ export class AgentRig {
       .click();
     await this.page.getByPlaceholder("Project name…").fill(name);
     await this.page.getByRole("button", { name: /^Create$/ }).click();
-    await this.page.waitForURL(/\/p\//, { timeout: 30_000 });
+    await this.page.waitForURL((url) => /\/p\//.test(url.href) && url.href !== from, {
+      timeout: 30_000,
+    });
+    for (const box of closing) await box.waitForElementState("hidden", { timeout: 30_000 });
     await expect(this.composer).toBeEnabled({ timeout: 30_000 });
     return this.projectId();
   }
@@ -173,7 +328,7 @@ export class AgentRig {
   async attach(fixture: string): Promise<void> {
     const page = await this.shell.addMedia(fixture);
     this.shell.pickFiles([page]);
-    await this.page.getByTitle("Attach images, video, or audio").click();
+    await this.page.getByTitle("Attach", { exact: true }).click();
     const name = page.split("/").pop()!;
     await expect(this.pane.getByText(name, { exact: true })).toBeVisible({ timeout: 20_000 });
   }
@@ -281,12 +436,22 @@ export class AgentRig {
   }
 }
 
-export const test = base.extend<{ qa: AgentRig }>({
+export const test = base.extend<{ qa: AgentRig; testClock: void }>({
+  // Before the other fixtures, the page among them: their setting up counts against the test's limit too (appReady.ts).
+  testClock: [
+    async ({}, use, info) => {
+      testStarted(info);
+      await use();
+    },
+    { auto: true },
+  ],
   qa: async ({ page }, use, info) => {
+    const home = claimQaHome(info);
     const server = await FakeArtDaddy.start();
-    const shell = await QaShell.create(info.outputPath("qa-home"));
+    const shell = await QaShell.create(home);
     await shell.install(page, server.origin, APP_VERSION);
     const rig = new AgentRig(page, server, shell, info);
+    const paths = watchPaths(shell);
     try {
       await use(rig);
     } finally {
@@ -325,16 +490,19 @@ export const test = base.extend<{ qa: AgentRig }>({
         );
       }
     }
-    const unscripted = server.unscripted.length
-      ? [
-          new Error(
+    const failures = [
+      server.unscripted.length
+        ? new Error(
             `the app sent ${server.unscripted.length} model round(s) no reply was scripted for: ` +
               "an extra round (a duplicate, an unasked retry) or a test that forgot to script one",
-          ),
-        ]
-      : [];
-    checkKnownBug(info, unscripted);
-    if (unscripted.length) throw unscripted[0];
+          )
+        : null,
+      server.unmodelledError(),
+      paths.error(),
+    ].filter((e): e is Error => e !== null);
+    checkKnownBug(info, failures);
+    if (failures.length > 1) throw new Error(failures.map((e) => e.message).join("\n"));
+    if (failures.length) throw failures[0];
   },
 });
 
@@ -345,6 +513,10 @@ function summarize(body: unknown): unknown {
       typeof v === "string" && v.length > 400 ? `${v.slice(0, 400)}… (${v.length} chars)` : v,
     ),
   );
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 export { expect };

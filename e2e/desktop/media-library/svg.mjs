@@ -1075,11 +1075,11 @@ const scenarios = [
   },
   {
     name: "door-attach",
-    what: "The chat box's attach button: an SVG picked in the Attach media dialog (attached, never sent)",
+    what: "The chat box's attach button: an SVG picked in the Attach files dialog (attached, never sent)",
     async run(t) {
       const file = t.state.files.doors.attach;
       const button = await t.app.d.eval(
-        `(() => { const b = document.querySelector('button[title="Attach images, video, or audio"]'); return b ? { disabled: b.disabled } : null; })()`,
+        `(() => { const b = document.querySelector('button[title="Attach"]'); return b ? { disabled: b.disabled } : null; })()`,
       );
       if (!button || button.disabled)
         throw new NotRun(
@@ -1087,8 +1087,8 @@ const scenarios = [
         );
       const pressed = await pick(
         t,
-        () => t.app.d.click('button[title="Attach images, video, or audio"]'),
-        "Attach media",
+        () => t.app.d.click('button[title="Attach"]'),
+        "Attach files",
         file,
       );
       const chip = await t.app.d

@@ -68,7 +68,9 @@ const runnerDeny = vi.fn(async (_r: string, _id?: string) => {});
 const runnerContinue = vi.fn(async () => {});
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 let lastDeps: any = null;
-vi.mock("../agent/loop", () => ({
+// The rest of the module is its own: the approval card's wording reads its gate (components/approvalCopy.ts).
+vi.mock("../agent/loop", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../agent/loop")>()),
   ClientTurnRunner: class {
     pending: unknown = null;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -101,7 +103,9 @@ vi.mock("../agent/attachments", () => ({ collectInferenceAttachments: vi.fn() })
 const { HISTORY_FRAMES } = vi.hoisted(() => ({
   HISTORY_FRAMES: [{ kind: "image", b64: "SElTVA==", ext: ".jpg", call_id: "c1", index: 0 }],
 }));
-vi.mock("../agent/historyFrames", () => ({
+// The gate before every round counts the history's pictures with the module's own pure functions; only the read is faked.
+vi.mock("../agent/historyFrames", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../agent/historyFrames")>()),
   historyAttachments: vi.fn(async () => HISTORY_FRAMES),
 }));
 vi.mock("./transcriptFile", () => ({
@@ -159,6 +163,16 @@ function setDesktop(pid: string) {
     store: { projectDir: "C:/p", writeProjectText: vi.fn() } as any,
     timeline: null,
   });
+}
+
+/** What the person is told about the failure that ended the last turn: its reply's error, the one place it is said
+ *  (art-daddy/backlog#844). Null when it ended with none. */
+function failureShown(): string | null {
+  const part = useChat
+    .getState()
+    .turns.at(-1)
+    ?.parts.find((p) => p.kind === "error");
+  return part ? String(part.error) : null;
 }
 
 describe("isChatExecutionCurrent (origin fence source)", () => {
@@ -441,7 +455,8 @@ describe("useChat.load", () => {
     expect(st.projectId).toBe("p1");
     expect(st.turns).toHaveLength(1);
     expect(st.turns[0].userText).toBe("hi");
-    expect(st.turns[0].attachments[0].path).toBe("/a.mp4");
+    // A file an earlier version attached by where it was is held by its own name only (art-daddy/backlog#80).
+    expect(st.turns[0].attachments[0]).toEqual({ path: "a.mp4", kind: "video", caption: "a" });
     expect(st.session?.cost_usd).toBe(0.1);
   });
 });
@@ -623,7 +638,8 @@ describe("useChat.send + event reducer", () => {
     let driveDone!: () => void;
     runnerApprove.mockImplementationOnce(() => new Promise<void>((r) => (driveDone = r)));
     const answered = useChat.getState().approve("c1");
-    await Promise.resolve();
+    // The answer runs its call only once the card's note is off the saved chat (clearNote): Stop lands after that.
+    await vi.waitFor(() => expect(runnerApprove).toHaveBeenCalledWith("c1"));
     expect(useChat.getState().streaming).toBe(true);
 
     await useChat.getState().stop();
@@ -631,6 +647,34 @@ describe("useChat.send + event reducer", () => {
     driveDone();
     await answered;
     expect(useChat.getState().streaming).toBe(false);
+  });
+
+  // The opposite ordering: Stop comes while the answer is still taking the card's note off the saved chat.
+  it("runs nothing an answer allowed when Stop comes before the answer is saved", async () => {
+    setDesktop("p1");
+    useChat.setState({ projectId: "p1" });
+    await useChat.getState().send("look");
+    emit("awaiting_approval", {
+      calls: [
+        { call_id: "c1", name: "video_ask", arguments: {}, rationale: "", reasoning_summary: [] },
+      ],
+    });
+    const held: { save?: (ok: boolean) => void } = {};
+    vi.mocked(persistSessionNow).mockImplementationOnce(
+      () => new Promise<boolean>((r) => (held.save = r)),
+    );
+    const answered = useChat.getState().approve("c1");
+    // Stop comes as soon as the answer has done anything: begun saving, or run its call.
+    await vi.waitFor(() =>
+      expect(held.save !== undefined || runnerApprove.mock.calls.length > 0).toBe(true),
+    );
+
+    await useChat.getState().stop();
+    held.save?.(true);
+    await answered;
+    expect(runnerApprove).not.toHaveBeenCalled();
+    expect(useChat.getState().streaming).toBe(false);
+    expect(useChat.getState().pending ?? []).toEqual([]);
   });
 
   it("still understands a single bare approval payload", async () => {
@@ -669,7 +713,8 @@ describe("useChat.send + event reducer", () => {
     useChat.setState({ projectId: "p1" });
     await useChat.getState().send("go");
     emit("error", { error: "boom" });
-    expect(useChat.getState().error).toBe("boom");
+    expect(failureShown()).toBe("boom");
+    expect(useChat.getState().error).toBeNull(); // said in the reply, not again in the strip
     expect(useChat.getState().turns[0].status).toBe("error");
   });
 
@@ -680,9 +725,10 @@ describe("useChat.send + event reducer", () => {
     await useChat.getState().send("go");
     expect(useChat.getState().streaming).toBe(false);
     // Presentation boundary: a human sees a clean sentence, never the raw "neterr".
-    const shown = useChat.getState().error ?? "";
+    const shown = failureShown() ?? "";
     expect(shown).not.toContain("neterr");
     expect(shown).toBeTruthy();
+    expect(useChat.getState().error).toBeNull();
     expect(useChat.getState().turns[0].status).toBe("error");
   });
 
@@ -691,9 +737,7 @@ describe("useChat.send + event reducer", () => {
     useChat.setState({ projectId: "p1" });
     runnerStart.mockRejectedValueOnce(new TypeError("Failed to fetch"));
     await useChat.getState().send("go");
-    expect(useChat.getState().error).toBe(
-      "Couldn't reach the server. Check your connection and try again.",
-    );
+    expect(failureShown()).toBe("Couldn't reach the server. Check your connection and try again.");
   });
 
   it("send is a no-op without a project, while streaming, or with blank text", async () => {
@@ -1322,9 +1366,10 @@ describe("useChat loop deps + remaining actions", () => {
     expect(useChat.getState().streaming).toBe(false); // not stuck on the spinner
     // The turn errors, but the raw host fault ("host boom") is NOT shown to the user — it
     // goes to Sentry; the human sees a clean, non-leaking sentence.
-    const shown = useChat.getState().error ?? "";
+    const shown = failureShown() ?? "";
     expect(shown).not.toContain("host boom");
     expect(shown).toBeTruthy();
+    expect(useChat.getState().error).toBeNull();
     expect(useChat.getState().turns[0].status).toBe("error");
     expect(runnerStart).not.toHaveBeenCalled();
   });
@@ -1431,9 +1476,10 @@ describe("useChat loop deps + remaining actions", () => {
         runnerStart.mockRejectedValueOnce(failure);
         await useChat.getState().send("do a thing");
         expect(useChat.getState().turns[0].status).toBe("error");
-        const message = useChat.getState().error;
+        const message = failureShown();
         expect(message).toBeTruthy();
         expect(message).not.toContain(failure.message);
+        expect(useChat.getState().error).toBeNull();
         const saved = lastPersisted();
         expect(saved.requests[0].response?.filter((part) => part.kind === "error")).toEqual([
           { kind: "error", error: message },
@@ -1496,8 +1542,9 @@ describe("useChat loop deps + remaining actions", () => {
             );
           }
           await useChat.getState().send("keep my original edit brief");
-          const message = useChat.getState().error;
+          const message = failureShown();
           expect(message).toBeTruthy();
+          expect(useChat.getState().error).toBeNull();
           await actual._persistIdle(store.projectDir);
           const saved = JSON.parse(files[joinPath(store.projectDir, actual.SESSION_REL)]);
           expect(
@@ -2588,6 +2635,8 @@ describe("useChat tells the status line what the turn is waiting on", () => {
       },
     );
     const firstRound = first.infer({ user_text: "hi" }, []);
+    // Its request is out before the next message retires the turn: a retired turn sends nothing new.
+    await vi.waitFor(() => expect(finishFirst).toBeTypeOf("function"));
     await useChat.getState().send("second message"); // retires the first turn
     (inferRoundStreaming as Any).mockImplementationOnce(() => new Promise(() => undefined));
     void lastDeps.infer({ user_text: "second" }, []);
@@ -2617,6 +2666,8 @@ describe("useChat tells the status line what the turn is waiting on", () => {
       },
     );
     const firstRound = first.infer({ user_text: "hi" }, []);
+    // Its request is out before the next message retires the turn: a retired turn sends nothing new.
+    await vi.waitFor(() => expect(finishFirst).toBeTypeOf("function"));
     await useChat.getState().send("second message"); // retires the first turn
     (inferRoundStreaming as Any).mockImplementationOnce(() => new Promise(() => undefined));
     void lastDeps.infer({ user_text: "second" }, []);
@@ -2634,6 +2685,8 @@ describe("useChat tells the status line what the turn is waiting on", () => {
       () => new Promise((resolve) => (finishFirst = resolve)),
     );
     const firstRound = first.infer({ user_text: "hi" }, []);
+    // Its request is out before the next message retires the turn: a retired turn sends nothing new.
+    await vi.waitFor(() => expect(finishFirst).toBeTypeOf("function"));
     await useChat.getState().send("second message"); // retires the first turn
     (inferRoundStreaming as Any).mockImplementationOnce(() => new Promise(() => undefined));
     void lastDeps.infer({ user_text: "second" }, []);
@@ -2661,7 +2714,8 @@ describe("useChat tells the status line what the turn is waiting on", () => {
       "a model round",
       async () => {
         (inferRoundStreaming as Any).mockImplementationOnce(() => new Promise(() => undefined));
-        void lastDeps.infer({ user_text: "hi" }, []);
+        // A round Stop ends before it is sent rejects with an AbortError, which the runner catches.
+        void lastDeps.infer({ user_text: "hi" }, []).catch(() => undefined);
         expect(live().round).not.toBeNull();
       },
     ],

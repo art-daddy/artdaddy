@@ -1,11 +1,14 @@
-// A test must never reach the production API. The tests' default server IS the production server (the test configs set
-// it: vitest.config.ts says why), so a test that runs the real export reporter files a row in production analytics:
-// 7,300 such rows landed in four days.
+// A test must never reach the production API, by any name it answers to. The tests' default server IS the production
+// server (the test configs set it: vitest.config.ts says why), so a test that runs the real export reporter files a row
+// in production analytics: 7,300 such rows landed in four days.
 // Installed by the setup files. A test that stubs fetch replaces this wrapper and stays in charge.
 
 /** A copy by necessity: importing config.ts from setup would evaluate it before the tests do.
- *  networkGuard.test.ts fails if this drifts from the host config.ts ships. */
+ *  networkGuard.test.ts fails if this misses the host config.ts ships, and brand.drift.test.ts if it misses a server
+ *  any build path names. The one server has two names: ours, which the app ships (src/api/config.ts), and the hosting
+ *  provider's own, which earlier apps and the website's sign-in page call and which answers until the server moves. */
 export const PRODUCTION_HOSTS: ReadonlySet<string> = new Set([
+  "api.artdaddy.app",
   "akaru-server.ambitioustree-4d826744.centralindia.azurecontainerapps.io",
 ]);
 
@@ -33,7 +36,7 @@ export function isProductionRequest(input: Input): boolean {
   return isProductionUrl(parse(input));
 }
 
-/** `real` for everything except the production host, which fails the way an offline machine does. */
+/** `real` for everything except a production host, which fails the way an offline machine does. */
 export function guardFetch(real: typeof fetch): typeof fetch {
   const guarded = ((input: Input, init?: RequestInit) => {
     const url = parse(input);

@@ -4,6 +4,8 @@
 // exception the tool layer never catches), live progress that can neither flood
 // the page nor hang a run, and `trash_path` — the only recoverable-delete path a
 // user has.
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 /** Stands in for Tauri's Channel: a test delivers messages by calling `onmessage`. */
@@ -18,6 +20,9 @@ interface RunArgs {
   cwd: string | null;
   progress: boolean;
   onStdout: FakeChannel<string>;
+  exportWork?: boolean;
+  lookWork?: boolean;
+  backgroundWork?: boolean;
 }
 interface RunOutput {
   code: number | null;
@@ -57,6 +62,8 @@ const fs = {
   writeFile: vi.fn(async () => undefined),
   writeTextFile: vi.fn(async () => undefined),
 };
+/** What the page hears from the app, by the event's name. */
+const heard = new Map<string, (event: { payload: unknown }) => void>();
 const invoke = vi.fn(async (cmd: string, args?: unknown): Promise<unknown> => {
   if (cmd === "sidecar_run")
     return new Promise<RunOutput>((resolve, reject) => {
@@ -80,7 +87,12 @@ vi.mock("@tauri-apps/api/core", () => ({
   invoke: (c: string, a: unknown) => invoke(c, a),
   Channel: FakeChannel,
 }));
-vi.mock("@tauri-apps/api/event", () => ({ listen: async () => () => undefined }));
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: async (name: string, fn: (event: { payload: unknown }) => void) => {
+    heard.set(name, fn);
+    return () => undefined;
+  },
+}));
 // Only `resolveSidecar` is stubbed. BROWSER_BIN keeps its REAL value, because tauri.ts
 // builds the binary and resource paths from it — a stand-in here would let those drift
 // from what actually ships and no test would notice.
@@ -93,11 +105,15 @@ const { TauriCommandRunner, TauriFs, makeTauriContext } = await import("./tauri"
 const { BROWSER_BIN, packagedSidecarName } = await import("./sidecar");
 const { EXPORT_PROTOCOL_VERSION, JOB_PROGRAMS, jobSupervisor, __resetJobSupervisor } =
   await import("./jobSupervisor");
+const { copyRunner } = await import("./command");
+const { __resetWorkGate, backgroundTurn, onCopiesGiveWay } = await import("./workGate");
 
 /** Let the runner's awaits (resource lookups, the invoke) run. */
 const settle = async (): Promise<void> => {
   for (let i = 0; i < 10; i += 1) await Promise.resolve();
 };
+/** Let everything that can happen without another event happen. */
+const quiet = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 5));
 const calls = (cmd: string): unknown[] =>
   invoke.mock.calls.filter(([c]) => c === cmd).map(([, a]) => a);
 
@@ -152,6 +168,97 @@ describe("TauriCommandRunner — sidecar wiring", () => {
     const runner = new TauriCommandRunner();
     await Promise.all([runner.run("ffmpeg", []), runner.run("ffprobe", [])]);
     expect(new Set(runs.map((r) => r.args.runId)).size).toBe(2);
+  });
+
+  // art-daddy/backlog#474, round 2 of #160's review: the app starts an export's own command owned by the app and at full
+  // speed, and every other command as it always did. The page says which, as the run is called: a run that asked only after
+  // its first await would find no export's launch on the stack any more.
+  it("says a command is an export's own exactly when an export starts it, and sends nothing new otherwise", async () => {
+    const { launchForExport, exportRunner } = await import("./command");
+    const runner = new TauriCommandRunner();
+    await launchForExport(() => runner.run("ffprobe", ["-v", "error", "prepared.mp4"]));
+    await exportRunner(runner).run("ffprobe", ["-v", "error", "finished.mp4"]);
+    // A thumbnail's or a poster's: no export starts it.
+    await runner.run("ffmpeg", ["-i", "poster.mp4"]);
+    // Started once an export's launch had returned, while the export still waited: not the export's.
+    await launchForExport(() => Promise.resolve()).then(() =>
+      runner.run("ffprobe", ["-v", "error", "after.mp4"]),
+    );
+    expect(
+      runs.map((r) => [
+        r.args.args.find((arg) => arg.endsWith(".mp4")),
+        "exportWork" in r.args ? r.args.exportWork : "absent",
+      ]),
+    ).toEqual([
+      ["prepared.mp4", true],
+      ["finished.mp4", true],
+      ["poster.mp4", "absent"],
+      ["after.mp4", "absent"],
+    ]);
+  });
+
+  // art-daddy/backlog#273: a look's frame processes ran at the window's speed while an export's ran at full speed. A look's
+  // frame process now says so, the same way and only then; an export's own command stays an export's.
+  it("says a command is a look's frame process exactly when the look pool starts it, and an export's stays an export's", async () => {
+    const { launchForExport, launchForLook } = await import("./command");
+    const { LookPool } = await import("./lookPool");
+    const runner = new TauriCommandRunner();
+    await new LookPool().runner(runner).run("ffmpeg", ["-i", "frame.mp4"]);
+    await launchForLook(() => runner.run("ffmpeg", ["-i", "launched.mp4"]));
+    // A look's probe, outside the pool: as before.
+    await runner.run("ffprobe", ["-v", "error", "probe.mp4"]);
+    // Started once the look's launch had returned: not the look's.
+    await launchForLook(() => Promise.resolve()).then(() =>
+      runner.run("ffmpeg", ["-i", "after.mp4"]),
+    );
+    // An export's command started inside a look's launch is the export's, never both.
+    await launchForLook(() => launchForExport(() => runner.run("ffprobe", ["export.mp4"])));
+    expect(
+      runs.map((r) => [
+        r.args.args.find((arg) => arg.endsWith(".mp4")),
+        "lookWork" in r.args ? r.args.lookWork : "absent",
+        "exportWork" in r.args ? r.args.exportWork : "absent",
+      ]),
+    ).toEqual([
+      ["frame.mp4", true, "absent"],
+      ["launched.mp4", true, "absent"],
+      ["probe.mp4", "absent", "absent"],
+      ["after.mp4", "absent", "absent"],
+      ["export.mp4", "absent", true],
+    ]);
+  });
+
+  // art-daddy/backlog#273: a look took 7 to 51 s beside an import's preview copy or the speech engine at the same priority,
+  // 3 s alone. Work nobody waits on now says so, the same way and only then, and the app runs it below normal priority; an
+  // export's or a look's command is never background work, whatever launched it.
+  it("says a command is background work exactly when the index's runner starts it, and never an export's or a look's", async () => {
+    const { backgroundRunner, launchForBackground, launchForExport, launchForLook } =
+      await import("./command");
+    const runner = new TauriCommandRunner();
+    await backgroundRunner(runner).run("ffmpeg", ["-i", "copy.mp4"]);
+    await launchForBackground(() => runner.run("ffprobe", ["-v", "error", "poster.mp4"]));
+    // A look's probe, outside the index: as before.
+    await runner.run("ffprobe", ["-v", "error", "probe.mp4"]);
+    // Started once the background launch had returned: not background work.
+    await launchForBackground(() => Promise.resolve()).then(() =>
+      runner.run("ffmpeg", ["-i", "after.mp4"]),
+    );
+    // An export's or a look's command started inside a background launch is theirs, never background work.
+    await launchForBackground(() => launchForExport(() => runner.run("ffprobe", ["export.mp4"])));
+    await launchForBackground(() => launchForLook(() => runner.run("ffmpeg", ["-i", "look.mp4"])));
+    expect(
+      runs.map((r) => [
+        r.args.args.find((arg) => arg.endsWith(".mp4")),
+        "backgroundWork" in r.args ? r.args.backgroundWork : "absent",
+      ]),
+    ).toEqual([
+      ["copy.mp4", true],
+      ["poster.mp4", true],
+      ["probe.mp4", "absent"],
+      ["after.mp4", "absent"],
+      ["export.mp4", "absent"],
+      ["look.mp4", "absent"],
+    ]);
   });
 
   it("runs the browser sidecar through the Node runtime with the bundled script first", async () => {
@@ -413,6 +520,165 @@ describe("TauriCommandRunner — cancellation", () => {
   });
 });
 
+// A lighter copy of a video (preview/lighterMaker.ts) is made in time nobody needs: whatever the app starts ends it, and
+// starts itself once the copy's process is gone, not when it was told to go.
+describe("a lighter copy being made gives way to what the app starts", () => {
+  const page = window as unknown as Record<string, unknown>;
+  beforeEach(() => {
+    __resetWorkGate();
+    autoFinish = null;
+  });
+  afterEach(() => {
+    delete page.__TAURI_INTERNALS__;
+    __resetJobSupervisor();
+    __resetWorkGate();
+  });
+
+  const jobs = async () => {
+    page.__TAURI_INTERNALS__ = {};
+    __resetJobSupervisor();
+    return (await jobSupervisor())!;
+  };
+  const JOB = {
+    id: "export-1",
+    lane: "export",
+    program: "ffmpeg" as const,
+    args: ["-i", "/in/a.mp4", "/out/a.mp4"],
+    meta: {},
+  };
+  /** A copy whose ffmpeg runs, stopped as store/lighterLane.ts stops it. */
+  async function makingACopy() {
+    const stop = new AbortController();
+    onCopiesGiveWay(() => stop.abort());
+    const release = (await backgroundTurn("lighter"))!;
+    const made = { over: false };
+    void copyRunner(new TauriCommandRunner())
+      .run("ffmpeg", ["-i", "/in/a.mp4", "/out/copy.mp4"], stop.signal)
+      .then(() => {
+        made.over = true;
+        release();
+      });
+    await quiet();
+    expect(runs).toHaveLength(1);
+    return { runId: runs[0].args.runId, made, gone: () => runs[0].resolve(done({ code: 1 })) };
+  }
+  /** Whether a copy would be started now. */
+  async function mayBeMade(): Promise<boolean> {
+    const asking = new AbortController();
+    const turn = backgroundTurn("lighter", asking.signal);
+    await quiet();
+    asking.abort();
+    const release = await turn;
+    release?.();
+    return release !== null;
+  }
+
+  it.each(["ffmpeg", "whisper-cli", "yt-dlp", BROWSER_BIN])(
+    "%s starts when the copy's process is gone, and none is made until it has ended",
+    async (program) => {
+      const copy = await makingACopy();
+      const wanted = new TauriCommandRunner().run(program, ["-x"]);
+      await quiet();
+      expect(calls("sidecar_kill")).toEqual([{ runId: copy.runId }]);
+      expect(copy.made.over, "said to be over while its process runs").toBe(false);
+      expect(runs, "it started beside the copy").toHaveLength(1);
+      copy.gone();
+      await quiet();
+      expect(runs).toHaveLength(2);
+      expect(await mayBeMade()).toBe(false);
+      runs[1].resolve(done());
+      expect(await wanted).toMatchObject({ code: 0 });
+      expect(await mayBeMade()).toBe(true);
+    },
+  );
+
+  it("a copy stopped while it is being started is told to end, or never starts", async () => {
+    const started = new Set<number>();
+    for (let steps = 0; steps < 20; steps += 1) {
+      runs.length = 0;
+      invoke.mockClear();
+      const stop = new AbortController();
+      const made = copyRunner(new TauriCommandRunner()).run("ffmpeg", ["/out/c.mp4"], stop.signal);
+      for (let i = 0; i < steps; i += 1) await Promise.resolve();
+      stop.abort();
+      await quiet();
+      started.add(runs.length);
+      expect(calls("sidecar_kill"), `stopped after ${steps} steps`).toEqual(
+        runs.map((run) => ({ runId: run.args.runId })),
+      );
+      for (const run of runs) run.resolve(done({ code: 1 }));
+      expect(await made).toMatchObject({ code: -1, stderr: "cancelled" });
+    }
+    expect([...started], "both must have been tried").toEqual([0, 1]);
+  });
+
+  it("a probe, a short read of a file's head, neither ends it nor waits for it", async () => {
+    await makingACopy();
+    const probe = new TauriCommandRunner().run("ffprobe", ["/in/b.mp4"]);
+    await quiet();
+    expect(runs).toHaveLength(2);
+    runs[1].resolve(done());
+    expect(await probe).toMatchObject({ code: 0 });
+    expect(calls("sidecar_kill")).toEqual([]);
+  });
+
+  it("a Stop while it waits for the copy to end starts nothing, and holds nothing back", async () => {
+    const copy = await makingACopy();
+    const ac = new AbortController();
+    const wanted = new TauriCommandRunner().run("ffmpeg", ["-x"], ac.signal);
+    await quiet();
+    ac.abort();
+    expect(await wanted).toMatchObject({ code: -1, stderr: "cancelled" });
+    copy.gone();
+    await quiet();
+    expect(runs).toHaveLength(1);
+    expect(await mayBeMade()).toBe(true);
+  });
+
+  it("a program that could not be started holds nothing back", async () => {
+    invoke.mockRejectedValueOnce(new Error("spawn failed"));
+    expect(await new TauriCommandRunner().run("ffmpeg", [])).toMatchObject({ code: -1 });
+    expect(await mayBeMade()).toBe(true);
+  });
+
+  it("a job is handed to the app when the copy's process is gone", async () => {
+    const sup = await jobs();
+    const copy = await makingACopy();
+    const handed = sup.submit(JOB);
+    await quiet();
+    expect(calls("sidecar_kill")).toEqual([{ runId: copy.runId }]);
+    expect(calls("jobs_submit")).toEqual([]);
+    copy.gone();
+    await handed;
+    expect(calls("jobs_submit")).toHaveLength(1);
+  });
+
+  it("none is made while a job waits or runs: not before the app says it ended, or it is forgotten", async () => {
+    const sup = await jobs();
+    const says = (state: string) => heard.get("jobs:changed")!({ payload: { id: JOB.id, state } });
+    await sup.submit(JOB);
+    expect(await mayBeMade()).toBe(false);
+    says("running");
+    expect(await mayBeMade()).toBe(false);
+    says("exited");
+    expect(await mayBeMade()).toBe(true);
+
+    await sup.submit(JOB);
+    await sup.submit(JOB); // the same one again: it waits once
+    expect(await mayBeMade()).toBe(false);
+    await sup.forget(JOB.id);
+    expect(await mayBeMade()).toBe(true);
+  });
+
+  it("a job the app did not take holds nothing back", async () => {
+    const sup = await jobs();
+    invoke.mockRejectedValueOnce(new Error("no such lane"));
+    await expect(sup.submit(JOB)).rejects.toThrow("no such lane");
+    await expect(sup.submit(JOB, () => false)).rejects.toThrow();
+    expect(await mayBeMade()).toBe(true);
+  });
+});
+
 describe("TauriCommandRunner — live output", () => {
   it("asks for progress only when someone listens, and hands each message on", async () => {
     autoFinish = null;
@@ -485,6 +751,15 @@ describe("TauriFs", () => {
   it("remove is recursive (a project dir is never empty)", async () => {
     await new TauriFs().remove("/p");
     expect(invoke).toHaveBeenCalledWith("remove_file", { path: "/p" });
+    expect(fs.remove).not.toHaveBeenCalled();
+  });
+
+  it("removeFile asks the command for a file only, so a folder under the name is refused, not removed", async () => {
+    await new TauriFs().removeFile("C:/proj/library/media_x.mp4");
+    expect(invoke).toHaveBeenCalledWith("remove_file", {
+      path: "C:/proj/library/media_x.mp4",
+      fileOnly: true,
+    });
     expect(fs.remove).not.toHaveBeenCalled();
   });
 
@@ -565,6 +840,91 @@ describe("TauriFs", () => {
     expect(fs.copyFile).toHaveBeenCalledWith("/a", "/b");
     expect(invoke).toHaveBeenCalledWith("commit_file", { from: "/a", to: "/b" });
     expect(fs.rename).not.toHaveBeenCalled();
+  });
+
+  // A command the app does not register fails on every ask, and each window of a source would then be
+  // extracted on its own (art-daddy/backlog#289).
+  it("asks the native side for a file's change record, by a command the app registers", async () => {
+    invoke.mockResolvedValueOnce("4:1:2:3:4");
+    await expect(new TauriFs().fileRecord("/a.wav")).resolves.toBe("4:1:2:3:4");
+    expect(invoke.mock.calls).toEqual([["file_record", { path: "/a.wav" }]]);
+    const lib = readFileSync(resolve(__dirname, "../../src-tauri/src/lib.rs"), "utf8");
+    expect(lib).toMatch(/generate_handler!\[[^\]]*\bjobs::file_record\b/);
+  });
+
+  // The plugin's `exists` is a sync command, run on the window's own thread; linking a folder asked it
+  // hundreds of times per file and the window stopped answering (backlog#740).
+  describe("whether files are there, asked off the window's thread", () => {
+    it("asks for a whole list in ONE native call and answers in the order asked", async () => {
+      invoke.mockResolvedValueOnce([true, false, true]);
+      await expect(new TauriFs().existsMany(["/a", "/gone", "/c"])).resolves.toEqual([
+        true,
+        false,
+        true,
+      ]);
+      expect(invoke.mock.calls).toEqual([["paths_exist", { paths: ["/a", "/gone", "/c"] }]]);
+      expect(fs.exists).not.toHaveBeenCalled();
+    });
+
+    it("asks the same way for one path, and believes a no", async () => {
+      invoke.mockResolvedValueOnce([false]);
+      await expect(new TauriFs().exists("/gone")).resolves.toBe(false);
+      expect(invoke).toHaveBeenCalledWith("paths_exist", { paths: ["/gone"] });
+      expect(fs.exists).not.toHaveBeenCalled();
+    });
+
+    it("asks nothing for an empty list", async () => {
+      await expect(new TauriFs().existsMany([])).resolves.toEqual([]);
+      expect(invoke).not.toHaveBeenCalled();
+      expect(fs.exists).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      [
+        "refuses the command (an app without it)",
+        () => invoke.mockRejectedValueOnce(new Error("command paths_exist not found")),
+      ],
+      ["answers too few", () => invoke.mockResolvedValueOnce([true])],
+      [
+        "answers something that is not a yes or no",
+        () => invoke.mockResolvedValueOnce([true, "yes"]),
+      ],
+    ])("falls back to the plugin, path by path, when the app %s", async (_why, answer) => {
+      answer();
+      fs.exists.mockImplementation(async (...args: unknown[]) => args[0] === "/a");
+      try {
+        await expect(new TauriFs().existsMany(["/a", "/gone"])).resolves.toEqual([true, false]);
+        expect(fs.exists.mock.calls).toEqual([["/a"], ["/gone"]]);
+      } finally {
+        fs.exists.mockImplementation(async () => true);
+      }
+    });
+
+    // review-230 r3, finding 3: a folder the app may not read answered no, and a library behind it
+    // was taken for no library at all and shown empty.
+    it("tells a path the filesystem could not answer about from one that is not there", async () => {
+      invoke.mockResolvedValueOnce([null, false, true]);
+      await expect(new TauriFs().existsMany(["/denied", "/gone", "/c"])).resolves.toEqual([
+        false,
+        false,
+        true,
+      ]);
+      invoke.mockResolvedValueOnce([null]);
+      await expect(new TauriFs().existsSure("/denied/library.json")).rejects.toThrow(
+        /could not tell whether \/denied\/library.json is there/,
+      );
+      invoke.mockResolvedValueOnce([false]);
+      await expect(new TauriFs().existsSure("/gone")).resolves.toBe(false);
+      invoke.mockResolvedValueOnce([true]);
+      await expect(new TauriFs().existsSure("/c")).resolves.toBe(true);
+      expect(invoke.mock.calls.map((c) => c[1])).toEqual([
+        { paths: ["/denied", "/gone", "/c"] },
+        { paths: ["/denied/library.json"] },
+        { paths: ["/gone"] },
+        { paths: ["/c"] },
+      ]);
+      expect(fs.exists).not.toHaveBeenCalled();
+    });
   });
 });
 

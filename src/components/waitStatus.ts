@@ -3,8 +3,9 @@
 // The old line said "working…" whatever was happening, so a person could not tell a model that was
 // thinking from a transcription that had stalled from a turn that wanted their OK. This names the wait,
 // shows how long it has lasted once that is worth showing, and after half a minute says the one thing
-// that matters then: it is still going, and Stop is there.
-import type { LiveCall, LiveRequest, LiveRound } from "../store/liveWait";
+// that matters then: it is still going, and Stop is there. The row of a running tool call says the same
+// of that call, beside its own words: how long it has run, and how far it says it is (`rowClock`).
+import type { LiveCall, LiveRequest, LiveRetry, LiveRound } from "../store/liveWait";
 import { modelDownloadNote } from "../store/modelDownload";
 import { runningPhrase } from "./toolSummary";
 
@@ -47,6 +48,8 @@ export interface WaitInput {
   serverQuietMs?: number | null;
   calls: readonly LiveCall[];
   approvalSince: number | null;
+  /** Auto is trying a failed round again (art-daddy/backlog#899): waiting to, or the retry has not answered yet. */
+  retry?: LiveRetry | null;
   now: number;
   /** Names of the tools waiting for speech to be transcribed right now. */
   speechTools?: readonly string[];
@@ -84,6 +87,8 @@ const WAKING_NOTE = {
   hint: "The server was asleep after a pause, so this first request takes up to 30 seconds. You can press Stop at any time.",
   explainAtOnce: true,
 } as const;
+/** What a slow model wait says, a retry's too. */
+const MODEL_SLOW_HINT = "The AI is taking longer than usual. You can press Stop at any time.";
 /** A request the server has not begun to answer after this long, once the server has been quiet toward the app for WAKING_QUIET_MS, is a server waking. */
 export const WAKING_AFTER_REQUEST_S = 3;
 /** A replica with no traffic is taken down after about five minutes. */
@@ -93,7 +98,7 @@ const finite = (n: number, fallback: number): number => (Number.isFinite(n) ? n 
 
 /** The wait the person should be shown, or null when the turn is not waiting on anything we know of.
  *  The person's own answer comes first, then a tool that is running (the one running longest), then
- *  the model. */
+ *  Auto's retry of a failed round, then the model. */
 export function waitStatus(input: WaitInput): WaitStatus | null {
   const now = finite(input.now, 0);
   const make = (
@@ -146,6 +151,17 @@ export function waitStatus(input: WaitInput): WaitStatus | null {
     );
   }
 
+  // Auto is trying a failed round again: from the wait before the retry until its answer begins to arrive, unless the
+  // request says why it waits (reconnecting, the last request still finishing). Its clock runs from the wait's start.
+  const retry = input.retry;
+  if (retry && !input.round?.note && input.round?.phase !== "writing")
+    return make(
+      "model",
+      `Retrying (${retry.attempt} of ${retry.of})`,
+      retry.since,
+      MODEL_SLOW_HINT,
+    );
+
   if (input.round) {
     // The request's own note wins; failing that, a request the server has not begun to answer for 3 s, after a long silence from it, is a server waking.
     const request = input.request;
@@ -162,7 +178,7 @@ export function waitStatus(input: WaitInput): WaitStatus | null {
       "model",
       note?.label ?? ROUND_LABEL[input.round.phase],
       input.round.startedAt,
-      note?.hint ?? "The AI is taking longer than usual. You can press Stop at any time.",
+      note?.hint ?? MODEL_SLOW_HINT,
       note?.explainAtOnce ?? false,
     );
   }
@@ -177,4 +193,41 @@ export function clockText(totalSeconds: number): string {
   const m = Math.floor((s % 3600) / 60);
   const sec = String(s % 60).padStart(2, "0");
   return h > 0 ? `${h}:${String(m).padStart(2, "0")}:${sec}` : `${m}:${sec}`;
+}
+
+/** What the chat's row of a running call shows beside its words. */
+export interface RowClock {
+  /** How long the row's longest-running call has been running. */
+  elapsedS: number;
+  /** Whether that is long enough to show (the same few seconds as the status line). */
+  showElapsed: boolean;
+  /** How far that same call says it is ("2 of 4 frames"), once it is worth showing; null when it has not said. */
+  progress: string | null;
+}
+
+/** The live facts of a row of tool calls: of its calls (`callIds`) that are running in the live turn (`live`), the one
+ *  running longest, its time and its own progress. Null when none of them is running: a row from history, a call that
+ *  has ended, or one the live record never saw. Progress is shown only with the time, and only when there is more than
+ *  one thing to count. */
+export function rowClock(
+  callIds: readonly string[],
+  live: readonly LiveCall[],
+  now: number,
+): RowClock | null {
+  let oldest: LiveCall | null = null;
+  for (const call of live)
+    if (callIds.includes(call.id) && (!oldest || call.startedAt < oldest.startedAt)) oldest = call;
+  if (!oldest) return null;
+  const at = finite(now, 0);
+  const elapsedS = Math.min(
+    CLOCK_MAX_S,
+    Math.max(0, Math.floor((at - finite(oldest.startedAt, at)) / 1000)),
+  );
+  const showElapsed = elapsedS >= SHOW_ELAPSED_AFTER_S;
+  const p = oldest.progress;
+  const progress =
+    showElapsed && p && p.total > 1 && p.done >= 0 && p.done <= p.total
+      ? `${p.done} of ${p.total} ${p.unit}`
+      : null;
+  return { elapsedS, showElapsed, progress };
 }

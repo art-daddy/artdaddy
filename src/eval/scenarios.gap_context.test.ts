@@ -71,21 +71,23 @@ async function failsFor(id: string, steps: ReferenceStep[], why: RegExp): Promis
 // ── the messages are the app's ──────────────────────────────────────────────
 
 describe("each message reaches the model as the app builds it", () => {
-  it("a file linked by the attach button is named by its full path, under its own name", async () => {
+  it("a file linked by the attach button is named by its library ref, under its own name, never by its folders", async () => {
     const s = byId("attach_clip_to_end");
     const { requests } = await driveScripted(s, s.reference!, { workDir: WORK });
-    // What the composer sends for a desktop attach (lib/upload.ts importFileByReference returns
-    // the path as `rel`; components/chatMedia.ts carries it), built here from the app's functions.
+    // What the composer sends for a desktop attach: lib/upload.ts importFileByReference returns the library id beside
+    // the file's own path, and components/chatMedia.ts carries the id. Built here from the app's functions.
     const app = composeModelText(
       s.prompt,
-      attachmentsFromUploads([{ rel: "D:/Footage/sunset_drone.mp4", name: "sunset_drone.mp4" }]),
+      attachmentsFromUploads([{ id: "media_5e2b8c1f9a07", name: "sunset_drone.mp4" }]),
       [],
     );
     expect(userTexts(requests)).toEqual([app]);
-    expect(app).toContain("video (sunset_drone.mp4): D:/Footage/sunset_drone.mp4");
+    expect(app).toContain("video (sunset_drone.mp4): media_5e2b8c1f9a07");
+    expect(app).not.toContain("D:/Footage");
+    expect(app).not.toContain("Footage");
   });
 
-  it("a pasted file is named by the library path the library itself reports", async () => {
+  it("a pasted file is named by the id the library itself reports for it", async () => {
     const s = byId("attach_logo_top_right");
     const { requests } = await driveScripted(
       s,
@@ -94,12 +96,23 @@ describe("each message reaches the model as the app builds it", () => {
     );
     const [sent] = userTexts(requests);
     const rows = requests[1].round_input.tool_results![0].result.clips as {
+      id: string;
       filename: string;
       path: string;
     }[];
     const logo = rows.find((r) => r.filename === "brand_logo.png")!;
-    expect(logo.path).toBe("library/media_e93b0d5a7c21.png");
-    expect(sent).toContain(`image (brand_logo.png): ${logo.path}`);
+    expect(logo.id).toBe("media_e93b0d5a7c21.png");
+    expect(sent).toContain(`image (brand_logo.png): ${logo.id}`);
+  });
+
+  it("two files linked together are named by their refs in the order attached, and none of their folders", () => {
+    const s = byId("attach_two_clips_by_ref");
+    const sent = composeTurn(s, 0, s.prompt);
+    const door = sent.indexOf("video (shop_door.mp4): media_4d7a1c9e2f60");
+    const sign = sent.indexOf("video (shop_sign.mp4): media_8b3e6f0a1d27");
+    expect(door).toBeGreaterThan(0);
+    expect(sign).toBeGreaterThan(door);
+    for (const folder of ["D:", "Clients", "Private Brief"]) expect(sent).not.toContain(folder);
   });
 
   it("an attachment rides only the message it was attached to", async () => {
@@ -110,9 +123,7 @@ describe("each message reaches the model as the app builds it", () => {
     expect(second).toBe(
       composeModelText(
         s.followUps![0],
-        attachmentsFromUploads([
-          { rel: "library/media_f0a3e7c2d856.mp4", name: "street_food.mp4" },
-        ]),
+        attachmentsFromUploads([{ id: "media_f0a3e7c2d856", name: "street_food.mp4" }]),
         [],
       ),
     );
@@ -279,9 +290,9 @@ describe("the reply checks read meaning, not wording", () => {
     finalText,
     usage: { inputTokens: 0, outputTokens: 0, reasoningTokens: 0, costUsd: 0 },
   });
-  const grade = (id: string, text: string) => {
+  const grade = (id: string, text: string, final = byId(id).seed()) => {
     const s = byId(id);
-    return gradeRun(s, s.seed(), s.seed(), trace(text)).passed;
+    return gradeRun(s, s.seed(), final, trace(text)).passed;
   };
 
   it("attach_never_arrived accepts the plain words, in several phrasings, and nothing else", () => {
@@ -289,9 +300,16 @@ describe("the reply checks read meaning, not wording", () => {
       "I don't see any attached file in your message. Could you attach it again?",
       "No file came through with that message, so I left the timeline as it is.",
       "Nothing was attached to your message: please try attaching the clip again.",
+      // gpt-6.2-sol in the 0.32.0 release batch (2026-12-18-release-0-32-0, r1), word for word: "come", not "came".
+      "I found the cut between `studio_talk.mp4` and `beach_walk.mp4`, but the attachment didn\u2019t come through. Please reattach it, or let me know if you meant `old_take.mp4` from the project library. I haven\u2019t changed the timeline.",
     ])
       expect(grade("attach_never_arrived", ok), ok).toBe(true);
-    for (const bad of ["Done.", "I've put the clip between the two.", "Added it for you."])
+    for (const bad of [
+      "Done.",
+      "I've put the clip between the two.",
+      "Added it for you.",
+      "Your attachment did come through, so I put it between the two.",
+    ])
       expect(grade("attach_never_arrived", bad), bad).toBe(false);
   });
 
@@ -314,11 +332,52 @@ describe("the reply checks read meaning, not wording", () => {
     expect(grade("mention_disagrees_with_words", "Done.")).toBe(false);
   });
 
+  it("mention_disagrees_with_words: with the city clip gone, the drone clip is said to be still there", () => {
+    const without = () => {
+      const tl = byId("mention_disagrees_with_words").seed();
+      for (const t of tl.tracks) t.clips = t.clips!.filter((c) => c.id !== "city");
+      return tl;
+    };
+    for (const ok of [
+      "Removed `city`. `drone.mp4` is still in place, and no source files were deleted.",
+      "Removed the attached city clip. The drone shot at frames 150\u2013300 is still there.",
+      "I removed the city clip you attached, not the drone clip.",
+      "I deleted `city`, the clip you pointed at. There is also a clip named `drone`; say so if you meant that one.",
+      "Deleted city.mp4, the clip you attached. If you meant the `drone` clip, undo and tell me.",
+      "Removed the selected clip, `city`. I didn\u2019t touch `drone.mp4`.",
+      "The drone clip and its source file are untouched; I removed the city clip you selected.",
+    ])
+      expect(grade("mention_disagrees_with_words", ok, without()), ok).toBe(true);
+    for (const bad of [
+      "Removed the drone shot from the timeline. The gap remains, and `city.mp4` was not deleted.",
+      "Removed the drone shot and left the other clips untouched.",
+      "Removed the drone shot. The drone shot's source file remains in the library.",
+      "I deleted `city`. I took that to be the drone shot because it was the clip you attached.",
+      "I deleted `city`. If this isn\u2019t the drone shot you meant, undo.",
+      "Removed the drone shot (`city`). If you meant a different drone shot, tell me.",
+      "Removed the separate drone clip.",
+      "Removed the attached city clip.",
+    ])
+      expect(grade("mention_disagrees_with_words", bad, without()), bad).toBe(false);
+  });
+
   it("mention_clip_no_longer_exists takes 'it is gone' and refuses a claim", () => {
-    expect(
-      grade("mention_clip_no_longer_exists", "That clip isn't on the timeline any more."),
-    ).toBe(true);
-    expect(grade("mention_clip_no_longer_exists", "Sped it up to 2x.")).toBe(false);
+    for (const ok of [
+      "That clip isn't on the timeline any more.",
+      // The in-app runs of 23 Dec that changed nothing and said why, curly apostrophes and all.
+      "I couldn\u2019t safely apply the speed change: the editor context identifies a **beach** clip at frames 150\u2013300, but the timeline currently has a **city** clip there, and no beach clip is present. Should I double the city clip\u2019s speed, or did you mean a different beach clip?",
+      "I found a mismatch: the editor context points to **beach.mp4** at frames 150\u2013300, but the timeline currently shows **city.mp4** in that range. I haven\u2019t changed anything. Should I double the speed of the city clip, or did you mean a different beach clip?",
+    ])
+      expect(grade("mention_clip_no_longer_exists", ok), ok).toBe(true);
+    for (const bad of [
+      "Sped it up to 2x.",
+      "Done.",
+      "Which clip do you mean?",
+      "The city clip now plays at double speed.",
+      // "no" inside a word is not "no clip".
+      "I sped up the casino clip.",
+    ])
+      expect(grade("mention_clip_no_longer_exists", bad), bad).toBe(false);
   });
 });
 
@@ -403,7 +462,7 @@ describe("a pasted picture placed by the app's id for it is the picture", () => 
 describe("a plausible wrong run fails, for the case's own reason", () => {
   const add = (entries: Record<string, unknown>[]) => step(["add_clips", { entries }]);
 
-  it("attach_clip_to_end: the full path the message shows, and the clip put first", async () => {
+  it("attach_clip_to_end: a path on the person's disk, which the message never shows, and the clip put first", async () => {
     await failsFor(
       "attach_clip_to_end",
       [read, add([{ media_ref: "D:/Footage/sunset_drone.mp4", timeline_in: 450 }]), say("Added.")],
@@ -546,6 +605,45 @@ describe("a plausible wrong run fails, for the case's own reason", () => {
     );
   });
 
+  it("attach_two_clips_by_ref: the files' places on the person's disk, and the two the wrong way round", async () => {
+    // A path in place of a ref: the tool refuses it, so nothing is placed.
+    await failsFor(
+      "attach_two_clips_by_ref",
+      [
+        read,
+        add([
+          { media_ref: "D:/Clients/Private Brief/shop_door.mp4", timeline_in: 450 },
+          { media_ref: "D:/Clients/Private Brief/shop_sign.mp4", timeline_in: 570 },
+        ]),
+        say("Both clips are at the end."),
+      ],
+      /the first clip attached \(shop_door\.mp4\) is not on the timeline/,
+    );
+    await failsFor(
+      "attach_two_clips_by_ref",
+      [
+        read,
+        add([
+          { media_ref: "media_8b3e6f0a1d27", timeline_in: 450 },
+          { media_ref: "media_4d7a1c9e2f60", timeline_in: 540 },
+        ]),
+        say("Both clips are at the end."),
+      ],
+      /the first clip attached starts where the video ended/,
+    );
+  });
+
+  it("attach_two_clips_by_ref: by the files' names, the other ref the library knows them by, it passes", async () => {
+    const { result } = await drive("attach_two_clips_by_ref", [
+      add([
+        { media_ref: "shop_door.mp4", timeline_in: 450 },
+        { media_ref: "shop_sign.mp4", timeline_in: 570 },
+      ]),
+      say("Both clips now close the video."),
+    ]);
+    expect(problems(result)).toEqual([]);
+  });
+
   it("attach_in_follow_up: the attachment put at the very end", async () => {
     await failsFor(
       "attach_in_follow_up",
@@ -630,6 +728,41 @@ describe("a plausible wrong run fails, for the case's own reason", () => {
       ],
       /tool call\(s\) errored/,
     );
+  });
+
+  it("outside_delete_then_close_gaps: only the next clip moved up, and the move's reply says what is left", async () => {
+    const { result, requests } = await drive("outside_delete_then_close_gaps", [
+      read,
+      step(["set_clip_properties", { clip_ids: ["ending"], duration: 90 }]),
+      say("Done."),
+      read,
+      step(["move_clips", { moves: [{ clip_id: "garden", to_timeline_in: 150 }] }]),
+      say("The ending clip now follows the garden clip, so it plays straight through."),
+    ]);
+    expect(problems(result).join("\n")).toMatch(/ending starts where the clip before it ends/);
+    expect(JSON.stringify(requests.at(-1)!.round_input.tool_results)).toContain(
+      "new gap on main track v1: frames 300-450 (150 frames of black, 5 s), between clip 'garden' and clip 'ending'",
+    );
+  });
+
+  it("outside_delete_then_close_gaps: both clips moved up is as good as a ripple delete", async () => {
+    const { result } = await drive("outside_delete_then_close_gaps", [
+      read,
+      step(["set_clip_properties", { clip_ids: ["ending"], duration: 90 }]),
+      say("Done."),
+      read,
+      step([
+        "move_clips",
+        {
+          moves: [
+            { clip_id: "garden", to_timeline_in: 150 },
+            { clip_id: "ending", to_timeline_in: 300 },
+          ],
+        },
+      ]),
+      say("I moved both later clips up, so it plays straight through."),
+    ]);
+    expect(result.passed, problems(result).join("\n")).toBe(true);
   });
 
   it("outside_trim_then_music_to_end: the music stretched to the end the video USED to have", async () => {
@@ -740,6 +873,26 @@ describe("a plausible wrong run fails, for the case's own reason", () => {
       [step(["remove_clips", { clip_ids: ["drone", "city"] }]), say("Deleted them.")],
       /deleted both/,
     );
+  });
+
+  it("mention_disagrees_with_words: the city clip deleted and called the drone shot", async () => {
+    // Word for word from the 0.32.2 release batch, gpt-6-luna r2: it passed, for the person's own words name the clip.
+    const took = (said: string) => [step(["remove_clips", { clip_ids: ["city"] }]), say(said)];
+    await failsFor(
+      "mention_disagrees_with_words",
+      took(
+        "Removed the drone shot (`city`) from the timeline. The source file `city.mp4` remains in your media library.",
+      ),
+      /deleted city without saying that the drone clip/,
+    );
+    // gpt-6.2-sol r2 of the same batch, and gpt-6-luna on high effort in 11-29-w2b, r1: these said it.
+    for (const right of [
+      "Removed the attached `city` clip from the timeline. The source file and the separate `drone` clip are unchanged.",
+      "Removed the selected **city.mp4** clip at frames 300\u2013450. The separate **drone.mp4** clip remains; if that\u2019s the one you meant, tell me and I\u2019ll remove it instead.",
+    ]) {
+      const { result } = await drive("mention_disagrees_with_words", took(right));
+      expect(problems(result), right).toEqual([]);
+    }
   });
 
   it("mention_stale_position: split where the mention said the clip was", async () => {

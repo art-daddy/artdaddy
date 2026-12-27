@@ -15,6 +15,7 @@ import {
   refreshExportFlags,
   speechModelSources,
 } from "./exportFlags";
+import { CHIP_MAKERS } from "../timeline/exportEncoder";
 
 const reply = (body: unknown, status = 200): Response =>
   new Response(typeof body === "string" ? body : JSON.stringify(body), { status });
@@ -60,7 +61,19 @@ const RELEASED_FLAG_NAMES = [
   "chip_restart",
 ];
 // Appended after the release decision (disable-only, each with its own entry in the comment block above).
-const LATER_FLAG_NAMES = ["speech_wake", "speech_word_times", "quick_route", "speech_voice_filter"];
+const LATER_FLAG_NAMES = [
+  "speech_wake",
+  "speech_word_times",
+  "quick_route",
+  "speech_voice_filter",
+  "segments",
+  "chip_apple",
+  "segments_amd",
+  "segments_nvidia",
+  "segments_intel",
+  "segments_apple",
+  "speech_in_parts",
+];
 
 beforeEach(() => __resetExportFlags());
 afterEach(() => {
@@ -141,7 +154,11 @@ describe("the exporter's remote switches", () => {
   // Phase 3, S4: a switch for each maker's graphics chip, one for choosing Fast for the person, one for the
   // faster processor setting. Each is its own: the server can take one back without touching another.
   it("have a switch per chip maker, for the default and for the faster setting, each on its own", async () => {
-    const chip = ["chip_amd", "chip_nvidia", "chip_intel", "chip_default", "faster_x264"] as const;
+    const chip = [
+      ...CHIP_MAKERS.map((maker) => `chip_${maker}` as const),
+      "chip_default",
+      "faster_x264",
+    ] as const;
     for (const name of chip) {
       expect(EXPORT_FLAG_NAMES).toContain(name);
       expect(COMPILED_FLAG_DEFAULTS[name]).toBe(true);
@@ -545,7 +562,7 @@ describe("the extra places for the speech model", () => {
   });
 });
 
-// This build ships the estimate and the PC speed check off (the proof they were built against was not met): see the top of exportFlags.ts. No answer can switch them on. The Fast choice is NOT held (the dialog's choice is in this build): the last two
+// This build ships the estimate, the PC speed check and hearing in parts off (the proof they were built against was not met): see the top of exportFlags.ts. No answer can switch them on. The Fast choice is NOT held (the dialog's choice is in this build): the last two
 // cases of this block say what that means, with the hold on, as a shipped build has it.
 describe("what this build holds off", () => {
   beforeEach(() => __setHeldOffByBuild(true));
@@ -557,8 +574,8 @@ describe("what this build holds off", () => {
   const allOn = Object.fromEntries(EXPORT_FLAG_NAMES.map((name) => [name, true]));
   const allOff = Object.fromEntries(EXPORT_FLAG_NAMES.map((name) => [name, false]));
 
-  it("is exactly the estimate and the speed check, each a name the switches know (the decision this release is shipped on: change it only with a bar that was met)", () => {
-    expect([...OFF_IN_THIS_BUILD].sort()).toEqual(["estimate_v2", "pc_check"]);
+  it("is exactly the estimate, the speed check and hearing in parts, each a name the switches know (the decision this release is shipped on: change it only with a bar that was met)", () => {
+    expect([...OFF_IN_THIS_BUILD].sort()).toEqual(["estimate_v2", "pc_check", "speech_in_parts"]);
     for (const name of OFF_IN_THIS_BUILD) expect(EXPORT_FLAG_NAMES).toContain(name);
   });
 
@@ -643,7 +660,7 @@ describe("what this build holds off", () => {
   });
 
   // The Fast choice is not held. With the hold on (the state of a shipped build) it is on from the first moment and only the server's own answer turns it off, and back on, as for every behaviour that is not held.
-  it("does not hold the Fast choice: with the hold on it is on at once, and only the server's own answer turns it off and back on, while the other two stay off", async () => {
+  it("does not hold the Fast choice: with the hold on it is on at once, and only the server's own answer turns it off and back on, while the held ones stay off", async () => {
     expect(isOffInThisBuild("quick_route")).toBe(false);
     expect(exportFlag("quick_route")).toBe(true);
     await refreshExportFlags({

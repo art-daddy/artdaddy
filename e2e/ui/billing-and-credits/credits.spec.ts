@@ -12,6 +12,7 @@ import { plainText } from "../agent-and-models/fixtures/replies/plainText";
 import { httpAnswer, stream, textResult } from "../agent-and-models/lib/reply";
 import type { AgentRig } from "../agent-and-models/lib/qa";
 import { startTimer } from "../../lib/timing";
+import { PLANS_SCREEN } from "../../../src/lib/outOfCredits";
 
 const PAUSED = "AI generation is paused for everyone right now.";
 const OVER = { metered: true, used: 500, limit: 500, remaining: 0, over: true };
@@ -32,11 +33,14 @@ async function openProfile(qa: AgentRig): Promise<void> {
 const profileRow = (qa: AgentRig, label: string) =>
   qa.page.getByText(label, { exact: true }).locator("xpath=..");
 
-/** Nothing on screen offers to sell credits, and nothing was sent to a payment route. */
+/** Nothing on screen offers to sell credits, or leads to the billing screen by its name, and nothing was sent to a
+ *  payment route. */
 async function nothingForSale(qa: AgentRig, gen: GenRig): Promise<void> {
   const forSale = /\b(buy|upgrade|top.?up|subscribe|checkout|pricing|plans?)\b/i;
   await expect(qa.page.getByRole("button", { name: forSale })).toHaveCount(0);
   await expect(qa.page.getByRole("link", { name: forSale })).toHaveCount(0);
+  await expect(qa.page.getByRole("button", { name: PLANS_SCREEN, exact: true })).toHaveCount(0);
+  await expect(qa.page.getByRole("link", { name: PLANS_SCREEN, exact: true })).toHaveCount(0);
   const paymentish = qa.server.seen.filter((s) =>
     /billing|checkout|payment|subscri|dodo|portal|top.?up|plan/i.test(s.path),
   );

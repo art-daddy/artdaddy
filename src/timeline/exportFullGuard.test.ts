@@ -24,12 +24,104 @@
 // the tree after that change (UHD60_COMBINED), also kept untouched. Then the export tool's reply stopped telling an assistant how long
 // the export is expected to take when that time is a guess from the size of the export (a time worked out from this PC's own earlier
 // exports is told as before): only the words of the reply's note differ, so only section C moves, and `exportFullGuard.noguess.sha256.json`
-// was printed from the tree after that change (NOGUESS_COMBINED), also kept untouched. Last, each photo became decoded once and fitted once
+// was printed from the tree after that change (NOGUESS_COMBINED), also kept untouched. Then each photo became decoded once and fitted once
 // (art-daddy/backlog#315): a picture is held whenever the photo switch is on, without first asking ffmpeg its size, at the export's own pre-scale,
 // so only the Ken Burns plans whose picture the code before did not hold move (section A), and `exportFullGuard.shrink.sha256.json` was printed
-// from the tree after that change: it is the one the four sections below compare with.
-// The last four describes read the files from disk and check that what differs between neighbours is what that change can reach and
+// from the tree after that change (SHRINK_COMBINED), also kept untouched. Then the final step of a streamed export began to read its lossless
+// intermediate on as many decoder threads as its producers cut it into slices (art-daddy/backlog#474): only the plans and the submitted commands
+// of streamed exports whose intermediate is sliced move (sections A and C), and `exportFullGuard.read.sha256.json` was printed from the tree after
+// that change (READ_COMBINED), also kept untouched. Then (8 Dec 2026, the QA of art-daddy/artdaddy#140), that read follows the encoder: a final the
+// graphics chip encodes reads on the slices, a final the processor (x264) encodes reads on one thread again, so its plan and command go back byte
+// for byte to the shrink fixture's; and the watermark overlay ends with the video, the mark read one frame longer than the picture
+// (art-daddy/backlog#484), so every plan that carries the watermark moves. `exportFullGuard.join.sha256.json` was printed from the tree after those
+// two changes (JOIN_COMBINED), also kept untouched. Then (8 Dec 2026, phase 2 of art-daddy/backlog#474), the producers cut the lossless
+// intermediate into more slices, encoded on as many threads and read on as many when the graphics chip encodes: only the plans and the submitted
+// commands of streamed exports whose intermediate is sliced move (sections A and C), whichever encoder the final runs.
+// `exportFullGuard.slices.sha256.json` was printed from the tree after that change (SLICES_COMBINED), also kept untouched. Then two changes were
+// made side by side from that tree, each fixture printed without the other. Fix 4 of art-daddy/backlog#474: an export joins the spans of its
+// timeline that one layer can be by itself end to end, instead of laying every layer over a black picture: the async boundary asks which sources
+// decode without see-through areas (`spanAsks`, answered here as "all of them" for a row whose lean paths are answered, `probed`), so only the
+// plans of section A built with those answers whose timeline has such a span move; a joined plan with two or more layers that are only ever their
+// own picture also asks those layers for their first picture at the start, in one request, as the overlays of the black picture did, and the
+// joined picture says nothing about colour primaries and transfer, as the black picture did: `exportFullGuard.spans.sha256.json` (SPANS_COMBINED).
+// Fix 2 (9 Dec 2026): a picture above 2560 x 1440 that the graphics chip encodes runs in ONE pass under the Automatic engine, with the streamed
+// engine's thread limits (the streamed engine exists to bound x264's buffers, which a file the chip encodes does not have): only the plans and
+// the submitted commands of such exports move (sections A and C): `exportFullGuard.onepass.sha256.json` (ONEPASS_COMBINED). No key is moved by
+// both, so the tree with both changes is the two fixtures side by side (`currentFixture`: each key's hash from the fixture of the change that
+// moved it, else the slices fixture's). That tree was printed as it is (staging b69b3184) into `exportFullGuard.base.sha256.json`
+// (BASE_COMBINED), kept untouched and checked to be the two fixtures side by side. Then (9 Dec 2026, art-daddy/backlog#474), the watermark is
+// made once per export: read, decoded and scaled once and that frame repeated, where it was read, decoded and scaled again for every frame (a
+// frugal build still reads it for every frame), so only the plans that draw the watermark move (section A), some of them plans the two changes
+// above had moved already. `exportFullGuard.mark.sha256.json` was printed from the tree after that change, derived from the base fixture (MARK_COMBINED),
+// also kept untouched. Then (13 Dec 2026, art-daddy/backlog#599), a streamed export of a canvas above 4096 x 4096 is drawn within the memory a
+// 16 GB PC gives an export: its producers hand their frames to the final raw instead of in lossless ffv1, and when it also delivers such a picture,
+// the final's x264 runs on one thread instead of two and looks at most 10 frames ahead, so only the plans and the submitted commands of such
+// exports move (sections A and C). `exportFullGuard.large.sha256.json` was printed from the tree after that change, derived from the mark fixture
+// (LARGE_COMBINED), also kept untouched. Then (14 Dec 2026, finding 1 of the QA of art-daddy/artdaddy#186): with the end card, the watermark and
+// sound such an export still peaked over the least resident limit, so the Automatic engine draws a picture above 4096 x 4096 that x264 delivers in
+// one command where the streamed engine would draw it with one producer, x264 with the streamed final's options (the same file, without the
+// producer and the raw frames between it and the final), so only the export door's calls of that kind move (section C).
+// `exportFullGuard.largepass.sha256.json` was printed from the tree after that change, derived from the large fixture (LARGEPASS_COMBINED), also
+// kept untouched. Then (art-daddy/backlog#596, made on 13 Dec 2026 beside the two changes above and printed again on top of them on 16 Dec), the
+// streamed engine's final x264 runs four threads up to DCI 4K (4096 x 2160) at the processor's normal setting where it ran one up to 1080p and two
+// above, whatever the rung, and the encoder id names the count (the faster setting and a frugal build keep the old counts): the plans and the
+// submitted commands of such exports move (sections A and C), and nothing else: until this PC has measured four threads for an export, its run of
+// the same export at the old count speaks for their time and sizes (four threads were never slower), so no answer of the encoder choice (B, D)
+// moves, nor an export call that runs no such x264. `exportFullGuard.threads.sha256.json` was printed from the tree after that change, derived from
+// the largepass fixture (THREADS_COMBINED), also kept untouched. Then (23 Dec 2026, art-daddy/backlog#965, art-daddy/artdaddy#250), a zooming clip's
+// lean mask is fitted to the picture before it is merged: the picture also goes through a `split` to a `trim` of its first frame, which a `scale`
+// reads to bring the mask to the picture's size; the merge takes the mask only while the picture has the size the mask was drawn for, and the
+// aperture `geq`, off at that size, cuts the picture at any other. A recording that changes its frame size mid-stream, trimmed past the change, then
+// exports where `alphamerge` failed the whole export on two sizes. Only the plans of section A whose zooming clip takes the mask move (the Ken Burns
+// photos built with the answers about their picture), and with the mask merged as before each is the threads fixture's, byte for byte.
+// `exportFullGuard.maskfit.sha256.json` was printed from the tree after that change, derived from the threads fixture (MASKFIT_COMBINED), also kept
+// untouched. Last (24 Dec 2026, art-daddy/backlog#366 and #521), the time a person reads of an export (the Export dialog's, the card's, the
+// assistant's, and the one an export's record and its report carry) is read from this PC's own exports, where it was read from the one
+// export most like it: the upper middle of what its finished exports say (each one's time times how many times its work the export's is). It is
+// sure from three exports of exactly its kind (FEW_EXPORTS); with fewer it is a rough guess and says so, read from its one or two exports of the
+// same kind, else from this PC's pace on its exports of the same encoder family and engine shape, else on all of them, and kept within three
+// times the guess from the export's size alone, either way; a PC with none gets that guess, as before. And the Export dialog reads the picture the
+// render delivers (and an export records): the even size it composites an odd canvas at and the whole rate it draws a canvas at, where it read
+// the authored ones (no canvas of this guard has a rate that is not whole, so the rate moves none of its keys). What the app does by itself (the
+// encoder, its setting, the questions before a start, the queue's admission and its restarts) reads the time before, unchanged. No plan (A)
+// moves: the command builder reads no estimate. The answers of the encoder choice (B, D) and the export calls (C) of a PC with exports of its own
+// move by the times they carry, and nothing else: no encoder, reason, setting or submitted command moves (an admitted call's reply no longer tells
+// the assistant a time its one export of that kind measured: that time is now a rough guess, which the assistant is never told); some
+// answers of the encoder choice on an odd canvas move too, because this guard's measurements name the authored picture. The switch
+// `PC_CORRECTED_ESTIMATE` (estimateRule.ts) keeps the time before for one release: with it off, every key is the mask-fit fixture's but those
+// answers on an odd canvas, and the describes that build the answers and the export calls of the largepass and threads fixtures again do so with
+// it off (`underRuleBefore`) until the switch is removed.
+// `exportFullGuard.pace.sha256.json` was printed from the tree after those two changes, on top of the mask fit, derived from the mask-fit fixture: it
+// is the one the four sections below compare with.
+// Fifteen describes after the guard read the files from disk and check that what differs between neighbours is what that change can reach and
 // nothing else.
+//
+// THE FRUGAL FIXTURES. `exportFullGuard.frugal.sha256.json` holds every plan of section A built frugal (render.ts `rebuildFrugal`, ExportOptions
+// `frugal`: the lean attempt the app starts again after a memory stop, and the build its check before a start picks when the memory is short),
+// printed from staging 0a8cffaf, the code the retry (art-daddy/artdaddy#152) landed with, before any later change (9 Dec 2026,
+// art-daddy/backlog#474). A frugal build is today's lean command, byte for byte: it is what an export falls back on when the memory runs short,
+// so a change that makes it hungrier breaks the retry's promise, whatever it does to the export it is built from. That fixture is kept untouched
+// and its combined hash is pinned below (FRUGAL_0A8_COMBINED). Two changes have moved frugal keys since. The bound on large pictures above
+// (art-daddy/backlog#599) moved them toward a leaner command, because staging 0a8cffaf's frugal build of a streamed 8K export was the very command
+// that ran out of memory on a 16 GB PC, so the retry had nothing leaner to start again on. `exportFullGuard.frugal-large.sha256.json` was printed
+// after it, derived from the 0a8cffaf fixture (FRUGAL_LARGE_COMBINED), kept untouched, and a describe checks that only the frugal builds of streamed
+// exports of a canvas above 4096 x 4096 moved, each within the bound, and that with the bound lifted every frugal build is the 0a8cffaf fixture's,
+// byte for byte. Fitting the lean mask to the picture above (art-daddy/backlog#965) moved them because without it the command fails: the frugal
+// build of a zooming recording that changes its frame size mid-stream, trimmed past the change, failed with no file like the export it is built
+// from, so the retry had nothing to start again on. It is not leaner: the fit's `scale` keeps the picture's first frame as its size reference while
+// the command runs, one frame more per masked zoom (read from FFmpeg's scale filter, not measured). `exportFullGuard.frugal-maskfit.sha256.json` was
+// printed after it, derived from the frugal-large fixture (FRUGAL_COMBINED), and a describe checks that only the frugal builds of the plans the fit
+// moved in section A moved, and that with the mask merged as before every frugal build is the frugal-large fixture's, byte for byte. EVERY
+// OTHER CHANGE KEEPS THESE FIXTURES AS THEY ARE: a change that moves one of their keys is wrong, never the fixture. The frugal describe builds
+// every frugal plan again and compares it key for key with the newest one.
+//
+// THE BUDGET WALK (art-daddy/backlog#474, fix 3). Every section above builds with no memory ceiling, as every build outside the export's planner
+// does (render.ts `planned` reads the free memory and builds the export again under its ceiling, `rebuildWithin`), so none of them can see the
+// decoder budget (decoderBudget.ts). The describe after the frugal one builds every plan of section A again with its clips' sources described as
+// the export's load describes them (decodedFrames.ts), then under the ceilings of a PC with room and of one with little, and checks the budget's
+// rule on every one, every engine, route, rung, option and section export: the sources' description alone moves nothing (section A's hash); a
+// ceiling moves only the clips' decoder threads of a one-pass command the graphics chip encodes, never below today's count, and such a plan
+// spends extra memory; and every frugal build under a ceiling is the frugal fixture's, key for key. It reads the fixtures and writes nothing.
 //
 //   check mode (the default): every hash is recomputed and compared with the fixture: every key present and equal, no key extra.
 //   print mode: EXPORT_GUARD_PRINT=<absolute path of a NEW file> writes the hashes there (UTF-8, LF, keys sorted) and compares
@@ -44,7 +136,7 @@
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   __resetExportFlags,
@@ -57,6 +149,7 @@ import type { MutationOrigin } from "../project/MutationGate";
 import { useAuth } from "../store/auth";
 import { useExportJob } from "../store/exportJob";
 import { setupExport } from "../test/chipExportKit";
+import { withoutKeptGraph } from "../test/keptGraph";
 import { resetTestDocuments } from "../test/timelineKit";
 import { agentToolContext } from "../tools/agentStore";
 import { _resetAppCaches } from "../tools/appCache";
@@ -67,8 +160,10 @@ import { __resetWorkGate } from "../tools/workGate";
 import type { Branding } from "./branding";
 import type { ChipLookup, ChipTestEvent, ChipVerdict } from "./chipTest";
 import type { ChoiceFacts } from "./exportChoice";
+import { DECODED_FRAME_FIELD } from "./decodedFrames";
 import {
   CHIP_PREFERENCE,
+  sizeClassOf,
   type ChipMaker,
   type ExportEncoder,
   type ModeRequest,
@@ -77,6 +172,7 @@ import {
 import { exportTool } from "./exportItems";
 import {
   deliveredPicture,
+  exceedsFileSequencePicture,
   type ExportCalibration,
   type ExportEngine,
   type ExportMode,
@@ -84,7 +180,7 @@ import {
   type ExportQuality,
   type ExportResolution,
 } from "./exportOptions";
-import type { Rung } from "./exportPlan";
+import { GIB, ceilingBytes, type Rung } from "./exportPlan";
 import {
   __resetExportQueue,
   cancelExport,
@@ -94,22 +190,83 @@ import {
   whenExportTelemetrySettles,
 } from "./exportQueue";
 import type { LeanOptions, LeanProbed } from "./leanOptions";
+import { clipKind } from "./helpers";
 import type { Clip, Timeline, Track } from "./model";
 import { setCanvasTool } from "./ops";
-import { buildRenderCommand, encoderOptions, type RenderPlan } from "./render";
+import {
+  buildRenderCommand,
+  encoderOptions,
+  intermediateSlices,
+  rebuildFrugal,
+  rebuildSwitchedOff,
+  rebuildThreadsBefore,
+  rebuildWithin,
+  spendsExtraMemory,
+  type RenderPlan,
+} from "./render";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
 
-const FIXTURE = "src/timeline/__fixtures__/exportFullGuard.shrink.sha256.json";
+const FIXTURE = "src/timeline/__fixtures__/exportFullGuard.pace.sha256.json";
+const MASKFIT_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.maskfit.sha256.json";
+const THREADS_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.threads.sha256.json";
+const LARGEPASS_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.largepass.sha256.json";
+const LARGE_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.large.sha256.json";
+const MARK_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.mark.sha256.json";
+const BASE_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.base.sha256.json";
+const ONEPASS_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.onepass.sha256.json";
+const SPANS_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.spans.sha256.json";
+const SLICES_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.slices.sha256.json";
+const JOIN_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.join.sha256.json";
+const READ_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.read.sha256.json";
+const SHRINK_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.shrink.sha256.json";
 const NOGUESS_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.noguess.sha256.json";
 const UHD60_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.uhd60.sha256.json";
 const ALWAYS_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.always.sha256.json";
 const OLD_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.sha256.json";
 const PRINT_TO = process.env.EXPORT_GUARD_PRINT;
 const NOTES_TO = process.env.EXPORT_GUARD_NOTES;
-/** The combined hash of the fixture printed after each photo became decoded once and fitted once (set once, when the fixture was made; see the header). */
-const PINNED_COMBINED = "160d3aa9e3d12d1f3efe833a731a3f36dd20f6ce49c942b80051444aad961919";
+/** The combined hash of the fixture printed after the time a person reads of an export began to be read from this PC's own exports and the
+ *  Export dialog began to read the picture the render composites (art-daddy/backlog#366 and #521; set once, when the fixture was printed on top
+ *  of the mask-fit fixture; see the header). */
+const PINNED_COMBINED = "69202c0903309bef202301ad8ad83ae7d9e3ca114cf1f668571e74c722844cf5";
+/** The combined hash of the fixture printed after a zooming clip's lean mask began to be fitted to the picture's size and merged only at the size it
+ *  was drawn for (art-daddy/backlog#965), before the time from this PC's own exports (kept as the record; see the header). */
+const MASKFIT_COMBINED = "21f43fc27585edc9c7d56c30d842ae187ccd3ff63b7905e90166fb80cc5d5531";
+/** The combined hash of the fixture printed after the streamed engine's final x264 began to run four threads up to DCI 4K (art-daddy/backlog#596),
+ *  before the mask was fitted to the picture (kept as the record; see the header). */
+const THREADS_COMBINED = "aa13577fa0a8ed7c9753ad5d748a6e30d3833463d275726c4afa45110020aa41";
+/** The combined hash of the fixture printed after a picture above 4096 x 4096 that x264 delivers began to be drawn in one command where the streamed
+ *  engine would draw it with one producer (art-daddy/backlog#599, finding 1 of its QA), before the threads (kept as the record; see the header). */
+const LARGEPASS_COMBINED = "1282d0bcd7c902587a5ebee845769b7ef91c6942c60b6495703ccf6a6fc6cbe3";
+/** The combined hash of the fixture printed after a streamed canvas above 4096 x 4096 began to be drawn within the memory a 16 GB PC gives an
+ *  export, before such a picture was drawn in one command (art-daddy/backlog#599; kept as the record; see the header). */
+const LARGE_COMBINED = "13c1055f40aefa4686cbfcff17f8e4e13962f66199f72d39515d60743d26b6cb";
+/** The combined hash of the fixture printed after the watermark began to be made once per export, before the bound on large pictures (kept as the
+ *  record; see the header). */
+const MARK_COMBINED = "72aef2ad99a9d35561fa5c8df352b123acac5e62aef0c6e5994f44cea1fd6dba";
+/** The combined hash of the fixture printed from the tree with fix 2 and fix 4 (staging b69b3184), before the watermark was made once: the one-pass
+ *  and spans fixtures side by side (`currentFixture`), printed as they are (kept as the record; see the header). */
+const BASE_COMBINED = "fcb3cbbdfb437208b7aac2f455c4d6d14740ff9498cafb5bbaf31c3dc4d514c3";
+/** The combined hash of the fixture printed after an export began to join the spans of its timeline that one layer can be by itself end to end
+ *  and to ask the layers of a joined command that are only ever their own picture for their first picture at the start, its picture saying
+ *  nothing about colour primaries and transfer (art-daddy/backlog#474 fix 4; set once, when the fixture was made; see the header). */
+const SPANS_COMBINED = "5db3d8cfc251aa294fb0fb443d0c1a8bbce365bf442ccf8b1042522f498cd711";
+/** The combined hash of the fixture printed after a picture above 2560 x 1440 that the graphics chip encodes began to run in one pass under the
+ *  Automatic engine (art-daddy/backlog#474 fix 2; set once, when the fixture was made; see the header). */
+const ONEPASS_COMBINED = "e868350f899adf744ddfd40cc3224c0086dc40514fc5bb918acc246c2d844af1";
+/** The combined hash of the fixture printed after the producers began to cut the streamed export's lossless intermediate into more slices, read on
+ *  as many threads when the graphics chip encodes: the tree both later changes were made from (kept as the record; see the header). */
+const SLICES_COMBINED = "26cffb4fbe3ddd51f40ba457770bb6fa9c79211563a43d0c34575722a6eb27df";
+/** The combined hash of the fixture printed after the streamed final began to read its intermediate on the producers' slices only when the graphics
+ *  chip encodes, and the watermark began to end with the video, before the producers cut more slices (kept as the record; see the header). */
+const JOIN_COMBINED = "f5d0065a5bd518b4dead035cc427e02b5314fd6f625807d693900ca631edddab";
+/** The combined hash of the fixture printed after the streamed final began to read its intermediate on as many threads as it has slices, before the
+ *  read followed the encoder (kept as the record; see the header). */
+const READ_COMBINED = "b7cf1a78d70913bfaba992cbd4d74375af8c9e71c9003fdd6c2aea2f93e40675";
+/** The combined hash of the fixture printed after each photo became decoded once and fitted once, before the streamed read (kept as the record; see the header). */
+const SHRINK_COMBINED = "160d3aa9e3d12d1f3efe833a731a3f36dd20f6ce49c942b80051444aad961919";
 /** The combined hash of the fixture printed after an assistant stopped being told a guessed time, before the photo shrink (kept as the record; see the header). */
 const NOGUESS_COMBINED = "50880e6bc0b76e27a5e78ef83f394e1cbf926d4e2eb8a36f6866cfa2e3aab36e";
 /** The combined hash of the fixture printed after the chip test got its third size class, before that change (kept as the record; see the header). */
@@ -118,6 +275,23 @@ const UHD60_COMBINED = "bc08c42d43115dfe367f62b03cd2fbdd6f2777701cfbe369ed911b9e
 const ALWAYS_COMBINED = "a4e4d59c61535a7fca8c8f5b22418195caffbba86499847ea0bbef56c90bd170";
 /** The combined hash of the fixture made on 0.28.0, which is kept as the record (see the header). */
 const OLD_COMBINED = "5050b04afc969defc30a2f767c351a22104aeb3717a708f4dd03d1392bacadf5";
+/** Every plan of section A built frugal, printed from staging 0a8cffaf and kept as the record (THE FRUGAL FIXTURE in the header). */
+const FRUGAL_0A8_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.frugal.sha256.json";
+/** The combined hash of the frugal fixture printed from staging 0a8cffaf, set once, when it was printed (see the header). */
+const FRUGAL_0A8_COMBINED = "bc6ed8d1609944a0bcb71c252dddda9d0a1412b2be64dc9f340353bddb512884";
+/** Every plan of section A built frugal, printed after the bound on large pictures (art-daddy/backlog#599) from the frugal fixture of 0a8cffaf (kept
+ *  as the record; THE FRUGAL FIXTURES in the header). */
+const FRUGAL_LARGE_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.frugal-large.sha256.json";
+/** The combined hash of the frugal fixture printed after the bound on large pictures, set once, when it was printed (see the header). */
+const FRUGAL_LARGE_COMBINED = "c8385f36bcf3d82079a95ae8f25077ea817559f77810ac4bd73dba60697f5564";
+/** Every plan of section A built frugal, printed after the lean mask was fitted to the picture (art-daddy/backlog#965) from the bound's frugal fixture:
+ *  the one the frugal describe and the budget walk compare with (THE FRUGAL FIXTURES in the header). */
+const FRUGAL_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.frugal-maskfit.sha256.json";
+/** The combined hash of the frugal fixture printed after the lean mask was fitted to the picture, set once, when it was printed (see the header). */
+const FRUGAL_COMBINED = "ca965b3c9b3b7de043c29e55c58684e5b765886300d0bcc516b3ff86efc99513";
+/** Print mode for the frugal fixture alone: used on staging 0a8cffaf to make the first, once after the bound on large pictures and once after the
+ *  lean mask was fitted to the picture. */
+const FRUGAL_PRINT_TO = process.env.EXPORT_GUARD_FRUGAL_PRINT;
 const SEED = 20261118;
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -148,6 +322,22 @@ vi.mock("../api/exportEvents", async (importOriginal) => ({
 }));
 // No branding asset is fetched: the exports here are the unbranded ones an app without its bundle makes.
 vi.mock("./brandRecovery", () => ({ recoverBrandAsset: async () => null }));
+// The time a person reads of an export is read from this PC's own exports (art-daddy/backlog#366; estimateRule.ts, on in this build as it
+// ships). The fixtures before the pace fixture were printed under the rule before it: a describe that builds their exports again turns it off
+// (`underRuleBefore`).
+const estimateRule = vi.hoisted(() => ({ PC_CORRECTED_ESTIMATE: true }));
+vi.mock("./estimateRule", () => estimateRule);
+
+/** Called in a describe of a change made before art-daddy/backlog#366: its tests build their exports again under the rule for an export's time
+ *  that change's fixtures were printed under (estimateRule.ts off), and the rule this build ships is put back after them. */
+function underRuleBefore(): void {
+  beforeAll(() => {
+    estimateRule.PC_CORRECTED_ESTIMATE = false;
+  });
+  afterAll(() => {
+    estimateRule.PC_CORRECTED_ESTIMATE = true;
+  });
+}
 
 beforeEach(() => {
   __resetExportFlags();
@@ -252,7 +442,7 @@ interface Fixture {
   hashes: Record<string, string>;
 }
 
-function readFixture(file: string = FIXTURE): Fixture {
+function readFixture(file: string): Fixture {
   let text: string;
   try {
     text = readFileSync(file, "utf8");
@@ -264,8 +454,33 @@ function readFixture(file: string = FIXTURE): Fixture {
   return JSON.parse(text.replace(/\r\n/g, "\n")) as Fixture;
 }
 
+/** What the four sections compared with before the watermark was made once (FOUR FIXTURES in the header): the two changes made side by side from
+ *  the slices fixture, each key's hash from the fixture of the change that moved it (fix 2's one pass, fix 4's joined spans), else the slices
+ *  fixture's. Made from the three files as they are; the base fixture is that tree printed, and is checked to be it. A key that both changes moved
+ *  would need a fixture of its own, and stops the guard here. */
+let current: Fixture | undefined;
+function currentFixture(): Fixture {
+  if (current) return current;
+  const slices = readFixture(SLICES_FIXTURE);
+  const sides = [ONEPASS_FIXTURE, SPANS_FIXTURE].map((file) => ({
+    file,
+    fixture: readFixture(file),
+  }));
+  const hashes: Record<string, string> = {};
+  for (const [key, hash] of Object.entries(slices.hashes)) {
+    const moved = sides.filter((side) => side.fixture.hashes[key] !== hash);
+    if (moved.length > 1)
+      throw new Error(
+        `${key} moved in both ${moved.map((side) => side.file).join(" and ")}: the two changes together need a fixture of their own`,
+      );
+    hashes[key] = moved.length ? moved[0].fixture.hashes[key] : hash;
+  }
+  current = { format: 1, sections: slices.sections, combined: combinedOf(hashes), hashes };
+  return current;
+}
+
 function expectSectionMatches(name: SectionName, now: Record<string, string>): void {
-  const fixture = readFixture().hashes;
+  const fixture = readFixture(FIXTURE).hashes;
   const then: Record<string, string> = {};
   for (const [key, hash] of Object.entries(fixture))
     if (key.startsWith(`${name}|`)) then[key] = hash;
@@ -341,6 +556,9 @@ const CANVASES: readonly Canvas[] = [
   { w: 7680, h: 4320, fps: 30 },
 ];
 const canvasId = (c: Canvas): string => `${c.w}x${c.h}@${c.fps}`;
+/** A canvas whose width or height is odd: the render composites it at the next even size (exportOptions.ts `compositeSize`), the picture the
+ *  Export dialog reads since art-daddy/backlog#521. */
+const oddCanvas = (c: Canvas): boolean => c.w % 2 === 1 || c.h % 2 === 1;
 const canvasOf = (c: Canvas) => ({ width: c.w, height: c.h, fps: c.fps });
 const [HD30, VERTICAL30, UHD30, UHD60] = CANVASES;
 
@@ -765,7 +983,7 @@ function leanOf(id: LeanId): LeanOptions | undefined {
     case "mixed":
       return { zoom: false, fades: true, dip: false, stills: true, grade: false, decoders: true };
     case "probed":
-      return { ...ALL_LEAN, requests: [] };
+      return { ...ALL_LEAN, requests: [], spanAsks: [] };
   }
 }
 const BRANDS: Record<Exclude<BrandId, "-">, () => Branding> = {
@@ -838,24 +1056,187 @@ function optionsOf(o: AOpt): ExportOptions {
 function pretendProbe(c: Canvas): LeanProbed {
   const even = (n: number): number => Math.max(2, Math.round(n / 2) * 2);
   const cover = Math.max((c.w * 1.3) / 4000, (c.h * 1.3) / 3000);
-  return { fmt: "yuv420p", source: [4000, 3000], scaled: [even(4000 * cover), even(3000 * cover)] };
+  return {
+    fmt: "yuv420p",
+    source: [4000, 3000],
+    scaled: [even(4000 * cover), even(3000 * cover)],
+    codec: "mjpeg",
+    single: true,
+  };
 }
 
-function buildA(row: ARow): RenderPlan {
+/** A row's plan as the export's async boundary builds it: a first build, then, for a `probed` row that asked something, a second build with
+ *  the answers. Since fix 4 (art-daddy/backlog#474, joinSpans.ts) the boundary also answers which sources decode without see-through areas
+ *  (`spanAsks`, here every one of them does); `spans: false` answers only the lean paths' own questions, as the boundary did before it.
+ *  `dress` changes the row's project before it is built (the budget walk describes its sources); absent, the project is the row's. `extra`
+ *  adds options to the row's own (a plan with the watermark read for every frame, as every plan drew it before the mark was made once). */
+function buildA(
+  row: ARow,
+  how: {
+    spans?: boolean;
+    dress?: (timeline: Timeline) => Timeline;
+    extra?: ExportOptions;
+  } = {},
+): RenderPlan {
+  const spans = how.spans ?? true;
+  const dress = how.dress ?? ((timeline: Timeline) => timeline);
   const make = (lean: LeanOptions | undefined): RenderPlan =>
-    buildRenderCommand(timelineOf(row.shape, row.canvas), "/out.mp4", {
+    buildRenderCommand(dress(timelineOf(row.shape, row.canvas)), "/out.mp4", {
       ...optionsOf(row.opt),
+      ...(how.extra ?? {}),
       ...(lean ? { lean } : {}),
     });
   const asked = leanOf(row.opt.lean);
   const first = make(asked);
   // What the async boundary of an export does: answer what the first build asked of ffmpeg, then build again.
   const requests = asked?.requests ?? [];
-  if (row.opt.lean !== "probed" || requests.length === 0) return first;
+  const asks = spans ? (asked?.spanAsks ?? []) : [];
+  if (row.opt.lean !== "probed" || requests.length + asks.length === 0) return first;
   const probed = new Map<string, LeanProbed>(
     requests.map((r) => [r.key, pretendProbe(row.canvas)]),
   );
-  return make({ ...ALL_LEAN, probed });
+  const opaque = new Map<string, boolean>(asks.map((path) => [path, true]));
+  return make({
+    ...ALL_LEAN,
+    ...(probed.size ? { probed } : {}),
+    ...(opaque.size ? { opaque } : {}),
+  });
+}
+
+/** Whether the Automatic engine keeps this row's plan in one pass because the graphics chip encodes a picture above 2560 x 1440 (art-daddy/backlog#474,
+ *  fix 2): read from the plan as built now and the row's own canvas, never from the builder's rule. */
+function keptInOnePassByChip(row: ARow, plan: RenderPlan): boolean {
+  return (
+    row.opt.eng === "auto" &&
+    plan.selection?.backend === "file-sequence-v1" &&
+    plan.transport === undefined &&
+    (plan.encoder ?? "").startsWith("chip-") &&
+    exceedsFileSequencePicture({ width: row.canvas.w, height: row.canvas.h })
+  );
+}
+
+/** A plan of section A as the builder made it before the chip's one pass: a plan the Automatic engine now keeps in one pass on the chip above 1440p
+ *  was a streamed one then, and the streamed engine chosen by hand builds that command again (the same producers and final; only the record of the
+ *  policy differs). The describes of the changes before it classify plans by this, so what they say stays true of the fixtures they compare. */
+function buildBeforeOnePassOnChip(
+  row: ARow,
+  how: { spans?: boolean; extra?: ExportOptions } = {},
+): RenderPlan {
+  const plan = buildA(row, how);
+  return keptInOnePassByChip(row, plan)
+    ? buildA({ ...row, opt: { ...row.opt, eng: "partition-pipes-v1" } }, how)
+    : plan;
+}
+
+/** The picture above which a streamed export is drawn within the memory a 16 GB PC gives it (art-daddy/backlog#599): exportOptions.ts
+ *  `LARGE_PICTURE_PIXELS`, written out here so that the guard does not read the rule it checks. */
+const LARGE_PICTURE = 4096 * 4096;
+
+/** A plan as the builder made it before the bound on large pictures (art-daddy/backlog#599). Under it, the producers of a streamed export hand a
+ *  picture above 4096 x 4096 (the canvas they draw, whatever size the final delivers) to the final raw where they wrote lossless ffv1, and the final
+ *  of one that delivers such a picture runs x264 on one thread where it ran on two, looking at most 10 frames ahead where it looked as far as its
+ *  preset does, recorded under the encoder of one thread. Undone from what the plan says, never from the builder's rule (no producer wrote raw
+ *  frames before it), so that the describes of the changes before it compare what they compared; any other plan is returned as it is. */
+function beforeTheBound(plan: RenderPlan): RenderPlan {
+  if (plan.transport !== "partition-pipes-v1") return plan;
+  const steps = plan.steps?.map((step) => {
+    const codec = step.args.indexOf("-c:v");
+    return codec >= 0 && step.args[codec + 1] === "rawvideo"
+      ? { ...step, args: step.args.map((arg, at) => (at === codec + 1 ? "ffv1" : arg)) }
+      : step;
+  });
+  if (plan.output.width * plan.output.height <= LARGE_PICTURE)
+    return { ...plan, ...(steps ? { steps } : {}) };
+  const args = [...plan.args];
+  const codec = args.lastIndexOf("-c:v");
+  if (args[codec + 1] === "libx264") {
+    const threads = args.indexOf("-threads:v", codec);
+    if (threads >= 0 && args[threads + 1] === "1") args[threads + 1] = "2";
+    const lookahead = args.indexOf("-rc-lookahead", codec);
+    if (lookahead >= 0) args.splice(lookahead, 2);
+  }
+  const twoThreads: Partial<Record<ExportEncoder, ExportEncoder>> = {
+    "x264-crf": "x264-crf-threads2",
+    "x264-fast": "x264-fast-threads2",
+  };
+  const encoder = plan.encoder && (twoThreads[plan.encoder] ?? plan.encoder);
+  return { ...plan, args, ...(steps ? { steps } : {}), ...(encoder ? { encoder } : {}) };
+}
+
+/** A plan as the builder made it before art-daddy/backlog#596: the final x264 of a streamed export on one thread up to 1920 x 1080, on two above
+ *  and on one again above 4096 x 4096 (the bound on large pictures; the counts a frugal build and the faster setting keep), under the encoder id that
+ *  names them. Any other plan is as it is. The describes of the changes before it reverse their own change on top of this, so what they say stays
+ *  true of the fixtures they compare. */
+function withThreadsBefore(plan: RenderPlan): RenderPlan {
+  const codec = plan.args.lastIndexOf("-c:v");
+  if (plan.transport !== "partition-pipes-v1" || plan.args[codec + 1] !== "libx264") return plan;
+  const at = plan.args.indexOf("-threads:v", codec);
+  if (at < 0 || !plan.encoder) throw new Error("a streamed final x264 without its threads or id");
+  const pixels = plan.output.width * plan.output.height;
+  const before = pixels > 1920 * 1080 && pixels <= LARGE_PICTURE ? 2 : 1;
+  const args = [...plan.args];
+  args[at + 1] = String(before);
+  const kind = plan.encoder.replace(/-threads\d$/, "");
+  return { ...plan, args, encoder: `${kind}${before === 2 ? "-threads2" : ""}` as ExportEncoder };
+}
+
+/** What the builder adds to a zooming clip's lean mask since art-daddy/backlog#965 (art-daddy/artdaddy#250), each with what it was before: the picture
+ *  also goes through a `split` to a `trim` of its first frame, which a `scale` reads to fit the mask to the picture's size; the merge takes the mask only
+ *  while the picture has the size the mask was drawn for (`enable`); and the aperture `geq`, off while it has, cuts the aperture at any other size. Before
+ *  it the mask went straight into `alphamerge`, whatever size the picture reached it at, and a clip on the mask had no aperture `geq`. */
+const FITTED_MERGE: readonly (readonly [RegExp, string])[] = [
+  [/,split=2\[leanpic(\d+)\]\[leanref\1\]/g, "[leanpic$1]"],
+  [/;\[leanref(\d+)\]trim=end_frame=1\[leansize\1\]/g, ""],
+  [/;\[leanmask(\d+)\]\[leansize\1\]scale=w=rw:h=rh\[leanfit\1\]/g, ""],
+  [
+    /\[leanpic(\d+)\]\[leanfit\1\]alphamerge=enable='eq\(w,\d+\)\*eq\(h,\d+\)'/g,
+    "[leanpic$1][leanmask$1]alphamerge",
+  ],
+  [
+    /,geq=lum='lum\(X,Y\)':cb='cb\(X,Y\)':cr='cr\(X,Y\)':a='alpha\(X,Y\)\*gte\(X,[^']*':enable='not\(eq\(w,\d+\)\*eq\(h,\d+\)\)'/g,
+    "",
+  ],
+];
+
+/** A plan as the builder made it before art-daddy/backlog#965: every lean mask merged as it was then (FITTED_MERGE), in every string of the plan
+ *  (`mapStrings`: its arguments, its steps' arguments, its files' text, ...). Undone from the text of the plan's graphs, never from the builder's
+ *  rule, so that the describes of the changes before it compare what they compared; a plan with no mask is returned as it is. A glowing zoom over
+ *  grain or a custom effect, whose mask merges through a darken blend (art-daddy/backlog#867), kept the `geq` before: no text of the merge undoes
+ *  that, so such a plan stops the guard here. */
+function beforeTheFit<T>(plan: T): T {
+  return mapStrings(plan, (text) => {
+    if (text.includes("[leankeep"))
+      throw new Error("a glowing zoom's darken merge (art-daddy/backlog#867) had no mask to undo");
+    return FITTED_MERGE.reduce((out, [pattern, to]) => out.replace(pattern, to), text);
+  }) as T;
+}
+
+/** The lean mask merges of a plan's graphs, each with the size it takes the mask at (null: a merge not gated by a size, as before art-daddy/backlog#965),
+ *  and how many of those graphs fit a mask to the picture and cut the aperture off that size. */
+function maskMergesOf(plan: RenderPlan): {
+  gates: ({ width: number; height: number } | null)[];
+  fitted: number;
+  cut: { width: number; height: number }[];
+} {
+  const texts: string[] = [];
+  mapStrings(plan, (text) => {
+    texts.push(text);
+    return text;
+  });
+  const gates: ({ width: number; height: number } | null)[] = [];
+  const cut: { width: number; height: number }[] = [];
+  let fitted = 0;
+  for (const text of texts) {
+    for (const merge of text.matchAll(
+      /\[leanpic\d+\]\[lean(?:fit|mask)\d+\]alphamerge(?:=enable='eq\(w,(\d+)\)\*eq\(h,(\d+)\)')?/g,
+    ))
+      gates.push(merge[1] ? { width: Number(merge[1]), height: Number(merge[2]) } : null);
+    fitted += (text.match(/\[leanmask\d+\]\[leansize\d+\]scale=w=rw:h=rh\[leanfit\d+\]/g) ?? [])
+      .length;
+    for (const off of text.matchAll(/:enable='not\(eq\(w,(\d+)\)\*eq\(h,(\d+)\)\)'/g))
+      cut.push({ width: Number(off[1]), height: Number(off[2]) });
+  }
+  return { gates, fitted, cut };
 }
 
 function tagsOfPlan(plan: RenderPlan): string[] {
@@ -1287,6 +1668,7 @@ const MAKER_FLAG: Record<ChipMaker, ExportFlagName> = {
   amd: "chip_amd",
   nvidia: "chip_nvidia",
   intel: "chip_intel",
+  apple: "chip_apple",
 };
 const PRESENT: Record<ChipsId, readonly ChipMaker[]> = {
   none: [],
@@ -1350,13 +1732,18 @@ function applyFlags(flags: Flags): void {
     __setExportFlag(FLAG_NAMES[key], flags[key]);
 }
 
-async function runB(row: BRow): Promise<Digest> {
+/** `calibrate` changes this PC's measurements before the choice reads them (the describe of the threads records the old counts' runs under the new
+ *  id as well); absent, they are the row's. */
+async function runB(
+  row: BRow,
+  calibrate: (samples: ExportCalibration[]) => ExportCalibration[] = (samples) => samples,
+): Promise<Digest> {
   const o = row.opt;
   applyFlags(o.flags);
   chipsNow = o.chips;
   lookupLog = [];
   useExportJob.setState({
-    calibrations: calibrationsOf(o.history, o.canvas, o.layers),
+    calibrations: calibrate(calibrationsOf(o.history, o.canvas, o.layers)),
     modeRowOnScreen: o.row,
   });
   const options: ExportOptions = {
@@ -1484,7 +1871,11 @@ async function until(done: () => boolean): Promise<void> {
   if (!done()) throw new Error("the export was never handed to the app process");
 }
 
-async function runC(row: CRow): Promise<Digest> {
+/** `calibrate` as runB's. */
+async function runC(
+  row: CRow,
+  calibrate: (samples: ExportCalibration[]) => ExportCalibration[] = (samples) => samples,
+): Promise<Digest> {
   const o = row.opt;
   const t = await setupExport();
   try {
@@ -1496,7 +1887,9 @@ async function runC(row: CRow): Promise<Digest> {
     chipsNow = o.chip === "amd" ? "amd-found" : "none";
     lookupLog = [];
     useExportJob.setState({
-      calibrations: calibrationsOf(o.history === "slow" ? "slowchip" : "none", o.canvas, 1),
+      calibrations: calibrate(
+        calibrationsOf(o.history === "slow" ? "slowchip" : "none", o.canvas, 1),
+      ),
     });
     useExportJob.getState().setEngine(o.engine);
     const base: ClientToolContext = { store: t.store, runner: t.nextPage().runner };
@@ -1513,14 +1906,38 @@ async function runC(row: CRow): Promise<Digest> {
       });
     const plan = (spec?.meta.plan ?? {}) as Any;
     const telemetry = (spec?.meta.telemetry ?? {}) as Any;
+    // art-daddy/backlog#1100: every input the graph draws the clip from keeps it when the file's picture size changes partway, and no other input
+    // gets that option (the clip's sound is read through an input of its own). Checked here, for every call of the table, and then taken out of
+    // the hashed record (keptGraph.ts), so that the fixtures hold the rest byte for byte.
+    for (const [index, command] of (spec ? [spec.args, ...(spec.steps ?? [])] : []).entries()) {
+      const at = command.indexOf("-filter_complex");
+      // A graph staged in a file is not on the command line: there the command keeps the graph for one of its reads of the clip.
+      const graph = at < 0 ? null : command[at + 1];
+      const reads: boolean[] = [];
+      let input = -1;
+      command.forEach((arg, i) => {
+        if (arg !== "-i") return;
+        input += 1;
+        const options = command.slice(i > 0 ? command.lastIndexOf("-i", i - 1) + 1 : 0, i);
+        const kept = options.includes("-reinit_filter:v");
+        const clip = command[i + 1].endsWith("a.mp4");
+        if (clip && graph === null) reads.push(kept);
+        else
+          expect(kept, `${row.key}: command ${index}, input ${input} ${command[i + 1]}`).toBe(
+            clip && graph!.includes(`[${input}:v`),
+          );
+      });
+      if (reads.length && command.includes("-c:v"))
+        expect(reads, `${row.key}: command ${index} keeps its graph`).toContain(true);
+    }
     const record = {
       reply: scrub({ ...reply }),
       submitted: spec
         ? scrub({
             program: spec.program,
             lane: spec.lane,
-            args: spec.args,
-            steps: spec.steps,
+            args: withoutKeptGraph(spec.args),
+            steps: withoutKeptGraph(spec.steps),
             plan: {
               contractVersion: plan.contractVersion,
               selection: plan.selection,
@@ -1737,7 +2154,7 @@ describe("the full-quality guard", () => {
     finish("D", await computeB("D", bRows("D")));
   }, 1_500_000);
 
-  it("is the whole fixture: no key more, none less, and the combined hash is the pinned one", () => {
+  it("is the whole fixture: no key more, none less, and the combined hashes are the pinned ones", () => {
     const parts = SECTIONS.map((name) => computed[name]);
     const all: Record<string, string> = {};
     for (const part of parts) Object.assign(all, part?.hashes ?? {});
@@ -1757,7 +2174,7 @@ describe("the full-quality guard", () => {
       return;
     }
 
-    const fixture = readFixture();
+    const fixture = readFixture(FIXTURE);
     expect(fixture.format).toBe(1);
     for (const [key, hash] of Object.entries(fixture.hashes)) {
       expect(key, "a key of the fixture belongs to no section").toMatch(/^[ABCD]\|/);
@@ -1776,6 +2193,40 @@ describe("the full-quality guard", () => {
     expect(fixture.combined, "the fixture is not the one pinned in this file").toBe(
       PINNED_COMBINED,
     );
+    expect(fixture.derivedFrom, "the fixture is made from the mask-fit fixture").toEqual({
+      file: "exportFullGuard.maskfit.sha256.json",
+      combined: MASKFIT_COMBINED,
+    });
+    // The base fixture is the tree with the two changes made side by side from the slices fixture, printed: the two fixtures' hashes, as
+    // `currentFixture` puts them together, key for key.
+    const base = readFixture(BASE_FIXTURE);
+    expect(base.combined, "the base fixture's combined hash is the hash of its own lines").toBe(
+      combinedOf(base.hashes),
+    );
+    expect(base.combined, "the base fixture is not the one pinned in this file").toBe(
+      BASE_COMBINED,
+    );
+    expect(base.hashes, "the base fixture is the two changes side by side").toEqual(
+      currentFixture().hashes,
+    );
+    for (const [file, pinned] of [
+      [ONEPASS_FIXTURE, ONEPASS_COMBINED],
+      [SPANS_FIXTURE, SPANS_COMBINED],
+    ] as const) {
+      const side = readFixture(file);
+      expect(side.format, file).toBe(1);
+      expect(side.combined, `${file}: its combined hash is the hash of its own lines`).toBe(
+        combinedOf(side.hashes),
+      );
+      expect(side.combined, `${file} is not the one pinned in this file`).toBe(pinned);
+      expect(side.derivedFrom, `${file} is made from the slices fixture`).toEqual({
+        file: "exportFullGuard.slices.sha256.json",
+        combined: SLICES_COMBINED,
+      });
+      expect(Object.keys(side.hashes).sort(), `${file}: the slices fixture's keys`).toEqual(
+        Object.keys(fixture.hashes).sort(),
+      );
+    }
     if (complete) expect(combinedOf(all)).toBe(PINNED_COMBINED);
   });
 
@@ -1815,6 +2266,8 @@ const chipUsable = (key: string): boolean => {
     amd: field(key, "amd") === "1",
     nvidia: field(key, "nv") === "1",
     intel: field(key, "in") === "1",
+    // The fixtures were printed before a Mac's chip existed: no key's PC has one.
+    apple: false,
   };
   return PRESENT[field(key, "chips") as ChipsId].some((maker) => on[maker]);
 };
@@ -2088,7 +2541,7 @@ function heldBefore(key: string): boolean {
 describe("what the photo shrink moved: the fixture before it against the one printed after it", () => {
   const both = (): { before: Fixture; now: Fixture; moved: string[] } => {
     const before = readFixture(NOGUESS_FIXTURE);
-    const now = readFixture();
+    const now = readFixture(SHRINK_FIXTURE);
     const moved = Object.keys(now.hashes)
       .filter((key) => now.hashes[key] !== before.hashes[key])
       .sort();
@@ -2130,4 +2583,1715 @@ describe("what the photo shrink moved: the fixture before it against the one pri
     expect(moved).toEqual(reach);
     expect([...(now.reachedKeys ?? [])].sort()).toEqual(reach);
   });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// What the streamed read moved (art-daddy/backlog#474): the fixture before it against the one printed after it (both read from disk)
+// ---------------------------------------------------------------------------------------------------------------------
+
+/** How many keys of each section differ between the two fixtures. Only the final command of a streamed export changed (its read of the producers'
+ *  intermediate, on as many threads as they cut it into slices), so only the plans (section A) and the submitted commands (section C) of streamed
+ *  exports whose intermediate is sliced move; the encoder choice (B, D) cannot. A later change of the rule shows up as a change of these numbers. */
+const MOVED_BY_THE_READ: Record<SectionName, number> = { A: 367, B: 0, C: 700, D: 0 };
+
+describe("what the streamed read moved: the fixture before it against the one printed after it", () => {
+  const both = (): { before: Fixture; now: Fixture; moved: string[] } => {
+    const before = readFixture(SHRINK_FIXTURE);
+    const now = readFixture(READ_FIXTURE);
+    const moved = Object.keys(now.hashes)
+      .filter((key) => now.hashes[key] !== before.hashes[key])
+      .sort();
+    return { before, now, moved };
+  };
+  /** The canvas of a key: `1920x1080@30` read as numbers. */
+  const sizeOf = (key: string): { w: number; h: number } => {
+    const [w, h] = key.split("|")[1].split("@")[0].split("x").map(Number);
+    return { w, h };
+  };
+
+  it("keeps the fixture before the read as the record, and the new one names it as its origin", () => {
+    const { before, now } = both();
+    expect(combinedOf(before.hashes), "the earlier fixture's own lines").toBe(SHRINK_COMBINED);
+    expect(before.combined).toBe(SHRINK_COMBINED);
+    expect(now.derivedFrom).toEqual({
+      file: "exportFullGuard.shrink.sha256.json",
+      combined: SHRINK_COMBINED,
+    });
+    expect(now.about, "the new fixture says why it exists").toMatch(
+      /read its lossless intermediate on as many decoder threads as its producers cut it into slices/,
+    );
+  });
+
+  it("has the same keys in both, and only the plans (A) and the submitted commands (C) moved, each listed in the new fixture", () => {
+    const { before, now, moved } = both();
+    expect(Object.keys(now.hashes).sort()).toEqual(Object.keys(before.hashes).sort());
+    for (const name of ["B", "D"] as const) expect(movedIn(moved, name)).toEqual([]);
+    expect(Object.fromEntries(SECTIONS.map((name) => [name, movedIn(moved, name).length]))).toEqual(
+      MOVED_BY_THE_READ,
+    );
+    expect(moved).toEqual([...(now.reachedKeys ?? [])].sort());
+    expect(new Set(now.reachedKeys).size, "a key is listed once").toBe(now.reachedKeys!.length);
+  });
+
+  it("moved every plan of section A that streams with a sliced intermediate, and no other: none on one pass, none unsliced (8K)", () => {
+    const { moved } = both();
+    const reach: string[] = [];
+    let streamedUnsliced = 0;
+    for (const row of aRows()) {
+      let plan: RenderPlan;
+      try {
+        // As the builder made it then: before the chip's one pass (buildBeforeOnePassOnChip) and without the answers about spans.
+        plan = buildBeforeOnePassOnChip(row, { spans: false });
+      } catch {
+        continue; // a refusal is the same refusal before and after
+      }
+      if (plan.transport !== "partition-pipes-v1") continue;
+      const sliced = (plan.steps ?? []).every((step) => step.args.includes("-slices"));
+      if (sliced) reach.push(row.key);
+      else streamedUnsliced++;
+    }
+    expect(
+      streamedUnsliced,
+      "the walk reaches streamed plans the read leaves alone",
+    ).toBeGreaterThan(0);
+    expect(movedIn(moved, "A")).toEqual(reach.sort());
+  });
+
+  it("moved every export call of section C that streams a sliced intermediate, and no other", () => {
+    const { now, moved } = both();
+    const reach = Object.keys(now.hashes)
+      .filter((key) => key.startsWith("C|"))
+      .filter((key) => {
+        const { w, h } = sizeOf(key);
+        // The door streams when the engine setting asks for it, or under Automatic when the picture is larger than one pass may draw; the
+        // producers slice every canvas inside the window intermediateSlices names (not 8K).
+        const streamed =
+          field(key, "eng") === "partition-pipes-v1" ||
+          (field(key, "eng") === "auto" && exceedsFileSequencePicture({ width: w, height: h }));
+        return streamed && intermediateSlices(w, h) > 0;
+      })
+      .sort();
+    expect(reach.length).toBeGreaterThan(0);
+    expect(movedIn(moved, "C")).toEqual(reach);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// What the read following the encoder and the watermark ending with the video moved (art-daddy/backlog#474, #484): the read fixture against the
+// one printed after them (both read from disk)
+// ---------------------------------------------------------------------------------------------------------------------
+
+/** How many keys of each section differ between the two fixtures: every plan that carries the watermark (section A; the export calls of section C
+ *  carry none here), and the plans (A) and submitted commands (C) of streamed exports the processor (x264) encodes whose intermediate is sliced,
+ *  which go back to their command before the streamed read. The encoder choice (B, D) cannot move. A later change of the rule shows up as a change
+ *  of these numbers. */
+const MOVED_BY_THE_ENCODER_AND_THE_MARK: Record<SectionName, number> = {
+  A: 551,
+  B: 0,
+  C: 420,
+  D: 0,
+};
+
+describe("what the read following the encoder and the watermark ending with the video moved: the fixture before them against the one printed after them", () => {
+  const all = (): { shrink: Fixture; before: Fixture; now: Fixture; moved: string[] } => {
+    const shrink = readFixture(SHRINK_FIXTURE);
+    const before = readFixture(READ_FIXTURE);
+    const now = readFixture(JOIN_FIXTURE);
+    const moved = Object.keys(now.hashes)
+      .filter((key) => now.hashes[key] !== before.hashes[key])
+      .sort();
+    return { shrink, before, now, moved };
+  };
+
+  it("keeps the fixture before them as the record, and the new one names it as its origin", () => {
+    const { before, now } = all();
+    expect(combinedOf(before.hashes), "the earlier fixture's own lines").toBe(READ_COMBINED);
+    expect(before.combined).toBe(READ_COMBINED);
+    expect(now.derivedFrom).toEqual({
+      file: "exportFullGuard.read.sha256.json",
+      combined: READ_COMBINED,
+    });
+    expect(now.about, "the new fixture says why it exists").toMatch(
+      /only when the graphics chip encodes/,
+    );
+    expect(now.about).toMatch(/the watermark overlay ends with the video/);
+  });
+
+  it("has the same keys in both, and only the plans (A) and the submitted commands (C) moved, each listed in the new fixture", () => {
+    const { before, now, moved } = all();
+    expect(Object.keys(now.hashes).sort()).toEqual(Object.keys(before.hashes).sort());
+    for (const name of ["B", "D"] as const) expect(movedIn(moved, name)).toEqual([]);
+    expect(Object.fromEntries(SECTIONS.map((name) => [name, movedIn(moved, name).length]))).toEqual(
+      MOVED_BY_THE_ENCODER_AND_THE_MARK,
+    );
+    expect(moved).toEqual([...(now.reachedKeys ?? [])].sort());
+    expect(new Set(now.reachedKeys).size, "a key is listed once").toBe(now.reachedKeys!.length);
+  });
+
+  it("moved every plan of section A that carries the watermark, and every streamed plan x264 encodes with a sliced intermediate back to its plan before the streamed read; a streamed plan the chip encodes kept its read on the slices", () => {
+    const { shrink, before, now, moved } = all();
+    const reach: string[] = [];
+    let back = 0;
+    let chip = 0;
+    for (const row of aRows()) {
+      let plan: RenderPlan;
+      try {
+        // As the builder made it then: before the chip's one pass (buildBeforeOnePassOnChip) and without the answers about spans.
+        plan = buildBeforeOnePassOnChip(row, { spans: false });
+      } catch {
+        continue; // a refusal is the same refusal before and after
+      }
+      const commands = [plan.args, ...(plan.steps ?? []).map((step) => step.args)];
+      const marked = commands.some((args) => args.some((arg) => arg.includes("watermark")));
+      const streamedSliced =
+        plan.transport === "partition-pipes-v1" &&
+        (plan.steps ?? []).every((step) => step.args.includes("-slices"));
+      const x264 = plan.args[plan.args.lastIndexOf("-c:v") + 1] === "libx264";
+      if (marked) reach.push(row.key);
+      else if (streamedSliced && x264) {
+        reach.push(row.key);
+        expect(now.hashes[row.key], `${row.key}: the plan before the streamed read`).toBe(
+          shrink.hashes[row.key],
+        );
+        back++;
+      } else if (streamedSliced) {
+        expect(now.hashes[row.key], `${row.key}: the read on the slices`).toBe(
+          before.hashes[row.key],
+        );
+        expect(now.hashes[row.key], row.key).not.toBe(shrink.hashes[row.key]);
+        chip++;
+      }
+    }
+    expect(back, "the walk reaches streamed plans x264 encodes").toBeGreaterThan(0);
+    expect(chip, "the walk reaches streamed plans the chip encodes").toBeGreaterThan(0);
+    expect(movedIn(moved, "A")).toEqual(reach.sort());
+  });
+
+  it("moved every export call of section C that streams a sliced intermediate the processor encodes, back to its command before the streamed read, and no other", () => {
+    const { shrink, now, moved } = all();
+    const reach = Object.keys(now.hashes)
+      .filter((key) => key.startsWith("C|"))
+      .filter((key) => {
+        const [w, h] = key.split("|")[1].split("@")[0].split("x").map(Number);
+        const streamed =
+          field(key, "eng") === "partition-pipes-v1" ||
+          (field(key, "eng") === "auto" && exceedsFileSequencePicture({ width: w, height: h }));
+        // The door encodes on the chip when one passed its test and the call did not ask for Quality.
+        const onChip = field(key, "chip") === "amd" && field(key, "who") !== "menu-quality";
+        return streamed && intermediateSlices(w, h) > 0 && !onChip;
+      })
+      .sort();
+    expect(reach.length).toBeGreaterThan(0);
+    expect(movedIn(moved, "C")).toEqual(reach);
+    for (const key of reach)
+      expect(now.hashes[key], `${key}: the command before the streamed read`).toBe(
+        shrink.hashes[key],
+      );
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// What cutting the intermediate into more slices moved (art-daddy/backlog#474, phase 2): the join fixture against the one printed after it (both
+// read from disk)
+// ---------------------------------------------------------------------------------------------------------------------
+
+/** How many keys of each section differ between the two fixtures. Only the producers' cut of the lossless intermediate changed (its `-slices`, and
+ *  its encode's threads with it) and the read of a final the graphics chip encodes, which follows the slices, so only the plans (section A) and the
+ *  submitted commands (section C) of streamed exports whose intermediate is sliced move, whichever encoder the final runs; the encoder choice (B, D)
+ *  cannot. A later change of the rule shows up as a change of these numbers. */
+const MOVED_BY_THE_SLICES: Record<SectionName, number> = { A: 367, B: 0, C: 700, D: 0 };
+/** The same keys of sections A and C by the encoder the final runs: the producers' cut moves whichever it is (on the processor its read stays on one
+ *  thread, so only the producers' commands move). */
+const MOVED_BY_THE_SLICES_BY_ENCODER = { A: { x264: 307, chip: 60 }, C: { x264: 420, chip: 280 } };
+
+describe("what cutting the intermediate into more slices moved: the fixture before it against the one printed after it", () => {
+  const both = (): { before: Fixture; now: Fixture; moved: string[] } => {
+    const before = readFixture(JOIN_FIXTURE);
+    const now = readFixture(SLICES_FIXTURE);
+    const moved = Object.keys(now.hashes)
+      .filter((key) => now.hashes[key] !== before.hashes[key])
+      .sort();
+    return { before, now, moved };
+  };
+  const finalEncoder = (plan: RenderPlan): string =>
+    plan.args[plan.args.lastIndexOf("-c:v") + 1] === "libx264" ? "x264" : "chip";
+
+  it("keeps the fixture before it as the record, and the new one names it as its origin", () => {
+    const { before, now } = both();
+    expect(combinedOf(before.hashes), "the earlier fixture's own lines").toBe(JOIN_COMBINED);
+    expect(before.combined).toBe(JOIN_COMBINED);
+    expect(now.derivedFrom).toEqual({
+      file: "exportFullGuard.join.sha256.json",
+      combined: JOIN_COMBINED,
+    });
+    expect(now.about, "the new fixture says why it exists").toMatch(
+      /cut the lossless intermediate into more slices/,
+    );
+  });
+
+  it("has the same keys in both, and only the plans (A) and the submitted commands (C) moved, each listed in the new fixture", () => {
+    const { before, now, moved } = both();
+    expect(Object.keys(now.hashes).sort()).toEqual(Object.keys(before.hashes).sort());
+    for (const name of ["B", "D"] as const) expect(movedIn(moved, name)).toEqual([]);
+    expect(Object.fromEntries(SECTIONS.map((name) => [name, movedIn(moved, name).length]))).toEqual(
+      MOVED_BY_THE_SLICES,
+    );
+    expect(moved).toEqual([...(now.reachedKeys ?? [])].sort());
+    expect(new Set(now.reachedKeys).size, "a key is listed once").toBe(now.reachedKeys!.length);
+  });
+
+  it("moved every plan of section A that streams with a sliced intermediate, whichever encoder the final runs, and no other: none on one pass, none unsliced (8K)", () => {
+    const { moved } = both();
+    const reach: string[] = [];
+    const byEncoder: Record<string, number> = { x264: 0, chip: 0 };
+    let streamedUnsliced = 0;
+    for (const row of aRows()) {
+      let plan: RenderPlan;
+      try {
+        // As the builder made it then: before the chip's one pass (buildBeforeOnePassOnChip) and without the answers about spans.
+        plan = buildBeforeOnePassOnChip(row, { spans: false });
+      } catch {
+        continue; // a refusal is the same refusal before and after
+      }
+      if (plan.transport !== "partition-pipes-v1") continue;
+      const steps = plan.steps ?? [];
+      if (!steps.every((step) => step.args.includes("-slices"))) {
+        streamedUnsliced++;
+        continue;
+      }
+      reach.push(row.key);
+      byEncoder[finalEncoder(plan)]++;
+      // Every producer cuts at least eight slices, and encodes them on as many threads.
+      for (const step of steps) {
+        const codec = step.args.indexOf("-c:v");
+        const slices = step.args[step.args.indexOf("-slices") + 1];
+        expect(Number(slices), row.key).toBeGreaterThanOrEqual(8);
+        expect(step.args[step.args.indexOf("-threads:v", codec) + 1], row.key).toBe(slices);
+      }
+    }
+    expect(
+      streamedUnsliced,
+      "the walk reaches streamed plans the slices leave alone",
+    ).toBeGreaterThan(0);
+    expect(byEncoder, "the streamed plans that moved, by the final's encoder").toEqual(
+      MOVED_BY_THE_SLICES_BY_ENCODER.A,
+    );
+    expect(movedIn(moved, "A")).toEqual(reach.sort());
+  });
+
+  it("moved every export call of section C that streams a sliced intermediate, whichever encoder the final runs, and no other", () => {
+    const { now, moved } = both();
+    const reach = Object.keys(now.hashes)
+      .filter((key) => key.startsWith("C|"))
+      .filter((key) => {
+        const [w, h] = key.split("|")[1].split("@")[0].split("x").map(Number);
+        const streamed =
+          field(key, "eng") === "partition-pipes-v1" ||
+          (field(key, "eng") === "auto" && exceedsFileSequencePicture({ width: w, height: h }));
+        return streamed && intermediateSlices(w, h) > 0;
+      })
+      .sort();
+    // The door encodes on the chip when one passed its test and the call did not ask for Quality: both kinds move.
+    const onChip = (key: string) =>
+      field(key, "chip") === "amd" && field(key, "who") !== "menu-quality";
+    expect(
+      { x264: reach.filter((key) => !onChip(key)).length, chip: reach.filter(onChip).length },
+      "the streamed calls that moved, by the final's encoder",
+    ).toEqual(MOVED_BY_THE_SLICES_BY_ENCODER.C);
+    expect(movedIn(moved, "C")).toEqual(reach);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// What joining the spans moved (art-daddy/backlog#474, fix 4): the slices fixture, staging's, against the one printed after it
+// ---------------------------------------------------------------------------------------------------------------------
+
+/** How many keys of each section differ between the two fixtures. Only the command builder joins spans, and only for a plan built with the answers about
+ *  its sources (a `probed` row: the boundary's second build): the encoder choice (B, D) cannot move, and the export tool (C) runs no real reader of a
+ *  source here, so it never learns that one decodes opaque and draws every frame as before. A later change of the rule shows up as a change of these
+ *  numbers. */
+const MOVED_BY_THE_SPANS: Record<SectionName, number> = { A: 77, B: 0, C: 0, D: 0 };
+
+/** Whether a plan joins spans: its graph, or the graph a part of it reads from a file, makes the picture from spans (`[joined]`). */
+const joinsSpans = (plan: RenderPlan): boolean =>
+  [plan.filterComplex, ...plan.assFiles.map((file) => file.content)].some((graph) =>
+    graph.includes("[joined]"),
+  );
+
+describe("what joining the spans moved: the fixture before it against the one printed after it", () => {
+  const both = (): { before: Fixture; now: Fixture; moved: string[] } => {
+    const before = readFixture(SLICES_FIXTURE);
+    const now = readFixture(SPANS_FIXTURE);
+    const moved = Object.keys(now.hashes)
+      .filter((key) => now.hashes[key] !== before.hashes[key])
+      .sort();
+    return { before, now, moved };
+  };
+
+  it("keeps the fixture before it as the record, and the new one names it as its origin", () => {
+    const { before, now } = both();
+    expect(combinedOf(before.hashes), "the earlier fixture's own lines").toBe(SLICES_COMBINED);
+    expect(before.combined).toBe(SLICES_COMBINED);
+    expect(now.derivedFrom).toEqual({
+      file: "exportFullGuard.slices.sha256.json",
+      combined: SLICES_COMBINED,
+    });
+    expect(now.about, "the new fixture says why it exists").toMatch(/joins the spans/);
+  });
+
+  it("has the same keys in both, and only the plans (A) moved, each listed in the new fixture", () => {
+    const { before, now, moved } = both();
+    expect(Object.keys(now.hashes).sort()).toEqual(Object.keys(before.hashes).sort());
+    for (const name of ["B", "C", "D"] as const) expect(movedIn(moved, name)).toEqual([]);
+    expect(Object.fromEntries(SECTIONS.map((name) => [name, movedIn(moved, name).length]))).toEqual(
+      MOVED_BY_THE_SPANS,
+    );
+    expect(moved).toEqual([...(now.reachedKeys ?? [])].sort());
+    expect(new Set(now.reachedKeys).size, "a key is listed once").toBe(now.reachedKeys!.length);
+  });
+
+  it("moved exactly the plans of section A that join spans, all built with the answers about their sources; without those answers every plan of A is the plan of the tree before it", () => {
+    const { before, now, moved } = both();
+    const beside = readFixture(ONEPASS_FIXTURE);
+    const reach: string[] = [];
+    const shapes = new Set<string>();
+    for (const row of aRows()) {
+      let joined: RenderPlan;
+      let drawn: RenderPlan;
+      try {
+        // Built with the watermark read for every frame (ExportOptions `markEachFrame`), as every plan drew it when these fixtures were printed:
+        // making the mark once moved the plans that draw it later (the describe of the mark). And as the builder made a picture above 4096 x 4096
+        // then (`beforeTheBound`): the bound on large pictures moved those later still (the describe of the bound). And with the final x264 on the
+        // threads it ran on then (`withThreadsBefore`): its four threads up to DCI 4K moved the streamed plans later still (the describe of the threads).
+        // And with the lean mask merged as it was then (`beforeTheFit`): fitting it to the picture moved the masked zooms later still (the describe of
+        // the fit).
+        const asPrinted = { extra: { markEachFrame: true } };
+        joined = beforeTheBound(withThreadsBefore(beforeTheFit(buildA(row, asPrinted))));
+        drawn = beforeTheBound(
+          withThreadsBefore(beforeTheFit(buildA(row, { ...asPrinted, spans: false }))),
+        );
+      } catch (error) {
+        // A refusal is behaviour too: the same refusal before and after.
+        const refused = digest({ threw: error instanceof Error ? error.message : String(error) }, [
+          "threw",
+        ]).hash;
+        expect(before.hashes[row.key], `${row.key}: the same refusal`).toBe(refused);
+        continue;
+      }
+      // Reversing only this change gives back the tree before it, for every key: the fixture before it with the one pass, made beside this
+      // change from it, on top (the one-pass fixture; the slices fixture's plan wherever the one pass moved nothing).
+      expect(
+        digest(drawn, tagsOfPlan(drawn)).hash,
+        `${row.key}: the plan without the answers`,
+      ).toBe(beside.hashes[row.key]);
+      expect(joinsSpans(drawn), `${row.key}: nothing is joined without the answers`).toBe(false);
+      if (!joinsSpans(joined)) continue;
+      expect(row.opt.lean, `${row.key}: only a build with the answers joins`).toBe("probed");
+      expect(now.hashes[row.key], `${row.key}: the joined plan`).toBe(
+        digest(joined, tagsOfPlan(joined)).hash,
+      );
+      reach.push(row.key);
+      shapes.add(row.shape);
+    }
+    // The shapes a span of one layer can be in: one clip, cuts, a clip before others come in, a held picture, a long clip in parts; never
+    // a shape where every frame has two layers or a caption (big2, text) or no layer may stand alone (dense, kenburns).
+    expect([...shapes].sort()).toEqual(["av", "longargs", "many", "minutes", "overlay", "stills"]);
+    expect(movedIn(moved, "A")).toEqual(reach.sort());
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// What the graphics chip's one pass moved (art-daddy/backlog#474, fix 2): the slices fixture against the one printed after it (both read from disk)
+// ---------------------------------------------------------------------------------------------------------------------
+
+/** How many keys of each section differ between the two fixtures: the plans (section A) and the submitted commands (section C) of exports the Automatic
+ *  engine now keeps in one pass because the graphics chip encodes a picture above 2560 x 1440 (with at most four layers, one picture at a time, at most
+ *  eight clips, at most 32 sources and a command that fits). The encoder choice (B, D) does not move. A later change of the rule shows up as a change of
+ *  these numbers. */
+const MOVED_BY_THE_CHIP_ONE_PASS: Record<SectionName, number> = { A: 2, B: 0, C: 80, D: 0 };
+
+/** The arguments of section C's calls, as the picture they deliver: the size and rate the chip's size classes are asked about. */
+const C_SETTINGS: Record<CArgs, { resolution?: ExportResolution; fps?: number }> = {
+  none: {},
+  r720: { resolution: "720p" },
+  "r1080-f30-qlow": { resolution: "1080p", fps: 30 },
+  f24: { fps: 24 },
+  qhigh: {},
+  r2160: { resolution: "2160p" },
+  rsource: { resolution: "source" },
+};
+
+describe("what the graphics chip's one pass moved: the fixture before it against the one printed after it", () => {
+  const both = (): { before: Fixture; now: Fixture; moved: string[] } => {
+    const before = readFixture(SLICES_FIXTURE);
+    const now = readFixture(ONEPASS_FIXTURE);
+    const moved = Object.keys(now.hashes)
+      .filter((key) => now.hashes[key] !== before.hashes[key])
+      .sort();
+    return { before, now, moved };
+  };
+
+  it("keeps the fixture before it as the record, and the new one names it as its origin", () => {
+    const { before, now } = both();
+    expect(combinedOf(before.hashes), "the earlier fixture's own lines").toBe(SLICES_COMBINED);
+    expect(before.combined).toBe(SLICES_COMBINED);
+    expect(now.derivedFrom).toEqual({
+      file: "exportFullGuard.slices.sha256.json",
+      combined: SLICES_COMBINED,
+    });
+    expect(now.about, "the new fixture says why it exists").toMatch(
+      /graphics chip encodes runs in one pass/,
+    );
+  });
+
+  it("has the same keys in both, and only the plans (A) and the submitted commands (C) moved, each listed in the new fixture", () => {
+    const { before, now, moved } = both();
+    expect(Object.keys(now.hashes).sort()).toEqual(Object.keys(before.hashes).sort());
+    for (const name of ["B", "D"] as const) expect(movedIn(moved, name)).toEqual([]);
+    expect(Object.fromEntries(SECTIONS.map((name) => [name, movedIn(moved, name).length]))).toEqual(
+      MOVED_BY_THE_CHIP_ONE_PASS,
+    );
+    expect(moved).toEqual([...(now.reachedKeys ?? [])].sort());
+    expect(new Set(now.reachedKeys).size, "a key is listed once").toBe(now.reachedKeys!.length);
+  });
+
+  it("moved every plan of section A the Automatic engine now keeps in one pass on the chip above 1440p, each with the streamed engine's thread limits, and no other", () => {
+    const { moved } = both();
+    const reach: string[] = [];
+    let streamedOnChip = 0;
+    for (const row of aRows()) {
+      let plan: RenderPlan;
+      try {
+        plan = buildA(row);
+      } catch {
+        continue; // a refusal is the same refusal before and after
+      }
+      if (keptInOnePassByChip(row, plan)) {
+        reach.push(row.key);
+        // Every input on one decoder thread and the graph on one thread, as the streamed engine's producer drew it.
+        expect(plan.args[plan.args.indexOf("-filter_complex_threads") + 1], row.key).toBe("1");
+        const inputs = plan.args.flatMap((arg, index) => (arg === "-i" ? [index] : []));
+        inputs.forEach((at, n) => {
+          const own = plan.args.slice(n === 0 ? 0 : inputs[n - 1] + 2, at);
+          expect(own[own.indexOf("-threads:v") + 1], `${row.key}: input ${n}`).toBe("1");
+        });
+      } else if (
+        row.opt.eng === "auto" &&
+        plan.transport === "partition-pipes-v1" &&
+        (plan.encoder ?? "").startsWith("chip-") &&
+        exceedsFileSequencePicture({ width: row.canvas.w, height: row.canvas.h })
+      )
+        streamedOnChip++;
+    }
+    // The rule has limits the walk reaches: layers, sources, a long command, a picture no size class stands for keep the streamed engine on the chip.
+    expect(
+      streamedOnChip,
+      "the walk reaches Automatic plans the chip still streams",
+    ).toBeGreaterThan(0);
+    expect(movedIn(moved, "A")).toEqual(reach.sort());
+  });
+
+  it("moved every export call of section C the Automatic engine now keeps in one pass on the chip above 1440p, and no other", () => {
+    const { now, moved } = both();
+    const reach = Object.keys(now.hashes)
+      .filter((key) => key.startsWith("C|"))
+      .filter((key) => {
+        const [size, rate] = key.split("|")[1].split("@");
+        const [w, h] = size.split("x").map(Number);
+        // The door's project is one clip: few layers, one source. The chip encodes when one passed its test for the delivered picture's size class
+        // and the call did not ask for Quality.
+        const delivered = deliveredPicture(
+          { width: w, height: h, fps: Number(rate) },
+          C_SETTINGS[field(key, "args") as CArgs],
+        );
+        const onChip =
+          field(key, "chip") === "amd" &&
+          field(key, "who") !== "menu-quality" &&
+          sizeClassOf(delivered.width, delivered.height, delivered.fps) !== null;
+        return (
+          field(key, "eng") === "auto" &&
+          exceedsFileSequencePicture({ width: w, height: h }) &&
+          onChip
+        );
+      })
+      .sort();
+    expect(reach.length).toBeGreaterThan(0);
+    expect(movedIn(moved, "C")).toEqual(reach);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// What making the watermark once moved (art-daddy/backlog#474, 9 Dec 2026): the base fixture (fix 2's and fix 4's fixtures side by side, printed
+// from staging b69b3184) against the one printed after it (both read from disk)
+// ---------------------------------------------------------------------------------------------------------------------
+
+/** How many keys of each section differ between the two fixtures: every plan of section A that draws the watermark, and nothing else. The export
+ *  calls of section C carry no branding here and the encoder choice (B, D) cannot move. A later change of the rule shows up as a change of these
+ *  numbers. */
+const MOVED_BY_THE_MARK: Record<SectionName, number> = { A: 309, B: 0, C: 0, D: 0 };
+
+/** The plans the mark moved, by how they run (streamed or one pass, one pass because the graphics chip encodes above 1440p, joined spans) and how
+ *  many of them fix 2 or fix 4 had moved already from the slices fixture. */
+const MARKED_BY_KIND = {
+  streamed: 86,
+  onePass: 223,
+  onePassOnChip: 1,
+  joined: 25,
+  movedBefore: 26,
+};
+
+describe("what making the watermark once moved: the base fixture against the one printed after it", () => {
+  const both = (): { before: Fixture; now: Fixture; moved: string[] } => {
+    const before = readFixture(BASE_FIXTURE);
+    const now = readFixture(MARK_FIXTURE);
+    const moved = Object.keys(now.hashes)
+      .filter((key) => now.hashes[key] !== before.hashes[key])
+      .sort();
+    return { before, now, moved };
+  };
+
+  it("keeps the base fixture as the record, the new one names it as its origin, and the base is fix 2's and fix 4's fixtures side by side", () => {
+    const { before, now } = both();
+    expect(combinedOf(before.hashes), "the base fixture's own lines").toBe(BASE_COMBINED);
+    expect(before.combined).toBe(BASE_COMBINED);
+    expect(before.hashes, "the base fixture is the two fixtures side by side").toEqual(
+      currentFixture().hashes,
+    );
+    expect(now.derivedFrom).toEqual({
+      file: "exportFullGuard.base.sha256.json",
+      combined: BASE_COMBINED,
+    });
+    expect(now.about, "the new fixture says why it exists").toMatch(
+      /the watermark began to be made once per export/,
+    );
+  });
+
+  it("has the same keys in both, and only the plans (A) moved, each listed in the new fixture", () => {
+    const { before, now, moved } = both();
+    expect(Object.keys(now.hashes).sort()).toEqual(Object.keys(before.hashes).sort());
+    expect(Object.fromEntries(SECTIONS.map((name) => [name, movedIn(moved, name).length]))).toEqual(
+      MOVED_BY_THE_MARK,
+    );
+    expect(moved).toEqual([...(now.reachedKeys ?? [])].sort());
+    expect(new Set(now.reachedKeys).size, "a key is listed once").toBe(now.reachedKeys!.length);
+  });
+
+  it("moved every plan of section A that draws the watermark, and no other; with the mark read for every frame again, every plan of A is the base fixture's, byte for byte, those fix 2 and fix 4 had moved included", () => {
+    const { before, moved } = both();
+    const slices = readFixture(SLICES_FIXTURE);
+    const marks = new Set(Object.values(BRANDS).map((brand) => brand().watermark));
+    const reach: string[] = [];
+    const kinds = { streamed: 0, onePass: 0, onePassOnChip: 0, joined: 0, movedBefore: 0 };
+    for (const row of aRows()) {
+      // Reversing only this change gives back the base fixture, for every key: the plan with the mark read for every frame (and a picture above
+      // 4096 x 4096 drawn as it was then, `beforeTheBound`, with the final x264 on the threads it ran on then, `withThreadsBefore`, and the lean
+      // mask merged as it was then, `beforeTheFit`), or the same refusal.
+      let reversed: string;
+      try {
+        reversed = hashOf(
+          beforeTheBound(
+            withThreadsBefore(beforeTheFit(buildA(row, { extra: { markEachFrame: true } }))),
+          ),
+        );
+      } catch (error) {
+        reversed = digest({ threw: error instanceof Error ? error.message : String(error) }, [
+          "threw",
+        ]).hash;
+      }
+      expect(reversed, `${row.key}: the plan with the mark read for every frame`).toBe(
+        before.hashes[row.key],
+      );
+      let plan: RenderPlan;
+      try {
+        plan = buildA(row);
+      } catch {
+        continue; // a refusal is the same refusal before and after
+      }
+      const marked = [plan.args, ...(plan.steps ?? []).map((step) => step.args)].some((args) =>
+        args.some((arg) => marks.has(arg)),
+      );
+      if (!marked) continue;
+      reach.push(row.key);
+      if (plan.transport === "partition-pipes-v1") kinds.streamed++;
+      else kinds.onePass++;
+      if (keptInOnePassByChip(row, plan)) kinds.onePassOnChip++;
+      if (joinsSpans(plan)) kinds.joined++;
+      if (slices.hashes[row.key] !== before.hashes[row.key]) kinds.movedBefore++;
+    }
+    expect(kinds, "the plans that moved, by kind").toEqual(MARKED_BY_KIND);
+    expect(movedIn(moved, "A")).toEqual(reach.sort());
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// What the bound on large pictures moved (art-daddy/backlog#599, 13 Dec 2026): the mark fixture against the one printed after it (both read from
+// disk)
+// ---------------------------------------------------------------------------------------------------------------------
+
+/** How many keys of each section differ between the two fixtures: the plans (section A) and the submitted commands (section C) of streamed exports
+ *  of a canvas above 4096 x 4096, and nothing else. A later change of the rule shows up as a change of these numbers. */
+const MOVED_BY_THE_BOUND: Record<SectionName, number> = { A: 11, B: 0, C: 256, D: 0 };
+
+/** What the bound on large pictures makes of a streamed plan whose canvas is above 4096 x 4096: producers that hand their frames over raw, and,
+ *  when it delivers such a picture too, a final whose x264 runs on one thread looking at most 10 frames ahead (said where the preset's own
+ *  lookahead is longer, as the normal setting's 40; left to the preset where it is 10, the faster setting's veryfast). */
+function expectWithinTheBound(plan: RenderPlan, key: string): void {
+  expect(plan.steps?.length, `${key}: its producers`).toBeGreaterThan(0);
+  for (const step of plan.steps ?? [])
+    expect(step.args[step.args.indexOf("-c:v") + 1], `${key}: a producer's codec`).toBe("rawvideo");
+  if (plan.output.width * plan.output.height <= LARGE_PICTURE) return;
+  const codec = plan.args.lastIndexOf("-c:v");
+  expect(plan.args[codec + 1], `${key}: the final's encoder`).toBe("libx264");
+  expect(plan.args[plan.args.indexOf("-threads:v", codec) + 1], `${key}: x264's threads`).toBe("1");
+  const preset = plan.args.includes("-preset", codec)
+    ? plan.args[plan.args.indexOf("-preset", codec) + 1]
+    : "medium";
+  const lookahead = plan.args.indexOf("-rc-lookahead", codec);
+  expect(
+    `${preset}: ${lookahead >= 0 ? plan.args[lookahead + 1] : "its own"}`,
+    `${key}: x264's lookahead`,
+  ).toBe(preset === "veryfast" ? "veryfast: its own" : `${preset}: 10`);
+}
+
+describe("what the bound on large pictures moved: the mark fixture against the one printed after it", () => {
+  const both = (): { before: Fixture; now: Fixture; moved: string[] } => {
+    const before = readFixture(MARK_FIXTURE);
+    const now = readFixture(LARGE_FIXTURE);
+    const moved = Object.keys(now.hashes)
+      .filter((key) => now.hashes[key] !== before.hashes[key])
+      .sort();
+    return { before, now, moved };
+  };
+
+  it("keeps the mark fixture as the record, and the new one names it as its origin", () => {
+    const { before, now } = both();
+    expect(combinedOf(before.hashes), "the mark fixture's own lines").toBe(MARK_COMBINED);
+    expect(before.combined).toBe(MARK_COMBINED);
+    expect(before.derivedFrom?.file).toBe("exportFullGuard.base.sha256.json");
+    expect(combinedOf(now.hashes), "the large fixture's own lines").toBe(LARGE_COMBINED);
+    expect(now.combined).toBe(LARGE_COMBINED);
+    expect(now.derivedFrom).toEqual({
+      file: "exportFullGuard.mark.sha256.json",
+      combined: MARK_COMBINED,
+    });
+    expect(now.about, "the new fixture says why it exists").toMatch(/above 4096 x 4096/);
+  });
+
+  it("has the same keys in both, and only the plans (A) and the submitted commands (C) moved, each listed in the new fixture", () => {
+    const { before, now, moved } = both();
+    expect(Object.keys(now.hashes).sort()).toEqual(Object.keys(before.hashes).sort());
+    for (const name of ["B", "D"] as const) expect(movedIn(moved, name)).toEqual([]);
+    expect(Object.fromEntries(SECTIONS.map((name) => [name, movedIn(moved, name).length]))).toEqual(
+      MOVED_BY_THE_BOUND,
+    );
+    expect(moved).toEqual([...(now.reachedKeys ?? [])].sort());
+    expect(new Set(now.reachedKeys).size, "a key is listed once").toBe(now.reachedKeys!.length);
+  });
+
+  it("moved every plan of section A that streams a canvas above 4096 x 4096 (raw frames from its producers, and x264 on one thread looking at most 10 frames ahead when it delivers such a picture), and no other; with the bound lifted every plan of A is the mark fixture's, byte for byte", () => {
+    const { before, moved } = both();
+    const reach: string[] = [];
+    const large = { deliveredSmaller: 0, notStreamed: 0 };
+    for (const row of aRows()) {
+      let plan: RenderPlan;
+      try {
+        plan = buildA(row);
+      } catch (error) {
+        // A refusal is behaviour too: the same refusal before and after.
+        const refused = digest({ threw: error instanceof Error ? error.message : String(error) }, [
+          "threw",
+        ]).hash;
+        expect(before.hashes[row.key], `${row.key}: the same refusal`).toBe(refused);
+        continue;
+      }
+      // Reversing only this change gives back the mark fixture, for every key, with the final x264 on the threads it ran on then
+      // (`withThreadsBefore`: the describe of the threads moved streamed plans later) and the lean mask merged as it was then (`beforeTheFit`: the
+      // describe of the fit moved the masked zooms later).
+      expect(
+        hashOf(beforeTheBound(withThreadsBefore(beforeTheFit(plan)))),
+        `${row.key}: the plan with the bound lifted`,
+      ).toBe(before.hashes[row.key]);
+      // The producers draw the canvas; the final delivers the picture the export asked for.
+      if (row.canvas.w * row.canvas.h <= LARGE_PICTURE) continue;
+      if (plan.transport !== "partition-pipes-v1") {
+        large.notStreamed++;
+        continue;
+      }
+      reach.push(row.key);
+      if (plan.output.width * plan.output.height <= LARGE_PICTURE) large.deliveredSmaller++;
+      expectWithinTheBound(plan, row.key);
+    }
+    // The walk reaches the rule's edges: a large canvas delivered smaller (its producers move, its final does not), and a large canvas the
+    // bound leaves alone (not streamed: one pass, or the file-sequence engine).
+    expect(large.deliveredSmaller, "streamed large canvases delivered smaller").toBeGreaterThan(0);
+    expect(large.notStreamed, "large canvases not streamed").toBeGreaterThan(0);
+    expect(movedIn(moved, "A")).toEqual(reach.sort());
+  });
+
+  it("moved every export call of section C that streams a canvas above 4096 x 4096, and no other", () => {
+    const { now, moved } = both();
+    const reach = Object.keys(now.hashes)
+      .filter((key) => key.startsWith("C|"))
+      .filter((key) => {
+        const [size, rate] = key.split("|")[1].split("@");
+        const [w, h] = size.split("x").map(Number);
+        if (w * h <= LARGE_PICTURE) return false;
+        // The door's project is one clip. Automatic keeps it in one pass when the graphics chip encodes (a chip that passed its test for the
+        // delivered picture's size class, a call that did not ask for Quality), else streams a picture larger than one pass may draw.
+        const delivered = deliveredPicture(
+          { width: w, height: h, fps: Number(rate) },
+          C_SETTINGS[field(key, "args") as CArgs],
+        );
+        const onChip =
+          field(key, "chip") === "amd" &&
+          field(key, "who") !== "menu-quality" &&
+          sizeClassOf(delivered.width, delivered.height, delivered.fps) !== null;
+        return (
+          field(key, "eng") === "partition-pipes-v1" ||
+          (field(key, "eng") === "auto" &&
+            exceedsFileSequencePicture({ width: w, height: h }) &&
+            !onChip)
+        );
+      })
+      .sort();
+    expect(reach.length).toBeGreaterThan(0);
+    expect(movedIn(moved, "C")).toEqual(reach);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// What drawing a large x264 picture in one command moved (art-daddy/backlog#599, finding 1 of its QA, 14 Dec 2026): the large fixture against the
+// one printed after it (both read from disk), and the calls that moved built again
+// ---------------------------------------------------------------------------------------------------------------------
+
+/** How many keys of each section differ between the two fixtures: the export door's calls (section C) under the Automatic engine on the 8K canvas
+ *  that deliver it at its own size, which x264 encodes (no size class of the graphics chip stands for 8K). Section A's 8K rows keep the streamed
+ *  engine for their layers or an engine chosen by hand, or never streamed, so none moves, and the encoder choice (B, D) cannot. A later change of
+ *  the rule shows up as a change of these numbers. */
+const MOVED_BY_THE_LARGE_PASS: Record<SectionName, number> = { A: 0, B: 0, C: 80, D: 0 };
+
+describe("what drawing a large x264 picture in one command moved: the large fixture against the one printed after it", () => {
+  underRuleBefore();
+  const both = (): { before: Fixture; now: Fixture; moved: string[] } => {
+    const before = readFixture(LARGE_FIXTURE);
+    const now = readFixture(LARGEPASS_FIXTURE);
+    const moved = Object.keys(now.hashes)
+      .filter((key) => now.hashes[key] !== before.hashes[key])
+      .sort();
+    return { before, now, moved };
+  };
+  /** The calls of section C the rule reaches: the Automatic engine, a canvas above 4096 x 4096 delivered at a size above it too (the door's
+   *  project is one clip of a few seconds, at a whole rate: one part of the streamed engine, one picture at a time). */
+  const reached = (keys: readonly string[]): string[] =>
+    keys
+      .filter((key) => key.startsWith("C|") && field(key, "eng") === "auto")
+      .filter((key) => {
+        const [size, rate] = key.split("|")[1].split("@");
+        const [w, h] = size.split("x").map(Number);
+        const delivered = deliveredPicture(
+          { width: w, height: h, fps: Number(rate) },
+          C_SETTINGS[field(key, "args") as CArgs],
+        );
+        return w * h > LARGE_PICTURE && delivered.width * delivered.height > LARGE_PICTURE;
+      })
+      .sort();
+
+  it("keeps the large fixture as the record, and the new one names it as its origin", () => {
+    const { before, now } = both();
+    expect(combinedOf(before.hashes), "the large fixture's own lines").toBe(LARGE_COMBINED);
+    expect(before.combined).toBe(LARGE_COMBINED);
+    expect(now.derivedFrom).toEqual({
+      file: "exportFullGuard.large.sha256.json",
+      combined: LARGE_COMBINED,
+    });
+    expect(now.about, "the new fixture says why it exists").toMatch(
+      /above 4096 x 4096 .* in one command/,
+    );
+  });
+
+  it("has the same keys in both, and only the submitted commands (C) moved, each listed in the new fixture", () => {
+    const { before, now, moved } = both();
+    expect(Object.keys(now.hashes).sort()).toEqual(Object.keys(before.hashes).sort());
+    for (const name of ["A", "B", "D"] as const) expect(movedIn(moved, name)).toEqual([]);
+    expect(Object.fromEntries(SECTIONS.map((name) => [name, movedIn(moved, name).length]))).toEqual(
+      MOVED_BY_THE_LARGE_PASS,
+    );
+    expect(moved).toEqual([...(now.reachedKeys ?? [])].sort());
+    expect(new Set(now.reachedKeys).size, "a key is listed once").toBe(now.reachedKeys!.length);
+  });
+
+  it("moved every export call of section C that the Automatic engine now draws in one command because x264 delivers a picture above 4096 x 4096, and no other; each one command now, the same calls on the other engines unmoved", async () => {
+    const { before, now, moved } = both();
+    const reach = reached(Object.keys(now.hashes));
+    expect(reach.length).toBeGreaterThan(0);
+    expect(movedIn(moved, "C")).toEqual(reach);
+    // Built again: each reached call hands the app process one command with no producer steps, on the 8K canvas the streamed engine drew
+    // before; the same call with the streamed engine chosen by hand is the large fixture's, byte for byte.
+    const rows = cRows();
+    for (const key of reach) {
+      const row = rows.find((one) => one.key === key)!;
+      const one = await runC(row);
+      expect(one.hash, `${key}: the new fixture's`).toBe(now.hashes[key]);
+      expect(one.tags, `${key}: one command`).toContain("backend:file-sequence-v1");
+      expect(one.tags, `${key}: no producers`).not.toContain("steps");
+      const streamedKey = key.replace("|eng=auto|", "|eng=partition-pipes-v1|");
+      expect(now.hashes[streamedKey], `${streamedKey}: unmoved`).toBe(before.hashes[streamedKey]);
+    }
+  }, 1_500_000);
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// What the final x264's threads moved (art-daddy/backlog#596, 13 Dec 2026): the largepass fixture against the one printed after it (both read
+// from disk)
+// ---------------------------------------------------------------------------------------------------------------------
+
+/** How many keys of each section differ between the two fixtures: the plans (A) and the submitted commands (C) of streamed exports the processor
+ *  encodes at its normal setting whose delivered picture is at most DCI 4K, and nothing else: until this PC has measured four threads for an
+ *  export, its run of the same export at the old count speaks for their time and sizes (four threads were never slower), so no answer of the
+ *  encoder choice (B, D) moves. A later change of the rule shows up as a change of these numbers. */
+const MOVED_BY_THE_THREADS: Record<SectionName, number> = { A: 209, B: 0, C: 447, D: 0 };
+
+/** The plans of section A that moved, by the count their final x264 ran before (one up to 1920 x 1080, two above), and how many of them were asked
+ *  for a gentler rung (whose cap never lowered those counts); and the streamed plans x264 encodes that did not move: at the faster setting, which
+ *  keeps the counts it had (`fasterKept`: four threads measured no faster at veryfast), and at the normal setting above DCI 4K, which keep two
+ *  threads, or one above 4096 x 4096, the bound on large pictures (`keptAbove`). */
+const THREADS_BY_KIND = {
+  fromOne: 126,
+  fromTwo: 83,
+  gentlerRung: 33,
+  keptAbove: 4,
+  fasterKept: 105,
+};
+
+/** The export calls of section C: those whose command runs a streamed final x264 on four threads (`command`: the processor's normal setting),
+ *  the only ones that moved; those that stream such a picture at the faster setting, whose command keeps its counts (`faster`); and those that
+ *  run no four-thread x264 but whose choice carries the Full quality time of the same picture, which the processor's streamed export would make
+ *  and this PC measured only at the old count (`measured`): that run speaks for four threads, so none of them moved. Eighteen calls are in both
+ *  of the last two: 3840 x 2160 at 60 frames a second with no chip, whose measured time is past the promise line, so they take the faster
+ *  setting as they did before. */
+const THREADS_C_BY_REACH = { command: 447, faster: 45, measured: 72 };
+
+/** The largest picture the streamed final x264 runs four threads for: DCI 4K. */
+const DCI_4K_PIXELS = 4096 * 2160;
+
+/** This PC's measurements, with every run of the streamed engine's final x264 at the count it had before art-daddy/backlog#596 recorded again under
+ *  the id of the count it runs since (four threads up to DCI 4K): what the history would say had the new count taken what the old one took. */
+function alsoUnderThreads4(samples: ExportCalibration[]): ExportCalibration[] {
+  const copies = samples.flatMap((sample) => {
+    const pixels = sample.output.width * sample.output.height;
+    if (sample.engine !== "partition-pipes-v1" || pixels > DCI_4K_PIXELS) return [];
+    const before: ExportEncoder = pixels > 1920 * 1080 ? "x264-crf-threads2" : "x264-crf";
+    return sample.encoder === before ? [{ ...sample, encoder: "x264-crf-threads4" as const }] : [];
+  });
+  return [...samples, ...copies];
+}
+
+describe("what the final x264's threads moved: the largepass fixture against the one printed after it", () => {
+  underRuleBefore();
+  const both = (): { before: Fixture; now: Fixture; moved: string[] } => {
+    const before = readFixture(LARGEPASS_FIXTURE);
+    const now = readFixture(THREADS_FIXTURE);
+    const moved = Object.keys(now.hashes)
+      .filter((key) => now.hashes[key] !== before.hashes[key])
+      .sort();
+    return { before, now, moved };
+  };
+
+  it("keeps the largepass fixture as the record, and the new one names it as its origin", () => {
+    const { before, now } = both();
+    expect(combinedOf(before.hashes), "the largepass fixture's own lines").toBe(LARGEPASS_COMBINED);
+    expect(before.combined).toBe(LARGEPASS_COMBINED);
+    expect(now.derivedFrom).toEqual({
+      file: "exportFullGuard.largepass.sha256.json",
+      combined: LARGEPASS_COMBINED,
+    });
+    expect(now.about, "the new fixture says why it exists").toMatch(
+      /final x264 began to run four threads up to DCI 4K/,
+    );
+  });
+
+  it("has the same keys in both, each moved key listed in the new fixture", () => {
+    const { before, now, moved } = both();
+    expect(Object.keys(now.hashes).sort()).toEqual(Object.keys(before.hashes).sort());
+    expect(Object.fromEntries(SECTIONS.map((name) => [name, movedIn(moved, name).length]))).toEqual(
+      MOVED_BY_THE_THREADS,
+    );
+    expect(moved).toEqual([...(now.reachedKeys ?? [])].sort());
+    expect(new Set(now.reachedKeys).size, "a key is listed once").toBe(now.reachedKeys!.length);
+  });
+
+  it("moved every streamed plan of section A whose final x264 runs the normal setting and delivers at most DCI 4K, now on four threads under the id that names them, and no other (the faster setting keeps its counts); with the final x264 on the threads it ran on before, every plan of A is the largepass fixture's, byte for byte", () => {
+    const { before, moved } = both();
+    const reach: string[] = [];
+    const kinds = { fromOne: 0, fromTwo: 0, gentlerRung: 0, keptAbove: 0, fasterKept: 0 };
+    for (const row of aRows()) {
+      let plan: RenderPlan;
+      try {
+        plan = buildA(row);
+      } catch (error) {
+        // A refusal is behaviour too: the same refusal before and after.
+        const refused = digest({ threw: error instanceof Error ? error.message : String(error) }, [
+          "threw",
+        ]).hash;
+        expect(before.hashes[row.key], `${row.key}: the same refusal`).toBe(refused);
+        continue;
+      }
+      // Reversing only this change gives back the largepass fixture, for every key, with the lean mask merged as it was then (`beforeTheFit`: the
+      // describe of the fit moved the masked zooms later).
+      expect(
+        hashOf(withThreadsBefore(beforeTheFit(plan))),
+        `${row.key}: the plan with the final x264 on the threads it ran on before`,
+      ).toBe(before.hashes[row.key]);
+      // And so does the builder's own build on those threads (ExportOptions `threadsBefore`, render.ts `rebuildThreadsBefore`), what the old
+      // count's runs of the export are filed under.
+      expect(
+        hashOf(beforeTheFit(rebuildThreadsBefore(plan))),
+        `${row.key}: the plan built on the threads before`,
+      ).toBe(before.hashes[row.key]);
+      // And the build that runs wherever the four threads are not kept (render.ts `rebuildSwitchedOff`), an export the app could not start again
+      // by itself included: with no choice of the encoder made on other history, the command before art-daddy/backlog#596, byte for byte (review
+      // of #190, B1 and round 6).
+      expect(
+        hashOf(beforeTheFit(rebuildSwitchedOff(plan))),
+        `${row.key}: the plan as the switches off build it`,
+      ).toBe(before.hashes[row.key]);
+      const codec = plan.args.lastIndexOf("-c:v");
+      if (plan.transport !== "partition-pipes-v1" || plan.args[codec + 1] !== "libx264") continue;
+      const threads = plan.args[plan.args.indexOf("-threads:v", codec) + 1];
+      const pixels = plan.output.width * plan.output.height;
+      const preset = plan.args.indexOf("-preset", codec);
+      if (preset >= 0 && plan.args[preset + 1] === "veryfast") {
+        // The faster setting (x264's veryfast) keeps the counts it ran on before, one again above 4096 x 4096 (the bound on large pictures).
+        const kept = pixels > 1920 * 1080 && pixels <= LARGE_PICTURE ? "2" : "1";
+        expect(threads, `${row.key}: the faster setting`).toBe(kept);
+        expect(plan.encoder, row.key).toBe(kept === "2" ? "x264-fast-threads2" : "x264-fast");
+        kinds.fasterKept++;
+        continue;
+      }
+      if (pixels > DCI_4K_PIXELS) {
+        // Above DCI 4K the normal setting keeps the count it had: two threads, and one above 4096 x 4096 (the bound on large pictures).
+        const kept = pixels > LARGE_PICTURE ? "1" : "2";
+        expect(threads, `${row.key}: above DCI 4K`).toBe(kept);
+        expect(plan.encoder, row.key).toBe(kept === "2" ? "x264-crf-threads2" : "x264-crf");
+        kinds.keptAbove++;
+        continue;
+      }
+      expect(threads, `${row.key}: up to DCI 4K`).toBe("4");
+      expect(plan.encoder, row.key).toBe("x264-crf-threads4");
+      reach.push(row.key);
+      if (pixels > 1920 * 1080) kinds.fromTwo++;
+      else kinds.fromOne++;
+      if ((row.opt.rung ?? 0) > 0) kinds.gentlerRung++;
+    }
+    expect(kinds, "the plans that moved, by kind").toEqual(THREADS_BY_KIND);
+    expect(movedIn(moved, "A")).toEqual(reach.sort());
+  });
+
+  it("moved no answer of the encoder choice (B, D): until this PC has measured four threads, its run of the same export at the old count speaks for them; with the old counts' runs recorded under the new id as well, every answer is still the largepass fixture's, byte for byte", async () => {
+    const { before, moved } = both();
+    expect([...movedIn(moved, "B"), ...movedIn(moved, "D")], "the answers that moved").toEqual([]);
+    for (const name of ["B", "D"] as const)
+      for (const row of bRows(name)) {
+        // An odd canvas's dialog reads the even picture the render composites since art-daddy/backlog#521, which moved some of its answers: the
+        // describe of the time from this PC's own exports reads those.
+        if (oddCanvas(row.opt.canvas)) continue;
+        expect(
+          (await runB(row, alsoUnderThreads4)).hash,
+          `${row.key}: with the old counts' runs under the new id as well`,
+        ).toBe(before.hashes[row.key]);
+      }
+  }, 1_500_000);
+
+  it("moved every export call of section C that streams a picture of at most DCI 4K the processor encodes at its normal setting, and no other: a call whose choice carries a Full quality time this PC measured for that picture at the old count only is the largepass fixture's, with the old count's runs recorded under the new id as well and without", async () => {
+    const { before, now, moved } = both();
+    const rows = new Map(cRows().map((row) => [row.key, row]));
+    const command: string[] = [];
+    const faster: string[] = [];
+    const measured: string[] = [];
+    for (const key of Object.keys(now.hashes).filter((one) => one.startsWith("C|"))) {
+      const [size, rate] = key.split("|")[1].split("@");
+      const [w, h] = size.split("x").map(Number);
+      const args = field(key, "args") as CArgs;
+      const delivered = deliveredPicture(
+        { width: w, height: h, fps: Number(rate) },
+        C_SETTINGS[args],
+      );
+      const fourThreads = delivered.width * delivered.height <= DCI_4K_PIXELS;
+      // The door's project is one clip: under Automatic its picture alone sends it to the streamed engine. The chip encodes when one passed its
+      // test for the delivered picture's size class and the call did not ask for Quality.
+      const automaticStreams = exceedsFileSequencePicture({ width: w, height: h });
+      const streamed =
+        field(key, "eng") === "partition-pipes-v1" ||
+        (field(key, "eng") === "auto" && automaticStreams);
+      const onChip =
+        field(key, "chip") === "amd" &&
+        field(key, "who") !== "menu-quality" &&
+        sizeClassOf(delivered.width, delivered.height, delivered.fps) !== null;
+      if (streamed && !onChip && fourThreads) {
+        // Which setting the processor runs is the call's choice (Quick, or a time past the promise line, takes the faster one), so the call is
+        // run to read it from the command it submits: the faster setting keeps the counts it had.
+        if (!(await runC(rows.get(key)!)).text.includes(`"-preset","veryfast"`)) {
+          command.push(key);
+          continue;
+        }
+        faster.push(key);
+      }
+      // Every call's choice carries the Full quality time the dialog gives its picture, on the engine Automatic would choose, whatever engine
+      // and encoder the call runs (exportChoice.ts `decideExportEncoder`, exportOptions.ts `estimateForDialog`). This PC's measurement is a
+      // 60-second export of the canvas at the default quality (`sampleOf`): it speaks for a call that keeps the canvas's picture and quality.
+      const keepsPicture =
+        delivered.width === w &&
+        delivered.height === h &&
+        delivered.fps === Number(rate) &&
+        !("quality" in C_ARGS[args]);
+      if (field(key, "hist") === "slow" && automaticStreams && fourThreads && keepsPicture)
+        measured.push(key);
+    }
+    expect({
+      command: command.length,
+      faster: faster.length,
+      measured: measured.length,
+    }).toEqual(THREADS_C_BY_REACH);
+    expect(movedIn(moved, "C")).toEqual([...command].sort());
+    for (const key of measured) {
+      expect(now.hashes[key], `${key}: today`).toBe(before.hashes[key]);
+      expect(
+        (await runC(rows.get(key)!, alsoUnderThreads4)).hash,
+        `${key}: with the old count's runs under the new id as well`,
+      ).toBe(before.hashes[key]);
+    }
+  }, 1_500_000);
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// What fitting the lean mask to the picture moved (art-daddy/backlog#965, art-daddy/artdaddy#250, 23 Dec 2026): the threads fixture against the one
+// printed after it (both read from disk), and every plan of section A built again, the fit taken out, against the threads fixture
+// ---------------------------------------------------------------------------------------------------------------------
+
+/** How many keys of each section differ between the two fixtures: the plans of section A whose zooming clip takes the lean mask (the Ken Burns photos
+ *  built with the answers about their picture, `probed`). No export call of section C takes the mask, and the encoder choice (B, D) reads no graph. A
+ *  later change of the rule shows up as a change of these numbers. */
+const MOVED_BY_THE_FIT: Record<SectionName, number> = { A: 11, B: 0, C: 0, D: 0 };
+
+describe("what fitting the lean mask to the picture moved: the threads fixture against the one printed after it", () => {
+  const both = (): { before: Fixture; now: Fixture; moved: string[] } => {
+    const before = readFixture(THREADS_FIXTURE);
+    const now = readFixture(MASKFIT_FIXTURE);
+    const moved = Object.keys(now.hashes)
+      .filter((key) => now.hashes[key] !== before.hashes[key])
+      .sort();
+    return { before, now, moved };
+  };
+
+  it("keeps the threads fixture as the record, and the new one names it as its origin", () => {
+    const { before, now } = both();
+    expect(combinedOf(before.hashes), "the threads fixture's own lines").toBe(THREADS_COMBINED);
+    expect(before.combined).toBe(THREADS_COMBINED);
+    expect(before.derivedFrom?.file).toBe("exportFullGuard.largepass.sha256.json");
+    expect(now.derivedFrom).toEqual({
+      file: "exportFullGuard.threads.sha256.json",
+      combined: THREADS_COMBINED,
+    });
+    expect(now.about, "the new fixture says why it exists").toMatch(
+      /lean mask began to be fitted to the picture's size/,
+    );
+  });
+
+  it("has the same keys in both, and only the plans (A) moved, each listed in the new fixture", () => {
+    const { before, now, moved } = both();
+    expect(Object.keys(now.hashes).sort()).toEqual(Object.keys(before.hashes).sort());
+    for (const name of ["B", "C", "D"] as const) expect(movedIn(moved, name)).toEqual([]);
+    expect(Object.fromEntries(SECTIONS.map((name) => [name, movedIn(moved, name).length]))).toEqual(
+      MOVED_BY_THE_FIT,
+    );
+    expect(moved).toEqual([...(now.reachedKeys ?? [])].sort());
+    expect(new Set(now.reachedKeys).size, "a key is listed once").toBe(now.reachedKeys!.length);
+  });
+
+  it("moved every plan of section A whose zooming clip takes the lean mask, each fitting the mask to the picture and taking it only at the size the probe read, the aperture geq cutting every other size, and no other; with the mask merged as before, every plan of A is the threads fixture's, byte for byte", () => {
+    const { before, moved } = both();
+    const reach: string[] = [];
+    for (const row of aRows()) {
+      let plan: RenderPlan;
+      try {
+        plan = buildA(row);
+      } catch (error) {
+        // A refusal is behaviour too: the same refusal before and after.
+        const refused = digest({ threw: error instanceof Error ? error.message : String(error) }, [
+          "threw",
+        ]).hash;
+        expect(before.hashes[row.key], `${row.key}: the same refusal`).toBe(refused);
+        continue;
+      }
+      // Reversing only this change gives back the threads fixture, for every key.
+      expect(
+        hashOf(beforeTheFit(plan)),
+        `${row.key}: the plan with the lean mask merged as before`,
+      ).toBe(before.hashes[row.key]);
+      const { gates, fitted, cut } = maskMergesOf(plan);
+      if (gates.length === 0) {
+        expect(fitted + cut.length, `${row.key}: a fit without a merge`).toBe(0);
+        continue;
+      }
+      reach.push(row.key);
+      // The mask is drawn for the size the probe read (the async boundary's answer), and every merge takes it only at that size; every one is
+      // fitted to the picture first, and has the aperture geq behind it, off at that size.
+      const [width, height] = pretendProbe(row.canvas).scaled;
+      for (const gate of gates)
+        expect(gate, `${row.key}: a merge taken at the probe's size only`).toEqual({
+          width,
+          height,
+        });
+      expect(fitted, `${row.key}: every mask fitted to the picture`).toBe(gates.length);
+      expect(cut, `${row.key}: the aperture cut off the probe's size`).toEqual(
+        gates.map(() => ({ width, height })),
+      );
+      expect(row.opt.lean, `${row.key}: only a build with the answers takes the mask`).toBe(
+        "probed",
+      );
+      expect(row.shape, `${row.key}: only a zooming cover box takes the mask`).toBe("kenburns");
+    }
+    expect(reach.length).toBe(MOVED_BY_THE_FIT.A);
+    expect(movedIn(moved, "A")).toEqual(reach.sort());
+  }, 1_500_000);
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// What the time from this PC's own exports moved (art-daddy/backlog#366 and #521, 24 Dec 2026): the mask-fit fixture against the one printed after
+// it (both read from disk), and every answer that moved built again with that time switched off
+// ---------------------------------------------------------------------------------------------------------------------
+
+/** How many keys of each section differ between the two fixtures. No plan (A) moves: the command builder reads no estimate. The answers of the
+ *  encoder choice (B, D) and the export calls (C) of a PC with exports of its own move by the times they carry, the ones a person reads (a call
+ *  of section C whose PC has a measurement and that is admitted: its record and its choice carry the time, and its reply no longer tells the
+ *  assistant the time of its one export of that kind, now a rough guess; a refused one asks with the decision estimate's time, as before); and
+ *  some answers of the encoder choice on an odd canvas, whose dialog reads the even picture the render composites (art-daddy/backlog#521), of a
+ *  PC with exports or without. Printed again for round 3 of the review of art-daddy/artdaddy#303 (a time is sure only from FEW_EXPORTS exports of
+ *  exactly its kind, and a rough one is kept within FEW_EXPORTS_REACH times the guess without history). A later change of the rule shows up as
+ *  a change of these numbers. */
+const MOVED_BY_THE_PACE: Record<SectionName, number> = { A: 0, B: 2998, C: 1050, D: 956 };
+
+/** Of those, the keys that move with the time from this PC's own exports switched off (estimateRule.ts): answers of the encoder choice on an odd
+ *  canvas only. The dialog reads the even picture the render composites there, where it read the authored one: an export records the picture it
+ *  delivered (render.ts, its plan's output, which is the composited one) and this guard's measurements name the authored picture (`sampleOf`), so
+ *  those answers stop reading them; and the guess of a PC with none is made for the even picture. */
+const MOVED_BY_THE_PICTURE: Record<SectionName, number> = { A: 0, B: 188, C: 0, D: 30 };
+
+/** What a key's tags say of its encoder (which one, why, and the processor's faster setting), and everything they say besides. */
+function settingOf(tags: string[]): { setting: string; besides: string[] } {
+  const ofSetting = (tag: string) =>
+    tag.startsWith("encoder:") || tag.startsWith("reason:") || tag === "faster";
+  return {
+    setting: tags.filter(ofSetting).sort().join(" "),
+    besides: tags.filter((tag) => !ofSetting(tag)),
+  };
+}
+
+/** A value without the times it carries (`fullSeconds`, `fastSeconds`): what an answer whose time alone moved keeps. */
+function besidesTheTime(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map((item) => besidesTheTime(item));
+  if (value !== null && typeof value === "object")
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>)
+        .filter(([key]) => key !== "fullSeconds" && key !== "fastSeconds")
+        .map(([key, item]) => [key, besidesTheTime(item)]),
+    );
+  return value;
+}
+
+/** `work` with the time from this PC's own exports switched off (estimateRule.ts), the rule this build ships put back after it. */
+async function withTheTimeOff<T>(work: () => Promise<T>): Promise<T> {
+  estimateRule.PC_CORRECTED_ESTIMATE = false;
+  try {
+    return await work();
+  } finally {
+    estimateRule.PC_CORRECTED_ESTIMATE = true;
+  }
+}
+
+describe("what the time from this PC's own exports moved: the mask-fit fixture against the one printed after it", () => {
+  const both = (): { before: Fixture; now: Fixture; moved: string[] } => {
+    const before = readFixture(MASKFIT_FIXTURE);
+    const now = readFixture(FIXTURE);
+    const moved = Object.keys(now.hashes)
+      .filter((key) => now.hashes[key] !== before.hashes[key])
+      .sort();
+    return { before, now, moved };
+  };
+
+  it("keeps the mask-fit fixture as the record, and the new one names it as its origin", () => {
+    const { before, now } = both();
+    expect(combinedOf(before.hashes), "the mask-fit fixture's own lines").toBe(MASKFIT_COMBINED);
+    expect(before.combined).toBe(MASKFIT_COMBINED);
+    expect(before.derivedFrom?.file).toBe("exportFullGuard.threads.sha256.json");
+    expect(now.derivedFrom).toEqual({
+      file: "exportFullGuard.maskfit.sha256.json",
+      combined: MASKFIT_COMBINED,
+    });
+    expect(now.about, "the new fixture says why it exists").toMatch(/from this PC's own exports/);
+  });
+
+  it("has the same keys in both, each moved key listed in the new fixture, and moved nothing of a PC with no exports but on an odd canvas", () => {
+    const { before, now, moved } = both();
+    expect(Object.keys(now.hashes).sort()).toEqual(Object.keys(before.hashes).sort());
+    expect(Object.fromEntries(SECTIONS.map((name) => [name, movedIn(moved, name).length]))).toEqual(
+      MOVED_BY_THE_PACE,
+    );
+    expect(moved).toEqual([...(now.reachedKeys ?? [])].sort());
+    expect(new Set(now.reachedKeys).size, "a key is listed once").toBe(now.reachedKeys!.length);
+    // Only an export call whose PC has a measurement moved: its record and its choice carry the time a person reads. One of those that did not
+    // move is a refused call, whose question says the decision estimate's time as before (the test of the export calls runs each of them).
+    for (const key of movedIn(moved, "C"))
+      expect(field(key, "hist"), `${key}: a PC with no exports of its own`).toBe("slow");
+    // A PC with no exports of its own gets the guess as before: only the even picture of an odd canvas moved its answers.
+    const canvases = new Map(CANVASES.map((canvas) => [canvasId(canvas), canvas]));
+    for (const key of moved.filter((one) => field(one, "hist") === "none"))
+      expect(
+        /^[BD]\|/.test(key) && oddCanvas(canvases.get(key.split("|")[1])!),
+        `${key}: a PC with no exports of its own`,
+      ).toBe(true);
+  });
+
+  it("with the time from this PC's own exports switched off, every answer of the encoder choice (B, D) is the mask-fit fixture's, byte for byte, but some on an odd canvas, whose dialog reads the even picture the render composites", async () => {
+    const { before, now } = both();
+    const byThePicture: Record<SectionName, string[]> = { A: [], B: [], C: [], D: [] };
+    await withTheTimeOff(async () => {
+      for (const name of ["B", "D"] as const)
+        for (const row of bRows(name)) {
+          if ((await runB(row)).hash === before.hashes[row.key]) continue;
+          expect(oddCanvas(row.opt.canvas), `${row.key}: moved with the time off`).toBe(true);
+          byThePicture[name].push(row.key);
+        }
+    });
+    expect(Object.fromEntries(SECTIONS.map((name) => [name, byThePicture[name].length]))).toEqual(
+      MOVED_BY_THE_PICTURE,
+    );
+    const reached = new Set(now.reachedKeys);
+    for (const key of [...byThePicture.B, ...byThePicture.D])
+      expect(reached.has(key), `${key}: listed in the new fixture`).toBe(true);
+  }, 1_500_000);
+
+  it("moved the export calls (C) by the times they carry and nothing else: no encoder, reason, setting, chip lookup or submitted command; with the time switched off, every call that moved is the mask-fit fixture's, byte for byte; and a call of a PC with a measurement that did not move is refused", async () => {
+    const { before, now, moved } = both();
+    const rows = new Map(cRows().map((row) => [row.key, row]));
+    // The calls of a PC with a measurement that kept their hash: each is refused (its question reads the decision estimate, the rule before),
+    // so no admitted call of such a PC records the time before by mistake.
+    const kept = Object.keys(now.hashes).filter(
+      (key) =>
+        key.startsWith("C|") &&
+        field(key, "hist") === "slow" &&
+        now.hashes[key] === before.hashes[key],
+    );
+    for (const key of kept) {
+      const on = await runC(rows.get(key)!);
+      expect(on.hash, `${key}: today`).toBe(now.hashes[key]);
+      expect(on.tags, `${key}: kept its hash, so it is refused`).toContain("refused");
+    }
+    for (const key of movedIn(moved, "C")) {
+      const off = await withTheTimeOff(() => runC(rows.get(key)!));
+      const on = await runC(rows.get(key)!);
+      expect(off.hash, `${key}: with the time off`).toBe(before.hashes[key]);
+      expect(on.hash, `${key}: today`).toBe(now.hashes[key]);
+      // The encoder, its reason and the processor's setting, and everything else its tags say (refused, submitted, the backend).
+      expect(settingOf(on.tags), `${key}: what its tags say`).toEqual(settingOf(off.tags));
+      const [then, today] = [JSON.parse(off.text), JSON.parse(on.text)] as Any[];
+      expect(today.lookups, `${key}: the chip lookups`).toEqual(then.lookups);
+      // The command the call submits, but for its record of the choice, and that record but for the times it carries.
+      const command = (record: Any) => ({ ...record.submitted, telemetry: undefined });
+      expect(command(today), `${key}: the submitted command`).toEqual(command(then));
+      expect(
+        besidesTheTime(today.submitted?.telemetry),
+        `${key}: the record of the choice besides the times`,
+      ).toEqual(besidesTheTime(then.submitted?.telemetry));
+    }
+  }, 1_500_000);
+
+  it("moved the answers of the encoder choice (B, D) by the times they carry and nothing else: no encoder, reason, setting or chip lookup", async () => {
+    const { now, moved } = both();
+    const rows = new Map([...bRows("B"), ...bRows("D")].map((row) => [row.key, row]));
+    for (const name of ["B", "D"] as const)
+      for (const key of movedIn(moved, name)) {
+        const off = await withTheTimeOff(() => runB(rows.get(key)!));
+        const on = await runB(rows.get(key)!);
+        expect(on.hash, `${key}: today`).toBe(now.hashes[key]);
+        expect(settingOf(on.tags), `${key}: what its tags say`).toEqual(settingOf(off.tags));
+        // The answer and the chip lookups made for it, but for the times.
+        expect(besidesTheTime(JSON.parse(on.text)), `${key}: besides the time`).toEqual(
+          besidesTheTime(JSON.parse(off.text)),
+        );
+      }
+  }, 1_500_000);
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// A frugal build is today's lean command: every plan of section A built frugal, against THE FRUGAL FIXTURES (see the header): the one printed
+// after the lean mask was fitted to the picture, from the bound's, from staging 0a8cffaf's. Recomputed here, so a later change to the builder that
+// moves a frugal command fails here.
+// ---------------------------------------------------------------------------------------------------------------------
+
+/** What the frugal fixture printed after the bound on large pictures says of itself (kept as the record). */
+const FRUGAL_LARGE_ABOUT =
+  "Every plan of section A built frugal (render.ts rebuildFrugal, ExportOptions frugal: the lean attempt the app starts again after a memory " +
+  "stop, and the build its check before a start picks when the memory is short), hashed whole like section A. Printed on 13 Dec 2026 " +
+  "(art-daddy/backlog#599) from the frugal fixture of staging 0a8cffaf (art-daddy/artdaddy#152, the retry; 9 Dec 2026, art-daddy/backlog#474): " +
+  "the same plans, but for a streamed export of a canvas above 4096 x 4096, drawn within the memory a 16 GB PC gives an export in its frugal " +
+  "build as in the export it is built from (its producers hand the frames over raw, and when it delivers such a picture x264 runs on one thread " +
+  "looking at most 10 frames ahead), so leaner than before. A frugal build is today's lean command, byte for byte: no later change may make one hungrier.";
+
+/** What the frugal fixture printed after the lean mask was fitted to the picture says of itself (print mode writes it). */
+const FRUGAL_ABOUT =
+  "Every plan of section A built frugal (render.ts rebuildFrugal, ExportOptions frugal: the lean attempt the app starts again after a memory " +
+  "stop, and the build its check before a start picks when the memory is short), hashed whole like section A. Printed on 23 Dec 2026 " +
+  "(art-daddy/backlog#965, art-daddy/artdaddy#250) from the frugal fixture printed after the bound on large pictures (13 Dec 2026, " +
+  "art-daddy/backlog#599): the same plans, but for a zooming clip's lean mask, fitted to the picture's size before it is merged and taken only at " +
+  "the size it was drawn for, the aperture geq cutting the picture at any other size, so that the frugal build of a recording that changes its " +
+  "frame size mid-stream does not fail. Not leaner: the fit keeps the picture's first frame as its size reference while the command runs, one " +
+  "frame more per masked zoom, a fix without which the command fails. A frugal build is today's lean command, byte for byte: no later change may " +
+  "make one hungrier.";
+
+/** A row of section A built frugal: the plan `buildA` makes, rebuilt the way the app rebuilds it (`rebuildFrugal`), hashed whole. */
+function runFrugal(row: ARow): Digest {
+  try {
+    const lean = rebuildFrugal(buildA(row));
+    return digest(lean ?? { frugal: "none" }, []);
+  } catch (error) {
+    // A refusal is behaviour too: its message is what is pinned.
+    return digest({ threw: error instanceof Error ? error.message : String(error) }, ["threw"]);
+  }
+}
+
+describe("a frugal build is today's lean command: every plan of section A built frugal is the frugal fixture's", () => {
+  it("is the frugal fixture key for key, no key more, none less, and its combined hash is the pinned one", () => {
+    const now: Record<string, string> = {};
+    for (const row of aRows()) now[`F|${row.key.slice("A|".length)}`] = runFrugal(row).hash;
+    if (FRUGAL_PRINT_TO) {
+      const hashes: Record<string, string> = {};
+      for (const key of Object.keys(now).sort()) hashes[key] = now[key];
+      const sections = { F: { count: Object.keys(hashes).length } };
+      const text = `${JSON.stringify({ format: 1, about: FRUGAL_ABOUT, sections, combined: combinedOf(hashes), hashes }, null, 1)}\n`;
+      mkdirSync(dirname(FRUGAL_PRINT_TO), { recursive: true });
+      writeFileSync(FRUGAL_PRINT_TO, text, { encoding: "utf8" });
+      return;
+    }
+    const fixture = readFixture(FRUGAL_FIXTURE);
+    expect(fixture.format).toBe(1);
+    expect(fixture.sections.F?.count, "the frugal fixture's own count").toBe(
+      Object.keys(fixture.hashes).length,
+    );
+    expect(
+      fixture.combined,
+      "the frugal fixture's combined hash is the hash of its own lines",
+    ).toBe(combinedOf(fixture.hashes));
+    expect(fixture.combined, "the frugal fixture is not the one pinned in this file").toBe(
+      FRUGAL_COMBINED,
+    );
+    const keys = [...new Set([...Object.keys(fixture.hashes), ...Object.keys(now)])].sort();
+    const differ = keys.filter((key) => fixture.hashes[key] !== now[key]);
+    expect(
+      differ.length,
+      `${differ.length} of ${keys.length} frugal plans differ from the frugal fixture's (${differ.filter((key) => now[key] === undefined).length} no longer built, ${differ.filter((key) => fixture.hashes[key] === undefined).length} not in the fixture). The first: ${differ.slice(0, 10).join(" ; ")}`,
+    ).toBe(0);
+  }, 1_500_000);
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// What the bound on large pictures moved in a frugal build (art-daddy/backlog#599, 13 Dec 2026): staging 0a8cffaf's frugal fixture against the one
+// printed after it (both read from disk). The one change that has moved a frugal key, toward a leaner command (see THE FRUGAL FIXTURES).
+// ---------------------------------------------------------------------------------------------------------------------
+
+/** How many frugal builds the bound on large pictures moved: those of streamed exports of a canvas above 4096 x 4096. */
+const FRUGAL_MOVED_BY_THE_BOUND = 11;
+
+describe("what the bound on large pictures moved in a frugal build: staging 0a8cffaf's frugal fixture against the one printed after it", () => {
+  const both = (): { before: Fixture; now: Fixture; moved: string[] } => {
+    const before = readFixture(FRUGAL_0A8_FIXTURE);
+    const now = readFixture(FRUGAL_LARGE_FIXTURE);
+    const moved = Object.keys(now.hashes)
+      .filter((key) => now.hashes[key] !== before.hashes[key])
+      .sort();
+    return { before, now, moved };
+  };
+
+  it("keeps staging 0a8cffaf's frugal fixture as the record, the new one names it as its origin, with the same keys, and lists every key that moved", () => {
+    const { before, now, moved } = both();
+    expect(combinedOf(before.hashes), "the 0a8cffaf fixture's own lines").toBe(FRUGAL_0A8_COMBINED);
+    expect(before.combined).toBe(FRUGAL_0A8_COMBINED);
+    expect(combinedOf(now.hashes), "the bound's frugal fixture's own lines").toBe(
+      FRUGAL_LARGE_COMBINED,
+    );
+    expect(now.derivedFrom).toEqual({
+      file: "exportFullGuard.frugal.sha256.json",
+      combined: FRUGAL_0A8_COMBINED,
+    });
+    expect(now.about, "the new fixture says why it exists").toBe(FRUGAL_LARGE_ABOUT);
+    expect(Object.keys(now.hashes).sort()).toEqual(Object.keys(before.hashes).sort());
+    expect(moved.length).toBe(FRUGAL_MOVED_BY_THE_BOUND);
+    expect(moved).toEqual([...(now.reachedKeys ?? [])].sort());
+    expect(new Set(now.reachedKeys).size, "a key is listed once").toBe(now.reachedKeys!.length);
+  });
+
+  it("moved only the frugal builds of streamed exports of a canvas above 4096 x 4096, each leaner (raw frames; x264 on one thread looking at most 10 frames ahead when it delivers such a picture); with the bound lifted every frugal build is staging 0a8cffaf's, byte for byte", () => {
+    const { before, moved } = both();
+    const reach: string[] = [];
+    for (const row of aRows()) {
+      const key = `F|${row.key.slice("A|".length)}`;
+      let lean: RenderPlan | null;
+      try {
+        lean = rebuildFrugal(buildA(row));
+      } catch (error) {
+        // A refusal is behaviour too: the same refusal before and after.
+        const refused = digest({ threw: error instanceof Error ? error.message : String(error) }, [
+          "threw",
+        ]).hash;
+        expect(before.hashes[key], `${key}: the same refusal`).toBe(refused);
+        continue;
+      }
+      // With the bound lifted, and the lean mask merged as it was then (`beforeTheFit`: the describe of the fit in a frugal build moved the masked
+      // zooms later).
+      expect(
+        digest(lean === null ? { frugal: "none" } : beforeTheBound(beforeTheFit(lean)), []).hash,
+        `${key}: the frugal build with the bound lifted`,
+      ).toBe(before.hashes[key]);
+      if (
+        lean === null ||
+        lean.transport !== "partition-pipes-v1" ||
+        row.canvas.w * row.canvas.h <= LARGE_PICTURE
+      )
+        continue;
+      reach.push(key);
+      expectWithinTheBound(lean, key);
+    }
+    expect(reach.length).toBeGreaterThan(0);
+    expect(moved).toEqual(reach.sort());
+  }, 1_500_000);
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// What fitting the lean mask to the picture moved in a frugal build (art-daddy/backlog#965, art-daddy/artdaddy#250, 23 Dec 2026): the bound's frugal
+// fixture against the one printed after it (both read from disk). The one change that has moved a frugal key toward a hungrier command, because
+// without it the command fails (see THE FRUGAL FIXTURES).
+// ---------------------------------------------------------------------------------------------------------------------
+
+/** How many frugal builds fitting the lean mask moved: those of the plans it moved in section A (MOVED_BY_THE_FIT). */
+const FRUGAL_MOVED_BY_THE_FIT = 11;
+
+describe("what fitting the lean mask to the picture moved in a frugal build: the bound's frugal fixture against the one printed after it", () => {
+  const both = (): { before: Fixture; now: Fixture; moved: string[] } => {
+    const before = readFixture(FRUGAL_LARGE_FIXTURE);
+    const now = readFixture(FRUGAL_FIXTURE);
+    const moved = Object.keys(now.hashes)
+      .filter((key) => now.hashes[key] !== before.hashes[key])
+      .sort();
+    return { before, now, moved };
+  };
+
+  it("keeps the bound's frugal fixture as the record, the new one names it as its origin, with the same keys, and lists every key that moved", () => {
+    const { before, now, moved } = both();
+    expect(combinedOf(before.hashes), "the bound's frugal fixture's own lines").toBe(
+      FRUGAL_LARGE_COMBINED,
+    );
+    expect(before.combined).toBe(FRUGAL_LARGE_COMBINED);
+    expect(before.derivedFrom?.file).toBe("exportFullGuard.frugal.sha256.json");
+    expect(now.derivedFrom).toEqual({
+      file: "exportFullGuard.frugal-large.sha256.json",
+      combined: FRUGAL_LARGE_COMBINED,
+    });
+    expect(now.about, "the new fixture says why it exists").toBe(FRUGAL_ABOUT);
+    expect(Object.keys(now.hashes).sort()).toEqual(Object.keys(before.hashes).sort());
+    expect(moved.length).toBe(FRUGAL_MOVED_BY_THE_FIT);
+    expect(moved).toEqual([...(now.reachedKeys ?? [])].sort());
+    expect(new Set(now.reachedKeys).size, "a key is listed once").toBe(now.reachedKeys!.length);
+  });
+
+  it("moved only the frugal builds of the plans the fit moved in section A, each fitting the mask to the picture and taking it only at the size the probe read, the aperture geq cutting every other size; with the mask merged as before every frugal build is the bound's frugal fixture's, byte for byte", () => {
+    const { before, moved } = both();
+    const threads = readFixture(THREADS_FIXTURE);
+    const fit = readFixture(MASKFIT_FIXTURE);
+    const movedInA = Object.keys(fit.hashes)
+      .filter((key) => key.startsWith("A|") && fit.hashes[key] !== threads.hashes[key])
+      .map((key) => `F|${key.slice("A|".length)}`)
+      .sort();
+    const reach: string[] = [];
+    for (const row of aRows()) {
+      const key = `F|${row.key.slice("A|".length)}`;
+      let lean: RenderPlan | null;
+      try {
+        lean = rebuildFrugal(buildA(row));
+      } catch (error) {
+        // A refusal is behaviour too: the same refusal before and after.
+        const refused = digest({ threw: error instanceof Error ? error.message : String(error) }, [
+          "threw",
+        ]).hash;
+        expect(before.hashes[key], `${key}: the same refusal`).toBe(refused);
+        continue;
+      }
+      expect(
+        digest(lean === null ? { frugal: "none" } : beforeTheFit(lean), []).hash,
+        `${key}: the frugal build with the lean mask merged as before`,
+      ).toBe(before.hashes[key]);
+      if (lean === null) continue;
+      const { gates, fitted, cut } = maskMergesOf(lean);
+      if (gates.length === 0) {
+        expect(fitted + cut.length, `${key}: a fit without a merge`).toBe(0);
+        continue;
+      }
+      reach.push(key);
+      const [width, height] = pretendProbe(row.canvas).scaled;
+      for (const gate of gates)
+        expect(gate, `${key}: a merge taken at the probe's size only`).toEqual({ width, height });
+      expect(fitted, `${key}: every mask fitted to the picture`).toBe(gates.length);
+      expect(cut, `${key}: the aperture cut off the probe's size`).toEqual(
+        gates.map(() => ({ width, height })),
+      );
+    }
+    expect(reach.length).toBe(FRUGAL_MOVED_BY_THE_FIT);
+    expect(moved).toEqual(reach.sort());
+    expect(moved, "the frugal builds of the plans the fit moved in section A").toEqual(movedInA);
+  }, 1_500_000);
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// THE BUDGET WALK (art-daddy/backlog#474, fix 3; see the header): every plan of section A with its sources described, built again under a ceiling
+// the way the export's planner builds it (render.ts `rebuildWithin`), against today's plan, section A's fixture and the frugal fixture. It reads
+// the two fixtures and writes nothing.
+// ---------------------------------------------------------------------------------------------------------------------
+
+/** The free memory of a PC with room (its ceiling is the 8 GiB cap) and of one with little (a ceiling of 2.25 GiB). */
+const BUDGET_FREE_GIB = [32, 3] as const;
+
+/** The project with each video clip's source described as the export's load describes it (decodedFrames.ts `noteDecodedFrames`): a picture
+ *  of the canvas's size at 8 bits 4:2:0. */
+function withSourceFrames(timeline: Timeline): Timeline {
+  const { width, height } = timeline.canvas;
+  for (const track of timeline.tracks ?? [])
+    for (const clip of track.clips ?? [])
+      if (clipKind(clip) === "video")
+        (clip as Any)[DECODED_FRAME_FIELD] = { width, height, pixFmt: "yuv420p" };
+  return timeline;
+}
+
+/** Every `-i` of a command, with its own options: what comes before it since the input before it. */
+function inputsOf(args: readonly string[]): { path: string; options: string[] }[] {
+  const out: { path: string; options: string[] }[] = [];
+  let start = 0;
+  args.forEach((arg, index) => {
+    if (arg !== "-i") return;
+    out.push({ path: args[index + 1], options: args.slice(start, index) });
+    start = index + 2;
+  });
+  return out;
+}
+
+/** An input's decoder threads (null: none named, ffmpeg's own count) and its other options. */
+function decoderThreadsOf(options: readonly string[]): { threads: number | null; rest: string[] } {
+  const at = options.lastIndexOf("-threads:v");
+  return {
+    threads: at >= 0 ? Number(options[at + 1]) : null,
+    rest: at >= 0 ? [...options.slice(0, at), ...options.slice(at + 2)] : [...options],
+  };
+}
+
+/** A plan's frugal build, hashed as the frugal fixture hashes it (`runFrugal`), but for what art-daddy/backlog#1100 adds (keptGraph.ts). */
+function frugalHashOf(plan: RenderPlan): string {
+  try {
+    return digest(withoutKeptGraph(rebuildFrugal(plan)) ?? { frugal: "none" }, []).hash;
+  } catch (error) {
+    return digest({ threw: error instanceof Error ? error.message : String(error) }, ["threw"])
+      .hash;
+  }
+}
+
+describe("the budget walk: what a memory ceiling moves in every plan of section A, and that a frugal build never takes it (art-daddy/backlog#474, fix 3)", () => {
+  it("moves only the clips' decoder threads of a one-pass command the graphics chip encodes, never below today's count, and such a plan spends extra memory; every frugal build under a ceiling is the frugal fixture's", () => {
+    const main = readFixture(FIXTURE);
+    const frugal = readFixture(FRUGAL_FIXTURE);
+    const moved: Record<string, number> = {};
+    let rows = 0;
+    let refused = 0;
+    let movedPlans = 0;
+    for (const row of aRows()) {
+      rows++;
+      const key = row.key;
+      const frugalKey = `F|${key.slice("A|".length)}`;
+      let today: RenderPlan;
+      try {
+        today = buildA(row, { dress: withSourceFrames });
+      } catch (error) {
+        // A refusal is the same refusal whatever its sources are: section A's message, and the frugal fixture's.
+        const threw = digest({ threw: error instanceof Error ? error.message : String(error) }, [
+          "threw",
+        ]).hash;
+        expect(threw, `${key}: refused otherwise`).toBe(main.hashes[key]);
+        expect(threw, `${frugalKey}: refused otherwise`).toBe(frugal.hashes[frugalKey]);
+        refused++;
+        continue;
+      }
+      // Without a ceiling the sources' description only keeps their graph (art-daddy/backlog#1100): but for that, the plan is section A's, byte for
+      // byte.
+      expect(
+        hashOf(withoutKeptGraph(today)),
+        `${key}: the description of its sources alone moved the plan`,
+      ).toBe(main.hashes[key]);
+      const onePassOnChip =
+        (today.encoder ?? "").startsWith("chip-") && !today.transport && !today.steps?.length;
+      for (const free of BUDGET_FREE_GIB) {
+        const what = `${key} at ${free} GiB free`;
+        const within = rebuildWithin(today, ceilingBytes(free * GIB));
+        if (!within) throw new Error(`${what}: no plan under the ceiling`);
+        // Its frugal build is today's lean command: the frugal fixture's, whatever the ceiling.
+        expect(frugalHashOf(within), `${what}: its frugal build`).toBe(frugal.hashes[frugalKey]);
+        if (within === today) continue;
+        // Moved: only a one-pass command the graphics chip encodes,
+        expect(onePassOnChip, `${what}: not a one-pass command the graphics chip encodes`).toBe(
+          true,
+        );
+        // only its arguments,
+        expect(hashOf({ ...within, args: [] }), `${what}: more than its arguments`).toBe(
+          hashOf({ ...today, args: [] }),
+        );
+        const tail = (args: readonly string[]) => args.slice(args.lastIndexOf("-i") + 2);
+        expect(tail(within.args), `${what}: its graph, maps, encoder or output`).toEqual(
+          tail(today.args),
+        );
+        // of them only the decoder threads of its clips' videos, each raised above today's count,
+        const before = inputsOf(today.args);
+        const after = inputsOf(within.args);
+        expect(
+          after.map((input) => input.path),
+          `${what}: its inputs`,
+        ).toEqual(before.map((input) => input.path));
+        const clips = new Set(today.sources.map((source) => source.path));
+        let raised = 0;
+        after.forEach((input, at) => {
+          const now = decoderThreadsOf(input.options);
+          const then = decoderThreadsOf(before[at].options);
+          expect(now.rest, `${what}: the other options of ${input.path}`).toEqual(then.rest);
+          if (now.threads === then.threads) return;
+          expect(
+            clips.has(input.path) && !today.stillImages.includes(input.path),
+            `${what}: ${input.path} is not a clip's video`,
+          ).toBe(true);
+          expect(
+            now.threads ?? Infinity,
+            `${what}: ${input.path} below today's count`,
+          ).toBeGreaterThan(then.threads ?? Infinity);
+          raised++;
+        });
+        expect(raised, what).toBeGreaterThan(0);
+        // and it spends extra memory: a stop at the memory cap starts it again frugal, on the command checked above.
+        expect(spendsExtraMemory(within), `${what}: spends extra memory`).toBe(true);
+        movedPlans++;
+        const kind = `${free} GiB free|${canvasId(row.canvas)}|${row.shape}|${today.encoder}|rung ${today.rung ?? 0}`;
+        moved[kind] = (moved[kind] ?? 0) + 1;
+      }
+    }
+    console.log(
+      `[budget walk] ${rows} plans of section A (${refused} refused), ${movedPlans} moved under the ${BUDGET_FREE_GIB.length} ceilings, by kind: ${JSON.stringify(moved, null, 1)}`,
+    );
+    expect(rows, "every key of the frugal fixture is walked").toBe(
+      Object.keys(frugal.hashes).length,
+    );
+    // The rule is not vacuous: the walk reaches plans the budget moves.
+    expect(movedPlans).toBeGreaterThan(0);
+  }, 1_500_000);
 });

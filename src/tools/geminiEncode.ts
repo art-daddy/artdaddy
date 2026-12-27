@@ -5,7 +5,7 @@
 // read_media (whole-video pre-encode before a hosted vision call). Its imports are leaves (the
 // context type, the command helpers, and the still-picture owner, which itself never reaches the
 // tool modules) so it never forms an import cycle.
-import { stderrExcerpt } from "./command";
+import { ffmpegFailure, stderrExcerpt } from "./command";
 import { currentProjectSession, withProjectLock } from "./coordinator";
 import type { ClientToolContext } from "./context";
 import { seenGraph, type SeenBackground } from "../media/seenBackground";
@@ -202,7 +202,11 @@ async function encodeVideo(
     requireEncodeSession(ctx, signal);
     const result = await ctx.runner.run("ffmpeg", cmd, signal);
     if (result.code !== 0 || !(await ctx.store.exists(temporary))) {
-      throw new Error(`encode for gemini failed: ${stderrExcerpt(result.stderr, 200)}`);
+      // A look's run logs every line, stamped (lookPhases.ts): its head is the inputs, so name its error instead.
+      const said = /^\d{2}:\d{2}:\d{2}\.\d{3} /m.test(result.stderr ?? "")
+        ? ffmpegFailure(result.stderr)
+        : undefined;
+      throw new Error(`encode for gemini failed: ${said ?? stderrExcerpt(result.stderr, 200)}`);
     }
     await checkVideoBudget(ctx, temporary, opts.budget);
     await withProjectLock(ctx.store.projectDir, async () => {

@@ -16,6 +16,7 @@ import {
   setModelDownloadFailure,
   useModelDownload,
 } from "../store/modelDownload";
+import { displayFolder } from "../timeline/exportQuestions";
 import { MODEL_FAILURE_WORDS } from "../tools/modelFailure";
 
 /** The prefetch is loaded on first use, as the app's start loads it: the card only exists after a download
@@ -57,12 +58,14 @@ export default function ImportProgress(): JSX.Element | null {
           data-reason={failed}
           className="rounded-md border border-edge bg-panel/95 px-3 py-2 text-xs text-neutral-200 shadow-xl"
         >
-          <div className="leading-snug">Could not download the speech model.</div>
-          <div className="mt-0.5 leading-snug text-neutral-400">{MODEL_FAILURE_WORDS[failed]}</div>
-          <div className="mt-0.5 leading-snug text-neutral-400">
-            {retryScheduled
-              ? "The app will try again by itself."
-              : "Speech features wait until the model is downloaded."}
+          <div className="border-l-2 border-red-400 pl-2">
+            <div className="for-person leading-snug">Could not download the speech model.</div>
+            <div className="for-person mt-0.5 leading-snug">{MODEL_FAILURE_WORDS[failed]}</div>
+            <div className="for-person mt-0.5 leading-snug">
+              {retryScheduled
+                ? "The app will try again by itself."
+                : "Speech features wait until the model is downloaded."}
+            </div>
           </div>
           <div className="pointer-events-auto mt-1.5 flex items-baseline gap-3">
             <button
@@ -89,8 +92,10 @@ export default function ImportProgress(): JSX.Element | null {
           data-pct={String(modelPct)}
           className="rounded-md border border-edge bg-panel/95 px-3 py-2 text-xs text-neutral-200 shadow-xl"
         >
-          <div className="leading-snug">{modelDownloadMessage(received, total, eta, again)}</div>
-          <div className="mt-0.5 leading-snug text-neutral-400">{modelDownloadNote(again)}</div>
+          <div className="for-person leading-snug">
+            {modelDownloadMessage(received, total, eta, again)}
+          </div>
+          <div className="for-person mt-0.5 leading-snug">{modelDownloadNote(again)}</div>
           <div className="mt-1.5 h-1 overflow-hidden rounded bg-neutral-800">
             <div
               className="h-full rounded bg-accent transition-[width] duration-200"
@@ -114,7 +119,7 @@ export default function ImportProgress(): JSX.Element | null {
           className="rounded-md border border-edge bg-panel/95 px-3 py-2 text-xs text-neutral-200 shadow-xl"
         >
           <div className="flex items-baseline justify-between gap-2">
-            <span className="truncate" title={j.path}>
+            <span className="truncate" title={displayFolder(j.path)}>
               {j.name}
             </span>
             <span

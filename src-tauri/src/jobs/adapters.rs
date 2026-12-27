@@ -1,16 +1,19 @@
 //! Which graphics chips the PC has, by maker: what the export's graphics-chip step reads to decide which encoder to test
-//! (exporter document 19.7). Windows only; every other system reports none, so the processor encodes there.
+//! (exporter document 19.7). Windows lists its chips by PCI device; an Apple silicon Mac reports its own video encoder
+//! (VideoToolbox) as one entry; every other system reports none, so the processor encodes there.
 //!
-//! Only the maker, the PCI device number and the driver version leave this module. A device's marketing name, its
+//! Only the maker, the device number and the driver version leave this module. A device's marketing name, its
 //! serial or any path does not: the page keys its local cache on the three, and reports the maker alone.
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct GraphicsAdapter {
-  /// "amd", "nvidia" or "intel": the three whose encoders the exporter knows.
+  /// "amd", "nvidia", "intel" or "apple": the makers whose encoders the exporter knows.
   pub maker: &'static str,
-  /// The PCI device number in lower-case hex ("15bf"), so two cards of one maker can be told apart.
+  /// The PCI device number in lower-case hex ("15bf"), so two cards of one maker can be told apart. On a Mac, the
+  /// processor family (`hw.cpufamily`) in lower-case hex.
   pub device: String,
-  /// The installed driver's version ("32.0.22024.4008"), or empty when the registry does not say.
+  /// The installed driver's version ("32.0.22024.4008"), or empty when the registry does not say. On a Mac, the system
+  /// version ("15.7.3"), since the encoder ships with the system.
   pub driver: String,
 }
 
@@ -103,8 +106,52 @@ pub(super) fn graphics_adapters() -> Vec<GraphicsAdapter> {
   found
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, all(target_os = "macos", target_arch = "aarch64"))))]
 pub(super) fn graphics_adapters() -> Vec<GraphicsAdapter> { Vec::new() }
+
+/// The Mac's own video encoder (VideoToolbox, on the media engine of every Apple silicon Mac) as the one adapter a Mac reports.
+/// The device number is the processor family in lower-case hex (one number per chip generation) and the driver is the system
+/// version, since the encoder ships with the system: a new Mac or a system update tests the encoder again. Either may be
+/// unknown (the family is then 0 and the version empty); the chip test still decides whether the encoder is used.
+#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), test))]
+fn apple_adapter(family: Option<u32>, version: Option<&str>) -> GraphicsAdapter {
+  let driver = version
+    .map(str::trim)
+    .filter(|version| version.len() <= 40 && version.bytes().all(|byte| byte.is_ascii_digit() || byte == b'.'))
+    .unwrap_or_default();
+  GraphicsAdapter { maker: "apple", device: format!("{:x}", family.unwrap_or(0)), driver: driver.to_string() }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn sysctl_u32(name: &std::ffi::CStr) -> Option<u32> {
+  let mut value: u32 = 0;
+  let mut size = std::mem::size_of::<u32>();
+  // SAFETY: the name is a C string, `value` is a u32 of the size given, and nothing is written to the system.
+  let ok = unsafe {
+    libc::sysctlbyname(name.as_ptr(), (&mut value as *mut u32).cast(), &mut size, std::ptr::null_mut(), 0)
+  } == 0;
+  (ok && size == std::mem::size_of::<u32>()).then_some(value)
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn sysctl_text(name: &std::ffi::CStr) -> Option<String> {
+  let mut buffer = [0u8; 64];
+  let mut size = buffer.len();
+  // SAFETY: the name is a C string, `buffer` is writable for the size given, and nothing is written to the system.
+  let ok = unsafe {
+    libc::sysctlbyname(name.as_ptr(), buffer.as_mut_ptr().cast(), &mut size, std::ptr::null_mut(), 0)
+  } == 0;
+  if !ok { return None; }
+  let text = &buffer[..size.min(buffer.len())];
+  let end = text.iter().position(|byte| *byte == 0).unwrap_or(text.len());
+  std::str::from_utf8(&text[..end]).ok().map(str::to_string)
+}
+
+/// An Apple silicon Mac: its own video encoder, once.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(super) fn graphics_adapters() -> Vec<GraphicsAdapter> {
+  vec![apple_adapter(sysctl_u32(c"hw.cpufamily"), sysctl_text(c"kern.osproductversion").as_deref())]
+}
 
 /// The processor's model name as Windows keeps it ("12th Gen Intel(R) Core(TM) i5-12400F"), for the one hint the Export dialog gives about Intel
 /// graphics that may be switched off in the BIOS. LOCAL ONLY: it reaches the page through the `processor_name` command and nowhere else (it is not
@@ -251,8 +298,60 @@ mod tests {
     let found = graphics_adapters();
     eprintln!("adapters: {found:?}");
     for (index, adapter) in found.iter().enumerate() {
-      assert!(["amd", "nvidia", "intel"].contains(&adapter.maker));
+      assert!(["amd", "nvidia", "intel", "apple"].contains(&adapter.maker));
       assert!(!found[..index].iter().any(|other| other.maker == adapter.maker && other.device == adapter.device), "listed twice: {adapter:?}");
     }
+  }
+
+  /// What the page keeps of an adapter (`cleanAdapters` in src/platform/host.ts): a device of one to eight lower-case hex
+  /// digits and a driver of at most 40 digits and dots. An adapter it drops leaves the PC with no chip at all.
+  fn the_page_keeps(adapter: &GraphicsAdapter) -> bool {
+    (1..=8).contains(&adapter.device.len())
+      && adapter.device.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+      && adapter.driver.len() <= 40
+      && adapter.driver.bytes().all(|byte| byte.is_ascii_digit() || byte == b'.')
+  }
+
+  #[test]
+  fn a_mac_reports_its_own_encoder_by_its_processor_family_and_system_version() {
+    assert_eq!(
+      apple_adapter(Some(0x1b58_8bb3), Some("15.7.3")),
+      GraphicsAdapter { maker: "apple", device: "1b588bb3".into(), driver: "15.7.3".into() }
+    );
+    // A family above i32::MAX is still eight lower-case hex digits, and space around the version is not part of it.
+    assert_eq!(
+      apple_adapter(Some(0xda33_d83d), Some(" 26.1\n")),
+      GraphicsAdapter { maker: "apple", device: "da33d83d".into(), driver: "26.1".into() }
+    );
+    // Nothing known: still the Mac's encoder, which the chip test then tries.
+    assert_eq!(apple_adapter(None, None), GraphicsAdapter { maker: "apple", device: "0".into(), driver: String::new() });
+  }
+
+  #[test]
+  fn whatever_a_mac_says_the_page_keeps_its_encoder_and_no_version_that_is_not_one() {
+    let long = "1".repeat(41);
+    for family in [None, Some(0), Some(1), Some(0xf), Some(0x10), Some(0x1b58_8bb3), Some(0xda33_d83d), Some(u32::MAX)] {
+      for version in [None, Some(""), Some("15.7.3"), Some("26.0.1"), Some("15.7.3 (24G419)"), Some("15.7-beta"), Some("\u{e9}"), Some(long.as_str())] {
+        let adapter = apple_adapter(family, version);
+        assert_eq!(adapter.maker, "apple");
+        assert!(the_page_keeps(&adapter), "{family:?} {version:?} -> {adapter:?}");
+        let expected = match version {
+          Some(text @ ("15.7.3" | "26.0.1")) => text,
+          _ => "",
+        };
+        assert_eq!(adapter.driver, expected, "{version:?}");
+      }
+    }
+  }
+
+  /// What an Apple silicon Mac really reports: its own encoder, once, in the shape the page keeps.
+  #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+  #[test]
+  fn an_apple_silicon_mac_reports_its_own_encoder_once() {
+    let found = graphics_adapters();
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].maker, "apple");
+    assert!(the_page_keeps(&found[0]), "{found:?}");
+    assert!(!found[0].driver.is_empty(), "the system version is read: {found:?}");
   }
 }

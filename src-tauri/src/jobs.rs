@@ -20,11 +20,19 @@ use sha2::{Digest, Sha256};
 mod stream;
 mod awake;
 mod budget;
+mod fingerprints;
 mod workspace;
 mod resources;
 mod adapters;
 mod allocation;
+mod parallel;
+#[cfg(test)]
+mod parallel_tests;
 pub use workspace::Workspace;
+#[cfg(windows)]
+pub(crate) use budget::spawn_for_export;
+#[cfg(all(test, windows))]
+pub(crate) use budget::tests::{execution_speed_throttling, in_export_job};
 
 /// The lane every admitted export job runs on. The supervisor refuses export work on any other, and the keep-awake tracker watches
 /// this one, so the two cannot drift apart.
@@ -94,6 +102,12 @@ pub struct JobView {
   pub queued_at: u64,
   pub started_at: Option<u64>,
   pub ended_at: Option<u64>,
+  /// For an export whose render failed, the evidence of the step it failed on alone (`Told`): all that step printed, and what
+  /// the supervisor told of its end, kept as the job's own output is (its head, then its tail, with what was dropped between them
+  /// noted). A page reads a failure of the graphics chip from it, never from what another step said (exportQueue.ts
+  /// `chipFailureOf`); the whole output above stays for the report. Absent for every other job and end.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub failed_step_stderr: Option<String>,
 }
 
 pub enum ProcEvent {
@@ -106,6 +120,9 @@ pub enum ProcEvent {
 /// spawner is the shell plugin's sidecar.
 pub trait Spawner: Send + Sync {
   fn identity(&self, program: &str) -> Result<ArtifactIdentity, String>;
+  /// The file `identity` hashes for `program`, when there is one: its stamp lets a launch hash it once (fingerprints.rs).
+  /// None hashes it at every check, as a spawner without a file of its own must.
+  fn worker_file(&self, _program: &str) -> Option<PathBuf> { None }
   fn dependency_identity(&self, path: &Path, check: &dyn Fn() -> Result<(), String>) -> Result<ArtifactIdentity, String> {
     artifact_identity_checked(path, check)
   }
@@ -119,7 +136,22 @@ pub trait Spawner: Send + Sync {
   }
   /// Stop the process owned by this logical job, or every member of its streaming group.
   fn kill(&self, id: &str, pid: u32);
+  /// The one memory control the steps of a job that run at once share (`renderParallel`; jobs/parallel.rs, stream/group.rs):
+  /// opened before the first of them starts, ended once the last has ended. `on_event` hears what the control itself says (its
+  /// activity marks). A spawner without one (a test's) gives none.
+  fn open_group(&self, _spec: &JobSpec, _on_event: Arc<dyn Fn(ProcEvent) + Send + Sync>) -> Result<Option<StepGroup>, String> {
+    Ok(None)
+  }
+  /// Start step `step` of a job's steps that run at once, inside `group`; without a group, as any step starts.
+  fn spawn_member(&self, spec: &JobSpec, _step: usize, on_event: Arc<dyn Fn(ProcEvent) + Send + Sync>, workspace: Arc<Workspace>,
+    _group: Option<&StepGroup>) -> Result<u32, String> {
+    self.spawn(spec, on_event, workspace)
+  }
 }
+
+/// The memory control a job's steps that run at once share (stream/group.rs), as the supervisor holds it.
+#[derive(Clone)]
+pub struct StepGroup(Arc<stream::group::Group>);
 
 pub enum Notice {
   Changed(JobView),
@@ -141,10 +173,45 @@ struct Job {
   queued_at: u64,
   started_at: Option<u64>,
   ended_at: Option<u64>,
+  /// The steps of this job that run at once, as its meta asks (jobs/parallel.rs); None: one step at a time.
+  parallel_plan: Option<parallel::ParallelPlan>,
+  /// Those steps, while they run. `step` is then the first of the job's steps not yet done: every step before it is done (a
+  /// later one may be done too, out of order: the view's meta names every step done, `parallel::STEPS_DONE`).
+  parallel: Option<parallel::ParallelRun>,
+  /// What each step that has not ended well yet said, by step (`Told`).
+  told: HashMap<usize, Told>,
+  /// The evidence of the step a failed export's render failed on, once the job has ended so (`JobView::failed_step_stderr`).
+  failed_step: Option<String>,
+  /// The workspace root its output claim was taken under, while the job keeps it (`retain_output_claim`).
+  output_root: Option<String>,
+}
+
+/// What a step of a job said on its error stream, while it runs: all of it, kept as the job keeps its own output, and of it, in
+/// the supervisor's own words (stream.rs), the last account it printed of how its worker ended (`stream::ENCODER_ACCOUNT`) and
+/// the last account of why it failed (`stream::RENDER_FAILED`, `stream::STREAMING_RENDER_FAILED`). Kept so a failed export's
+/// output ends with the failed step's own, whatever a step beside it said after them (`end_with_own_words`), and so the page reads
+/// the failed step's evidence alone (`JobView::failed_step_stderr`). Let go once the step has ended well.
+#[derive(Default)]
+struct Told {
+  account: Option<String>,
+  cause: Option<String>,
+  head: String,
+  elided: u64,
+  tail: String,
+}
+
+impl Told {
+  fn push(&mut self, chunk: &str) { push_kept(&mut self.head, &mut self.elided, &mut self.tail, chunk); }
+  fn text(&self) -> String { kept_text(&self.head, self.elided, &self.tail) }
 }
 
 impl Job {
   fn view(&self) -> JobView {
+    let mut meta = self.spec.meta.clone();
+    // While steps run at once, every step that has ended well: `step` alone tells a page that reloads only of those below it.
+    if let (Some(run), Some(fields)) = (&self.parallel, meta.as_object_mut()) {
+      fields.insert(parallel::STEPS_DONE.into(), serde_json::json!(run.steps_done()));
+    }
     JobView {
       id: self.spec.id.clone(),
       lane: self.spec.lane.clone(),
@@ -153,7 +220,7 @@ impl Job {
       code: self.code,
       killed: self.kill_requested,
       committed: self.committed,
-      meta: self.spec.meta.clone(),
+      meta,
       stdout_tail: self.stdout.clone(),
       stderr_head: self.stderr_head.clone(),
       stderr_elided: self.stderr_elided,
@@ -161,8 +228,12 @@ impl Job {
       queued_at: self.queued_at,
       started_at: self.started_at,
       ended_at: self.ended_at,
+      failed_step_stderr: self.failed_step.clone(),
     }
   }
+
+  /// The job's error output as a page reads it (src/tools/jobSupervisor.ts `jobStderr`).
+  fn kept_stderr(&self) -> String { kept_text(&self.stderr_head, self.stderr_elided, &self.stderr) }
 }
 
 #[derive(Default)]
@@ -191,19 +262,99 @@ fn push_tail(buf: &mut String, chunk: &str) -> u64 {
   cut as u64
 }
 
-/// Fill the head first, then roll the tail.
-fn push_stderr(job: &mut Job, chunk: &str) {
+/// Keep `chunk` of an error output: fill the head first, then roll the tail, counting in `elided` what the tail dropped.
+fn push_kept(head: &mut String, elided: &mut u64, tail: &mut String, chunk: &str) {
   let mut rest = chunk;
-  if job.stderr_head.len() < HEAD_BYTES {
-    let mut take = (HEAD_BYTES - job.stderr_head.len()).min(rest.len());
+  if head.len() < HEAD_BYTES {
+    let mut take = (HEAD_BYTES - head.len()).min(rest.len());
     while !rest.is_char_boundary(take) {
       take -= 1;
     }
-    job.stderr_head.push_str(&rest[..take]);
+    head.push_str(&rest[..take]);
     rest = &rest[take..];
   }
   if !rest.is_empty() {
-    job.stderr_elided += push_tail(&mut job.stderr, rest);
+    *elided += push_tail(tail, rest);
+  }
+}
+
+/// An error output kept so (`push_kept`), as a page reads it (src/tools/jobSupervisor.ts `jobStderr`): its head, then its tail,
+/// with what was dropped between them noted.
+fn kept_text(head: &str, elided: u64, tail: &str) -> String {
+  if elided == 0 { return format!("{head}{tail}"); }
+  format!("{head}\n…[{elided} bytes elided]…\n{tail}")
+}
+
+/// Keep `chunk` in the job's error output.
+fn push_stderr(job: &mut Job, chunk: &str) {
+  push_kept(&mut job.stderr_head, &mut job.stderr_elided, &mut job.stderr, chunk);
+}
+
+/// Keep what step `step` of a job printed on its error stream: in the job's output, and as that step's own (`Told`), with, when
+/// it is the supervisor's own account of how the step's worker ended or of why the step failed (each printed as a chunk of its
+/// own), that account.
+fn push_step_stderr(job: &mut Job, step: usize, chunk: &str) {
+  push_stderr(job, chunk);
+  let told = job.told.entry(step).or_default();
+  told.push(chunk);
+  if chunk.starts_with(stream::ENCODER_ACCOUNT) {
+    told.account = Some(chunk.to_string());
+  } else if [stream::RENDER_FAILED, stream::STREAMING_RENDER_FAILED].iter().any(|marker| chunk.starts_with(marker)) {
+    told.cause = Some(chunk.to_string());
+  }
+}
+
+/// Tell the supervisor's own word on how step `step` of a job ended: in the job's output, and in the step's own.
+fn tell_step(job: &mut Job, step: usize, chunk: &str) {
+  push_stderr(job, chunk);
+  job.told.entry(step).or_default().push(chunk);
+}
+
+/// What a page reads as a failure's cause in `text`: from the last of the supervisor's accounts of why a render failed on, as
+/// src/api/exportReason.ts `causeOf` reads it, or None when the text has none.
+fn cause_in(text: &str) -> Option<&str> {
+  [stream::RENDER_FAILED, stream::STREAMING_RENDER_FAILED].iter().filter_map(|marker| text.rfind(marker)).max().map(|at| &text[at..])
+}
+
+/// What a page reads as the account of how the worker of the step a run failed on ended: what follows the marker in the last
+/// line of `text` that has one, as src/timeline/nativeDiagnostics.ts reads it.
+fn account_in(text: &str) -> Option<&str> {
+  text.lines().rev().find_map(|line| line.split_once(stream::ENCODER_ACCOUNT).map(|(_, said)| said))
+}
+
+/// End a failed export's output with the failed step's own end: the account of how its worker ended, then why it failed, then
+/// `error`, the supervisor's own failure of the step when it has one. A page reads the last of each in the job's output
+/// (nativeDiagnostics.ts, exportReason.ts `causeOf`), and a step that ran beside the failed one can have said its own after them:
+/// a segment that ended well while the failed one was being read, or one that failed too a moment later (jobs/parallel.rs). The
+/// failed step's own are then told again; when they are still the last, nothing is. A step whose worker never started (refused
+/// at its start, or a start that failed) told none: when another step's account stands in the output, one that says this step ran
+/// nothing is told, and its error is told as the cause when another step's cause stands, so neither is read as this step's.
+/// What is told of the step's end is the step's own as well (`tell_step`); its own account and cause told again are not, being
+/// still the last it said.
+fn end_with_own_words(job: &mut Job, step: usize, error: Option<&str>) {
+  let kept = job.kept_stderr();
+  let (account, cause) = job.told.get(&step).map_or((None, None), |own| (own.account.clone(), own.cause.clone()));
+  let mut cause_stands = cause_in(&kept).is_some();
+  match &account {
+    Some(account) => {
+      let account_is_last = account_in(&kept) == account_in(account);
+      let cause_is_last = cause.as_deref().is_none_or(|cause| cause_in(&kept) == cause_in(cause));
+      if !(account_is_last && cause_is_last) {
+        push_stderr(job, account);
+        if let Some(cause) = &cause {
+          push_stderr(job, cause);
+          cause_stands = true;
+        }
+      }
+    }
+    None if error.is_some() && account_in(&kept).is_some() => {
+      let writes_file = is_streamed(&job.spec) || step == job.spec.steps.len();
+      tell_step(job, step, &stream::not_started_account(writes_file));
+    }
+    None => {}
+  }
+  if let Some(error) = error {
+    if cause_stands { tell_step(job, step, &format!("{}{error}\n", stream::RENDER_FAILED)); } else { tell_step(job, step, error); }
   }
 }
 
@@ -214,6 +365,9 @@ pub struct Supervisor {
   notify: Arc<dyn Fn(Notice) + Send + Sync>,
   launch_id: Arc<str>,
   deliveries: Arc<Mutex<HashMap<String, ExportDelivery>>>,
+  /// Unfinished exports whose drive was not there when this launch read their records. They keep their files' places, and a later
+  /// start looks at them again; until then nothing recovers, lists, charges or changes them.
+  set_aside: Arc<HashMap<String, ExportDelivery>>,
   infrastructure: Arc<ExportInfrastructure>,
   export_root: Option<PathBuf>,
   export_work_root: Option<PathBuf>,
@@ -224,30 +378,86 @@ pub struct Supervisor {
   awake: Option<Arc<awake::ExportAwake>>,
   /// How often a slow check of an export's sources says it is still going (`VERIFY_BEAT`).
   verify_beat: std::time::Duration,
+  /// What this launch has hashed: each export's sources once before the encode, the bundled worker once (fingerprints.rs).
+  fingerprints: Arc<fingerprints::Fingerprints>,
   #[cfg(test)]
   initial_entry_hook: Option<InitialEntryHook>,
 }
 
+/// Asks the disk about `path`: the one place where a test answers for a disk this machine does not have.
+fn ask_disk<T>(path: &Path, ask: impl FnOnce(&Path) -> std::io::Result<T>) -> std::io::Result<T> {
+  #[cfg(all(test, windows))]
+  if let Some(code) = export_delivery_tests::missing_drive::answer(path) { return Err(std::io::Error::from_raw_os_error(code)); }
+  ask(path)
+}
+
 fn canonical_export_path(path: &Path) -> Result<PathBuf, String> {
-  if !path.is_absolute() { return Err("native filesystem ownership requires an absolute path".into()); }
+  resolve_export_path(path, |error| error.kind() == std::io::ErrorKind::NotFound).map_err(|error| error.to_string())
+}
+
+/// `path` through its nearest ancestor that the disk answers for, passing over those whose error `pass` accepts.
+fn resolve_export_path(path: &Path, pass: impl Fn(&std::io::Error) -> bool) -> std::io::Result<PathBuf> {
+  use std::io::{Error, ErrorKind};
+  if !path.is_absolute() { return Err(Error::new(ErrorKind::InvalidInput, "native filesystem ownership requires an absolute path")); }
   for ancestor in path.ancestors() {
-    match ancestor.canonicalize() {
-      Ok(mut resolved) => {
-        for component in path.strip_prefix(ancestor).map_err(|error| error.to_string())?.components() {
-          match component {
-            std::path::Component::ParentDir => { resolved.pop(); }
-            std::path::Component::CurDir => {}
-            std::path::Component::Normal(name) => resolved.push(name),
-            _ => return Err("native filesystem ownership has an invalid absolute suffix".into()),
-          }
-        }
-        return Ok(resolved);
-      }
-      Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-      Err(error) => return Err(error.to_string()),
+    match ask_disk(ancestor, Path::canonicalize) {
+      Ok(resolved) => return below(resolved, path, ancestor),
+      Err(error) if pass(&error) => {}
+      Err(error) => return Err(error),
     }
   }
-  Err("native filesystem ownership has no resolvable ancestor".into())
+  Err(Error::new(ErrorKind::NotFound, "native filesystem ownership has no resolvable ancestor"))
+}
+
+/// `path` with `resolved` in the place of its `ancestor`.
+fn below(mut resolved: PathBuf, path: &Path, ancestor: &Path) -> std::io::Result<PathBuf> {
+  let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "native filesystem ownership has an invalid absolute suffix");
+  for component in path.strip_prefix(ancestor).map_err(|_| invalid())?.components() {
+    match component {
+      std::path::Component::ParentDir => { resolved.pop(); }
+      std::path::Component::CurDir => {}
+      std::path::Component::Normal(name) => resolved.push(name),
+      _ => return Err(invalid()),
+    }
+  }
+  Ok(resolved)
+}
+
+/// Whether no disk could ever have the path that got this answer. Windows also says "the parameter is incorrect" of a disk it cannot
+/// read; that answer carries its code, a path refused before any disk was asked carries none.
+fn impossible_path(error: &std::io::Error) -> bool {
+  use std::io::ErrorKind;
+  error.kind() == ErrorKind::InvalidFilename || (error.kind() == ErrorKind::InvalidInput && error.raw_os_error().is_none())
+}
+
+/// Where a saved record says a file is. `away`: its drive or folder does not answer now, and `path` is as the record has it.
+struct RecordedPlace { path: PathBuf, away: bool }
+
+/// The drives asked in one pass over saved records, each once: a network drive that is gone answers only after seconds.
+#[derive(Default)]
+struct RecordedPlaces(HashMap<PathBuf, bool>);
+
+impl RecordedPlaces {
+  /// Any answer but a place means "not there now", whatever its code: no such drive, no card in the reader, no network, a locked
+  /// disk, no access. Only a path that no disk could have is an error, because then the record itself is wrong.
+  fn place(&mut self, path: &Path) -> Result<RecordedPlace, String> {
+    use std::io::ErrorKind;
+    if !path.is_absolute() { return Err("native filesystem ownership requires an absolute path".into()); }
+    let root = path.ancestors().last().unwrap_or(path);
+    // A root that refuses to be looked at can still hold a folder that does not (a network share): that one is asked itself.
+    let gone = *self.0.entry(root.to_path_buf()).or_insert_with(|| ask_disk(root, Path::canonicalize)
+      .is_err_and(|error| error.kind() != ErrorKind::PermissionDenied && !impossible_path(&error)));
+    if !gone {
+      match resolve_export_path(path, |error| error.kind() == ErrorKind::NotFound) {
+        Ok(path) => return Ok(RecordedPlace { path, away: false }),
+        Err(error) if impossible_path(&error) => return Err(error.to_string()),
+        Err(_) => if let Ok(path) = resolve_export_path(path, |error| !impossible_path(error)) {
+          return Ok(RecordedPlace { path, away: true });
+        }
+      }
+    }
+    below(root.to_path_buf(), path, root).map(|path| RecordedPlace { path, away: true }).map_err(|error| error.to_string())
+  }
 }
 
 fn export_path_key(path: &Path) -> String {
@@ -336,13 +546,18 @@ impl ExportInfrastructure {
   fn public_path(&self, path: &Path) -> Result<PathBuf, String> {
     self.validate_namespaces()?;
     let canonical = canonical_export_path(path)?;
-    let target = export_path_key(&canonical);
+    self.require_outside(&canonical)?;
+    Ok(canonical)
+  }
+
+  fn require_outside(&self, canonical: &Path) -> Result<(), String> {
+    let target = export_path_key(canonical);
     for namespace in self.journal.get().into_iter().chain(self.scratch.get()) {
       if export_paths_overlap(&target, namespace.key()?) {
         return Err("path overlaps private export infrastructure; public filesystem mutation refused".into());
       }
     }
-    Ok(canonical)
+    Ok(())
   }
 
   fn owned_scratch(&self, delivery: &ExportDelivery) -> Result<PathBuf, String> {
@@ -373,18 +588,35 @@ impl ExportInfrastructure {
   }
 
   fn validate_delivery(&self, delivery: &ExportDelivery) -> Result<(), String> {
+    self.check_delivery(delivery, &mut |path: &Path| self.public_path(path).map(|_| ()))
+  }
+
+  /// `validate_delivery` for a record read from the journal, whose drive may not be there now: true when it is not. The record is
+  /// held to every rule all the same, by its text where nothing answers.
+  fn recorded_away(&self, delivery: &ExportDelivery, places: &mut RecordedPlaces) -> Result<bool, String> {
+    self.validate_namespaces()?;
+    let mut away = false;
+    self.check_delivery(delivery, &mut |path: &Path| {
+      let place = places.place(path)?;
+      away |= place.away;
+      self.require_outside(&place.path)
+    })?;
+    Ok(away)
+  }
+
+  fn check_delivery(&self, delivery: &ExportDelivery, public: &mut dyn FnMut(&Path) -> Result<(), String>) -> Result<(), String> {
     if !valid_delivery_id(&delivery.id) { return Err("invalid export intent identity".into()); }
     delivery.validate_initial_ownership()?;
-    self.public_path(Path::new(&delivery.stage_path))?;
-    self.public_path(Path::new(&delivery.dest_path))?;
-    if let Some(path) = delivery.copy_scratch_path()? { self.public_path(path)?; }
+    public(Path::new(&delivery.stage_path))?;
+    public(Path::new(&delivery.dest_path))?;
+    if let Some(path) = delivery.copy_scratch_path()? { public(path)?; }
     let scratch = if delivery.render_scratch.is_some() { Some(self.owned_scratch(delivery)?) } else { None };
     if let Some(cwd) = delivery.render_job.as_ref().and_then(|spec| spec.cwd.as_deref()) {
       if let Some(scratch) = scratch {
         if export_path_key(&canonical_export_path(Path::new(cwd))?) != export_path_key(&scratch) {
           return Err("retained render command differs from its private scratch owner".into());
         }
-      } else { self.public_path(Path::new(cwd))?; }
+      } else { public(Path::new(cwd))?; }
     }
     Ok(())
   }
@@ -536,8 +768,8 @@ pub struct ExportResources {
   pub destination_free_bytes: Option<u64>,
   pub budgets: ExportResourceBudgets,
   pub temporary_space: ExportTemporarySpace,
-  /// The graphics chips of the makers the exporter has an encoder for (Windows only; empty elsewhere): what the page's
-  /// chip test reads to know which encoder to try.
+  /// The graphics chips of the makers the exporter has an encoder for (Windows, and an Apple silicon Mac's own encoder;
+  /// empty elsewhere): what the page's chip test reads to know which encoder to try.
   pub adapters: Vec<adapters::GraphicsAdapter>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub memory_cgroup: Option<resources::LinuxMemoryCgroup>,
@@ -546,7 +778,9 @@ pub struct ExportResources {
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportResourceBudgets {
-  memory_bytes: u64,
+  /// The memory an export can count on now (`resources::usable_memory`): what a new process can get, and no more than a Linux
+  /// cgroup allows. A figure for the plan, never a limit: no export is held to one (budget.rs).
+  memory_bytes: Option<u64>,
   temporary_bytes: u64,
   execution_seconds: u64,
 }
@@ -583,9 +817,7 @@ fn resource_free_bytes(path: &Path, disks: &sysinfo::Disks) -> Option<u64> {
 fn export_resources(destination: &Path, scratch: Option<&Path>, workspace: &Workspace) -> ExportResources {
   let (total_memory_bytes, available_memory_bytes) = resources::memory_figures();
   let memory_cgroup = resources::memory_cgroup();
-  // The same function an export's own limits come from (`Control::new`), over the figure measured here.
-  let memory_budget = budget::render_limits(resources::usable_memory(
-    available_memory_bytes, memory_cgroup.as_ref().and_then(|group| group.memory_max()))).resident;
+  let memory_budget = resources::usable_memory(available_memory_bytes, memory_cgroup.as_ref().and_then(|group| group.memory_max()));
   let disks = sysinfo::Disks::new_with_refreshed_list();
   ExportResources { total_memory_bytes, available_memory_bytes,
     scratch_free_bytes: scratch.and_then(|path| resource_free_bytes(path, &disks)),
@@ -635,6 +867,15 @@ enum PathLeaseOperation<'a> {
   Mutation,
   ExportDestination(&'a ExportDelivery),
   RenderScratch(&'a ExportDelivery),
+}
+
+/// Where a page asking for a copy has got to, told to the caller of `copy_delivery_after_sync`: the copy found still to do,
+/// before its output claim is asked for, and each wait for the copy another page is making (told under the copy set's lock, so
+/// what hears it must not block).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CopyStep {
+  FoundPending,
+  Waiting,
 }
 
 #[cfg(test)]
@@ -1045,6 +1286,120 @@ const EXPORT_EXECUTION_LIMIT_MS: u64 = 8 * 60 * 60 * 1000;
 /// a slow drive can take minutes. The app process says it is still checking this often, so the page's watch for an export
 /// that stood still does not take the quiet for a stall (`artdaddy_verify=N` on the job's output, N always growing).
 const VERIFY_BEAT: std::time::Duration = std::time::Duration::from_secs(5);
+/// A render folder in the export work area that no export receipt names and in which nothing has changed for this long is left
+/// from an export that can never resume (the app crashed, or an older app lost track of it), and start-up removes it
+/// (`Supervisor::sweep_unused_render_folders`, art-daddy/backlog#861).
+const UNUSED_RENDER_FOLDER_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+/// The most entries one start-up sweep looks at, over all the folders it reads: what it has not reached by then waits for the
+/// next start-up, so a work area full of files never holds up the app's launch for long.
+const UNUSED_RENDER_FOLDER_ENTRIES: usize = 100_000;
+
+/// What one start-up sweep of the export work area did.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct RenderSweep {
+  removed: u64,
+  /// What the removed folders' files held.
+  bytes: u64,
+  /// Folders that met every rule but could not be removed: left for the next start-up.
+  failed: u64,
+  /// A job or an export copy was running, so the sweep stopped: it removes nothing while one runs.
+  skipped: bool,
+}
+
+/// The entry itself, never what it points to, is no link, junction or other reparse point.
+fn not_a_link(metadata: &std::fs::Metadata) -> bool {
+  #[cfg(windows)]
+  {
+    use std::os::windows::fs::MetadataExt;
+    if metadata.file_attributes() & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT != 0 { return false; }
+  }
+  !metadata.file_type().is_symlink()
+}
+
+fn plain_directory(path: &Path) -> bool {
+  std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir() && not_a_link(&metadata))
+}
+
+/// The newest modification time anywhere in a render folder (the folder, every folder in it and every file) and the bytes of
+/// its files, read without following anything; each entry read spends one of `budget`. None, and the folder stays, when any
+/// entry is a link, a junction or another reparse point, is neither a file nor a folder, or cannot be read, or when the
+/// budget runs out before the folder has been read whole.
+fn unused_folder_contents(folder: &Path, budget: &mut usize) -> Option<(SystemTime, u64)> {
+  let metadata = std::fs::symlink_metadata(folder).ok()?;
+  if !metadata.is_dir() || !not_a_link(&metadata) { return None; }
+  let mut newest = metadata.modified().ok()?;
+  let mut bytes = 0u64;
+  let mut pending = vec![folder.to_path_buf()];
+  while let Some(directory) = pending.pop() {
+    for entry in std::fs::read_dir(&directory).ok()? {
+      *budget = budget.checked_sub(1)?;
+      let path = entry.ok()?.path();
+      let metadata = std::fs::symlink_metadata(&path).ok()?;
+      if !not_a_link(&metadata) { return None; }
+      newest = newest.max(metadata.modified().ok()?);
+      if metadata.is_dir() { pending.push(path); }
+      else if metadata.is_file() { bytes = bytes.saturating_add(metadata.len()); }
+      else { return None; }
+    }
+  }
+  Some((newest, bytes))
+}
+
+/// Every name starting `render-` that a text mentions, lowercased, up to the end of the path component it is in.
+fn mentioned_render_folders(text: &[u8], names: &mut HashSet<String>) {
+  let text = text.to_ascii_lowercase();
+  let mut rest = text.as_slice();
+  while let Some(at) = rest.windows(7).position(|window| window == b"render-") {
+    let name = &rest[at..];
+    let end = name.iter().position(|byte| matches!(byte, b'"' | b'\\' | b'/') || byte.is_ascii_whitespace() || byte.is_ascii_control())
+      .unwrap_or(name.len());
+    names.insert(String::from_utf8_lossy(&name[..end]).into_owned());
+    rest = &name[7..];
+  }
+}
+
+/// What the export journal names, for the start-up sweep: the folders its receipts own, the deliveries they are for, and every
+/// `render-*` name any file in the journal mentions, in any state or format.
+struct JournalNames {
+  folders: HashSet<String>,
+  ids: HashSet<String>,
+  mentioned: HashSet<String>,
+}
+
+impl JournalNames {
+  /// None when the journal folder cannot be read whole within its budgets: then no folder can be shown to be unnamed.
+  fn read(journal: &Path, records: &[&HashMap<String, ExportDelivery>]) -> Option<Self> {
+    let mut named = Self { folders: HashSet::new(), ids: HashSet::new(), mentioned: HashSet::new() };
+    for delivery in records.iter().flat_map(|records| records.values()) {
+      named.ids.insert(delivery.id.to_ascii_lowercase());
+      let cwd = delivery.render_job.as_ref().and_then(|job| job.cwd.as_deref());
+      for path in delivery.render_scratch.as_ref().map(|scratch| scratch.path.as_str()).into_iter().chain(cwd) {
+        named.folders.insert(Supervisor::workspace_key(Path::new(path)));
+      }
+    }
+    let (mut count, mut total) = (0usize, 0u64);
+    for entry in std::fs::read_dir(journal).ok()? {
+      count += 1;
+      if count > EXPORT_JOURNAL_ENTRY_LIMIT + 1 { return None; }
+      let path = entry.ok()?.path();
+      let metadata = std::fs::symlink_metadata(&path).ok()?;
+      if !metadata.is_file() || !not_a_link(&metadata) { return None; }
+      let mut text = Vec::new();
+      std::fs::File::open(&path).ok()?.take(EXPORT_JOURNAL_TRANSIENT_BYTES + 1).read_to_end(&mut text).ok()?;
+      total = total.saturating_add(text.len() as u64);
+      if total > EXPORT_JOURNAL_TRANSIENT_BYTES { return None; }
+      mentioned_render_folders(&text, &mut named.mentioned);
+    }
+    Some(named)
+  }
+
+  fn names(&self, folder: &Path) -> bool {
+    let Some(name) = folder.file_name().and_then(|name| name.to_str()).map(str::to_ascii_lowercase) else { return true };
+    let made_for = name.strip_prefix("render-").map(|rest| rest.match_indices('-').map(|(at, _)| &rest[..at]).chain([rest])
+      .any(|id| self.ids.contains(id))).unwrap_or(true);
+    made_for || self.mentioned.contains(&name) || self.folders.contains(&Supervisor::workspace_key(folder))
+  }
+}
 
 // A persisted plan may have created its entry even when confirmation failed.
 struct InitialEntryCharge(Option<workspace::Charge>);
@@ -1069,6 +1424,36 @@ struct ScratchOutput {
   previous_exists: bool,
   workspace: Arc<Workspace>,
   workspace_key: String,
+  /// The scratch's one total, when the step runs beside others (stream/group.rs): its writes are held to the limit there too.
+  tally: Option<Arc<ScratchTally>>,
+  /// The export's record that the temporary file is its own (`TRANSIENTS`), dropped with this, once the file has settled.
+  _transient: TransientEntry,
+}
+
+/// The bytes in a job's scratch while some of its steps run at once (stream/group.rs): what was there when they began, plus
+/// every byte their captures have written since. Each capture holds its writes to the scratch's limit against this one total,
+/// so steps that run together share the limit instead of each counting only what it saw when it started. It only grows: a part
+/// that replaces an older file of its name keeps the older one counted, so it is never below what the scratch holds.
+struct ScratchTally(Mutex<u64>);
+
+impl ScratchTally {
+  /// The tally of the scratch at `cwd` as it is now (no scratch: nothing).
+  fn measure(cwd: Option<&str>) -> Result<Arc<Self>, String> {
+    let bytes = cwd.map(|cwd| scratch_bytes(Path::new(cwd), Path::new(""))).transpose()?.unwrap_or(0);
+    Ok(Arc::new(Self(Mutex::new(bytes))))
+  }
+
+  /// Count `bytes` more, unless that takes the total past `limit`.
+  fn admit(&self, bytes: u64, limit: u64) -> Result<(), String> {
+    let mut total = self.0.lock().unwrap_or_else(|error| error.into_inner());
+    let next = total.checked_add(bytes).ok_or("export scratch byte count overflow")?;
+    if next > limit { return Err("export scratch budget exceeded before write".into()); }
+    *total = next;
+    Ok(())
+  }
+
+  #[cfg(test)]
+  fn bytes(&self) -> u64 { *self.0.lock().unwrap() }
 }
 
 impl ScratchOutput {
@@ -1107,8 +1492,9 @@ impl ScratchOutput {
     } else {
       tempfile::Builder::new().prefix(".tmp").tempfile_in(parent).map_err(|error| error.to_string())?
     };
+    let transient = TransientEntry::own(file.path());
     Ok(Self { owned: Some((file, charge)), target: path.to_path_buf(), used, limit, failed: false,
-      previous_bytes: previous, previous_exists, workspace, workspace_key: key.to_string() })
+      previous_bytes: previous, previous_exists, workspace, workspace_key: key.to_string(), tally: None, _transient: transient })
   }
 
   fn open_workspace(path: &Path, used: u64, limit: u64, workspace: Arc<Workspace>, key: &str) -> Result<Self, String> {
@@ -1116,6 +1502,12 @@ impl ScratchOutput {
   }
 
   fn capture(spec: &JobSpec, workspace: Arc<Workspace>) -> Result<Option<(Self, Vec<String>)>, String> {
+    Self::capture_in(spec, workspace, None)
+  }
+
+  /// `capture`, with every write also held to the scratch's limit against `tally`, the scratch's one total, when the step runs
+  /// beside others (stream/group.rs).
+  fn capture_in(spec: &JobSpec, workspace: Arc<Workspace>, tally: Option<Arc<ScratchTally>>) -> Result<Option<(Self, Vec<String>)>, String> {
     let Some(contract) = spec.meta.get("_native_scratch_capture") else { return Ok(None) };
     let path = contract.get("path").and_then(|value| value.as_str()).ok_or("native scratch capture path missing")?;
     let used = contract.get("used").and_then(|value| value.as_u64()).ok_or("native scratch capture byte count missing")?;
@@ -1125,7 +1517,9 @@ impl ScratchOutput {
     let key = Supervisor::workspace_key(cwd);
     let usage = measured_scratch_usage(cwd, Path::new(""))?;
     workspace.account_allocated(&key, usage)?;
-    Ok(Some((Self::open_workspace(Path::new(path), used, limit, workspace, &key)?, args)))
+    let mut output = Self::open_workspace(Path::new(path), used, limit, workspace, &key)?;
+    output.tally = tally;
+    Ok(Some((output, args)))
   }
 
   fn file(&self) -> &tempfile::NamedTempFile {
@@ -1156,6 +1550,9 @@ impl ScratchOutput {
       self.failed = true; return Err("export scratch byte count overflow".into());
     };
     if next > self.limit { self.failed = true; return Err("export scratch budget exceeded before write".into()); }
+    if let Some(tally) = &self.tally {
+      if let Err(error) = tally.admit(bytes.len() as u64, self.limit) { self.failed = true; return Err(error); }
+    }
     let (file, charge) = self.owned.as_mut().expect("temporary output is owned until settlement");
     if let Err(error) = charge.grow(bytes.len() as u64) { self.failed = true; return Err(error); }
     if let Err(error) = file.write_all(bytes) { self.failed = true; return Err(error.to_string()); }
@@ -1198,30 +1595,188 @@ fn scratch_usage(path: &Path, exclude: &Path) -> Result<(u64, u64), String> {
 }
 
 fn measured_scratch_usage(path: &Path, exclude: &Path) -> Result<allocation::Inventory, String> {
-  let volume = allocation::AllocationUnit::for_directory(path)?;
+  // A walk lists a folder's entries, then measures each one. The export's own transient entries can settle in between: steps
+  // that run at once (jobs/parallel.rs) install or remove their captures while another step's admission walks the same scratch,
+  // and a running export's do while another export is admitted. A walk that finds such an entry gone saw the scratch change
+  // under it, so it is taken again, whole. Which entries are the export's own is read from its records (`TRANSIENTS`), never
+  // from a name: anything else it cannot list or measure (a staged input, an installed part, a link, the scratch itself) fails
+  // it, as it always did, whatever it is called.
+  let mut attempt = 1;
+  loop {
+    match walk_scratch(path, exclude) {
+      Ok(inventory) => return Ok(inventory),
+      Err(ScratchWalk::Settled(_)) if attempt < SCRATCH_WALK_ATTEMPTS => attempt += 1,
+      Err(ScratchWalk::Settled(error)) => return Err(format!("export scratch kept changing while it was measured: {error}")),
+      Err(ScratchWalk::Failed(error)) => return Err(error),
+    }
+  }
+}
+
+/// How many times one measurement of a scratch is taken again because one of the export's own transient entries settled while
+/// it was taken.
+const SCRATCH_WALK_ATTEMPTS: usize = 8;
+
+/// Why a walk of a scratch stopped.
+enum ScratchWalk {
+  /// One of the export's own transient entries settled between being listed and being measured: it is gone now.
+  Settled(String),
+  Failed(String),
+}
+
+/// The export's own transient entries, each by its exact path (`Supervisor::workspace_key`): a step's capture while it is
+/// written (`ScratchOutput`, installed under its own name when the step ends well, removed otherwise) and a streamed render's
+/// folder (stream.rs `ManifestScratch`, removed with what it holds when its render ends). Each owner records its entry just
+/// after making it and drops the record once the entry has settled (`TransientEntry`). An entry that settles while walks run
+/// stays here until every walk that began before it has ended (`WalkRecords`), so a walk that listed it still finds it.
+struct TransientRecords {
+  owned: Vec<String>,
+  /// Each entry that settled while walks ran, with its place in the order they settled in.
+  settled: Vec<(String, u64)>,
+  settlements: u64,
+  /// Where each walk still running began in that order.
+  walks: Vec<u64>,
+}
+
+static TRANSIENTS: Mutex<TransientRecords> =
+  Mutex::new(TransientRecords { owned: Vec::new(), settled: Vec::new(), settlements: 0, walks: Vec::new() });
+
+fn transient_records() -> MutexGuard<'static, TransientRecords> { TRANSIENTS.lock().unwrap_or_else(|error| error.into_inner()) }
+
+/// The record that one of the export's own transient entries is its own, held by the entry's owner until the entry has settled.
+struct TransientEntry(String);
+
+impl TransientEntry {
+  fn own(path: &Path) -> Self {
+    let key = Supervisor::workspace_key(path);
+    transient_records().owned.push(key.clone());
+    Self(key)
+  }
+}
+
+impl Drop for TransientEntry {
+  fn drop(&mut self) {
+    let mut records = transient_records();
+    if let Some(index) = records.owned.iter().position(|owned| *owned == self.0) { records.owned.swap_remove(index); }
+    if !records.walks.is_empty() {
+      records.settlements += 1;
+      let order = records.settlements;
+      records.settled.push((std::mem::take(&mut self.0), order));
+    }
+  }
+}
+
+/// A walk's hold on the records while it runs, taken before it lists anything: what settles from then on stays recorded until
+/// it ends.
+struct WalkRecords { began: u64 }
+
+impl WalkRecords {
+  fn begin() -> Self {
+    let mut records = transient_records();
+    let began = records.settlements;
+    records.walks.push(began);
+    Self { began }
+  }
+
+  /// What a walk of the scratch at `root` that could not list or measure `entry` met. When the entry is gone and the scratch's
+  /// own entry that is or holds it was one of the export's own at some time since this walk began, that entry settled while the
+  /// walk ran. When it is gone otherwise, it went missing, whatever it is called: the walk fails and names it. When it is not
+  /// gone, the walk fails as it is.
+  fn failure(&self, root: &Path, entry: &Path, error: String) -> ScratchWalk {
+    if !gone(entry) { return ScratchWalk::Failed(error); }
+    let relative = match entry.strip_prefix(root) {
+      Ok(relative) if !relative.as_os_str().is_empty() => relative,
+      _ => return ScratchWalk::Failed(error),
+    };
+    if relative.components().next().is_some_and(|first| self.owned(&root.join(first))) { return ScratchWalk::Settled(error); }
+    ScratchWalk::Failed(format!("export scratch entry '{}' went missing while it was measured: {error}", relative.display()))
+  }
+
+  /// The export owns the entry at `path` now, or it settled since this walk began.
+  fn owned(&self, path: &Path) -> bool {
+    let key = Supervisor::workspace_key(path);
+    let records = transient_records();
+    records.owned.contains(&key) || records.settled.iter().any(|(settled, order)| *settled == key && *order > self.began)
+  }
+}
+
+impl Drop for WalkRecords {
+  fn drop(&mut self) {
+    let mut records = transient_records();
+    if let Some(index) = records.walks.iter().position(|began| *began == self.began) { records.walks.swap_remove(index); }
+    let oldest = records.walks.iter().min().copied();
+    records.settled.retain(|(_, order)| oldest.is_some_and(|oldest| *order > oldest));
+  }
+}
+
+fn walk_scratch(path: &Path, exclude: &Path) -> Result<allocation::Inventory, ScratchWalk> {
+  let records = WalkRecords::begin();
+  let failure = |entry: &Path, error: String| records.failure(path, entry, error);
+  let volume = allocation::AllocationUnit::for_directory(path).map_err(ScratchWalk::Failed)?;
+  let mut allocated = allocation::usage(path).map_err(ScratchWalk::Failed)?.allocated;
+  let (mut bytes, mut entries) = (0u64, 0u64);
   let mut pending = vec![path.to_path_buf()];
-  let mut bytes = 0u64;
-  let mut allocated = allocation::usage(path)?.allocated;
-  let mut entries = 0usize;
   while let Some(directory) = pending.pop() {
-    for child in std::fs::read_dir(directory).map_err(|error| error.to_string())? {
+    let listing = std::fs::read_dir(&directory).map_err(|error| failure(&directory, error.to_string()))?;
+    for child in listing {
       entries += 1;
-      if entries > 16384 { return Err("export scratch entry budget exceeded".into()); }
-      let child = child.map_err(|error| error.to_string())?;
-      let kind = child.file_type().map_err(|error| error.to_string())?;
-      if kind.is_symlink() { return Err("export scratch cannot contain symbolic links".into()); }
+      if entries > 16384 { return Err(ScratchWalk::Failed("export scratch entry budget exceeded".into())); }
+      let child = child.map_err(|error| failure(&directory, error.to_string()))?;
+      let child_path = child.path();
+      #[cfg(test)]
+      scratch_walk_hook(&child_path);
+      let measure = |entry: &Path| allocation::usage(entry).map_err(|error| failure(entry, error));
+      let overflow = |message: &str| ScratchWalk::Failed(message.into());
+      let kind = child.file_type().map_err(|error| failure(&child_path, error.to_string()))?;
+      if kind.is_symlink() { return Err(ScratchWalk::Failed("export scratch cannot contain symbolic links".into())); }
       if kind.is_dir() {
-        allocated = allocated.checked_add(allocation::usage(&child.path())?.allocated).ok_or("scratch allocation size overflow")?;
-        pending.push(child.path());
+        allocated = allocated.checked_add(measure(&child_path)?.allocated).ok_or_else(|| overflow("scratch allocation size overflow"))?;
+        pending.push(child_path);
       }
-      else if kind.is_file() && child.path() != exclude {
-        let usage = allocation::usage(&child.path())?;
-        bytes = bytes.checked_add(usage.bytes).ok_or("scratch size overflow")?;
-        allocated = allocated.checked_add(usage.allocated).ok_or("scratch allocation size overflow")?;
+      else if kind.is_file() && child_path != exclude {
+        let usage = measure(&child_path)?;
+        bytes = bytes.checked_add(usage.bytes).ok_or_else(|| overflow("scratch size overflow"))?;
+        allocated = allocated.checked_add(usage.allocated).ok_or_else(|| overflow("scratch allocation size overflow"))?;
       }
     }
   }
-  Ok(allocation::Inventory { bytes, allocated, entries: entries as u64 + 1, volume })
+  Ok(allocation::Inventory { bytes, allocated, entries: entries + 1, volume })
+}
+
+/// Nothing is at `path` any more.
+fn gone(path: &Path) -> bool {
+  std::fs::symlink_metadata(path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// What a test runs inside every walk of a scratch, with each entry the walk has listed and is about to measure: a test holds a
+/// walk there to put another thread's work between the listing and the measuring. Each hook looks only at its own test's paths.
+#[cfg(test)]
+type ScratchWalkHook = Arc<dyn Fn(&Path) + Send + Sync>;
+#[cfg(test)]
+static SCRATCH_WALK_HOOKS: Mutex<Vec<(u64, ScratchWalkHook)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn scratch_walk_hook(listed: &Path) {
+  let hooks = SCRATCH_WALK_HOOKS.lock().unwrap_or_else(|error| error.into_inner()).iter().map(|(_, hook)| hook.clone()).collect::<Vec<_>>();
+  for hook in hooks { hook(listed); }
+}
+
+/// A walk hook, installed until the returned guard is dropped.
+#[cfg(test)]
+struct ScratchWalkHookGuard(u64);
+
+#[cfg(test)]
+impl ScratchWalkHookGuard {
+  fn install(hook: ScratchWalkHook) -> Self {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    SCRATCH_WALK_HOOKS.lock().unwrap_or_else(|error| error.into_inner()).push((id, hook));
+    Self(id)
+  }
+}
+
+#[cfg(test)]
+impl Drop for ScratchWalkHookGuard {
+  fn drop(&mut self) { SCRATCH_WALK_HOOKS.lock().unwrap_or_else(|error| error.into_inner()).retain(|(id, _)| *id != self.0); }
 }
 
 fn scratch_capture(spec: &JobSpec, stage_path: &str, final_step: bool) -> Result<Option<serde_json::Value>, String> {
@@ -1283,6 +1838,7 @@ impl Supervisor {
       notify,
       launch_id: format!("launch-{nanos:x}-{:x}", std::process::id()).into(),
       deliveries: Arc::default(),
+      set_aside: Arc::default(),
       infrastructure: Arc::default(),
       export_root: None,
       export_work_root: None,
@@ -1292,6 +1848,7 @@ impl Supervisor {
       copy_settled: Arc::default(),
       awake: None,
       verify_beat: VERIFY_BEAT,
+      fingerprints: Arc::default(),
       #[cfg(test)]
       initial_entry_hook: None,
     }
@@ -1304,6 +1861,8 @@ impl Supervisor {
     let _journal = lock_export_journal(journal)?;
     journal.ensure_exists()?;
     let mut loaded = HashMap::new();
+    let mut set_aside = HashMap::new();
+    let mut places = RecordedPlaces::default();
     let mut installed = 0u64;
     for entry in std::fs::read_dir(&root).map_err(|error| error.to_string())? {
       let entry = entry.map_err(|error| error.to_string())?;
@@ -1311,7 +1870,7 @@ impl Supervisor {
       if path.extension().and_then(|value| value.to_str()) != Some("json") { continue; }
       if !entry.file_type().map_err(|error| error.to_string())?.is_file() { return Err("export recovery receipt must be a regular file".into()); }
       let declared = std::fs::metadata(&path).map_err(|error| error.to_string())?.len();
-      if loaded.len() >= EXPORT_JOURNAL_ENTRY_LIMIT || declared > EXPORT_RECEIPT_LIMIT_BYTES || installed.saturating_add(declared) > EXPORT_JOURNAL_LIMIT_BYTES {
+      if loaded.len() + set_aside.len() >= EXPORT_JOURNAL_ENTRY_LIMIT || declared > EXPORT_RECEIPT_LIMIT_BYTES || installed.saturating_add(declared) > EXPORT_JOURNAL_LIMIT_BYTES {
         return Err("export journal exceeds the bounded loading budget".into());
       }
       let mut bytes = Vec::with_capacity(declared as usize + 1);
@@ -1325,17 +1884,76 @@ impl Supervisor {
         path.file_stem().and_then(|value| value.to_str()) != Some(delivery.id.as_str()) {
         return Err("unsupported or invalid export journal identity".into());
       }
-      journal.validate_delivery(&delivery)?;
-      loaded.insert(delivery.id.clone(), delivery);
+      // One export whose drive is not there now (a stick pulled out, a share that is gone) never stops the exports to other places.
+      // A finished one has nothing left that needs its drive, and stays with the finished ones.
+      let away = journal.infrastructure.recorded_away(&delivery, &mut places)?;
+      let records = if away && !delivery.followups_done { &mut set_aside } else { &mut loaded };
+      records.insert(delivery.id.clone(), delivery);
     }
+    if !set_aside.is_empty() { log::warn!("unfinished exports set aside until their drive is there at a start: {}", set_aside.len()); }
+    self.set_aside = Arc::new(set_aside);
     cleanup_receipt_temporaries(journal)?;
     check_journal_capacity(journal, None, 0, None)?;
+    // Before the work area is charged to the export budget, so what it removes is never counted.
+    let sweep = self.sweep_unused_render_folders(&root, &[&loaded, &*self.set_aside, &*deliveries]);
+    log::info!("unused render folders: removed {} ({} bytes), {} could not be removed{}", sweep.removed, sweep.bytes, sweep.failed,
+      if sweep.skipped { "; none more while a job or an export copy runs" } else { "" });
     self.account_payload_workspace(&loaded)?;
     *deliveries = loaded;
     drop(_journal);
     drop(deliveries);
     self.export_root = Some(root);
     Ok(self)
+  }
+
+  /// Removes what exports left in the export work area that the app can no longer use (art-daddy/backlog#861): a crashed export
+  /// can leave gigabytes there that nothing shows and nothing else removes. A folder goes only when every rule holds: it is a
+  /// folder directly inside the work area (itself no link) and its name starts `render-`; neither it nor anything in it is a
+  /// link, a junction or another reparse point (each read without following it); no file in the export journal names it, in
+  /// any state; no job and no export copy is running; and nothing in it has changed for `UNUSED_RENDER_FOLDER_AGE`. Start-up
+  /// runs it once, holding the journal, and reads at most `UNUSED_RENDER_FOLDER_ENTRIES` entries. A folder that cannot be
+  /// removed is counted and left for the next start-up, and the sweep goes on; nothing here fails start-up.
+  fn sweep_unused_render_folders(&self, journal: &Path, records: &[&HashMap<String, ExportDelivery>]) -> RenderSweep {
+    let mut sweep = RenderSweep::default();
+    let busy = || !self.copying.lock().unwrap_or_else(|error| error.into_inner()).is_empty() ||
+      self.lock().jobs.values().any(|job| job.state != JobState::Exited);
+    if busy() { sweep.skipped = true; return sweep; }
+    let Ok(arena) = self.infrastructure.scratch_arena() else { return sweep };
+    if !plain_directory(arena) || !arena.parent().is_some_and(plain_directory) { return sweep; }
+    let Ok(listing) = std::fs::read_dir(arena) else { return sweep };
+    // In name order, so that the order a filesystem lists in does not decide what a start-up does (in a work area of up to 4096
+    // entries: past that, the first 4096 listed are the ones looked at).
+    let mut names = listing.take(4096).filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+      .filter(|name| name.starts_with("render-")).collect::<Vec<_>>();
+    names.sort();
+    let mut journal_names = None;
+    let mut budget = UNUSED_RENDER_FOLDER_ENTRIES;
+    let now = SystemTime::now();
+    for name in names {
+      let folder = arena.join(&name);
+      if !plain_directory(&folder) { continue; }
+      let Some(named) = journal_names.get_or_insert_with(|| JournalNames::read(journal, records)) else { return sweep };
+      if named.names(&folder) { continue; }
+      let Some((newest, bytes)) = unused_folder_contents(&folder, &mut budget) else {
+        if budget == 0 { break; }
+        continue;
+      };
+      if !now.duration_since(newest).is_ok_and(|age| age >= UNUSED_RENDER_FOLDER_AGE) { continue; }
+      if busy() { sweep.skipped = true; return sweep; }
+      if !plain_directory(&folder) { continue; }
+      match std::fs::remove_dir_all(&folder) {
+        Ok(()) => {
+          sweep.removed += 1;
+          sweep.bytes = sweep.bytes.saturating_add(bytes);
+          self.workspace.release_root(&Self::workspace_key(&folder));
+        }
+        Err(error) => {
+          sweep.failed += 1;
+          log::warn!("an unused render folder could not be removed: {error}");
+        }
+      }
+    }
+    sweep
   }
 
   pub fn with_export_work_root(mut self, root: PathBuf) -> Result<Self, String> {
@@ -1390,16 +2008,24 @@ impl Supervisor {
       let mut allocated = 0u64;
       let mut count = 0u64;
       for path in std::iter::once(Path::new(&delivery.stage_path)).chain(delivery.copy_scratch_path()?) {
-        match std::fs::metadata(path) {
+        match ask_disk(path, Path::metadata) {
           Ok(metadata) if metadata.is_file() => {
-            let usage = allocation::usage(path)?;
+            #[cfg(test)]
+            scratch_walk_hook(path);
+            // An export file removed between the two looks (a copy's pending output, removed when the copy fails or is cancelled,
+            // outside the lock this runs under): absent here, as the branch below takes a file that is not there.
+            let usage = match allocation::usage(path) {
+              Ok(usage) => usage,
+              Err(_) if gone(path) => continue,
+              Err(error) => return Err(error),
+            };
             bytes = bytes.checked_add(usage.bytes).ok_or("export staging size overflow")?;
             allocated = allocated.checked_add(usage.allocated).ok_or("export staging allocation size overflow")?;
             count += 1;
           }
           Ok(_) => return Err("export stage is not a regular file".into()),
-          Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-          Err(error) => return Err(error.to_string()),
+          // Not there, or on a drive that does not answer now: nothing to charge, and no reason to refuse another export.
+          Err(_) => {}
         }
       }
       if count > 0 {
@@ -1419,6 +2045,9 @@ impl Supervisor {
       let kind = entry.file_type().map_err(|error| error.to_string())?;
       if !kind.is_dir() || kind.is_symlink() { return Err("export workspace contains an unowned filesystem entry".into()); }
       let key = Self::workspace_key(&entry.path());
+      // What an export set aside left here waits for its drive, maybe for ever, and takes no space from the others.
+      if self.set_aside.values().filter_map(|delivery| delivery.render_scratch.as_ref())
+        .any(|scratch| Self::workspace_key(Path::new(&scratch.path)) == key) { continue; }
       let held = entries.values().filter_map(|delivery| delivery.render_scratch.as_ref())
         .find(|scratch| Self::workspace_key(Path::new(&scratch.path)) == key).map(|scratch| scratch.reserved_bytes).unwrap_or(0);
       let held_entries = entries.values().filter_map(|delivery| delivery.render_scratch.as_ref())
@@ -1430,9 +2059,18 @@ impl Supervisor {
   }
 
   fn claim_export_output(&self, id: &str) -> Result<workspace::OutputClaim, String> {
-    let path = self.deliveries.lock().map_err(|error| error.to_string())?.get(id)
-      .ok_or("output capacity has no admitted delivery")?.stage_path.clone();
-    self.workspace.claim_output(&Self::workspace_key(Path::new(&path)), &|| {
+    // A later step claims under the root its export already holds: once the drive has gone, the stage path may resolve
+    // elsewhere, and the step would wait for that claim for ever (backlog#1120).
+    let held = self.lock().jobs.get(id).and_then(|job| job.output_root.clone());
+    let root = match held {
+      Some(root) => root,
+      None => {
+        let path = self.deliveries.lock().map_err(|error| error.to_string())?.get(id)
+          .ok_or("output capacity has no admitted delivery")?.stage_path.clone();
+        Self::workspace_key(Path::new(&path))
+      }
+    };
+    self.workspace.claim_output(&root, &|| {
       let entries = self.deliveries.lock().map_err(|error| error.to_string())?;
       let entry = entries.get(id).ok_or("output intent vanished while waiting for temporary capacity")?;
       self.journal()?.validate_delivery(entry)?;
@@ -1447,9 +2085,41 @@ impl Supervisor {
     })
   }
 
-  fn finish_output_claim(&self, id: &str) {
-    if let Some(delivery) = self.deliveries.lock().unwrap_or_else(|error| error.into_inner()).get(id) {
-      self.workspace.finish_output_claim(&Self::workspace_key(Path::new(&delivery.stage_path)));
+  /// Keeps `claim` for the job's processes; `finish` lets it go under the root it was taken under, since the stage path of a
+  /// destination whose drive has gone may no longer resolve to it (backlog#1120).
+  fn retain_output_claim(&self, id: &str, claim: workspace::OutputClaim) {
+    if let Some(job) = self.lock().jobs.get_mut(id) { job.output_root = Some(claim.retain()); }
+  }
+
+  /// An ended export's render left its parts in the scratch: they go now. The next export's final file gets its limit once, when
+  /// it starts (`Workspace::reserve_output`), and would be held to what these parts take though nothing reads them again. What
+  /// admission found there stays (the staged inputs): the last check of the sources reads it (`verify_delivery`), and so does a
+  /// run after a restart (`recover_exports`). The folder goes with the export's follow-ups (`complete_delivery`) and takes what
+  /// could not be removed here; that stays counted until then.
+  fn release_render_parts(&self, delivery: &ExportDelivery) {
+    let Some(scratch) = delivery.render_scratch.as_ref().filter(|scratch| scratch.ready) else { return };
+    let given = format!("{}/", export_path_key(Path::new(&scratch.path)));
+    let admitted = scratch.files.iter().map(|(name, _)| export_path_key(Path::new(name)))
+      .chain(delivery.sources.iter().filter_map(|(path, _)| export_path_key(Path::new(path)).strip_prefix(&given).map(str::to_string)))
+      .filter_map(|path| path.split('/').next().map(str::to_string)).collect::<HashSet<_>>();
+    let mut left = Vec::new();
+    let settled = (|| -> Result<(), String> {
+      delivery.validate_initial_ownership()?;
+      let folder = self.infrastructure.owned_scratch(delivery)?;
+      for entry in std::fs::read_dir(&folder).map_err(|error| error.to_string())? {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let (name, path) = (entry.file_name(), entry.path());
+        if admitted.contains(&export_path_key(Path::new(&name))) { continue; }
+        let removed = std::fs::symlink_metadata(&path)
+          .and_then(|metadata| if metadata.is_dir() { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) });
+        if let Err(error) = removed { left.push(format!("{}: {error}", name.to_string_lossy())); }
+      }
+      self.workspace.settle_root(&Self::workspace_key(&folder), measured_scratch_usage(&folder, Path::new(""))?,
+        scratch.reserved_bytes, scratch.reserved_entries)
+    })();
+    if let Err(error) = settled { left.push(error); }
+    if !left.is_empty() {
+      log::warn!("export {}: what its render left could not all be removed, and stays counted: {}", delivery.id, left.join("; "));
     }
   }
 
@@ -1722,10 +2392,10 @@ impl Supervisor {
     if destination_key(&stage_path) == destination_key(&dest_path) { return Err("staging aliases the destination".into()); }
     let mut deliveries = self.deliveries.lock().map_err(|error| error.to_string())?;
     if deliveries.len() >= EXPORT_JOURNAL_ENTRY_LIMIT { return Err("export recovery-intent budget is full; finish pending follow-ups before exporting".into()); }
-    if deliveries.values().any(|entry| destination_key(&entry.dest_path) == destination_key(&dest_path) && entry.state != "published" && entry.state != "cancelled" && entry.state != "failed") {
+    if deliveries.values().chain(self.set_aside.values()).any(|entry| destination_key(&entry.dest_path) == destination_key(&dest_path) && entry.state != "published" && entry.state != "cancelled" && entry.state != "failed") {
       return Err("export destination is already reserved".into());
     }
-    if deliveries.contains_key(&id) { return Err("export intent already exists".into()); }
+    if deliveries.contains_key(&id) || self.set_aside.contains_key(&id) { return Err("export intent already exists".into()); }
     let sources = match &source {
       DeliverySource::Render { paths } => {
         if paths.len() > 16384 { return Err("export dependency count exceeds admission budget".into()); }
@@ -1796,8 +2466,11 @@ impl Supervisor {
     let check = || delivery.check_execution_clock(now_ms());
     check()?;
     self.require_completed_producer(&delivery)?;
+    // The last check before the file is published compares every source's content with admission's and never trusts a stamp
+    // (fingerprints.rs): a write that leaves a file's size and dates as they were (on Windows, any write through a memory-mapped
+    // view) is caught here, so a file that mixes old and new pictures is never published. Nothing read here is remembered.
     for (path, expected) in &delivery.sources {
-      let actual = artifact_identity_checked(Path::new(path), &check)?;
+      let actual = self.spawner.dependency_identity(Path::new(path), &check)?;
       if actual.sha256 != expected.sha256 || actual.size != expected.size { return Err("export dependency changed during rendering".into()); }
     }
     let mut next = delivery.clone();
@@ -1957,6 +2630,15 @@ impl Supervisor {
     let target_file = if canonical.is_file() {
       Some(same_file::Handle::from_path(&canonical).map_err(|error| error.to_string())?)
     } else { None };
+    // An export set aside keeps its file's place. By name only: this runs at every file the app changes, and a network drive that is
+    // gone answers only after seconds.
+    for delivery in self.set_aside.values().filter(|delivery| matches!(delivery.state.as_str(), "prepared" | "verified" | "publishing")) {
+      for held in [&delivery.stage_path, &delivery.dest_path] {
+        let held = key(Path::new(held));
+        if held == target || held.starts_with(&prefix) { return Err("path is leased by an active export".into()); }
+      }
+    }
+    let mut places = RecordedPlaces::default();
     let state = self.lock();
     for delivery in deliveries {
       let running = state.jobs.get(&delivery.id).is_some_and(|job| job.state != JobState::Exited);
@@ -1974,16 +2656,16 @@ impl Supervisor {
         .chain(staged.iter().map(String::as_str)).chain(delivery.copy_scratch.as_deref())
         .chain(stage_owned.then_some(delivery.stage_path.as_str()))
         .chain((stage_owned && destination_owner != Some(delivery.id.as_str())).then_some(delivery.dest_path.as_str())) {
-        let dependency = dependency_path(Path::new(dependency))?;
-        if let Some(target_file) = &target_file {
-          match same_file::Handle::from_path(&dependency) {
+        let dependency = places.place(Path::new(dependency))?;
+        if let Some(target_file) = target_file.as_ref().filter(|_| !dependency.away) {
+          match same_file::Handle::from_path(&dependency.path) {
             Ok(source_file) if *target_file == source_file => return Err("file is leased by an active export through another path".into()),
             Ok(_) => continue,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.to_string()),
+            // Not there, or kept from us just now, and so not the file opened above: its name decides.
+            Err(_) => {}
           }
         }
-        let dependency = key(&dependency);
+        let dependency = key(&dependency.path);
         if dependency == target || dependency.starts_with(&prefix) { return Err("path is leased by an active export".into()); }
       }
       if let Some(cwd) = delivery.render_scratch.as_ref().map(|scratch| &scratch.path)
@@ -2015,6 +2697,15 @@ impl Supervisor {
     Ok(true)
   }
 
+  /// The bundled worker's fingerprint: read and hashed once per launch, and again only when its file's stamp moved
+  /// (fingerprints.rs). A spawner with no file of its own is asked every time.
+  fn worker_identity(&self, program: &str) -> Result<ArtifactIdentity, String> {
+    match self.spawner.worker_file(program) {
+      Some(file) => self.fingerprints.worker(&file, || self.spawner.identity(program)),
+      None => self.spawner.identity(program),
+    }
+  }
+
   fn retain_render_job(&self, spec: &JobSpec) -> Result<(), String> {
     // Export work: it hashes every source before the job can start. The claim comes first so it is dropped after the lock below.
     let export_work = spec.lane == EXPORT_LANE || spec.meta.get("kind").and_then(|value| value.as_str()) == Some("export");
@@ -2029,6 +2720,9 @@ impl Supervisor {
     if spec.program != "ffmpeg" { return Err("export intent requires the admitted render backend".into()); }
     if spec.lane != EXPORT_LANE { return Err("admitted render work must use the shared export lane".into()); }
     let delivery = self.record_execution_clock(current, false)?;
+    // Leave to remember what the reads below fingerprint, taken under this lock while the export is still prepared: a read
+    // that ends after the export is retired is not remembered (fingerprints.rs).
+    let lease = self.fingerprints.open(&entries, &spec.id);
     drop(entries);
     self.validate_render_scratch(&delivery, spec.cwd.as_deref())?;
     let before = serde_json::to_vec(&delivery).map_err(|error| error.to_string())?;
@@ -2051,7 +2745,7 @@ impl Supervisor {
       Ok(())
     };
     check()?;
-    let worker = self.spawner.identity(&spec.program)?;
+    let worker = self.worker_identity(&spec.program)?;
     check()?;
     let mut paths = Vec::new();
     if let DeliverySource::Render { paths: declared } = &delivery.source { paths.extend(declared.iter().cloned()); }
@@ -2074,7 +2768,10 @@ impl Supervisor {
     let first_binding = next.render_job.is_none();
     let command_sha256 = format!("{:x}", Sha256::digest(serde_json::to_vec(spec).map_err(|error| error.to_string())?));
     if first_binding {
-      next.sources = paths.into_iter().map(|path| self.spawner.dependency_identity(Path::new(&path), &check)
+      // The one full read of each source before the encode (fingerprints.rs): the checks up to the encode read its stamp, and
+      // the final verification reads it in full again.
+      next.sources = paths.into_iter().map(|path| self.fingerprints
+        .hash_source(&lease, Path::new(&path), || self.spawner.dependency_identity(Path::new(&path), &check))
         .map(|identity| (path, identity))).collect::<Result<Vec<_>, _>>()?;
       next.render_job = Some(spec.clone());
       next.command_sha256 = Some(command_sha256);
@@ -2086,7 +2783,11 @@ impl Supervisor {
         return Err("export worker identity changed; recovery refused".into());
       }
       for (path, expected) in &next.sources {
-        let actual = self.spawner.dependency_identity(Path::new(path), &check)?;
+        // Unchanged since this launch hashed it for this export: its stamp says so. Otherwise (a write, another file in its
+        // place, or a launch that never hashed it: a recovery) it is read and hashed in full again.
+        if self.fingerprints.source_unchanged(&spec.id, Path::new(path), expected) { check()?; continue; }
+        let actual = self.fingerprints
+          .hash_source(&lease, Path::new(path), || self.spawner.dependency_identity(Path::new(path), &check))?;
         if actual.sha256 != expected.sha256 || actual.size != expected.size { return Err("export source changed; recovery refused".into()); }
       }
     }
@@ -2107,6 +2808,10 @@ impl Supervisor {
   }
 
   pub fn recover_exports(&self) -> Vec<(String, String)> {
+    // First, before any export runs again: what a dead launch's exports left is still in their folders, and counted.
+    for delivery in self.deliveries.lock().unwrap_or_else(|error| error.into_inner()).values() {
+      if !self.lock().jobs.get(&delivery.id).is_some_and(|job| job.state != JobState::Exited) { self.release_render_parts(delivery); }
+    }
     let mut failures = Vec::new();
     let recoverable = self.delivery_list();
     for delivery in recoverable {
@@ -2190,7 +2895,8 @@ impl Supervisor {
     state.order.push(spec.id.clone());
     state.jobs.insert(spec.id.clone(), Job { spec, state: JobState::Exited, pid: None, step: 0, code: Some(0),
       kill_requested: false, committed: false, stdout: String::new(), stderr_head: String::new(), stderr_elided: 0,
-      stderr: String::new(), queued_at, started_at: None, ended_at: Some(now_ms()) });
+      stderr: String::new(), queued_at, started_at: None, ended_at: Some(now_ms()), parallel_plan: None, parallel: None,
+      told: HashMap::new(), failed_step: None, output_root: None });
   }
 
   fn restore_delivery_view(&self, delivery: &ExportDelivery) {
@@ -2238,7 +2944,8 @@ impl Supervisor {
       if !state.jobs.contains_key(&delivery.id) { state.order.push(delivery.id.clone()); }
       state.jobs.insert(delivery.id.clone(), Job { spec, state: phase, pid: None, step: 0, code: None,
         kill_requested: false, committed: false, stdout: String::new(), stderr_head: String::new(), stderr_elided: 0,
-        stderr: String::new(), queued_at: delivery.created_at, started_at: (phase == JobState::Running).then(now_ms), ended_at: None });
+        stderr: String::new(), queued_at: delivery.created_at, started_at: (phase == JobState::Running).then(now_ms), ended_at: None,
+        parallel_plan: None, parallel: None, told: HashMap::new(), failed_step: None, output_root: None });
       state.jobs[&delivery.id].view()
     };
     Ok(view)
@@ -2274,6 +2981,9 @@ impl Supervisor {
       return Err("running export dependencies cannot be released".into());
     }
     if !["published", "cancelled", "failed"].contains(&entry.state.as_str()) { return Err("active export cannot be retired".into()); }
+    // Under this lock, and with the export past every check: what it fingerprinted is dropped, and a read of its sources still
+    // running (admission reads outside this lock, before the export has a job) remembers nothing (fingerprints.rs).
+    self.fingerprints.forget(id);
     if let Some(scratch) = &entry.render_scratch {
       ExportDelivery::check_unconfirmed_cleanup(Path::new(&scratch.path), scratch.ownership)?;
       if self.export_work_root.is_none() { return Err("render work root is unavailable for cleanup".into()); }
@@ -2325,14 +3035,26 @@ impl Supervisor {
   }
 
   pub fn copy_delivery(&self, id: &str) -> Result<(), String> {
-    self.copy_delivery_after_sync(id, || Ok(()))
+    self.copy_delivery_after_sync(id, || Ok(()), |_| {})
   }
 
-  fn copy_delivery_after_sync(&self, id: &str, before_completion_record: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+  /// Wakes the pages waiting for a copy to settle. Their wait reads the copy set and the job's state under the copy set's lock,
+  /// so the wake takes that lock: a page that has read "still running" is then either already waiting or not yet past its
+  /// read, and cannot miss the wake (art-daddy/backlog#981).
+  fn wake_copy_joiners(&self) {
+    let _copying = self.copying.lock().unwrap_or_else(|error| error.into_inner());
+    self.copy_settled.notify_all();
+  }
+
+  fn copy_delivery_after_sync(&self, id: &str, before_completion_record: impl FnOnce() -> Result<(), String>,
+    at: impl Fn(CopyStep)) -> Result<(), String> {
     let pending = self.deliveries.lock().map_err(|error| error.to_string())?.get(id)
       .is_some_and(|entry| matches!(entry.source, DeliverySource::Copy { .. }) && entry.state == "prepared" && !entry.producer_complete);
-    let _capacity = if pending { Some(self.claim_export_output(id)?) } else { None };
-    let (delivery, view) = {
+    // Asked before the copy's state is read again under its lock, so the copy may have completed or ended meanwhile: the claim's
+    // refusal then belongs to a page that would produce it, and a page that joins or finds it settled gets its outcome
+    // (art-daddy/backlog#981).
+    let capacity = pending.then(|| { at(CopyStep::FoundPending); self.claim_export_output(id) });
+    let (delivery, view, _capacity) = {
       let mut entries = self.deliveries.lock().map_err(|error| error.to_string())?;
       self.account_workspace(&entries)?;
       let entry = entries.get_mut(id).ok_or("unknown copy intent")?;
@@ -2342,6 +3064,7 @@ impl Supervisor {
       if copying.contains(id) || self.lock().jobs.get(id).is_some_and(|job| job.state == JobState::Running) {
         drop(entries);
         while copying.contains(id) || self.lock().jobs.get(id).is_some_and(|job| job.state == JobState::Running) {
+          at(CopyStep::Waiting);
           copying = self.copy_settled.wait(copying).map_err(|error| error.to_string())?;
         }
         drop(copying);
@@ -2352,17 +3075,19 @@ impl Supervisor {
       }
       if entry.producer_complete { drop(copying); return self.require_completed_producer(entry); }
       if entry.state != "prepared" { return Err("copy intent was already settled".into()); }
+      // This page produces the copy, so it must hold the output claim it asked for; a copy found pending only now (its entry
+      // made again under the same id since the first read) has none and is started again rather than produced without it.
+      let capacity = capacity.ok_or("copy intent changed while this copy was starting; start it again")??;
       self.record_execution_clock(entry, false)?;
       copying.insert(id.to_string());
-      (entry.clone(), self.retain_copy_job(entry, JobState::Running)?)
+      (entry.clone(), self.retain_copy_job(entry, JobState::Running)?, capacity)
     };
     struct CopyGuard<'a>(&'a Supervisor, String);
     impl Drop for CopyGuard<'_> {
       fn drop(&mut self) {
         self.0.copying.lock().unwrap_or_else(|error| error.into_inner()).remove(&self.1);
         self.0.finish_copy_job(&self.1);
-        self.0.finish_output_claim(&self.1);
-        self.0.copy_settled.notify_all();
+        self.0.wake_copy_joiners();
       }
     }
     let _guard = CopyGuard(self, id.to_string());
@@ -2487,6 +3212,8 @@ impl Supervisor {
     if spec.id.is_empty() || spec.lane.is_empty() {
       return Err("a job needs an id and a lane".into());
     }
+    // Refused before anything is bound or queued: steps at once the supervisor cannot run (jobs/parallel.rs).
+    let parallel_plan = parallel::parallel_plan(&spec)?;
     self.retain_render_job(&spec)?;
     self.transition_execution_clock(&spec.id, true)?;
     let lane = spec.lane.clone();
@@ -2513,6 +3240,11 @@ impl Supervisor {
         queued_at: now_ms(),
         started_at: None,
         ended_at: None,
+        parallel_plan,
+        parallel: None,
+        told: HashMap::new(),
+        failed_step: None,
+        output_root: None,
       };
       let view = job.view();
       st.order.push(job.spec.id.clone());
@@ -2557,6 +3289,8 @@ impl Supervisor {
       self.finish(&spec.id, step, None, None);
       return;
     }
+    // Steps that run at once begin here, when the job asks for them (jobs/parallel.rs); otherwise one step at a time.
+    if self.begin_parallel(job_id, step) { return; }
     let dependency_spec = spec.clone();
     if !spec.steps.is_empty() {
       (self.notify)(Notice::Stdout {
@@ -2574,70 +3308,18 @@ impl Supervisor {
       self.finish(&spec.id, step, None, None);
       return;
     }
-    let admitted_render = self.deliveries.lock().unwrap_or_else(|error| error.into_inner()).get(&spec.id)
-      .is_some_and(|delivery| matches!(delivery.source, DeliverySource::Render { .. }));
-    let output_claim = if admitted_render {
-      match self.transition_execution_clock(&spec.id, true).and_then(|_| self.claim_export_output(&spec.id)) {
-        Ok(claim) => Some(claim),
-        Err(error) => { self.finish(&spec.id, step, Some(-1), Some(error)); return; }
-      }
-    } else { None };
-    if let Err(error) = self.retain_render_job(&dependency_spec) {
+    let mut output_claim = None;
+    let admitted = self.admit_step(&mut spec, &dependency_spec, step, &mut output_claim);
+    // The job holds its output claim from here, not this frame: `finish` lets it go and may start the lane's next export,
+    // which waits for it, before it returns here.
+    if let Some(output_claim) = output_claim { self.retain_output_claim(&spec.id, output_claim); }
+    if let Err(error) = admitted {
       self.finish(&spec.id, step, Some(-1), Some(error));
       return;
-    }
-    let delivery = self.deliveries.lock().unwrap_or_else(|error| error.into_inner()).get(&spec.id).cloned();
-    // An export is given no execution deadline: nothing stops it for the time it has run (the owner, 2 Dec 2026). Every
-    // other ffmpeg job keeps the one below.
-    let exporting = delivery.is_some();
-    if let Some(delivery) = delivery {
-      if let Err(error) = delivery.check_execution_clock(now_ms()) {
-        self.finish(&spec.id, step, Some(-1), Some(error)); return;
-      }
-      if matches!(&delivery.source, DeliverySource::Render { .. }) {
-        if let (Some(cwd), Some(work_root)) = (&spec.cwd, &self.export_work_root) {
-          let valid = Path::new(cwd).canonicalize().ok().zip(work_root.canonicalize().ok())
-            .is_some_and(|(scratch, work)| scratch.starts_with(&work) && scratch != work);
-          if !valid { self.finish(&spec.id, step, Some(-1), Some("export scratch is outside its owned work root".into())); return; }
-        }
-        if is_streamed(&spec) {
-          spec.meta["_native_final_stage"] = serde_json::json!(delivery.stage_path);
-          for (index, args) in std::iter::once(&spec.args).chain(spec.steps.iter()).enumerate() {
-            let mut command = spec.clone();
-            command.args = args.clone();
-            command.steps.clear();
-            if let Err(error) = scratch_capture(&command, &delivery.stage_path, index == spec.steps.len()) {
-              self.finish(&spec.id, step, Some(-1), Some(error)); return;
-            }
-          }
-          let audio = match stream::audio_producer(&spec) {
-            Ok(audio) => audio,
-            Err(error) => { self.finish(&spec.id, step, Some(-1), Some(error)); return; }
-          };
-          if let Some(audio) = audio {
-            let mut command = spec.clone();
-            command.args = audio.args;
-            command.steps.clear();
-            if let Err(error) = scratch_capture(&command, &delivery.stage_path, false) {
-              self.finish(&spec.id, step, Some(-1), Some(error)); return;
-            }
-          }
-        } else {
-          match scratch_capture(&spec, &delivery.stage_path, step == dependency_spec.steps.len()) {
-            Ok(Some(capture)) => { spec.meta["_native_scratch_capture"] = capture; }
-            Ok(None) => { spec.meta["_native_final_stage"] = serde_json::json!(delivery.stage_path); }
-            Err(error) => { self.finish(&spec.id, step, Some(-1), Some(error)); return; }
-          }
-        }
-      }
-    }
-    if spec.program == "ffmpeg" && !exporting && spec.meta.get("_native_execution_deadline").is_none() {
-      spec.meta["_native_execution_deadline"] = serde_json::json!(now_ms().saturating_add(EXPORT_EXECUTION_LIMIT_MS));
     }
     let me = self.clone();
     let id = spec.id.clone();
     let on_event: Arc<dyn Fn(ProcEvent) + Send + Sync> = Arc::new(move |ev| me.on_event(&id, step, ev));
-    if let Some(output_claim) = output_claim { output_claim.retain(); }
     let started = if is_streamed(&spec) {
       let owner = self.clone();
       let retained = dependency_spec;
@@ -2671,6 +3353,58 @@ impl Supervisor {
     }
   }
 
+  /// What a step must pass before its process starts, on its own or beside others (jobs/parallel.rs): its export's output claim,
+  /// the check of its sources and worker against what admission fingerprinted (`retain_render_job`, #162), the export's clock
+  /// and scratch, and the native contract of its output. `output_claim` gets the claim as soon as it is taken, also for a step
+  /// refused after that: the caller has the job keep it (`retain_output_claim`) before anything else, and `finish` lets it go.
+  fn admit_step(&self, spec: &mut JobSpec, dependency_spec: &JobSpec, step: usize,
+    output_claim: &mut Option<workspace::OutputClaim>) -> Result<(), String> {
+    let admitted_render = self.deliveries.lock().unwrap_or_else(|error| error.into_inner()).get(&spec.id)
+      .is_some_and(|delivery| matches!(delivery.source, DeliverySource::Render { .. }));
+    if admitted_render {
+      *output_claim = Some(self.transition_execution_clock(&spec.id, true).and_then(|_| self.claim_export_output(&spec.id))?);
+    }
+    self.retain_render_job(dependency_spec)?;
+    let delivery = self.deliveries.lock().unwrap_or_else(|error| error.into_inner()).get(&spec.id).cloned();
+    // An export is given no execution deadline: nothing stops it for the time it has run (the owner, 2 Dec 2026). Every
+    // other ffmpeg job keeps the one below.
+    let exporting = delivery.is_some();
+    if let Some(delivery) = delivery {
+      delivery.check_execution_clock(now_ms())?;
+      if matches!(&delivery.source, DeliverySource::Render { .. }) {
+        if let (Some(cwd), Some(work_root)) = (&spec.cwd, &self.export_work_root) {
+          let valid = Path::new(cwd).canonicalize().ok().zip(work_root.canonicalize().ok())
+            .is_some_and(|(scratch, work)| scratch.starts_with(&work) && scratch != work);
+          if !valid { return Err("export scratch is outside its owned work root".into()); }
+        }
+        if is_streamed(spec) {
+          spec.meta["_native_final_stage"] = serde_json::json!(delivery.stage_path);
+          for (index, args) in std::iter::once(&spec.args).chain(spec.steps.iter()).enumerate() {
+            let mut command = spec.clone();
+            command.args = args.clone();
+            command.steps.clear();
+            scratch_capture(&command, &delivery.stage_path, index == spec.steps.len())?;
+          }
+          if let Some(audio) = stream::audio_producer(spec)? {
+            let mut command = spec.clone();
+            command.args = audio.args;
+            command.steps.clear();
+            scratch_capture(&command, &delivery.stage_path, false)?;
+          }
+        } else {
+          match scratch_capture(spec, &delivery.stage_path, step == dependency_spec.steps.len())? {
+            Some(capture) => { spec.meta["_native_scratch_capture"] = capture; }
+            None => { spec.meta["_native_final_stage"] = serde_json::json!(delivery.stage_path); }
+          }
+        }
+      }
+    }
+    if spec.program == "ffmpeg" && !exporting && spec.meta.get("_native_execution_deadline").is_none() {
+      spec.meta["_native_execution_deadline"] = serde_json::json!(now_ms().saturating_add(EXPORT_EXECUTION_LIMIT_MS));
+    }
+    Ok(())
+  }
+
   fn on_event(&self, id: &str, step: usize, ev: ProcEvent) {
     match ev {
       ProcEvent::Stdout(chunk) => {
@@ -2690,7 +3424,7 @@ impl Supervisor {
       ProcEvent::Stderr(chunk) => {
         if let Some(job) = self.lock().jobs.get_mut(id) {
           if job.state == JobState::Running && job.step == step {
-            push_stderr(job, &chunk);
+            push_step_stderr(job, step, &chunk);
           }
         }
       }
@@ -2699,7 +3433,7 @@ impl Supervisor {
   }
 
   fn finish(&self, id: &str, step: usize, mut code: Option<i32>, mut error: Option<String>) {
-    let (lane, view) = {
+    let (lane, view, output_root) = {
       let mut deliveries = self.deliveries.lock().unwrap_or_else(|error| error.into_inner());
       let mut st = self.lock();
       let Some(job) = st.jobs.get_mut(id) else { return };
@@ -2710,6 +3444,7 @@ impl Supervisor {
         job.step += 1;
         job.pid = None;
         job.stdout.clear();
+        job.told.remove(&step);
         drop(st);
         drop(deliveries);
         self.start_step(id);
@@ -2735,23 +3470,35 @@ impl Supervisor {
       job.state = JobState::Exited;
       job.code = code;
       job.ended_at = Some(now_ms());
-      if let Some(e) = error {
+      let rendered = deliveries.get(id).is_some_and(|delivery| matches!(delivery.source, DeliverySource::Render { .. }));
+      // The step an export's render failed on is the one this ends on: its evidence alone is what the page reads a failure of
+      // the graphics chip from (`JobView::failed_step_stderr`); the job's whole output stays for the report.
+      let failed_render = rendered && (code != Some(0) || error.is_some()) && !job.kill_requested;
+      if failed_render {
+        end_with_own_words(job, step, error.as_deref());
+      } else if let Some(e) = error {
         push_stderr(job, &e);
       }
       if !job.spec.steps.is_empty() && code != Some(0) && !job.kill_requested {
         let failure = format!("\nrender step {} of {} failed\n", step + 1, job.spec.steps.len() + 1);
-        push_stderr(job, &failure);
+        if failed_render { tell_step(job, step, &failure); } else { push_stderr(job, &failure); }
       }
+      if failed_render { job.failed_step = Some(job.told.remove(&step).map(|own| own.text()).unwrap_or_default()); }
+      job.told.clear();
       let lane = job.spec.lane.clone();
       let view = job.view();
+      let output_root = job.output_root.take();
       if let Some(l) = st.lanes.get_mut(&lane) {
         if l.running.as_deref() == Some(id) {
           l.running = None;
         }
       }
-      (lane, view)
+      // Before the claim goes and the lane moves on: the next export's limit is fixed once, by what is counted at that moment.
+      drop(st);
+      if let Some(delivery) = deliveries.get(id) { self.release_render_parts(delivery); }
+      (lane, view, output_root)
     };
-    self.finish_output_claim(id);
+    if let Some(root) = output_root { self.workspace.finish_output_claim(&root); }
     (self.notify)(Notice::Changed(view));
     self.pump(&lane);
   }
@@ -2765,7 +3512,7 @@ impl Supervisor {
     enum Act {
       Nothing,
       Dequeued(JobView),
-      Running(Option<u32>),
+      Running(Vec<u32>),
     }
     let act = {
       let mut st = self.lock();
@@ -2785,7 +3532,8 @@ impl Supervisor {
         Some(JobState::Running) => {
           let job = st.jobs.get_mut(id).expect("present");
           job.kill_requested = true;
-          Act::Running(job.pid)
+          // Its one step's process, or the process of each of its steps that run at once (jobs/parallel.rs).
+          Act::Running(job.parallel.as_ref().map_or_else(|| job.pid.into_iter().collect(), parallel::ParallelRun::pids))
         }
         _ => Act::Nothing,
       }
@@ -2796,9 +3544,9 @@ impl Supervisor {
         (self.notify)(Notice::Changed(view));
         true
       }
-      Act::Running(pid) => {
+      Act::Running(pids) => {
         // No pid yet: `pump` kills it the moment it has one.
-        if let Some(pid) = pid {
+        for pid in pids {
           self.spawner.kill(id, pid);
         }
         true
@@ -2906,6 +3654,10 @@ impl<R: Runtime> Spawner for ShellSpawner<R> {
     let command: std::process::Command = self.app.shell().sidecar(file).map_err(|error| error.to_string())?.into();
     artifact_identity(Path::new(command.get_program()))
   }
+  fn worker_file(&self, program: &str) -> Option<PathBuf> {
+    let command: std::process::Command = self.app.shell().sidecar(sidecar_file(program)?).ok()?.into();
+    Some(PathBuf::from(command.get_program()))
+  }
   fn spawn(
     &self,
     spec: &JobSpec,
@@ -2914,9 +3666,13 @@ impl<R: Runtime> Spawner for ShellSpawner<R> {
   ) -> Result<u32, String> {
     let file = sidecar_file(&spec.program)
       .ok_or_else(|| format!("'{}' is not a bundled program", spec.program))?;
+    // Work nobody waits on (the index's speech runs: the page puts `background` in their meta) runs below normal priority.
+    let background = crate::background::is_background(&spec.meta);
     if spec.program == "ffmpeg" {
       let command: std::process::Command = self.app.shell().sidecar(file).map_err(|error| error.to_string())?.into();
-      return stream::spawn_single(Path::new(command.get_program()), spec, on_event, self.streams.clone(), workspace);
+      let pid = stream::spawn_single(Path::new(command.get_program()), spec, on_event, self.streams.clone(), workspace)?;
+      crate::background::lower_if(background, pid, &spec.program);
+      return Ok(pid);
     }
     if spec.meta.get("_native_scratch_capture").is_some() {
       return Err("native scratch capture requires the owned FFmpeg worker boundary".into());
@@ -2933,6 +3689,7 @@ impl<R: Runtime> Spawner for ShellSpawner<R> {
     }
     let (mut rx, child) = cmd.spawn().map_err(|e| e.to_string())?;
     let pid = child.pid();
+    crate::background::lower_if(background, pid, &spec.program);
     let child_key = (spec.id.clone(), pid);
     self.children.lock().unwrap_or_else(|e| e.into_inner()).insert(child_key.clone(), child);
     let children = self.children.clone();
@@ -2978,6 +3735,20 @@ impl<R: Runtime> Spawner for ShellSpawner<R> {
     if stream::cancel(&self.streams, id, pid) { return; }
     if let Err(error) = stop_shell_child(&self.children, &(id.to_owned(), pid)) { log::warn!("jobs: could not stop owned process: {error}"); }
   }
+
+  fn open_group(&self, spec: &JobSpec, on_event: Arc<dyn Fn(ProcEvent) + Send + Sync>) -> Result<Option<StepGroup>, String> {
+    stream::group::Group::open(spec, on_event).map(|group| Some(StepGroup(group)))
+  }
+
+  /// A step beside others runs the same bundled ffmpeg as any step (the file `worker_file` stamps and `identity` hashes), inside
+  /// their one control.
+  fn spawn_member(&self, spec: &JobSpec, step: usize, on_event: Arc<dyn Fn(ProcEvent) + Send + Sync>, workspace: Arc<Workspace>,
+    group: Option<&StepGroup>) -> Result<u32, String> {
+    let group = group.ok_or("steps that run at once need their shared memory control")?;
+    let file = sidecar_file(&spec.program).ok_or("unknown bundled worker")?;
+    let command: std::process::Command = self.app.shell().sidecar(file).map_err(|error| error.to_string())?.into();
+    group.0.spawn(Path::new(command.get_program()), spec, step, on_event, self.streams.clone(), workspace)
+  }
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -2986,9 +3757,10 @@ struct StdoutEvent {
   chunk: String,
 }
 
-/// The one place a supervisor is joined to the keep-awake tracker: the machine stays awake while an export job runs and while the
-/// supervisor does export work between jobs, however either ends, and every notice still reaches the page untouched. Production
-/// builds its supervisor here, so the tracker cannot be left unwired.
+/// The one place a supervisor is joined to the keep-awake tracker: its hold (awake.rs: the machine kept awake on Windows, the app
+/// kept out of App Nap on macOS) lasts while an export job runs and while the supervisor does export work between jobs, however either
+/// ends, and every notice still reaches the page untouched. Production builds its supervisor here, so the tracker cannot be left
+/// unwired.
 fn supervisor_with_awake(spawner: Arc<dyn Spawner>, notify: Arc<dyn Fn(Notice) + Send + Sync>, tracker: Arc<awake::ExportAwake>) -> Supervisor {
   Supervisor::new(spawner, awake::observing(tracker.clone(), notify)).with_awake(tracker)
 }
@@ -3074,6 +3846,16 @@ pub fn jobs_launch_id(jobs: tauri::State<'_, Supervisor>) -> String {
 #[tauri::command]
 pub fn jobs_export_protocol() -> u32 { 20 }
 
+/// The file system's record of the file at `path` (fingerprints.rs `record`), by which the page tells whether a file it read
+/// before is still the same one without reading it again (src/preview/conformAudio.ts, art-daddy/backlog#289). Off the main
+/// thread, as opening a cloud-synced placeholder can stall.
+#[tauri::command]
+pub async fn file_record(path: String) -> Result<String, String> {
+  tauri::async_runtime::spawn_blocking(move || fingerprints::record(Path::new(&path)))
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 /// The processor's model name, for the one hint the Export dialog gives about Intel graphics that may be switched off in the BIOS. LOCAL ONLY:
 /// the page shows it to the person and nothing sends it. It is not part of `ExportResources`, and the sendable hardware bands are another command.
 #[tauri::command]
@@ -3136,6 +3918,12 @@ pub async fn jobs_copy_export(jobs: tauri::State<'_, Supervisor>, id: String) ->
 mod export_delivery_tests {
   #[cfg(windows)]
   mod windows_crash;
+  #[cfg(windows)]
+  pub(super) mod missing_drive;
+
+  /// How long a test waits for the event that orders it. Only a hang reaches it: a loaded machine can stall a thread for
+  /// seconds, so a test never reads a short wait running out as the ordering it means (art-daddy/backlog#981, #905).
+  const HANG: std::time::Duration = std::time::Duration::from_secs(120);
 
   fn scratch_writer(path: &Path, used: u64, limit: u64) -> Result<ScratchOutput, String> {
     let workspace = Workspace::new(EXPORT_WORKSPACE_PAYLOAD_BYTES);
@@ -5593,7 +6381,7 @@ mod export_delivery_tests {
           observed.lock().unwrap().push(view.clone());
           if view.state == JobState::Running {
             started.send(()).unwrap();
-            gate.lock().unwrap().recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+            gate.lock().unwrap().recv_timeout(HANG).unwrap();
           }
         }
       })).with_export_root(dir.path().join("journal")).unwrap();
@@ -5604,25 +6392,30 @@ mod export_delivery_tests {
       let first_owner = jobs.clone();
       let first_id = delivery.id.clone();
       let first = std::thread::spawn(move || first_owner.copy_delivery(&first_id));
-      running.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+      running.recv_timeout(HANG).unwrap();
       assert_eq!(jobs.list()[0].state, JobState::Running);
       assert!(jobs.complete_delivery(&delivery.id).is_err());
-      let (finished, result) = std::sync::mpsc::channel();
+      // The second page tells when it waits for the original producer, and its outcome, on one channel: what comes first says
+      // whether it waited, however long the machine takes to get it there.
+      let (events, joining) = std::sync::mpsc::channel();
+      let waiting = events.clone();
       let second_owner = jobs.clone();
       let second_id = delivery.id.clone();
       let second = std::thread::spawn(move || {
-        let outcome = second_owner.copy_delivery(&second_id);
-        finished.send(outcome.clone()).unwrap();
+        let outcome = second_owner.copy_delivery_after_sync(&second_id, || Ok(()), move |step| {
+          if step == CopyStep::Waiting { let _ = waiting.send(None); }
+        });
+        let _ = events.send(Some(outcome.clone()));
         outcome
       });
-      let early = result.recv_timeout(std::time::Duration::from_millis(100));
+      let first_event = joining.recv_timeout(HANG).expect("the second page neither waited nor returned");
+      assert!(first_event.is_none(), "joining must wait for the original producer, not return {first_event:?}");
       if cancelled { assert!(jobs.cancel_delivery(&delivery.id).unwrap()); }
       release.send(()).unwrap();
       let original = first.join().unwrap();
       let joined = second.join().unwrap();
-      assert!(matches!(early, Err(std::sync::mpsc::RecvTimeoutError::Timeout)), "joining must wait for the original producer");
-      assert_eq!(original.is_ok(), !cancelled);
-      assert_eq!(joined.is_ok(), !cancelled);
+      assert_eq!(original.is_ok(), !cancelled, "{original:?}");
+      assert_eq!(joined.is_ok(), !cancelled, "{joined:?}");
       assert_eq!(jobs.list()[0].state, JobState::Exited);
       assert_eq!(jobs.list()[0].killed, cancelled);
       assert_eq!(observations.lock().unwrap().iter().filter(|view| view.state == JobState::Running).count(), 1);
@@ -5651,19 +6444,71 @@ mod export_delivery_tests {
       DeliverySource::Copy { path: source.to_string_lossy().into(), media_ref: "media_source".into() }).unwrap();
     jobs.copy_delivery(&delivery.id).unwrap();
     jobs.lock().jobs.get_mut(&delivery.id).unwrap().state = JobState::Running;
-    let (finished, result) = std::sync::mpsc::channel();
+    let (events, joining) = std::sync::mpsc::channel();
+    let waiting = events.clone();
     let next_page = jobs.clone();
     let id = delivery.id.clone();
-    let joined = std::thread::spawn(move || { finished.send(next_page.copy_delivery(&id)).unwrap(); });
-    let early = result.recv_timeout(std::time::Duration::from_millis(100));
+    let joined = std::thread::spawn(move || {
+      let outcome = next_page.copy_delivery_after_sync(&id, || Ok(()), move |step| {
+        if step == CopyStep::Waiting { let _ = waiting.send(None); }
+      });
+      events.send(Some(outcome)).unwrap();
+    });
+    let first_event = joining.recv_timeout(HANG).expect("the next page neither waited nor returned");
+    assert!(first_event.is_none(), "durable bytes alone do not finish the running job, yet the next page returned {first_event:?}");
     jobs.finish_copy_job(&delivery.id);
-    jobs.copy_settled.notify_all();
+    jobs.wake_copy_joiners();
     joined.join().unwrap();
-    assert!(matches!(early, Err(std::sync::mpsc::RecvTimeoutError::Timeout)), "durable bytes alone do not finish the running job");
-    result.recv_timeout(std::time::Duration::from_secs(1)).unwrap().unwrap();
+    joining.try_iter().flatten().next().expect("the next page told no outcome").unwrap();
     jobs.verify_delivery(&delivery.id).unwrap();
     jobs.publish_delivery(&delivery.id).unwrap();
     assert_eq!(std::fs::read(&delivery.dest_path).unwrap(), std::fs::read(&source).unwrap());
+  }
+  // art-daddy/backlog#981: a page finds the copy still to do, and before it asks for the copy's output claim another page makes
+  // the copy (or the person cancels it). The claim's refusal is meant for a page that would make the copy; this page gets the
+  // copy's own outcome.
+  #[test]
+  fn a_page_that_found_the_copy_pending_gets_its_outcome_when_it_settles_first() {
+    for cancelled in [false, true] {
+      let dir = tempfile::tempdir().unwrap();
+      let source = dir.path().join("source.wav");
+      std::fs::write(&source, b"copy made while the late page was held").unwrap();
+      let jobs = owner(&dir.path().join("journal"));
+      let delivery = jobs.prepare_delivery("copy-late-join".into(), "original-project".into(),
+        dir.path().join("copy.partial").to_string_lossy().into(), dir.path().join("copy.wav").to_string_lossy().into(),
+        DeliverySource::Copy { path: source.to_string_lossy().into(), media_ref: "media_source".into() }).unwrap();
+      std::fs::write(&delivery.dest_path, b"previous destination").unwrap();
+      let (found, pending) = std::sync::mpsc::channel();
+      let (resume, gate) = std::sync::mpsc::channel::<()>();
+      let late_owner = jobs.clone();
+      let late_id = delivery.id.clone();
+      let late = std::thread::spawn(move || late_owner.copy_delivery_after_sync(&late_id, || Ok(()), move |step| {
+        if step == CopyStep::FoundPending {
+          found.send(()).unwrap();
+          gate.recv_timeout(HANG).unwrap();
+        }
+      }));
+      pending.recv_timeout(HANG).expect("the late page never found the copy pending");
+      if cancelled { assert!(jobs.cancel_delivery(&delivery.id).unwrap()); }
+      else { jobs.copy_delivery(&delivery.id).unwrap(); }
+      resume.send(()).unwrap();
+      let outcome = late.join().unwrap();
+      let job = jobs.list().into_iter().find(|view| view.id == delivery.id).unwrap();
+      assert_eq!(job.state, JobState::Exited);
+      if cancelled {
+        assert_eq!(outcome, Err("copy intent was cancelled or failed".to_string()));
+        assert!(job.killed);
+        assert!(jobs.verify_delivery(&delivery.id).is_err());
+        assert_eq!(std::fs::read(&delivery.dest_path).unwrap(), b"previous destination");
+      } else {
+        assert_eq!(outcome, Ok(()), "the copy succeeded, so the page that joined it must too");
+        assert_eq!(job.code, Some(0));
+        jobs.verify_delivery(&delivery.id).unwrap();
+        jobs.publish_delivery(&delivery.id).unwrap();
+        assert_eq!(std::fs::read(&delivery.dest_path).unwrap(), b"copy made while the late page was held");
+      }
+      assert_eq!(std::fs::read(&source).unwrap(), b"copy made while the late page was held");
+    }
   }
   #[test]
   fn queued_native_copy_cancel_and_failure_retire_without_writing() {
@@ -5750,7 +6595,7 @@ mod export_delivery_tests {
       std::fs::remove_dir_all(&root).unwrap();
       std::fs::write(&root, b"journal unavailable").unwrap();
       Ok(())
-    }).is_err());
+    }, |_| {}).is_err());
     assert_eq!(std::fs::read(&delivery.stage_path).unwrap(), b"admitted library bytes");
     assert_eq!(jobs.list()[0].state, JobState::Exited);
     assert_ne!(jobs.list()[0].code, Some(0));
@@ -7284,6 +8129,115 @@ mod export_delivery_tests {
     assert!(!Path::new(&sequence.dest_path).exists());
     assert_eq!(std::fs::metadata(&sequence.stage_path).unwrap().len(), 0);
   }
+
+  type Ended = Arc<dyn Fn(ProcEvent) + Send + Sync>;
+
+  /// Hands each started job's events to the test, which ends the job when it chooses.
+  struct Handed(Mutex<std::sync::mpsc::Sender<(String, Ended)>>);
+  impl Spawner for Handed {
+    fn identity(&self, program: &str) -> Result<ArtifactIdentity, String> { NoSpawn.identity(program) }
+    fn spawn(&self, spec: &JobSpec, ended: Ended, _: Arc<Workspace>) -> Result<u32, String> {
+      self.0.lock().unwrap().send((spec.id.clone(), ended)).unwrap();
+      Ok(123)
+    }
+    fn kill(&self, _: &str, _: u32) {}
+  }
+
+  fn handed(dir: &Path) -> (Supervisor, std::sync::mpsc::Receiver<(String, Ended)>) {
+    let (sender, started) = std::sync::mpsc::channel();
+    let jobs = Supervisor::new(Arc::new(Handed(Mutex::new(sender))), Arc::new(|_| {}))
+      .with_export_work_root(dir.join("work")).unwrap().with_export_root(dir.join("journal")).unwrap();
+    (jobs, started)
+  }
+
+  fn render_of(id: &str, stage: &str, source: Option<&Path>) -> JobSpec {
+    let mut args: Vec<String> = source.map(|path| vec!["-i".into(), path.to_string_lossy().into()]).unwrap_or_default();
+    args.push(stage.into());
+    let sources: Vec<_> = source.iter().map(|path| serde_json::json!({ "path": path })).collect();
+    JobSpec { id: id.into(), lane: "export".into(), program: "ffmpeg".into(), args, steps: vec![], cwd: None,
+      meta: serde_json::json!({ "kind": "export", "plan": { "sources": sources } }) }
+  }
+
+  /// `film`'s stage on a folder reached through a link, as a drive: removing the link pulls it (`pull`).
+  fn on_a_drive(dir: &Path, jobs: &Supervisor) -> (PathBuf, String) {
+    let (volume, drive) = (dir.join("volume"), dir.join("drive"));
+    std::fs::create_dir_all(volume.join("clips")).unwrap();
+    #[cfg(windows)]
+    assert!(std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&drive).arg(&volume)
+      .stdout(std::process::Stdio::null()).status().unwrap().success());
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&volume, &drive).unwrap();
+    intent(jobs, &volume.join("clips"), "film");
+    let stage = drive.join("clips").join("film.partial").to_string_lossy().into_owned();
+    jobs.deliveries.lock().unwrap().get_mut("film").unwrap().stage_path = stage.clone();
+    (drive, stage)
+  }
+
+  fn pull(drive: &Path) {
+    #[cfg(windows)]
+    std::fs::remove_dir(drive).unwrap();
+    #[cfg(unix)]
+    std::fs::remove_file(drive).unwrap();
+  }
+
+  // art-daddy/backlog#1120: the claim is let go under the root it was taken under. A destination reached through a drive that
+  // has gone (as a `subst` letter goes) no longer resolves there, and the claim it kept held every later export.
+  #[test]
+  fn an_export_whose_drive_is_gone_gives_back_its_output_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let (jobs, started) = handed(dir.path());
+    let (drive, stage) = on_a_drive(dir.path(), &jobs);
+    jobs.submit(render_of("film", &stage, None)).unwrap();
+    let (_, ended) = started.recv_timeout(HANG).unwrap();
+    pull(&drive);
+    ended(ProcEvent::Exit(Some(-1)));
+    let polls = std::cell::Cell::new(0);
+    let next = jobs.workspace.claim_output("next", &|| {
+      polls.set(polls.get() + 1);
+      if polls.get() > 20 { Err("the export on the gone drive still holds its claim".into()) } else { Ok(()) }
+    });
+    assert_eq!(next.err(), None);
+  }
+
+  // art-daddy/backlog#1120: a later step claims under the root its export already holds, so it never waits for that claim,
+  // although its stage path resolves elsewhere once the drive has gone.
+  #[test]
+  fn a_later_step_of_an_export_whose_drive_is_gone_does_not_wait_for_its_own_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let (jobs, started) = handed(dir.path());
+    let (drive, stage) = on_a_drive(dir.path(), &jobs);
+    let scratch = jobs.stage_render_scratch("film", vec![], vec![]).unwrap();
+    let spec = JobSpec { args: vec!["-f".into(), "nut".into(), "part.nut".into()], steps: vec![vec![stage.clone()]],
+      cwd: Some(scratch), ..render_of("film", &stage, None) };
+    jobs.submit(spec).unwrap();
+    let (_, first) = started.recv_timeout(HANG).unwrap();
+    pull(&drive);
+    std::thread::spawn(move || first(ProcEvent::Exit(Some(0))));
+    let second = started.recv_timeout(HANG).map(|(id, _)| id);
+    assert_eq!(second.as_deref(), Ok("film"), "the second step waits for its own export's claim");
+  }
+
+  // art-daddy/backlog#1120: an export refused as it starts (its source went with the drive) ends on the thread that starts
+  // the next one, so a claim still held at that moment is never dropped and the next export waits for ever.
+  #[test]
+  fn an_export_refused_at_its_start_gives_back_its_output_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let (jobs, started) = handed(dir.path());
+    let source = dir.path().join("source.mp4");
+    std::fs::write(&source, b"on the stick").unwrap();
+    for (id, source) in [("running", None), ("refused", Some(source.as_path())), ("next", None)] {
+      let delivery = intent(&jobs, dir.path(), id);
+      jobs.submit(render_of(id, &delivery.stage_path, source)).unwrap();
+    }
+    let (_, running) = started.recv_timeout(HANG).unwrap();
+    std::fs::remove_file(&source).unwrap();
+    std::thread::spawn(move || running(ProcEvent::Exit(Some(-1))));
+    let next = started.recv_timeout(HANG).map(|(id, _)| id);
+    assert_eq!(next.as_deref(), Ok("next"), "the export after the refused one never started");
+    let refused = jobs.list().into_iter().find(|job| job.id == "refused").unwrap();
+    assert_eq!((refused.state, refused.code), (JobState::Exited, Some(-1)));
+  }
+
   #[test]
   fn changed_source_or_staged_font_blocks_recovery_without_output() {
     let dir = tempfile::tempdir().unwrap();
@@ -7320,6 +8274,367 @@ mod export_delivery_tests {
     assert!(!Path::new(&delivery.dest_path).exists());
     std::fs::write(&delivery.stage_path, b"success-looking rendered bytes").unwrap();
     assert!(jobs.verify_delivery(&delivery.id).is_err());
+  }
+
+  /// A worker with a file of its own and sources read through the supervisor, counting every full read of either.
+  struct CountedReads { worker: PathBuf, worker_reads: Arc<std::sync::atomic::AtomicUsize>, source_reads: Arc<std::sync::atomic::AtomicUsize>,
+    output: Option<Vec<u8>> }
+  impl Spawner for CountedReads {
+    fn identity(&self, _: &str) -> Result<ArtifactIdentity, String> {
+      self.worker_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+      artifact_identity(&self.worker)
+    }
+    fn worker_file(&self, _: &str) -> Option<PathBuf> { Some(self.worker.clone()) }
+    fn dependency_identity(&self, path: &Path, check: &dyn Fn() -> Result<(), String>) -> Result<ArtifactIdentity, String> {
+      self.source_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+      artifact_identity_checked(path, check)
+    }
+    fn spawn(&self, spec: &JobSpec, notify: Arc<dyn Fn(ProcEvent) + Send + Sync>, _: Arc<Workspace>) -> Result<u32, String> {
+      let Some(bytes) = &self.output else { return Err("not started here".into()) };
+      std::fs::write(spec.args.last().ok_or("fixture output missing")?, bytes).map_err(|error| error.to_string())?;
+      notify(ProcEvent::Exit(Some(0)));
+      Ok(123)
+    }
+    fn kill(&self, _: &str, _: u32) {}
+  }
+  fn reading_spec(delivery: &ExportDelivery, sources: &[&Path]) -> JobSpec {
+    let mut args = Vec::new();
+    for source in sources { args.extend(["-i".to_string(), source.to_string_lossy().into_owned()]); }
+    args.push(delivery.stage_path.clone());
+    JobSpec { id: delivery.id.clone(), lane: "export".into(), program: "ffmpeg".into(), args, steps: vec![], cwd: None,
+      meta: serde_json::json!({ "kind": "export", "plan": { "sources": sources.iter().map(|path| serde_json::json!({ "path": path })).collect::<Vec<_>>() } }) }
+  }
+  fn reads(counter: &std::sync::atomic::AtomicUsize) -> usize { counter.load(std::sync::atomic::Ordering::SeqCst) }
+
+  // art-daddy/backlog#474, the owner's "Fingerprint once per export; fully again after a restart": an export reads each source
+  // to the end once before its encode, when it is admitted, and the bundled worker once per launch; its checks up to the encode
+  // (the submit's own, each step's, each worker's start guard) read only the file system's record. (The final verification
+  // reads every source in full again: `verification_reads_every_source_in_full_whatever_its_stamp_says`.) A restart forgets
+  // everything, so recovery reads it all again.
+  #[test]
+  fn each_source_is_read_once_before_the_encode_and_the_worker_once_per_launch_and_all_again_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("journal");
+    let worker = dir.path().join("worker.bin");
+    std::fs::write(&worker, b"bundled worker").unwrap();
+    let (worker_reads, source_reads) = (Arc::new(std::sync::atomic::AtomicUsize::new(0)), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+    let launch = || Supervisor::new(Arc::new(CountedReads { worker: worker.clone(), worker_reads: worker_reads.clone(),
+      source_reads: source_reads.clone(), output: None }), Arc::new(|_| {})).with_export_root(root.clone()).unwrap();
+    let (clip, music) = (dir.path().join("clip.mp4"), dir.path().join("music.m4a"));
+    std::fs::write(&clip, b"clip bytes").unwrap();
+    std::fs::write(&music, b"music bytes").unwrap();
+    let jobs = launch();
+    let first = intent(&jobs, dir.path(), "read-once-a");
+    let spec = reading_spec(&first, &[&clip, &music]);
+    jobs.retain_render_job(&spec).unwrap();
+    assert_eq!((reads(&worker_reads), reads(&source_reads)), (1, 2), "admission reads the worker and each source once");
+    // The submit's own check, the first step's and every worker's start guard: none reads a file again.
+    for _ in 0..4 { jobs.retain_render_job(&spec).unwrap(); }
+    assert_eq!((reads(&worker_reads), reads(&source_reads)), (1, 2));
+    // Another export of the same files in the same launch reads its sources once (once per export), never the worker.
+    let second = intent(&jobs, dir.path(), "read-once-b");
+    let other = reading_spec(&second, &[&clip, &music]);
+    jobs.retain_render_job(&other).unwrap();
+    jobs.retain_render_job(&other).unwrap();
+    assert_eq!((reads(&worker_reads), reads(&source_reads)), (1, 4));
+    // After a restart recovery reads the worker and every source of both exports in full again, then trusts its own reads.
+    let reopened = launch();
+    reopened.recover_exports();
+    assert_eq!((reads(&worker_reads), reads(&source_reads)), (2, 8));
+  }
+
+  #[test]
+  fn a_source_changed_mid_export_is_caught_by_its_size_its_write_time_or_its_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let worker = dir.path().join("worker.bin");
+    std::fs::write(&worker, b"bundled worker").unwrap();
+    let source_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let jobs = Supervisor::new(Arc::new(CountedReads { worker: worker.clone(), worker_reads: Arc::default(), source_reads: source_reads.clone(),
+      output: None }), Arc::new(|_| {})).with_export_root(dir.path().join("journal")).unwrap();
+    let later = |path: &Path, seconds: u64| {
+      let at = std::fs::metadata(path).unwrap().modified().unwrap() + std::time::Duration::from_secs(seconds);
+      std::fs::File::options().write(true).open(path).unwrap().set_times(std::fs::FileTimes::new().set_modified(at)).unwrap();
+    };
+    for change in ["size", "write time", "file", "nothing but the time"] {
+      let source = dir.path().join(format!("source-{}.mp4", change.replace(' ', "-")));
+      std::fs::write(&source, b"admitted source bytes").unwrap();
+      let delivery = intent(&jobs, dir.path(), &change.replace(' ', "-"));
+      let spec = reading_spec(&delivery, &[&source]);
+      jobs.retain_render_job(&spec).unwrap();
+      let before = reads(&source_reads);
+      match change {
+        // Longer: the size alone tells.
+        "size" => std::fs::write(&source, b"admitted source bytes, and more").unwrap(),
+        // The same size rewritten in place: its write time tells.
+        "write time" => { std::fs::write(&source, b"replaced source bytes").unwrap(); later(&source, 2); }
+        // Another file of the same size and the same write time put in its place: which file it is tells (its change time too).
+        "file" => {
+          let written = std::fs::metadata(&source).unwrap().modified().unwrap();
+          let other = dir.path().join("other.mp4");
+          std::fs::write(&other, b"replaced source bytes").unwrap();
+          std::fs::File::options().write(true).open(&other).unwrap().set_times(std::fs::FileTimes::new().set_modified(written)).unwrap();
+          std::fs::rename(&other, &source).unwrap();
+          assert_eq!(std::fs::metadata(&source).unwrap().modified().unwrap(), written);
+        }
+        // The same bytes with a new time: read again, found unchanged, and the export goes on.
+        _ => { std::fs::write(&source, b"admitted source bytes").unwrap(); later(&source, 2); }
+      }
+      let checked = jobs.retain_render_job(&spec);
+      assert_eq!(reads(&source_reads), before + 1, "{change}: a moved stamp reads the source in full again");
+      if change == "nothing but the time" { checked.unwrap(); } else {
+        assert!(checked.unwrap_err().contains("source changed"), "{change}");
+      }
+    }
+  }
+
+  // QA of #162 (the real app on 7574941b): a final verification that trusted an unmoved stamp published a file that mixed old
+  // and new pictures, because a write through a memory-mapped view moves no date on Windows. The final verification now reads
+  // every source to the end, moved or not, and a changed one still fails the export.
+  #[test]
+  fn verification_reads_every_source_in_full_whatever_its_stamp_says() {
+    let dir = tempfile::tempdir().unwrap();
+    let worker = dir.path().join("worker.bin");
+    std::fs::write(&worker, b"bundled worker").unwrap();
+    let source_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let jobs = Supervisor::new(Arc::new(CountedReads { worker: worker.clone(), worker_reads: Arc::default(), source_reads: source_reads.clone(),
+      output: Some(b"rendered bytes".to_vec()) }), Arc::new(|_| {})).with_export_root(dir.path().join("journal")).unwrap();
+    for changed in [false, true] {
+      let source = dir.path().join(format!("source-{changed}.mp4"));
+      std::fs::write(&source, b"admitted source bytes").unwrap();
+      let delivery = intent(&jobs, dir.path(), &format!("verify-{changed}"));
+      jobs.submit(reading_spec(&delivery, &[&source])).unwrap();
+      assert_eq!(jobs.list().iter().find(|job| job.id == delivery.id).unwrap().code, Some(0));
+      let before = reads(&source_reads);
+      if changed { std::fs::write(&source, b"replaced source bytes, longer").unwrap(); }
+      let verified = jobs.verify_delivery(&delivery.id);
+      // Moved or not, verification read the source to the end, once.
+      assert_eq!(reads(&source_reads), before + 1, "changed {changed}: verification did not read the source in full");
+      if changed {
+        assert!(verified.unwrap_err().contains("dependency changed"));
+        assert!(!Path::new(&delivery.dest_path).exists());
+      } else {
+        verified.unwrap();
+      }
+    }
+  }
+
+  /// Rewrites `path` in place with `bytes` (of its size) through a memory-mapped view, the way QA changed a source in the real
+  /// app: Windows moves neither the file's write time nor its change time for it.
+  #[cfg(windows)]
+  fn write_through_a_map(path: &Path, bytes: &[u8]) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Memory::{CreateFileMappingW, FlushViewOfFile, MapViewOfFile, UnmapViewOfFile, FILE_MAP_WRITE, PAGE_READWRITE};
+    let file = std::fs::OpenOptions::new().read(true).write(true).open(path).unwrap();
+    assert_eq!(file.metadata().unwrap().len(), bytes.len() as u64, "a mapped write keeps the size");
+    unsafe {
+      let mapping = CreateFileMappingW(file.as_raw_handle(), std::ptr::null(), PAGE_READWRITE, 0, 0, std::ptr::null());
+      assert!(!mapping.is_null(), "{}", std::io::Error::last_os_error());
+      let view = MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, bytes.len());
+      assert!(!view.Value.is_null(), "{}", std::io::Error::last_os_error());
+      std::ptr::copy_nonoverlapping(bytes.as_ptr(), view.Value.cast::<u8>(), bytes.len());
+      assert_ne!(FlushViewOfFile(view.Value, bytes.len()), 0, "{}", std::io::Error::last_os_error());
+      assert_ne!(UnmapViewOfFile(view), 0, "{}", std::io::Error::last_os_error());
+      assert_ne!(CloseHandle(mapping), 0, "{}", std::io::Error::last_os_error());
+    }
+  }
+
+  // The record the preview names its extracts by (`file_record`, art-daddy/backlog#289): the same while nothing writes the
+  // file, another after a rewrite that puts its size and write time back, and none for what is not a file.
+  #[test]
+  fn a_file_record_moves_with_a_rewrite_that_puts_the_write_time_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("linked.wav");
+    std::fs::write(&file, b"first take").unwrap();
+    let written = std::fs::metadata(&file).unwrap().modified().unwrap();
+    let record = fingerprints::record(&file).unwrap();
+    assert_eq!(fingerprints::record(&file).unwrap(), record);
+    // Longer than a tick of a coarse change clock (a Linux kernel's is a few ms).
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    std::fs::write(&file, b"other take").unwrap();
+    std::fs::OpenOptions::new().write(true).open(&file).unwrap().set_times(std::fs::FileTimes::new().set_modified(written)).unwrap();
+    assert_eq!(std::fs::metadata(&file).unwrap().modified().unwrap(), written, "the write time was not put back");
+    assert_ne!(fingerprints::record(&file).unwrap(), record);
+    assert!(fingerprints::record(dir.path()).is_err());
+    assert!(fingerprints::record(&dir.path().join("missing.wav")).is_err());
+  }
+
+  // QA of #162: a source rewritten through a memory-mapped view while the export ran (same size, the same write and change
+  // times, the same file) was trusted by its stamp at the final verification, and the published file mixed old and new
+  // pictures; staging refused the same change. The final verification reads the content, so it refuses it and nothing is
+  // published.
+  #[cfg(windows)]
+  #[test]
+  fn a_source_written_through_a_memory_map_mid_export_is_refused_at_verification() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source.mp4");
+    std::fs::write(&source, b"admitted source bytes").unwrap();
+    let (jobs, delivery) = rendered(dir.path(), "mapped-write", &[&source]);
+    let stamped = fingerprints::stamp(&source).unwrap();
+    write_through_a_map(&source, b"replaced source bytes");
+    assert_eq!(std::fs::read(&source).unwrap(), b"replaced source bytes");
+    // What makes it the case QA found: nothing in the stamp moved, so only the content can tell.
+    assert_eq!(fingerprints::stamp(&source).unwrap(), stamped, "this Windows moved the stamp of a mapped write");
+    let verified = jobs.verify_delivery(&delivery.id);
+    assert!(verified.as_ref().is_err_and(|error| error.contains("dependency changed")),
+      "a source changed through a memory map was verified: {verified:?}");
+    assert!(jobs.publish_delivery(&delivery.id).is_err(), "an export whose source changed was published");
+    assert!(!Path::new(&delivery.dest_path).exists());
+  }
+
+  /// Sources read through the supervisor, where the first read of `held` stops once the file is hashed, before the supervisor
+  /// can remember it, until the test lets it go.
+  struct HeldRead { held: PathBuf, reached: Mutex<Option<std::sync::mpsc::Sender<()>>>, release: Mutex<std::sync::mpsc::Receiver<()>> }
+  impl Spawner for HeldRead {
+    fn identity(&self, program: &str) -> Result<ArtifactIdentity, String> { NoSpawn.identity(program) }
+    fn dependency_identity(&self, path: &Path, check: &dyn Fn() -> Result<(), String>) -> Result<ArtifactIdentity, String> {
+      let identity = artifact_identity_checked(path, check)?;
+      let reached = if path == self.held.as_path() { self.reached.lock().unwrap().take() } else { None };
+      if let Some(reached) = reached {
+        reached.send(()).map_err(|error| error.to_string())?;
+        self.release.lock().unwrap().recv().map_err(|error| error.to_string())?;
+      }
+      Ok(identity)
+    }
+    fn spawn(&self, _: &JobSpec, _: Arc<dyn Fn(ProcEvent) + Send + Sync>, _: Arc<Workspace>) -> Result<u32, String> { Err("not started here".into()) }
+    fn kill(&self, _: &str, _: u32) {}
+  }
+  /// A reader that stops once on `held`, with the end that says it has stopped and the end that lets it go.
+  fn held_read(held: &Path) -> (HeldRead, std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    let (reached, reaching) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    (HeldRead { held: held.to_path_buf(), reached: Mutex::new(Some(reached)), release: Mutex::new(released) }, reaching, release)
+  }
+  /// The same bytes with a write time two seconds later: a moved stamp, so the next check reads the file in full.
+  fn touch_later(path: &Path) {
+    let at = std::fs::metadata(path).unwrap().modified().unwrap() + std::time::Duration::from_secs(2);
+    std::fs::File::options().write(true).open(path).unwrap().set_times(std::fs::FileTimes::new().set_modified(at)).unwrap();
+  }
+  /// An export admitted with `sources` and rendered, its producer settled, ready to be verified.
+  fn rendered(dir: &Path, id: &str, sources: &[&Path]) -> (Supervisor, ExportDelivery) {
+    let worker = dir.join("worker.bin");
+    std::fs::write(&worker, b"bundled worker").unwrap();
+    let jobs = Supervisor::new(Arc::new(CountedReads { worker, worker_reads: Arc::default(), source_reads: Arc::default(),
+      output: Some(b"rendered bytes".to_vec()) }), Arc::new(|_| {})).with_export_root(dir.join("journal")).unwrap();
+    let delivery = intent(&jobs, dir, id);
+    jobs.submit(reading_spec(&delivery, sources)).unwrap();
+    assert_eq!(jobs.list().iter().find(|job| job.id == delivery.id).unwrap().code, Some(0));
+    (jobs, delivery)
+  }
+  fn remembered(jobs: &Supervisor, id: &str, source: &Path) -> bool {
+    jobs.fingerprints.source_unchanged(id, source, &artifact_identity(source).unwrap())
+  }
+
+  // Review of #162, round 2: what a launch remembers of an export must not outlive the export. Retirement forgets it under the
+  // deliveries' lock, but the sources are read outside that lock, and a read used to record its result whatever had happened
+  // meanwhile: an export cancelled and retired while one of its sources was being read kept that source trusted, unread, for
+  // the rest of the launch, beyond the journal's own bounds. Here the read is admission's, held after the hash and before the
+  // result is recorded, while the export is cancelled and retired.
+  #[test]
+  fn a_source_read_while_its_export_is_retired_is_not_remembered_at_admission() {
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source.mp4");
+    std::fs::write(&source, b"admitted source bytes").unwrap();
+    let (reader, reaching, release) = held_read(&source);
+    let jobs = Supervisor::new(Arc::new(reader), Arc::new(|_| {})).with_export_root(dir.path().join("journal")).unwrap();
+    let delivery = intent(&jobs, dir.path(), "retired-while-admitted");
+    let admitting = { let (jobs, spec) = (jobs.clone(), reading_spec(&delivery, &[&source])); std::thread::spawn(move || jobs.submit(spec)) };
+    reaching.recv_timeout(Duration::from_secs(10)).expect("admission never read its source");
+    assert!(jobs.cancel_delivery(&delivery.id).unwrap());
+    assert!(jobs.complete_delivery(&delivery.id).unwrap());
+    release.send(()).unwrap();
+    assert!(admitting.join().unwrap().unwrap_err().contains("cancelled"));
+    assert!(!remembered(&jobs, &delivery.id, &source), "a retired export still trusts its source unread");
+    // The same read for an export that is not retired is remembered: what the line above sees is the retirement.
+    let other = intent(&jobs, dir.path(), "admitted");
+    jobs.retain_render_job(&reading_spec(&other, &[&source])).unwrap();
+    assert!(remembered(&jobs, &other.id, &source));
+  }
+
+  // The same at verification, whose reads go on through a cancel (it refuses only at its end). The first source is being read
+  // when the export is cancelled and retired: the order the review reproduced. The second is read only after that: the
+  // opposite order, a read that starts once the export is already retired. Neither is remembered (the final verification
+  // remembers nothing it reads; this keeps it so).
+  #[test]
+  fn sources_read_while_or_after_their_export_is_retired_are_not_remembered_at_verification() {
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let (first, second) = (dir.path().join("first.mp4"), dir.path().join("second.mp4"));
+    std::fs::write(&first, b"first source bytes").unwrap();
+    std::fs::write(&second, b"second source bytes").unwrap();
+    let (jobs, delivery) = rendered(dir.path(), "retired-while-verified", &[&first, &second]);
+    assert!(remembered(&jobs, &delivery.id, &first) && remembered(&jobs, &delivery.id, &second));
+    touch_later(&first);
+    touch_later(&second);
+    let (reader, reaching, release) = held_read(&first);
+    let verifier = Supervisor { spawner: Arc::new(reader), ..jobs.clone() };
+    let verifying = { let id = delivery.id.clone(); std::thread::spawn(move || verifier.verify_delivery(&id)) };
+    reaching.recv_timeout(Duration::from_secs(10)).expect("verification did not read its first source through the supervisor's reader");
+    assert!(jobs.cancel_delivery(&delivery.id).unwrap());
+    assert!(jobs.complete_delivery(&delivery.id).unwrap());
+    release.send(()).unwrap();
+    assert!(verifying.join().unwrap().is_err(), "a retired export was verified");
+    for source in [&first, &second] {
+      assert!(!remembered(&jobs, &delivery.id, source), "{}: a retired export still trusts it unread", source.display());
+    }
+    assert!(!Path::new(&delivery.dest_path).exists());
+  }
+
+  // A cancel while a source is being read, the export retired only after the read: admission stops at its next check, and
+  // verification, which reads on, refuses at its end. Neither admits, verifies or publishes anything, and once the export is
+  // retired nothing of it is remembered.
+  #[test]
+  fn a_cancel_while_a_source_is_read_refuses_the_export_and_its_retirement_leaves_nothing_remembered() {
+    use std::time::Duration;
+    for verifying in [false, true] {
+      let dir = tempfile::tempdir().unwrap();
+      let source = dir.path().join("source.mp4");
+      std::fs::write(&source, b"admitted source bytes").unwrap();
+      let (reader, reaching, release) = held_read(&source);
+      let (jobs, delivery, outcome) = if verifying {
+        let (jobs, delivery) = rendered(dir.path(), "cancelled-while-verified", &[&source]);
+        touch_later(&source);
+        let verifier = Supervisor { spawner: Arc::new(reader), ..jobs.clone() };
+        let id = delivery.id.clone();
+        let outcome = std::thread::spawn(move || verifier.verify_delivery(&id).map(|_| ()));
+        (jobs, delivery, outcome)
+      } else {
+        let jobs = Supervisor::new(Arc::new(reader), Arc::new(|_| {})).with_export_root(dir.path().join("journal")).unwrap();
+        let delivery = intent(&jobs, dir.path(), "cancelled-while-admitted");
+        let (submitter, spec) = (jobs.clone(), reading_spec(&delivery, &[&source]));
+        let outcome = std::thread::spawn(move || submitter.submit(spec).map(|_| ()));
+        (jobs, delivery, outcome)
+      };
+      reaching.recv_timeout(Duration::from_secs(10)).expect("the source was never read");
+      assert!(jobs.cancel_delivery(&delivery.id).unwrap());
+      release.send(()).unwrap();
+      let refused = outcome.join().unwrap().unwrap_err();
+      assert!(refused.contains("cancelled"), "verifying {verifying}: {refused}");
+      assert!(!Path::new(&delivery.dest_path).exists());
+      assert!(jobs.complete_delivery(&delivery.id).unwrap());
+      assert!(!remembered(&jobs, &delivery.id, &source), "verifying {verifying}: a retired export still trusts its source unread");
+    }
+  }
+
+  // The finished file keeps its own check: it is hashed at verification and hashed again at publication, never trusted by its
+  // stamp. Rewritten in place with the same size and its write time put back, it is still refused.
+  #[test]
+  fn a_finished_file_that_differs_from_the_verified_one_is_still_refused_at_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("journal");
+    let jobs = owner(&root);
+    let delivery = intent(&jobs, dir.path(), "tampered");
+    render_bytes(&jobs, &delivery, b"verified rendered bytes");
+    jobs.verify_delivery(&delivery.id).unwrap();
+    let written = std::fs::metadata(&delivery.stage_path).unwrap().modified().unwrap();
+    std::fs::write(&delivery.stage_path, b"tampered rendered bytes").unwrap();
+    std::fs::File::options().write(true).open(&delivery.stage_path).unwrap()
+      .set_times(std::fs::FileTimes::new().set_modified(written)).unwrap();
+    let refused = jobs.publish_delivery(&delivery.id).unwrap_err();
+    assert!(refused.contains("identity differs") || refused.contains("changed after verification"), "{refused}");
+    assert!(!Path::new(&delivery.dest_path).exists());
+    assert_eq!(std::fs::read(&delivery.stage_path).unwrap(), b"tampered rendered bytes");
   }
   #[test]
   fn copied_library_bytes_recover_under_the_same_identity_boundary() {
@@ -7451,7 +8766,7 @@ mod export_delivery_tests {
         assert!(jobs.recover_exports().is_empty());
         assert_eq!(jobs.delivery_list()[0].recovery_attempts, 1);
       } else { jobs.submit(spec).unwrap(); }
-      let ended = receiver.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+      let ended = receiver.recv_timeout(HANG).unwrap();
       let diagnostics = {
         let state = jobs.lock();
         let job = &state.jobs[&delivery.id];
@@ -7494,7 +8809,10 @@ mod export_delivery_tests {
           sender.send(waiting.stage_render_scratch(&queued_id,
             vec![RenderScratchFile { name: "filter.ffgraph".into(), content: "null".into() }], vec![])).unwrap();
         });
-        let prepared = receiver.recv_timeout(std::time::Duration::from_secs(2));
+        // art-daddy/backlog#905: the completed output gave up its claim before its end was told (`finish`), so the other project's
+        // staging only waits for its own disk work; a claim kept until acknowledgement holds it until the deadline, which only that
+        // hang reaches.
+        let prepared = receiver.recv_timeout(HANG);
         if prepared.is_err() {
           jobs.cancel_delivery(&delivery.id).unwrap();
           jobs.complete_delivery(&delivery.id).unwrap();
@@ -7817,11 +9135,9 @@ mod tests {
     workspace.account_existing("retained", 123, 1).unwrap();
     let measured = export_resources(&destination, Some(root.path()), &workspace);
     assert_eq!(measured.budgets.temporary_bytes, 9877);
-    // The budget reported is the one an export would install: derived from the free memory measured in
-    // the same call, never below the fixed limit of every earlier release.
-    assert!(measured.budgets.memory_bytes >= budget::RENDER_RESIDENT_LIMIT);
-    assert_eq!(measured.budgets.memory_bytes, budget::render_limits(resources::usable_memory(
-      measured.available_memory_bytes, measured.memory_cgroup.as_ref().and_then(|group| group.memory_max()))).resident);
+    // The memory reported is what an export can count on, measured in the same call: no limit of the app's own.
+    assert_eq!(measured.budgets.memory_bytes, resources::usable_memory(
+      measured.available_memory_bytes, measured.memory_cgroup.as_ref().and_then(|group| group.memory_max())));
     assert_eq!(measured.budgets.execution_seconds * 1000, EXPORT_EXECUTION_LIMIT_MS);
     assert_eq!(measured.temporary_space.payload_bytes, 10_000);
     assert_eq!(measured.temporary_space.total_bytes, 10_000 + measured.temporary_space.infrastructure_bytes);
@@ -7842,10 +9158,14 @@ mod tests {
   #[test]
   #[ignore = "invoked by exportRange.smoke.e2e.ts with a private real-ffmpeg fixture"]
   fn render_sequence_real_artifact() {
-    struct RealSpawner(String, stream::Registry);
+    /// The shipped ffmpeg, the streams' registry, and whether the fixture is one command (no steps).
+    struct RealSpawner(String, stream::Registry, bool);
     impl Spawner for RealSpawner {
       fn identity(&self, _: &str) -> Result<ArtifactIdentity, String> { artifact_identity(Path::new(&self.0)) }
       fn spawn(&self, spec: &JobSpec, on_event: Arc<dyn Fn(ProcEvent) + Send + Sync>, workspace: Arc<Workspace>) -> Result<u32, String> {
+        // A one-command export (the Automatic engine's one pass) runs as the app runs it (`ShellSpawner::spawn`): through the native
+        // worker, which measures its memory (art-daddy/backlog#599). The steps of a sequence run as they always did here.
+        if self.2 { return stream::spawn_single(Path::new(&self.0), spec, on_event, self.1.clone(), workspace); }
         let (mut capture, args) = match ScratchOutput::capture(spec, workspace)? {
           Some((capture, args)) => (Some(capture), args),
           None => (None, spec.args.clone()),
@@ -7897,6 +9217,14 @@ mod tests {
         guard: stream::StartGuard, workspace: Arc<Workspace>) -> Result<u32, String> {
         stream::spawn(Path::new(&self.0), spec, on_event, guard, self.1.clone(), workspace)
       }
+      // A spec whose steps run at once (`renderParallel`) runs them as the app does: inside one shared control.
+      fn open_group(&self, spec: &JobSpec, on_event: Arc<dyn Fn(ProcEvent) + Send + Sync>) -> Result<Option<StepGroup>, String> {
+        stream::group::Group::open(spec, on_event).map(|group| Some(StepGroup(group)))
+      }
+      fn spawn_member(&self, spec: &JobSpec, step: usize, on_event: Arc<dyn Fn(ProcEvent) + Send + Sync>, workspace: Arc<Workspace>,
+        group: Option<&StepGroup>) -> Result<u32, String> {
+        group.ok_or("steps at once without their shared control")?.0.spawn(Path::new(&self.0), spec, step, on_event, self.1.clone(), workspace)
+      }
       fn kill(&self, id: &str, pid: u32) {
         if stream::cancel(&self.1, id, pid) { return; }
         crate::kill_tree(pid).expect("kill real render");
@@ -7915,39 +9243,46 @@ mod tests {
         if trace == "debug" { args.insert(0, "-debug_ts".into()); }
       }
     }
-    let fixture = PathBuf::from(spec.cwd.as_ref().expect("fixture input directory"));
+    // A sequence (its scratch: parts, graphs, captions), or one command that the app runs through the native worker (`RealSpawner`'s
+    // third field), which has no scratch of its own when it draws no captions and its graph fits its command line, as in the app.
+    let fixture = spec.cwd.as_ref().map(PathBuf::from);
     assert_eq!(spec.program, "ffmpeg");
-    assert!(!spec.steps.is_empty(), "the fixture must exercise a real sequence");
+    let single = spec.steps.is_empty();
+    assert!(single || fixture.is_some(), "a sequence fixture needs its input directory");
     let journal = tempfile::tempdir().unwrap();
     let (sender, receiver) = std::sync::mpsc::channel();
-    let supervisor = Supervisor::new(Arc::new(RealSpawner(binary, Arc::default())), Arc::new(move |notice| {
+    let supervisor = Supervisor::new(Arc::new(RealSpawner(binary, Arc::default(), single)), Arc::new(move |notice| {
       if let Notice::Changed(view) = notice {
         if view.state == JobState::Exited {
           sender.send(view).unwrap();
         }
       }
-    })).with_export_work_root(journal.path().join("work")).unwrap().with_export_font_root(fixture.join("fonts"))
+    })).with_export_work_root(journal.path().join("work")).unwrap();
+    let supervisor = match &fixture { Some(fixture) => supervisor.with_export_font_root(fixture.join("fonts")), None => supervisor }
       .with_export_root(journal.path().join("journal")).unwrap();
-    let stage = PathBuf::from(spec.steps.last().and_then(|args| args.last()).expect("sequence final output"));
+    let stage = PathBuf::from(spec.steps.last().unwrap_or(&spec.args).last().expect("the export's final output"));
     let destination = stage.with_file_name("native-sequence-delivered.mkv");
     let dependencies: Vec<String> = spec.meta.get("dependencies").map(|value| serde_json::from_value(value.clone()).unwrap()).unwrap_or_default();
     supervisor.prepare_delivery(spec.id.clone(), "fixture-project".into(), stage.to_string_lossy().into(), destination.to_string_lossy().into(),
       DeliverySource::Render { paths: dependencies }).unwrap();
-    let mut files = Vec::new();
-    for entry in std::fs::read_dir(&fixture).unwrap() {
-      let entry = entry.unwrap();
-      if entry.file_type().unwrap().is_file() && entry.file_name() != "native-spec.json" {
-        files.push(RenderScratchFile { name: entry.file_name().to_string_lossy().into(), content: std::fs::read_to_string(entry.path()).unwrap() });
+    if let Some(fixture) = &fixture {
+      let mut files = Vec::new();
+      for entry in std::fs::read_dir(fixture).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_file() && entry.file_name() != "native-spec.json" {
+          files.push(RenderScratchFile { name: entry.file_name().to_string_lossy().into(), content: std::fs::read_to_string(entry.path()).unwrap() });
+        }
       }
+      let fonts = if fixture.join("fonts").is_dir() { std::fs::read_dir(fixture.join("fonts")).unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect() } else { Vec::new() };
+      spec.cwd = Some(supervisor.stage_render_scratch(&spec.id, files, fonts).unwrap());
     }
-    let fonts = if fixture.join("fonts").is_dir() { std::fs::read_dir(fixture.join("fonts")).unwrap()
-      .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect() } else { Vec::new() };
-    spec.cwd = Some(supervisor.stage_render_scratch(&spec.id, files, fonts).unwrap());
     let expected_steps = if is_streamed(&spec) { 0 } else { spec.steps.len() };
     let id = spec.id.clone();
+    // Two minutes unless the case asks for more; an 8K case asks for up to fifteen (art-daddy/backlog#611).
     let wait_ms = std::env::var("ARTDADDY_QA_RENDER_WAIT_MS").ok()
       .map(|value| value.parse::<u64>().expect("private fixture wait must be milliseconds")).unwrap_or(120_000);
-    assert!((1_000..=120_000).contains(&wait_ms));
+    assert!((1_000..=900_000).contains(&wait_ms));
     supervisor.submit(spec).unwrap();
     let result = match receiver.recv_timeout(std::time::Duration::from_millis(wait_ms)) {
       Ok(result) => result,
@@ -7959,6 +9294,11 @@ mod tests {
           before.stdout_tail, stopped.stderr_head, stopped.stderr_tail);
       }
     };
+    // What the export's processes used (`native render ...`), for the case to read when it passes. Read from the whole stderr as the
+    // app reads it (`jobStderr`): the head fills first, so a quiet export's lines are all in the head and none in the tail.
+    let stderr = if result.stderr_elided == 0 { format!("{}{}", result.stderr_head, result.stderr_tail) }
+      else { format!("{}\n{}", result.stderr_head, result.stderr_tail) };
+    for line in stderr.lines().filter(|line| line.starts_with("native render")) { println!("{line}"); }
     assert_eq!(result.code, Some(0), "{}\n{}", result.stderr_head, result.stderr_tail);
     assert!(!result.killed);
     assert_eq!(result.step, expected_steps);
@@ -8182,5 +9522,613 @@ mod tests {
     for (_, file) in SIDECARS {
       assert!(bins.contains(&format!("binaries/{file}")), "{file} is not bundled: {bins:?}");
     }
+  }
+
+  // art-daddy/backlog#474 P3, review round 2, finding 1. A walk of a scratch lists its entries, then measures each one, and the
+  // export's own transient entries can settle in between. Each case changes the scratch at the moment the walk has listed an
+  // entry and is about to measure it. A capture installed under its own name or removed, or a streamed render's folder removed,
+  // is the scratch changing under the walk: the walk measures the scratch as it is now, as a walk after the change does. A staged
+  // input or an installed part going missing is not: the walk fails, as it always did. And a scratch whose captures never stop
+  // settling fails the walk after a few attempts instead of holding it for ever.
+  #[test]
+  fn a_scratch_walk_measures_through_its_own_entries_settling_and_fails_on_anything_else() {
+    let cases: [(&str, &str, fn(&Path, &Path), bool); 5] = [
+      ("a capture installed", ".tmpcapture", |scratch, listed| std::fs::rename(listed, scratch.join("seg1.nut")).unwrap(), true),
+      ("a capture removed", ".tmpcapture", |_, listed| std::fs::remove_file(listed).unwrap(), true),
+      ("a streamed render's folder removed", "native-stream-render", |_, listed| std::fs::remove_dir_all(listed).unwrap(), true),
+      ("a staged input removed", "segments.ffconcat", |_, listed| std::fs::remove_file(listed).unwrap(), false),
+      ("an installed part removed", "seg0.nut", |_, listed| std::fs::remove_file(listed).unwrap(), false),
+    ];
+    for (case, target, change, measured) in cases {
+      let scratch = tempfile::tempdir().unwrap();
+      std::fs::write(scratch.path().join("segments.ffconcat"), [b'c'; 100]).unwrap();
+      std::fs::write(scratch.path().join("seg0.nut"), [b'p'; 1000]).unwrap();
+      std::fs::write(scratch.path().join(".tmpcapture"), [b't'; 500]).unwrap();
+      std::fs::create_dir(scratch.path().join("native-stream-render")).unwrap();
+      std::fs::write(scratch.path().join("native-stream-render").join("producers.ffconcat"), [b'm'; 50]).unwrap();
+      // The capture and the folder are the export's own because its records say so (round 3), as their owners record them.
+      let _own = [".tmpcapture", "native-stream-render"].map(|name| TransientEntry::own(&scratch.path().join(name)));
+      let root = scratch.path().to_path_buf();
+      let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+      let once = fired.clone();
+      let hook = ScratchWalkHookGuard::install(Arc::new(move |listed: &Path| {
+        if listed.parent() == Some(root.as_path()) && listed.file_name().is_some_and(|name| name == target) && !once.swap(true, Ordering::SeqCst) {
+          change(&root, listed);
+        }
+      }));
+      let walked = measured_scratch_usage(scratch.path(), Path::new(""));
+      drop(hook);
+      assert!(fired.load(Ordering::SeqCst), "{case}: the scratch was never changed");
+      if measured {
+        let walked = walked.unwrap_or_else(|error| panic!("{case}: the walk failed: {error}"));
+        let after = measured_scratch_usage(scratch.path(), Path::new("")).unwrap();
+        assert_eq!((walked.bytes, walked.allocated, walked.entries), (after.bytes, after.allocated, after.entries), "{case}");
+      } else {
+        assert!(walked.is_err(), "{case}: the walk measured past a missing entry");
+      }
+    }
+
+    let scratch = tempfile::tempdir().unwrap();
+    std::fs::write(scratch.path().join(".tmp0"), b"t").unwrap();
+    let root = scratch.path().to_path_buf();
+    // Each name the capture takes is recorded as the export's own while it holds it, as its owner records it.
+    let owned = Arc::new(Mutex::new(vec![TransientEntry::own(&root.join(".tmp0"))]));
+    let renames = Arc::new(AtomicU32::new(0));
+    let counted = renames.clone();
+    let _hook = ScratchWalkHookGuard::install(Arc::new(move |listed: &Path| {
+      if listed.parent() == Some(root.as_path()) && listed.file_name().is_some_and(|name| name.to_string_lossy().starts_with(".tmp")) {
+        let next = counted.fetch_add(1, Ordering::SeqCst) + 1;
+        std::fs::rename(listed, root.join(format!(".tmp{next}"))).unwrap();
+        *owned.lock().unwrap() = vec![TransientEntry::own(&root.join(format!(".tmp{next}")))];
+      }
+    }));
+    let error = measured_scratch_usage(scratch.path(), Path::new("")).err().expect("a scratch that never settles was measured");
+    assert!(error.contains("kept changing"), "{error}");
+    assert!(renames.load(Ordering::SeqCst) < 32, "the walk went on for {} changes", renames.load(Ordering::SeqCst));
+  }
+
+  // The same rule for the export files measured beside the scratches (each export's staging file, a copy's pending output): one
+  // installed or removed between being found and being measured is absent, as one that is not there at all, and the measurement
+  // of the workspace (every step's admission takes it) goes on.
+  #[test]
+  fn an_export_file_settling_while_the_workspace_is_measured_is_absent_not_a_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let jobs = Supervisor::new(Arc::new(Fake::default()), Arc::new(|_| {})).with_export_work_root(dir.path().join("work")).unwrap()
+      .with_export_root(dir.path().join("journal")).unwrap();
+    let delivery = jobs.prepare_delivery("settling".into(), "project".into(), dir.path().join("settling.partial").to_string_lossy().into(),
+      dir.path().join("settling.mp4").to_string_lossy().into(), DeliverySource::Render { paths: vec![] }).unwrap();
+    let stage = PathBuf::from(&delivery.stage_path);
+    assert!(stage.is_file());
+    let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let once = fired.clone();
+    let _hook = ScratchWalkHookGuard::install(Arc::new(move |seen: &Path| {
+      if seen == stage && !once.swap(true, Ordering::SeqCst) { std::fs::remove_file(seen).unwrap(); }
+    }));
+    jobs.account_workspace(&jobs.deliveries.lock().unwrap()).unwrap();
+    assert!(fired.load(Ordering::SeqCst), "the staging file was never measured");
+  }
+
+  // art-daddy/backlog#474 P3, review round 3 (the owner, 10 Dec 2026: "tell our temporary files apart by the export's own
+  // records, not by names"). Only the export's records make an entry one of its own transient entries. A staged input or an
+  // installed part named like one (like a capture, `.tmp`, or like the streamed engine's folder, `native-stream-`) is an input or
+  // a part: when one goes missing between a walk of the scratch listing it and measuring it, the export fails there, the failure
+  // names it, and the step being admitted never starts.
+  #[test]
+  fn a_lookalike_of_the_exports_own_entries_going_missing_fails_the_export_and_names_it() {
+    let mut failures = Vec::new();
+    for (index, missing, staged) in [(0, "native-stream-input.ffconcat", true), (1, ".tmpinput.ffconcat", true),
+      (2, "native-stream-seg0.nut", false), (3, ".tmpseg0.nut", false)] {
+      let dir = tempfile::tempdir().unwrap();
+      let fake = Arc::new(Fake::default());
+      let jobs = Supervisor::new(fake.clone(), Arc::new(|_| {})).with_export_work_root(dir.path().join("work")).unwrap()
+        .with_export_root(dir.path().join("journal")).unwrap();
+      let id = format!("lookalike-{index}");
+      let delivery = jobs.prepare_delivery(id.clone(), "project".into(), dir.path().join(format!("{id}.partial")).to_string_lossy().into(),
+        dir.path().join(format!("{id}.mp4")).to_string_lossy().into(), DeliverySource::Render { paths: vec![] }).unwrap();
+      let first = if staged { "seg0.nut" } else { missing };
+      let mut files = vec![RenderScratchFile { name: "segments.ffconcat".into(),
+        content: format!("ffconcat version 1.0\nfile '{first}'\nfile 'seg1.nut'\n") }];
+      if staged { files.push(RenderScratchFile { name: missing.into(), content: "ffconcat version 1.0\n".into() }); }
+      let scratch = PathBuf::from(jobs.stage_render_scratch(&id, files, vec![]).unwrap());
+      // Each segment's process leaves its part installed, as its capture does when the segment ends well.
+      *fake.during_spawn.lock().unwrap() = Some(Box::new(|spec, _| {
+        if let Some(part) = spec.meta.pointer("/_native_scratch_capture/path").and_then(|path| path.as_str()) {
+          std::fs::write(part, b"part").unwrap();
+        }
+      }));
+      // The first walk that lists the entry, once it is there, finds it gone when it measures it.
+      let taken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+      let once = taken.clone();
+      let folder = scratch.file_name().unwrap().to_owned();
+      let _hook = ScratchWalkHookGuard::install(Arc::new(move |listed: &Path| {
+        if listed.file_name().is_some_and(|name| name == missing) && listed.parent().and_then(Path::file_name) == Some(folder.as_os_str()) &&
+          !once.swap(true, Ordering::SeqCst) {
+          std::fs::remove_file(listed).unwrap();
+        }
+      }));
+      let segment = |part: &str| -> Vec<String> { vec!["-f".into(), "nut".into(), part.into()] };
+      // The export's first admission runs inside its submission, the input's walk among it: a failure there refuses the export.
+      let submitted = jobs.submit(JobSpec { id: id.clone(), lane: EXPORT_LANE.into(), program: "ffmpeg".into(), args: segment(first),
+        steps: vec![segment("seg1.nut"), vec!["-f".into(), "concat".into(), "-i".into(), "segments.ffconcat".into(), delivery.stage_path.clone()]],
+        cwd: Some(scratch.to_string_lossy().into()), meta: serde_json::json!({ "kind": "export" }) });
+      // Every step that starts ends well, until the export has ended.
+      let mut ended = 0;
+      while submitted.is_ok() && state(&jobs, &id).state == JobState::Running && fake.spawned_ids().len() > ended {
+        ended += 1;
+        fake.emit(&id, ProcEvent::Exit(Some(0)));
+      }
+      let (failed, said) = match &submitted {
+        Err(error) => (true, format!("refused at submission: {error}")),
+        Ok(_) => {
+          let job = state(&jobs, &id);
+          (job.state == JobState::Exited && job.code != Some(0), format!("{:?}, code {:?}: {}{}", job.state, job.code, job.stderr_head, job.stderr_tail))
+        }
+      };
+      // An input goes missing while the export is submitted, a part while its second step is admitted: neither step starts.
+      let (started, expected) = (fake.spawned_ids().len(), usize::from(!staged));
+      if !taken.load(Ordering::SeqCst) { failures.push(format!("{missing}: no walk listed it")); }
+      else if !failed { failures.push(format!("{missing}: the export did not fail: {said}")); }
+      else if !said.contains(&format!("export scratch entry '{missing}' went missing")) { failures.push(format!("{missing}: the failure does not name it: {said}")); }
+      else if started != expected { failures.push(format!("{missing}: {started} steps started, {expected} expected")); }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+  }
+
+  // art-daddy/backlog#861: start-up removes a render folder from the export work area only when every rule holds. Each test
+  // builds the folders on the real filesystem, makes them look old by setting their times, and starts the journal the way the
+  // app starts it.
+
+  /// Sets an entry's own modification and access times `hours` back: a link's own, never those of what it points to.
+  fn backdate(path: &Path, hours: u64) {
+    let when = SystemTime::now() - std::time::Duration::from_secs(hours * 60 * 60);
+    #[cfg(windows)]
+    {
+      use std::os::windows::fs::OpenOptionsExt;
+      use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_WRITE_ATTRIBUTES};
+      std::fs::OpenOptions::new().access_mode(FILE_WRITE_ATTRIBUTES).custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path).unwrap().set_times(std::fs::FileTimes::new().set_modified(when).set_accessed(when)).unwrap();
+    }
+    #[cfg(unix)]
+    {
+      use std::os::unix::ffi::OsStrExt;
+      let time = libc::timespec { tv_sec: when.duration_since(UNIX_EPOCH).unwrap().as_secs() as libc::time_t, tv_nsec: 0 };
+      let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+      let result = unsafe { libc::utimensat(libc::AT_FDCWD, path.as_ptr(), [time, time].as_ptr(), libc::AT_SYMLINK_NOFOLLOW) };
+      assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+    }
+  }
+
+  /// Backdates a folder and everything in it, the deepest first so that nothing set later moves an earlier time. A link is
+  /// backdated itself and never entered.
+  fn backdate_tree(root: &Path, hours: u64) {
+    let mut found = vec![root.to_path_buf()];
+    let mut index = 0;
+    while index < found.len() {
+      let path = found[index].clone();
+      index += 1;
+      if std::fs::symlink_metadata(&path).unwrap().is_dir() {
+        found.extend(std::fs::read_dir(&path).unwrap().map(|entry| entry.unwrap().path()));
+      }
+    }
+    for path in found.iter().rev() { backdate(path, hours); }
+  }
+
+  /// Every entry under a folder with each file's bytes, read without entering links.
+  fn tree(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+    let mut pending = vec![root.to_path_buf()];
+    let mut found = Vec::new();
+    while let Some(directory) = pending.pop() {
+      for entry in std::fs::read_dir(&directory).unwrap() {
+        let path = entry.unwrap().path();
+        let metadata = std::fs::symlink_metadata(&path).unwrap();
+        if metadata.is_dir() { pending.push(path.clone()); }
+        found.push((path.strip_prefix(root).unwrap().to_path_buf(), metadata.is_file().then(|| std::fs::read(&path).unwrap())));
+      }
+    }
+    found.sort();
+    found
+  }
+
+  /// A render folder as an export leaves one: a segment beside the streamed engine's folder with a part in it, 1024 bytes.
+  fn render_folder(parent: &Path, name: &str) -> PathBuf {
+    let folder = parent.join(name);
+    std::fs::create_dir_all(folder.join("native-stream-0")).unwrap();
+    std::fs::write(folder.join("seg0.nut"), [7u8; 1000]).unwrap();
+    std::fs::write(folder.join("native-stream-0").join("part.nut"), [9u8; 24]).unwrap();
+    folder
+  }
+
+  /// Links named `link` to the folder `target`: a junction on Windows and, where this account may make one, a symbolic link
+  /// beside it; a symbolic link elsewhere.
+  fn folder_links(link: &Path, target: &Path) -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+      let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(link).arg(target)
+        .stdout(std::process::Stdio::null()).status().unwrap();
+      assert!(made.success(), "no junction at {}", link.display());
+      let symbolic = link.with_file_name(format!("{}-symbolic", link.file_name().unwrap().to_string_lossy()));
+      let mut links = vec![link.to_path_buf()];
+      if std::os::windows::fs::symlink_dir(target, &symbolic).is_ok() { links.push(symbolic); }
+      links
+    }
+    #[cfg(unix)]
+    {
+      std::os::unix::fs::symlink(target, link).unwrap();
+      vec![link.to_path_buf()]
+    }
+  }
+
+  /// Starts the export journal under `dir` as the app does at launch, which is where the sweep runs.
+  fn start_exports(dir: &Path, spawner: Arc<dyn Spawner>) -> Result<Supervisor, String> {
+    Supervisor::new(spawner, Arc::new(|_| {})).with_export_work_root(dir.join("work"))?.with_export_root(dir.join("journal"))
+  }
+
+  #[test]
+  fn start_up_removes_an_old_render_folder_no_receipt_names_and_nothing_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let arena = dir.path().join("work").join("exports");
+    let jobs = start_exports(dir.path(), Arc::new(Fake::default())).unwrap();
+    // Two exports' own folders, which their receipts name: one still prepared, one failed and kept until its cleanup.
+    let owned = ["sweep-prepared", "sweep-failed"].map(|id| {
+      jobs.prepare_delivery(id.into(), "project".into(), dir.path().join(format!("{id}.partial")).to_string_lossy().into(),
+        dir.path().join(format!("{id}.mp4")).to_string_lossy().into(), DeliverySource::Render { paths: vec![] }).unwrap();
+      PathBuf::from(jobs.stage_render_scratch(id, vec![RenderScratchFile { name: "graph.ffgraph".into(), content: "graph".into() }], vec![]).unwrap())
+    });
+    jobs.fail_delivery("sweep-failed").unwrap();
+    drop(jobs);
+    let fresh = render_folder(&arena, "render-fresh-orphan");
+    let touched = render_folder(&arena, "render-touched-orphan");
+    let unprefixed = render_folder(&arena, "rendered-orphan");
+    // Only the work area's own top level: not one beside the work area, nor one inside another folder.
+    let beside = render_folder(&dir.path().join("work"), "render-beside-orphan");
+    render_folder(&unprefixed, "render-nested-orphan");
+    // Made for a delivery the journal still has a receipt for, and named in a journal file no receipt loader reads.
+    let same_delivery = render_folder(&arena, "render-sweep-prepared-0000000000000000");
+    let mentioned = render_folder(&arena, "render-mentioned-orphan");
+    std::fs::write(dir.path().join("journal").join("kept-aside.txt"), mentioned.join("seg0.nut").to_string_lossy().as_bytes()).unwrap();
+    let old = render_folder(&arena, "render-old-orphan");
+    for folder in owned.iter().chain([&touched, &unprefixed, &beside, &same_delivery, &mentioned, &old]) { backdate_tree(folder, 48); }
+    // One file deep inside changed an hour ago, while the folder and the folder around the file look two days old.
+    std::fs::write(touched.join("native-stream-0").join("part.nut"), b"changed an hour ago").unwrap();
+    backdate(&touched.join("native-stream-0").join("part.nut"), 1);
+    backdate(&touched.join("native-stream-0"), 48);
+    backdate(&touched, 48);
+    let kept: Vec<_> = owned.iter().chain([&fresh, &touched, &unprefixed, &beside, &same_delivery, &mentioned])
+      .map(|folder| (folder.clone(), tree(folder))).collect();
+    let jobs = start_exports(dir.path(), Arc::new(Fake::default())).unwrap();
+    assert!(!old.exists(), "an old render folder that no receipt names was left");
+    let removed: Vec<_> = kept.iter().filter(|(folder, _)| !folder.exists()).map(|(folder, _)| folder.display().to_string()).collect();
+    assert!(removed.is_empty(), "removed: {removed:#?}");
+    for (folder, before) in &kept { assert_eq!(&tree(folder), before, "{} changed", folder.display()); }
+    // The failed export's folder is still its own: its cleanup removes it.
+    jobs.complete_delivery("sweep-failed").unwrap();
+    assert!(!owned[1].exists());
+    assert!(owned[0].join("graph.ffgraph").is_file());
+  }
+
+  #[test]
+  fn start_up_never_removes_a_link_or_anything_reached_through_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let arena = dir.path().join("work").join("exports");
+    // A person's own folder outside the work area, named like a render folder and old enough to look abandoned.
+    let theirs = render_folder(&dir.path().join("elsewhere"), "render-final");
+    std::fs::create_dir_all(&arena).unwrap();
+    let links = folder_links(&arena.join("render-link-out"), &theirs);
+    let holder = render_folder(&arena, "render-holds-link");
+    let inner = folder_links(&holder.join("inner-link"), &theirs);
+    let file = arena.join("render-file");
+    std::fs::write(&file, b"a file named like a render folder").unwrap();
+    let old = render_folder(&arena, "render-old-orphan");
+    for folder in [&theirs, &holder, &old] { backdate_tree(folder, 48); }
+    for path in links.iter().chain(&inner).chain([&file]) { backdate(path, 48); }
+    let (their_tree, holder_tree) = (tree(&theirs), tree(&holder));
+    // The file and the links in the work area keep exports refused (a rule of its own, after the sweep); the sweep still ran.
+    let _ = start_exports(dir.path(), Arc::new(Fake::default()));
+    assert!(!old.exists(), "the sweep did not run");
+    for link in links.iter().chain(&inner) { assert!(std::fs::symlink_metadata(link).is_ok(), "{} was removed", link.display()); }
+    assert_eq!(tree(&holder), holder_tree);
+    assert_eq!(tree(&theirs), their_tree);
+    assert_eq!(std::fs::read(&file).unwrap(), b"a file named like a render folder");
+  }
+
+  #[test]
+  fn a_work_area_that_is_itself_a_link_is_never_swept() {
+    let dir = tempfile::tempdir().unwrap();
+    let theirs = dir.path().join("elsewhere");
+    let old = render_folder(&theirs, "render-old-orphan");
+    backdate_tree(&theirs, 48);
+    std::fs::create_dir_all(dir.path().join("work")).unwrap();
+    folder_links(&dir.path().join("work").join("exports"), &theirs);
+    let before = tree(&theirs);
+    let _ = start_exports(dir.path(), Arc::new(Fake::default()));
+    assert!(old.is_dir());
+    assert_eq!(tree(&theirs), before);
+  }
+
+  #[test]
+  fn nothing_is_removed_while_an_export_or_a_copy_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("journal");
+    let fake = Arc::new(Fake::default());
+    let jobs = start_exports(dir.path(), fake.clone()).unwrap();
+    let delivery = jobs.prepare_delivery("sweep-running".into(), "project".into(), dir.path().join("sweep-running.partial").to_string_lossy().into(),
+      dir.path().join("sweep-running.mp4").to_string_lossy().into(), DeliverySource::Render { paths: vec![] }).unwrap();
+    jobs.submit(JobSpec { id: delivery.id.clone(), lane: EXPORT_LANE.into(), program: "ffmpeg".into(), args: vec![delivery.stage_path.clone()],
+      steps: vec![], cwd: None, meta: serde_json::json!({ "kind": "export" }) }).unwrap();
+    assert_eq!(state(&jobs, &delivery.id).state, JobState::Running);
+    let old = render_folder(&dir.path().join("work").join("exports"), "render-old-orphan");
+    backdate_tree(&old, 48);
+    let before = tree(&old);
+    let sweep = |jobs: &Supervisor| {
+      let held = jobs.deliveries.lock().unwrap();
+      let records = [&*held];
+      jobs.sweep_unused_render_folders(&root, &records)
+    };
+    let skipped = RenderSweep { skipped: true, ..RenderSweep::default() };
+    assert_eq!(sweep(&jobs), skipped);
+    // The start-up path, on a supervisor whose export is running, leaves it too.
+    jobs.clone().with_export_root(root.clone()).unwrap();
+    assert_eq!(tree(&old), before);
+    fake.emit(&delivery.id, ProcEvent::Exit(Some(0)));
+    assert_eq!(state(&jobs, &delivery.id).state, JobState::Exited);
+    jobs.copying.lock().unwrap().insert(delivery.id.clone());
+    assert_eq!(sweep(&jobs), skipped);
+    assert_eq!(tree(&old), before);
+    jobs.copying.lock().unwrap().remove(&delivery.id);
+    assert_eq!(sweep(&jobs), RenderSweep { removed: 1, bytes: 1024, failed: 0, skipped: false });
+    assert!(!old.exists());
+  }
+
+  #[test]
+  fn a_folder_that_cannot_be_removed_is_left_and_the_sweep_goes_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let arena = dir.path().join("work").join("exports");
+    // The sweep takes folders in name order, so the held folder comes first and the one after it shows the sweep went on.
+    let held = render_folder(&arena, "render-a-held");
+    let old = render_folder(&arena, "render-b-old");
+    for folder in [&held, &old] { backdate_tree(folder, 48); }
+    let blocker = super::export_delivery_tests::CleanupBlocker::open(&held.join("seg0.nut"));
+    start_exports(dir.path(), Arc::new(Fake::default())).unwrap();
+    assert!(!old.exists(), "the sweep stopped at the folder it could not remove");
+    assert_eq!(std::fs::read(held.join("seg0.nut")).unwrap(), [7u8; 1000]);
+    // Once nothing holds it, a later start-up removes it. The failed attempt changed it, so it waits its 24 hours again first.
+    drop(blocker);
+    backdate_tree(&held, 48);
+    start_exports(dir.path(), Arc::new(Fake::default())).unwrap();
+    assert!(!held.exists());
+  }
+
+  // art-daddy/backlog#604: what all exports hold together is limited, and an export's final file gets its share once, when it
+  // starts. Each test runs two exports on the real filesystem, the second waiting in the line, and reads the second's share.
+
+  /// How long a test waits for what must come: only a hang reaches it.
+  const HANG: std::time::Duration = std::time::Duration::from_secs(120);
+  const PART: usize = 1_000_000;
+  const FILM: &[u8] = b"the whole film";
+
+  /// What was logged while the tests ran: a test looks for a name only it uses.
+  struct Log(Mutex<Vec<String>>);
+  static LOG: Log = Log(Mutex::new(Vec::new()));
+  thread_local! {
+    /// What the test on this thread looks at as something is logged there.
+    static ON_LOG: std::cell::RefCell<Option<Box<dyn Fn(&str)>>> = Default::default();
+  }
+  impl log::Log for Log {
+    fn enabled(&self, _: &log::Metadata) -> bool { true }
+    fn log(&self, record: &log::Record) {
+      let line = record.args().to_string();
+      ON_LOG.with(|look| if let Some(look) = look.borrow().as_ref() { look(&line) });
+      self.0.lock().unwrap().push(line);
+    }
+    fn flush(&self) {}
+  }
+
+  /// A final file being written: what its writer holds of the exports' common space (stream.rs `FinalOutput`).
+  struct Film { stage: PathBuf, key: String, limit: u64, charge: workspace::Charge, space: Arc<Workspace> }
+
+  /// Takes space as the app's own workers do, a part through its capture and a final file through its one reservation, and ends
+  /// each step when the test says so.
+  #[derive(Default)]
+  struct Worker {
+    events: Mutex<HashMap<String, Arc<dyn Fn(ProcEvent) + Send + Sync>>>,
+    parts: Mutex<HashMap<String, ScratchOutput>>,
+    films: Mutex<HashMap<String, Film>>,
+    limits: Mutex<HashMap<String, u64>>,
+    /// Exports whose final step cannot be started.
+    refused: Mutex<Vec<String>>,
+  }
+
+  impl Spawner for Worker {
+    fn identity(&self, program: &str) -> Result<ArtifactIdentity, String> { super::export_delivery_tests::NoSpawn.identity(program) }
+    fn spawn(&self, spec: &JobSpec, on_event: Arc<dyn Fn(ProcEvent) + Send + Sync>, space: Arc<Workspace>) -> Result<u32, String> {
+      let id = spec.id.clone();
+      if let Some((part, _)) = ScratchOutput::capture(spec, space.clone())? {
+        self.parts.lock().unwrap().insert(id.clone(), part);
+      } else {
+        if self.refused.lock().unwrap().contains(&id) { return Err("no such file".into()); }
+        let stage = PathBuf::from(spec.meta["_native_final_stage"].as_str().ok_or("no final file")?);
+        let key = Supervisor::workspace_key(&stage);
+        space.account_allocated(&key, allocation::Inventory::for_file(&stage)?)?;
+        let (limit, charge) = space.reserve_output(&key)?;
+        self.limits.lock().unwrap().insert(id.clone(), limit);
+        self.films.lock().unwrap().insert(id.clone(), Film { stage, key, limit, charge, space });
+      }
+      self.events.lock().unwrap().insert(id, on_event);
+      Ok(1)
+    }
+    fn kill(&self, _: &str, _: u32) {}
+  }
+
+  impl Worker {
+    fn exit(&self, id: &str, code: i32) {
+      let event = self.events.lock().unwrap().remove(id).expect("a running step");
+      event(ProcEvent::Exit(Some(code)));
+    }
+    fn end_part(&self, id: &str) {
+      let mut part = self.parts.lock().unwrap().remove(id).expect("a running part");
+      part.write(&vec![7; PART]).unwrap();
+      part.finish(Some(0)).unwrap();
+      self.exit(id, 0);
+    }
+    /// A film that ends badly leaves nothing, as the app's writer does.
+    fn end_film(&self, id: &str, well: bool) {
+      let Film { stage, key, limit, charge, space } = self.films.lock().unwrap().remove(id).expect("a running final step");
+      if well { std::fs::write(&stage, FILM).unwrap(); } else { std::fs::remove_file(&stage).unwrap(); }
+      charge.retain();
+      space.release(&key, limit - if well { FILM.len() as u64 } else { 0 }, u64::from(!well));
+      space.settle_output_writer(&key);
+      self.exit(id, if well { 0 } else { 1 });
+    }
+    fn limit(&self, id: &str) -> u64 { self.limits.lock().unwrap().get(id).copied().expect("the export did not reach its final step") }
+  }
+
+  /// Two exports, the second behind the first in the line, each made from one part or, with `false`, in one command.
+  struct Line { dir: tempfile::TempDir, jobs: Supervisor, worker: Arc<Worker>, folders: [PathBuf; 2], admitted: Vec<(PathBuf, Option<Vec<u8>>)> }
+
+  impl Line {
+    fn start(parts: [bool; 2], refused: bool) -> Self {
+      let dir = tempfile::tempdir().unwrap();
+      let worker = Arc::new(Worker::default());
+      if refused { worker.refused.lock().unwrap().push("first".into()); }
+      let jobs = start_exports(dir.path(), worker.clone()).unwrap();
+      let exports = [("first", parts[0]), ("second", parts[1])].map(|(id, part)| {
+        let media = dir.path().join(format!("{id}.bin"));
+        std::fs::write(&media, "the picture").unwrap();
+        let delivery = jobs.prepare_delivery(id.into(), "project".into(), dir.path().join(format!("{id}.partial")).to_string_lossy().into(),
+          dir.path().join(format!("{id}.mp4")).to_string_lossy().into(), DeliverySource::Render { paths: vec![media.to_string_lossy().into()] }).unwrap();
+        let folder = jobs.stage_render_scratch(id, vec![RenderScratchFile { name: "filter.ffgraph".into(), content: "null".into() }], vec![]).unwrap();
+        // Not staged, but there at admission, which fingerprints it like the rest: the export's last check reads it again.
+        std::fs::write(Path::new(&folder).join("beside.txt"), "beside").unwrap();
+        let mut commands = vec![vec!["-f".to_string(), "mp4".into(), delivery.stage_path]];
+        if part { commands.insert(0, vec!["-f".into(), "nut".into(), "part-0.nut".into()]); }
+        JobSpec { id: id.into(), lane: EXPORT_LANE.into(), program: "ffmpeg".into(), args: commands.remove(0), steps: commands,
+          cwd: Some(folder), meta: serde_json::json!({ "kind": "export" }) }
+      });
+      let folders = exports.each_ref().map(|spec| PathBuf::from(spec.cwd.as_ref().unwrap()));
+      let admitted = tree(&folders[0]);
+      for spec in exports { jobs.submit(spec).unwrap(); }
+      Self { dir, jobs, worker, folders, admitted }
+    }
+  }
+
+  /// The line after its first export ran to its `end`.
+  fn after(end: &str, part: bool) -> Line {
+    let line = Line::start([part, false], end == "not started");
+    if part { line.worker.end_part("first"); }
+    if end == "cancelled" { assert!(line.jobs.kill("first")); }
+    if end != "not started" { line.worker.end_film("first", end == "well"); }
+    assert_eq!(state(&line.jobs, "first").state, JobState::Exited, "{end}");
+    line
+  }
+
+  #[test]
+  fn the_next_export_is_not_held_to_what_an_ended_export_left() {
+    for end in ["well", "failed", "cancelled", "not started"] {
+      let line = after(end, true);
+      assert_eq!(line.worker.limit("second"), after(end, false).worker.limit("second"), "after an export that ended: {end}");
+      assert_eq!(tree(&line.folders[0]), line.admitted, "{end}");
+      if end == "well" {
+        line.jobs.verify_delivery("first").unwrap();
+        line.jobs.publish_delivery("first").unwrap();
+        assert_eq!(std::fs::read(line.dir.path().join("first.mp4")).unwrap(), FILM);
+      }
+    }
+  }
+
+  #[test]
+  fn what_cannot_be_removed_of_an_ended_export_stays_counted_and_the_line_goes_on() {
+    let _ = log::set_logger(&LOG);
+    log::set_max_level(log::LevelFilter::Warn);
+    let line = Line::start([true, false], false);
+    line.worker.end_part("first");
+    // What a streamed render leaves when its folder cannot be removed, with a file in it that something still holds open.
+    let held = line.folders[0].join("native-stream-held");
+    std::fs::create_dir(&held).unwrap();
+    std::fs::write(held.join("audio.nut"), vec![7; 100_000]).unwrap();
+    let blocker = super::export_delivery_tests::CleanupBlocker::open(&held.join("audio.nut"));
+    line.worker.end_film("first", true);
+    let counted = after("well", false).worker.limit("second") - line.worker.limit("second");
+    assert!((100_000..PART as u64).contains(&counted), "{counted} bytes are counted for the 100000 that are left");
+    assert!(LOG.0.lock().unwrap().iter().any(|line| line.contains("native-stream-held")));
+    drop(blocker);
+    line.jobs.verify_delivery("first").unwrap();
+    line.jobs.publish_delivery("first").unwrap();
+    let before = line.jobs.workspace.available_bytes();
+    assert!(line.jobs.complete_delivery("first").unwrap());
+    assert!(!line.folders[0].exists());
+    assert!(line.jobs.workspace.available_bytes() - before >= 100_000);
+  }
+
+  #[test]
+  fn an_ended_export_is_cleared_at_the_next_launch_when_the_app_died_around_its_end() {
+    // The app died with the first export's end on record: its part just removed, or still there (put back). The second's own
+    // part was half written.
+    let second_limit = |part: bool, put_back: bool| {
+      let line = Line::start([part, true], false);
+      if part { line.worker.end_part("first"); }
+      line.worker.end_film("first", true);
+      line.worker.events.lock().unwrap().clear();
+      line.worker.parts.lock().unwrap().clear();
+      if part { std::fs::write(line.folders[1].join(".tmpdead"), vec![7; PART]).unwrap(); }
+      if put_back { std::fs::write(line.folders[0].join("part-0.nut"), vec![7; PART]).unwrap(); }
+      let worker = Arc::new(Worker::default());
+      let jobs = start_exports(line.dir.path(), worker.clone()).unwrap();
+      let failures = jobs.recover_exports();
+      assert!(failures.is_empty(), "{failures:?}");
+      worker.end_part("second");
+      jobs.verify_delivery("first").unwrap();
+      jobs.publish_delivery("first").unwrap();
+      assert_eq!(std::fs::read(line.dir.path().join("first.mp4")).unwrap(), FILM);
+      worker.limit("second")
+    };
+    for put_back in [false, true] {
+      assert_eq!(second_limit(true, put_back), second_limit(false, false), "the ended export's part put back: {put_back}");
+    }
+  }
+
+  #[test]
+  fn the_next_export_starts_after_an_ended_export_whose_step_was_refused_with_its_space_claimed() {
+    let line = Line::start([true, false], false);
+    // The first export's source changes while its part is made: its final step is refused, after it claimed the final file's space.
+    std::fs::write(line.dir.path().join("first.bin"), "another picture").unwrap();
+    let (sender, ended) = std::sync::mpsc::channel();
+    let worker = line.worker.clone();
+    let ending = std::thread::spawn(move || { worker.end_part("first"); sender.send(()).unwrap(); });
+    let in_time = ended.recv_timeout(HANG).is_ok();
+    if !in_time { line.jobs.kill("second"); } // ends the wait, so that the thread can be joined
+    ending.join().unwrap();
+    assert!(in_time, "the next export waited for the space of an export that had ended");
+    assert_eq!(state(&line.jobs, "first").code, Some(-1));
+    assert_eq!(line.worker.limit("second"), after("not started", false).worker.limit("second"));
+  }
+
+  // art-daddy/backlog#604 and #1120: a refused export clears what its render left while it still holds the space, so that
+  // whoever waits for it (a copy, another export's staging) is never held to that.
+  #[test]
+  fn a_refused_export_clears_its_parts_before_it_gives_back_the_space() {
+    let _ = log::set_logger(&LOG);
+    log::set_max_level(log::LevelFilter::Warn);
+    let line = Line::start([true, false], false);
+    // Held open, so the cleanup says it could not remove it: the test looks at the space from inside the cleanup.
+    let held = line.folders[0].join("left-by-refused");
+    std::fs::create_dir(&held).unwrap();
+    std::fs::write(held.join("audio.nut"), "left").unwrap();
+    let _blocker = super::export_delivery_tests::CleanupBlocker::open(&held.join("audio.nut"));
+    let space = line.jobs.workspace.clone();
+    let claimed = std::rc::Rc::new(std::cell::Cell::new(None));
+    let seen = claimed.clone();
+    ON_LOG.with(|look| *look.borrow_mut() = Some(Box::new(move |logged: &str| {
+      if !logged.contains("left-by-refused") { return; }
+      let polls = std::cell::Cell::new(0);
+      let other = space.claim_output("other", &|| {
+        polls.set(polls.get() + 1);
+        if polls.get() > 1 { Err("claimed".into()) } else { Ok(()) }
+      });
+      seen.set(Some(other.is_err()));
+    })));
+    std::fs::write(line.dir.path().join("first.bin"), "another picture").unwrap();
+    line.worker.end_part("first");
+    assert_eq!(state(&line.jobs, "first").code, Some(-1));
+    assert_eq!(claimed.get(), Some(true), "the space was given back before the refused export's parts were cleared");
   }
 }

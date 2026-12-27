@@ -12,8 +12,8 @@ import { estimate, type EstimateRequest, type PcPace, type Recipe } from "./esti
 import type { ChipMaker, ExportEncoder } from "./exportEncoder";
 import {
   deliveredPicture,
+  type CalibrationEngine,
   type ExportCalibration,
-  type ExportEngine,
   type ExportQuality,
 } from "./exportOptions";
 import type { Rung } from "./exportPlan";
@@ -154,7 +154,7 @@ function gather(deps: RouteEstimatesDeps): Gathered {
 interface Way {
   output: { width: number; height: number; fps: number; quality: ExportQuality | undefined };
   route: EstimateRequest["route"];
-  engine?: ExportEngine;
+  engine?: CalibrationEngine;
   rung?: Rung;
 }
 
@@ -296,12 +296,13 @@ export function estimatesForRoutes(
   }
 }
 
-/** What the admission door knows about the export it is admitting: the plan's own picture, engine, encoder and rung. */
+/** What the admission door knows about the export it is admitting: the plan's own picture, population (the engine, or its segments), encoder
+ *  and rung. */
 export interface AdmissionInput {
   workload: RenderWorkload;
   output: { width: number; height: number; fps: number };
   quality: string | undefined;
-  engine: ExportEngine;
+  engine: CalibrationEngine;
   encoder: ExportEncoder | undefined;
   rung?: Rung;
 }

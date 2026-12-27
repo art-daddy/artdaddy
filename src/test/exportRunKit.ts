@@ -17,7 +17,11 @@ import { __resetExportQuestions } from "../store/exportQuestionHost";
 import { __resetJobNotes } from "../store/jobNotes";
 import { setOpenTimelineReader } from "../timeline/estimateDeps";
 import { formatActivityMark } from "../timeline/exportActivity";
-import { EXPORT_SPEED_REVISION, type ExportCalibration } from "../timeline/exportOptions";
+import {
+  EXPORT_SPEED_REVISION,
+  FEW_EXPORTS,
+  type ExportCalibration,
+} from "../timeline/exportOptions";
 import {
   __resetExportQueue,
   localDeliveryPort,
@@ -231,8 +235,9 @@ export interface Run {
   holdTheCheck: () => () => void;
 }
 
-/** A supervised export that is running (rendering, no report yet), as a person's or an assistant's click makes one. With `history` the PC has an earlier export of
- *  that many seconds, so the export is admitted with an expectation from it; without it the expectation is a guess. */
+/** A supervised export that is running (rendering, no report yet), as a person's or an assistant's click makes one. With `history` the PC has finished
+ *  {@link FEW_EXPORTS} earlier exports of exactly its kind, each of that many seconds, so the export is admitted with an expectation from them that is
+ *  sure (exportOptions.ts `sureOfKind`: one or two would make it a rough guess); without it the expectation is a guess. */
 export async function startRun(
   over: {
     history?: number | null;
@@ -240,10 +245,16 @@ export async function startRun(
     kit?: Awaited<ReturnType<typeof fresh>>;
     /** What the export's own record says beyond the defaults (metaOf): its project, the encoder it was given. */
     meta?: Record<string, unknown>;
+    /** The project it renders, where it is not the kit's {@link WORKLOAD}. */
+    workload?: RenderWorkload;
   } = {},
 ): Promise<Run> {
   const { fs, store, jobs } = over.kit ?? (await fresh());
-  if (over.history) useExportJob.setState({ calibrations: [earlier(over.history)] });
+  const seconds = over.history;
+  if (seconds)
+    useExportJob.setState({
+      calibrations: Array.from({ length: FEW_EXPORTS }, () => earlier(seconds)),
+    });
   const delivery = localDeliveryPort(store);
   jobs.delivery = delivery;
   const dest = over.dest ?? DEST;
@@ -256,6 +267,7 @@ export async function startRun(
       destPath: dest,
       stagePath: stage,
       ...(over.meta ? { meta: metaOf(over.meta) } : {}),
+      ...(over.workload ? { workload: over.workload } : {}),
     }),
     supervisor: jobs,
     via: "chat",

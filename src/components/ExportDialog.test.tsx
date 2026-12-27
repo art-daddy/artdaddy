@@ -30,11 +30,13 @@ const decision = (over: Partial<ExportEncoderDecision> = {}): ExportEncoderDecis
   facts: { encoder: "x264", reason: "none", tests: [] },
   ...over,
 });
-/** A chip that has proven itself, so the Mode row is shown. */
+/** A chip that has proven itself, so the Mode row is shown. Its times are from earlier exports like it (a rough guess is the test of its own). */
 const withRow = (over: Partial<ExportEncoderDecision> = {}): ExportEncoderDecision =>
   decision({
     showRow: true,
     fastSeconds: 15,
+    fullGuessed: false,
+    fastGuessed: false,
     facts: { encoder: "x264", chip: "amd", reason: "none", tests: [] },
     ...over,
   });
@@ -47,6 +49,8 @@ const chipChosen = (over: Partial<ExportEncoderDecision> = {}): ExportEncoderDec
     showRow: true,
     defaultMode: "fast",
     fastSeconds: 15,
+    fullGuessed: false,
+    fastGuessed: false,
     facts: { encoder: "amd", chip: "amd", reason: "chip_default", tests: [] },
     ...over,
   });
@@ -182,10 +186,20 @@ describe("ExportDialog estimate", () => {
   });
 
   it("says how long and how big, from what this PC has measured", () => {
-    useExportJob.setState({ calibrations: [measured()] });
+    // Three exports like it: enough of its kind for a sure time (exportOptions.ts `FEW_EXPORTS`).
+    useExportJob.setState({ calibrations: [measured(), measured(), measured()] });
     show(project);
     expect(screen.getByLabelText("export estimate")).toHaveTextContent(
       "Expected: about 3 min, a file of about 48 MB, from earlier exports on this PC.",
+    );
+  });
+
+  // Review of round 2 (art-daddy/artdaddy#303, B2): a time from one export like it read as sure.
+  it("says a time from one export like it is a rough guess, and what it was made from", () => {
+    useExportJob.setState({ calibrations: [measured()] });
+    show(project);
+    expect(screen.getByLabelText("export estimate")).toHaveTextContent(
+      "Expected: about 3 min. A rough guess: only one or two exports like this have run on this PC.",
     );
   });
 
@@ -198,15 +212,13 @@ describe("ExportDialog estimate", () => {
   });
 
   it("follows the settings the person changes", () => {
+    const at720 = measured({
+      output: { width: 1280, height: 720, fps: 30 },
+      elapsedSeconds: 70,
+      finalBytes: 20_000_000,
+    });
     useExportJob.setState({
-      calibrations: [
-        measured(),
-        measured({
-          output: { width: 1280, height: 720, fps: 30 },
-          elapsedSeconds: 70,
-          finalBytes: 20_000_000,
-        }),
-      ],
+      calibrations: [measured(), measured(), measured(), at720, at720, at720],
     });
     show(project);
     expect(screen.getByLabelText("export estimate")).toHaveTextContent("about 3 min");
@@ -214,14 +226,15 @@ describe("ExportDialog estimate", () => {
     expect(screen.getByLabelText("export estimate")).toHaveTextContent(
       "Expected: about 1 min, a file of about 20 MB",
     );
-    // A setting nothing was measured for falls back to the guess instead of a wrong measurement.
+    // A setting nothing was measured for is a rough guess, never another setting's measurement said as its own.
     fireEvent.change(screen.getByLabelText("quality"), { target: { value: "high" } });
     expect(screen.getByLabelText("export estimate")).toHaveTextContent("A rough guess");
   });
 
   it("never gets in the way of the export it describes", async () => {
     const start = vi.fn();
-    useExportJob.setState({ calibrations: [measured({ elapsedSeconds: 90_000 })] });
+    const slow = measured({ elapsedSeconds: 90_000 });
+    useExportJob.setState({ calibrations: [slow, slow, slow] });
     show(project, start);
     expect(screen.getByLabelText("export estimate")).toHaveTextContent("about 25 h");
     await waitFor(() => expect(decideExportEncoder).toHaveBeenCalled());
@@ -313,6 +326,18 @@ describe("ExportDialog", () => {
       fps: null,
       mode: "fast",
     });
+  });
+
+  // Review of round 2 (art-daddy/artdaddy#303): a time made from one or two exports, or from this PC's other kinds, read as sure in the Mode row.
+  it("says a rough guess after each time in the Mode row that is one, and only there", async () => {
+    vi.mocked(decideExportEncoder).mockResolvedValue(
+      withRow({ fullSeconds: 720, fastSeconds: 240, fullGuessed: true, fastGuessed: false }),
+    );
+    render(<ExportDialog open onCancel={() => {}} onStart={() => {}} workload={PROJECT} />);
+    const fast = await screen.findByRole("radio", { name: "Fast" });
+    expect(screen.getByText("Fast would take about 4 min.")).toBeVisible();
+    fireEvent.click(fast);
+    expect(screen.getByText("Full quality would take about 12 min (a rough guess).")).toBeVisible();
   });
 
   it("keeps the over-a-minute wording for a decision that carries the old reason: selects Fast for the person and says why; picking Full quality is sent as their choice", async () => {
@@ -428,9 +453,9 @@ describe("ExportDialog", () => {
     expect(screen.queryByRole("radio", { name: "Fast" })).not.toBeInTheDocument();
   });
 
-  // Found by the second review: the dialog never showed a Mode row for a preview that failed, yet sent "no choice", and the
-  // export then chose Fast for the person. What the person did not see offered is never chosen for them.
-  it("goes on working when the app cannot say: no row, and Export still starts, as Full quality", async () => {
+  // The dialog shows no Mode row for a preview that failed. 0.28.0 sent Full quality then; since art-daddy/backlog#750 Export sends no choice, as it does once the app has answered with
+  // no row, and the export's own look at the chip decides: how the dialog's look went never picks the route.
+  it("goes on working when the app cannot say: no row, and Export still starts, leaving the way to the export", async () => {
     vi.mocked(decideExportEncoder).mockRejectedValue(new Error("the supervisor is gone"));
     const start = vi.fn();
     render(<ExportDialog open onCancel={() => {}} onStart={start} workload={PROJECT} />);
@@ -438,10 +463,10 @@ describe("ExportDialog", () => {
     await act(async () => undefined); // the failure has been seen
     expect(screen.queryByRole("radio", { name: "Fast" })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Export" }));
-    expect(start).toHaveBeenCalledWith(expect.objectContaining({ mode: "quality" }));
+    expect(start).toHaveBeenCalledWith(expect.objectContaining({ mode: null }));
   });
 
-  it("sends Full quality, not the app's choice, when the history the answer was made from has changed and the new answer has not come", async () => {
+  it("sends no choice when the history the answer was made from has changed and the new answer has not come: the export decides on the new one", async () => {
     vi.mocked(decideExportEncoder)
       .mockResolvedValueOnce(
         withRow({ defaultMode: "fast", reason: "over_minute", fullSeconds: 720, fastSeconds: 240 }),
@@ -456,7 +481,7 @@ describe("ExportDialog", () => {
     });
     await waitFor(() => expect(decideExportEncoder).toHaveBeenCalledTimes(2));
     fireEvent.click(screen.getByRole("button", { name: "Export" }));
-    expect(start).toHaveBeenLastCalledWith(expect.objectContaining({ mode: "quality" }));
+    expect(start).toHaveBeenLastCalledWith(expect.objectContaining({ mode: null }));
     // A pick the person made is still theirs.
     fireEvent.click(screen.getByRole("radio", { name: "Full quality" }));
     fireEvent.click(screen.getByRole("radio", { name: "Fast" }));
@@ -464,15 +489,15 @@ describe("ExportDialog", () => {
     expect(start).toHaveBeenLastCalledWith(expect.objectContaining({ mode: "fast" }));
   });
 
-  // Found by review: an Export pressed before the app had answered for the settings on screen was sent as "no choice", and the
-  // app then chose for the person; so was a Full the person had picked, once the settings changed under it.
-  it("sends Full quality, not the app's choice, when Export is pressed before the app has answered", async () => {
+  // An Export pressed before the app had answered for the settings on screen sent Full quality (0.28.0), which took the export off the graphics chip however the person had chosen
+  // (art-daddy/backlog#750): it sends no choice now, and the export waits for its own look at the chip. A Full the person had picked is still sent as theirs (the next test).
+  it("sends no choice when Export is pressed before the app has answered: the export's own look decides, as for a later press", async () => {
     vi.mocked(decideExportEncoder).mockReturnValue(new Promise(() => undefined)); // the chip's test is still running
     const start = vi.fn();
     render(<ExportDialog open onCancel={() => {}} onStart={start} workload={PROJECT} />);
     await waitFor(() => expect(decideExportEncoder).toHaveBeenCalled());
     fireEvent.click(screen.getByRole("button", { name: "Export" }));
-    expect(start).toHaveBeenCalledWith(expect.objectContaining({ mode: "quality" }));
+    expect(start).toHaveBeenCalledWith(expect.objectContaining({ mode: null }));
   });
 
   it("keeps a Full the person picked when the settings change away and back and the app has not answered for the last ones", async () => {
@@ -513,9 +538,9 @@ describe("ExportDialog", () => {
     expect(await screen.findByRole("radio", { name: "Full quality" })).toBeChecked();
   });
 
-  // Found by the second review: with no workload the dialog cannot ask the app anything, shows no Mode row and no estimate,
-  // and sent "no choice", so the export chose for the person once the project could be read after all.
-  it("keeps automatic routing separate from the person's delivery settings, and gives Full quality where it could not ask", () => {
+  // With no workload the dialog cannot ask the app anything and shows no Mode row and no estimate. 0.28.0 sent Full quality then; since art-daddy/backlog#750 it sends no choice,
+  // and the export decides once it has read the project.
+  it("keeps automatic routing separate from the person's delivery settings, and leaves the way to the export where it could not ask", () => {
     const start = vi.fn();
     render(<ExportDialog open onCancel={() => {}} onStart={start} />);
     fireEvent.click(screen.getByRole("button", { name: "Export" }));
@@ -524,7 +549,7 @@ describe("ExportDialog", () => {
       resolution: "source",
       quality: "medium",
       fps: null,
-      mode: "quality",
+      mode: null,
     });
   });
 

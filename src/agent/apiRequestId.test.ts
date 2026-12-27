@@ -9,6 +9,7 @@ import { rateLimitConfig, RateLimitError, SessionExpiredError } from "../api/htt
 import { CreditLimitError } from "../api/usage";
 import { ClientUpdateRequiredError } from "../update/updater";
 import { inferRound, inferRoundStreaming, type InferBody } from "./api";
+import { RoundHttpError } from "./failureCopy";
 
 const body: InferBody = { round_input: { user_text: "hi" } };
 const ERROR_ROUND = {
@@ -90,6 +91,51 @@ describe.each(Object.keys(ROUTES) as (keyof typeof ROUTES)[])("the %s route", (r
       vi.fn(async () => answer(ok, { "x-request-id": "okid" })),
     );
     expect(await send()).toEqual({ ...ok, request_id: "okid" });
+  });
+
+  // The too-long refusal (art-daddy/Akaru#50, round 2): what it cost and whether a model call ran are read from its
+  // usage and its account of the window, so both routes must hand them on as the server sent them. A refusal the server
+  // makes before the round runs may come as an HTTP answer: it throws with its code, as every typed refusal does.
+  it("hands on a too-long refusal whole: what it cost and its account of the window", async () => {
+    const partWay = {
+      ...ERROR_ROUND,
+      error:
+        "This chat has grown too long for the AI model to finish its answer, so it stopped part-way. Start a new chat to go on.",
+      error_code: "context_too_long",
+      input_tokens: 290_000,
+      window: 272_000,
+      usage: { input_tokens: 231_000, output_tokens: 32_768, credits: 2.35 },
+      context: {
+        model: "gpt-6-luna",
+        window: 272_000,
+        reply_reserve: 32_768,
+        input_tokens: 231_000,
+        continued: 1,
+      },
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => answer(partWay)),
+    );
+    expect(await send()).toEqual(partWay);
+  });
+
+  it("throws the server's HTTP refusal of a request too long for the window with its code", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              detail: { error: "context_too_long", input_tokens: 300_000, window: 272_000 },
+            }),
+            { status: 413, headers: { "Content-Type": "application/json" } },
+          ),
+      ),
+    );
+    const caught = await send().catch((e: unknown) => e);
+    expect(caught).toBeInstanceOf(RoundHttpError);
+    expect((caught as RoundHttpError).serverCode).toBe("context_too_long");
   });
 });
 

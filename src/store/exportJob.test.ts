@@ -1,12 +1,17 @@
 import fc from "fast-check";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { liveFeedOf, useExportJob } from "./exportJob";
+import { liveFeedOf, saysCheckingChip, useExportJob } from "./exportJob";
 import { COST_FEATURES } from "../timeline/costShape";
 import { ENCODER_IDS } from "../timeline/exportEncoder";
 import {
+  CALIBRATION_ENGINES,
   EXPORT_SPEED_REVISION,
+  estimateExport,
   estimateExportFromHistory,
+  extraMemoryPeaks,
+  peakSamples,
+  shownEstimate,
   type ExportCalibration,
 } from "../timeline/exportOptions";
 import { GIB } from "../timeline/exportPlan";
@@ -76,6 +81,15 @@ describe("local export calibration records", () => {
     expect(useExportJob.getState().calibrations.map((entry) => entry.encoder)).toEqual([
       "x264-crf",
       "chip-amd",
+    ]);
+  });
+
+  it("keeps the measurements of the streamed engine's final x264 on four threads under their own id (art-daddy/backlog#596)", () => {
+    useExportJob.getState().rememberCalibration(sample);
+    useExportJob.getState().rememberCalibration({ ...sample, encoder: "x264-crf-threads4" });
+    expect(useExportJob.getState().calibrations.map((entry) => entry.encoder)).toEqual([
+      "x264-crf",
+      "x264-crf-threads4",
     ]);
   });
 
@@ -187,7 +201,7 @@ describe("local export calibration records", () => {
 
   it("remembers every field a measurement carries: one that is added to the type and not here is caught", () => {
     // Built from the type itself, so a field added to ExportCalibration stops this from compiling until it
-    // is given a value, and then fails here until the store keeps it.
+    // is given a value, and then fails here until the store keeps it. Every field at once is a stop (it has no time and no file).
     const everything: Required<ExportCalibration> = {
       ...sample,
       encoder: "x264-crf",
@@ -196,11 +210,112 @@ describe("local export calibration records", () => {
       cost: { crossfade: { frames: 90, windowFrames: 30, mp: 2.07 } },
       timing: "watched",
       standstillSeconds: 25,
+      paceSeconds: 12,
+      settings: "extra_memory",
+      stopped: true,
+      elapsedSeconds: 0,
+      finalBytes: 0,
+      memoryBytes: 5.2e9,
+      temporaryBytes: 7e8,
     };
     useExportJob.getState().rememberCalibration(everything);
     const stored = useExportJob.getState().calibrations.at(-1)!;
     expect(Object.keys(stored).sort()).toEqual(Object.keys(everything).sort());
     expect(stored).toEqual(everything);
+  });
+});
+
+// Which settings a memory peak was measured with (art-daddy/backlog#474): a command that spent extra memory for speed, or today's. And a run
+// that stopped for memory with those settings, kept as a stop: the plan reads it to build the next export of its kind frugal at once.
+describe("the settings a peak was measured with, and a stop", () => {
+  const STOP: ExportCalibration = {
+    ...sample,
+    settings: "extra_memory",
+    stopped: true,
+    elapsedSeconds: 0,
+    finalBytes: 0,
+    memoryBytes: 4.6 * GIB,
+    temporaryBytes: null,
+  };
+  const shape = [sample.workload, sample.output, sample.quality, sample.engine] as const;
+
+  it("keeps the settings in this session and in the next, and reads a record without them, or with any other word, as today's command", async () => {
+    localStorage.clear();
+    useExportJob.getState().rememberCalibration({ ...sample, settings: "extra_memory" });
+    useExportJob.getState().rememberCalibration(sample);
+    for (const settings of ["frugal", "EXTRA_MEMORY", true, 1, null, {}])
+      useExportJob
+        .getState()
+        .rememberCalibration(JSON.parse(JSON.stringify({ ...sample, settings })));
+    useExportJob.getState().rememberCalibration(STOP);
+    const read = (calibrations: readonly ExportCalibration[]) =>
+      calibrations.map((entry) => [entry.settings, entry.stopped]);
+    const expected = [
+      ["extra_memory", undefined],
+      [undefined, undefined],
+      ...Array.from({ length: 6 }, () => [undefined, undefined]),
+      ["extra_memory", true],
+    ];
+    expect(read(useExportJob.getState().calibrations)).toEqual(expected);
+    vi.resetModules();
+    const reopened = (await import("./exportJob")).useExportJob;
+    expect(read(reopened.getState().calibrations)).toEqual(expected);
+  });
+
+  it("keeps a stop only as a stop: a peak measured with those settings, no time and no file; anything else that claims to be one is dropped", () => {
+    const damaged: Array<Partial<Record<keyof ExportCalibration, unknown>>> = [
+      { settings: undefined },
+      { settings: "frugal" },
+      { elapsedSeconds: 12 },
+      { finalBytes: 1_000 },
+      { memoryBytes: null },
+      { memoryBytes: 0 },
+      { memoryBytes: -1 },
+    ];
+    for (const patch of damaged)
+      useExportJob
+        .getState()
+        .rememberCalibration(JSON.parse(JSON.stringify({ ...STOP, ...patch })));
+    expect(useExportJob.getState().calibrations).toEqual([]);
+    // and a run that finished cannot have no time or no file because it says it stopped: without the word it is not kept at all
+    useExportJob.getState().rememberCalibration({ ...STOP, stopped: undefined });
+    expect(useExportJob.getState().calibrations).toEqual([]);
+  });
+
+  it("teaches no estimate and no rung: only the plan's choice of the frugal command reads it", () => {
+    const history = [STOP];
+    expect(estimateExportFromHistory(...shape, history)).toEqual({
+      seconds: null,
+      finalBytes: null,
+      memoryBytes: null,
+      temporaryBytes: null,
+    });
+    expect(peakSamples(...shape, history)).toEqual([]);
+    expect(extraMemoryPeaks(...shape, history)).toEqual([
+      { rung: 0, bytes: 4.6 * GIB, settings: "extra_memory" },
+    ]);
+    // a finished run keeps its settings for the rung too, which reads every peak alike
+    const finished = { ...sample, memoryBytes: 1.1 * GIB, settings: "extra_memory" as const };
+    expect(peakSamples(...shape, [finished, STOP])).toEqual([
+      { rung: 0, bytes: 1.1 * GIB, settings: "extra_memory" },
+    ]);
+    expect(extraMemoryPeaks(...shape, [finished, sample, STOP])).toEqual([
+      { rung: 0, bytes: 1.1 * GIB, settings: "extra_memory" },
+      { rung: 0, bytes: 4.6 * GIB, settings: "extra_memory" },
+    ]);
+    // another kind of export does not read it
+    expect(
+      extraMemoryPeaks(sample.workload, sample.output, "high", sample.engine, history),
+    ).toEqual([]);
+    // learning a run after a stop, or a stop after a run, disproves nothing and changes nothing else
+    useExportJob.getState().rememberCalibration({ ...sample, elapsedSeconds: 1 });
+    useExportJob.getState().rememberCalibration(STOP);
+    useExportJob.getState().rememberCalibration({ ...sample, elapsedSeconds: 2 });
+    expect(useExportJob.getState().calibrations.map((entry) => entry.timing)).toEqual([
+      undefined,
+      undefined,
+      undefined,
+    ]);
   });
 });
 
@@ -270,6 +385,62 @@ describe("the cost summary a history record may carry", () => {
     const reopened = (await import("./exportJob")).useExportJob;
     expect(reopened.getState().calibrations).toEqual([old]);
     expect("cost" in reopened.getState().calibrations[0]).toBe(false);
+  });
+
+  it("reads back a run of a long export drawn in segments as one, and no engine it does not know (review of #170, S4)", async () => {
+    localStorage.clear();
+    const segmented = { ...sample, encoder: "chip-amd" as const, engine: "segments-v1" as const };
+    useExportJob.getState().rememberCalibration(segmented);
+    const unknown = { ...sample, engine: "pipes-v9" };
+    const saved = JSON.parse(localStorage.getItem("artdaddy-export-calibration-v4")!) as unknown[];
+    localStorage.setItem("artdaddy-export-calibration-v4", JSON.stringify([...saved, unknown]));
+    vi.resetModules();
+    const reopened = (await import("./exportJob")).useExportJob;
+    expect(reopened.getState().calibrations).toEqual([segmented]);
+    // Read back, it is still the segmented population's and no other's.
+    const shape = [sample.workload, sample.output, "medium"] as const;
+    const read = reopened.getState().calibrations;
+    expect(estimateExportFromHistory(...shape, "segments-v1", read, "chip-amd").seconds).toBe(16);
+    for (const engine of ["file-sequence-v1", "partition-pipes-v1"] as const)
+      expect(estimateExportFromHistory(...shape, engine, read, "chip-amd").seconds).toBeNull();
+  });
+
+  // A list holding the word passes the check of its text and is kept as the list, as every build kept it, so what the app decides with
+  // reads it as before; the family level of the pace then threw on it (`startsWith is not a function`), and with it the choice of the encoder.
+  it("keeps a record whose quality, engine or encoder is a list holding the word as it was kept before, and every estimate still reads (review of art-daddy/artdaddy#303, F4)", async () => {
+    localStorage.clear();
+    const notWords = [
+      { ...sample, encoder: ["x264-crf"] },
+      { ...sample, encoder: ["chip-amd"] },
+      { ...sample, engine: ["partition-pipes-v1"] },
+      { ...sample, quality: ["medium"] },
+      { ...sample, engine: ["file-sequence-v1"] },
+    ];
+    for (const row of notWords)
+      expect(() =>
+        useExportJob.getState().rememberCalibration(JSON.parse(JSON.stringify(row))),
+      ).not.toThrow();
+    vi.resetModules();
+    const read = (await import("./exportJob")).useExportJob.getState().calibrations;
+    expect(read.map((row) => [row.quality, row.engine, row.encoder])).toEqual([
+      ["medium", "partition-pipes-v1", ["x264-crf"]],
+      ["medium", "partition-pipes-v1", ["chip-amd"]],
+      ["medium", ["partition-pipes-v1"], "x264-crf"],
+      ["medium", "partition-pipes-v1", "x264-crf"],
+      ["medium", ["file-sequence-v1"], "x264-crf"],
+    ]);
+    // A list holding an engine says no pace either: the one-pass list would be taken for a run in parts.
+    const onePass = [sample.workload, sample.output, "medium", "file-sequence-v1"] as const;
+    expect(shownEstimate(...onePass, [read[4]]).basis).toBe("guess");
+    // An export of another picture reads every level of the PC's history, the family one included.
+    const workload = { ...sample.workload, width: 1280, height: 720 };
+    const output = { width: 1280, height: 720, fps: 30 };
+    for (const encoder of ENCODER_IDS)
+      for (const engine of CALIBRATION_ENGINES)
+        expect(() => {
+          estimateExport(workload, output, "medium", engine, read, encoder);
+          shownEstimate(workload, output, "medium", engine, read, encoder);
+        }).not.toThrow();
   });
 
   it.each(damaged)(
@@ -1005,5 +1176,61 @@ describe("the time left of the running export, as the store keeps it", () => {
     expect(describeLiveStatus(live(), Date.now())).toBe(
       "Still working · 2 min in · Encoding · 44% · about 3 min left",
     );
+  });
+});
+
+describe("the dialog's export while it waits for the chip's test (art-daddy/backlog#750)", () => {
+  afterEach(() => useExportJob.getState().reset());
+
+  it("is said only of the dialog's own export while it prepares with no id, and a new export or a reset starts without it", () => {
+    const job = () => useExportJob.getState();
+    job().reset();
+    job().setCheckingChip(true);
+    expect(job().checkingChip).toBe(false); // no export, nothing waits
+    job().begin(null);
+    job().setCheckingChip(true);
+    expect(job().checkingChip).toBe(true);
+    job().setCheckingChip(false);
+    expect(job().checkingChip).toBe(false);
+    // Once the queue has given the job an id, word of a wait is about another export.
+    job().attach("j1");
+    job().setCheckingChip(true);
+    expect(job().checkingChip).toBe(false);
+    job().begin(null);
+    job().setCheckingChip(true);
+    job().begin(null);
+    expect(job().checkingChip).toBe(false);
+    job().setCheckingChip(true);
+    job().reset();
+    expect(job().checkingChip).toBe(false);
+  });
+
+  // Review round 1 of art-daddy/artdaddy#295: the words belong to one wait of one job. The queue's id or the job's end closes that wait, whatever was told
+  // of it, and the dialog and the top bar never say them of a job past it.
+  it("ends its wait when the queue gives the job its id", () => {
+    const job = () => useExportJob.getState();
+    job().begin(null);
+    job().setCheckingChip(true);
+    expect(saysCheckingChip(job())).toBe(true);
+    job().attach("j1");
+    expect(job().checkingChip).toBe(false);
+    expect(saysCheckingChip(job())).toBe(false);
+  });
+
+  it("ends its wait when the job ends", () => {
+    const job = () => useExportJob.getState();
+    job().begin(null);
+    job().setCheckingChip(true);
+    job().finish({ phase: "cancelled" });
+    expect(job().checkingChip).toBe(false);
+    expect(saysCheckingChip(job())).toBe(false);
+  });
+
+  it("is said only while the job prepares with no id yet, whatever the flag holds", () => {
+    const held = { ...useExportJob.getState(), checkingChip: true };
+    expect(saysCheckingChip({ ...held, phase: "preparing", jobId: "j2" })).toBe(false);
+    expect(saysCheckingChip({ ...held, phase: "rendering", jobId: null })).toBe(false);
+    expect(saysCheckingChip({ ...held, phase: "failed", jobId: null })).toBe(false);
+    expect(saysCheckingChip({ ...held, phase: "preparing", jobId: null })).toBe(true);
   });
 });

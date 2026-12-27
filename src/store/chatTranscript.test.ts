@@ -1,13 +1,17 @@
 import { describe, expect, it } from "vitest";
 
+import { CONTINUE_PROMPT } from "../agent/cutReply";
 import {
   buildRequests,
+  isRestoreRecord,
   mapRequests,
   requestsForHistory,
+  restoreOffer,
   transcriptForRound,
   unansweredCalls,
   type Turn,
 } from "./chatTranscript";
+import type { Timeline } from "../timeline/model";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
@@ -137,6 +141,42 @@ describe("the model's message survives a save and a reload", () => {
     expect(t.timelineChanged).toBeFalsy();
     expect(t.stateBlock).toBeUndefined();
     expect(requestsForHistory([t])[0].message?.text).toBe("hi");
+  });
+
+  // art-daddy/backlog#80: a chat an earlier version saved named a linked file by its full path. It is read, saved again
+  // and sent with the file's ref or own name only, and its message rebuilds the same words at every step.
+  it("a file's full path from an earlier version is read, saved and sent as its name only", () => {
+    const old = [
+      {
+        id: "x",
+        message: {
+          text: "make a reel",
+          attachments: [
+            {
+              path: "C:\\Users\\user\\Asha Verma\\Private\\beach day.mp4",
+              kind: "video",
+              caption: "beach day.mp4",
+            },
+            { path: "/Users/user/Movies/Private/song.mp3", kind: "audio" },
+            { path: "media_5e2b8c1f9a07", kind: "video", caption: "take 2.mov" },
+            { path: "doc_0123456789ab", kind: "document", caption: "brief.pdf" },
+          ],
+        },
+      },
+    ] as Any;
+    const loaded = mapRequests(old);
+    const saved = JSON.parse(JSON.stringify(buildRequests(loaded))) as Any[];
+    const sent = requestsForHistory(mapRequests(saved)) as Any[];
+    expect(saved[0].message.attachments.map((a: Any) => a.path)).toEqual([
+      "beach day.mp4",
+      "song.mp3",
+      "media_5e2b8c1f9a07",
+      "doc_0123456789ab",
+    ]);
+    expect(sent[0].message.text).toBe((requestsForHistory(loaded) as Any[])[0].message.text);
+    for (const what of [loaded, saved, sent].map((v) => JSON.stringify(v)))
+      for (const folder of ["Users", "Asha Verma", "Movies", "Private"])
+        expect(what).not.toContain(folder);
   });
 
   describe("the project state the app read for the model", () => {
@@ -341,5 +381,158 @@ describe("unansweredCalls", () => {
       }),
     ];
     expect(unansweredCalls(turns).map((o) => o.call_id)).toEqual(["a", "b"]);
+  });
+});
+
+// What "Undo restore" brings back. The store's journeys are in chatSessions.test.ts and ChatView.recovery.test.tsx;
+// these pin the choices the offer makes on its own.
+describe("restoreOffer", () => {
+  const tl = (label: string) => ({ fps: 30, tracks: [], label }) as unknown as Timeline;
+  const shown = (id: string, over: Partial<Turn> = {}) =>
+    turn({ id, checkpoint: tl(`${id}-before`), timelineAfter: tl(`${id}-after`), ...over });
+  const hidden = (id: string, over: Partial<Turn> = {}) => shown(id, { undone: true, ...over });
+
+  it("offers nothing while the chat's last turn is shown, even with hidden turns before it", () => {
+    expect(restoreOffer(null, [shown("a"), shown("b")])).toBeNull();
+    expect(restoreOffer(null, [hidden("a"), shown("b")])).toBeNull();
+    expect(restoreOffer(null, [])).toBeNull();
+    // A restore the chat has moved past: a message was sent after it.
+    const passed = { turnId: "a", before: tl("screen"), hid: ["a"] };
+    expect(restoreOffer(passed, [hidden("a"), shown("b")])).toBeNull();
+  });
+
+  it("offers the chat's restore while it names the first of the turns hidden at the end", () => {
+    const record = { turnId: "b", before: tl("screen"), hid: ["b", "c"] };
+    expect(restoreOffer(record, [shown("a"), hidden("b"), hidden("c")])).toBe(record);
+  });
+
+  // b was hidden by a restore, then c was sent, so the chat moved past b; then c was restored before. c's record is the
+  // newest restore, and what it replaced (c's work and any hand edit) is what Undo restore must bring back.
+  it("offers the newest restore first, also when turns the chat moved past are hidden before it", () => {
+    const record = { turnId: "c", before: tl("screen"), hid: ["c"] };
+    expect(restoreOffer(record, [shown("a"), hidden("b"), hidden("c")])).toBe(record);
+  });
+
+  it("without a record for a turn hidden at the end, offers the first hidden turn alone, with the timeline it ended on", () => {
+    for (const record of [
+      null,
+      { turnId: "a", before: tl("screen"), hid: ["a"] }, // its turn is shown
+      { turnId: "x", before: tl("screen"), hid: ["x"] }, // names no turn of this chat
+    ])
+      expect(restoreOffer(record, [shown("a"), hidden("b"), hidden("c")])).toEqual({
+        turnId: "b",
+        before: tl("b-after"),
+        hid: ["b"],
+      });
+  });
+
+  it("brings a turn that never recorded an end back to where the next turn began, else replaces nothing", () => {
+    const cut = { timelineAfter: null };
+    expect(restoreOffer(null, [hidden("a", cut), hidden("b")])?.before).toEqual(tl("b-before"));
+    expect(restoreOffer(null, [shown("z"), hidden("a", cut)])?.before).toBeNull();
+  });
+
+  it("replaces no timeline for a turn that never replaced one", () => {
+    expect(restoreOffer(null, [hidden("a", { checkpoint: null })])).toEqual({
+      turnId: "a",
+      before: null,
+      hid: ["a"],
+    });
+  });
+
+  // Only the person's own message moves the chat past a restore: the app's own turns after the hidden ones (a background
+  // job that finished) leave the way back open (art-daddy/artdaddy#288, review round 1).
+  describe("with the app's own turns after the hidden ones", () => {
+    const app = (id: string, over: Partial<Turn> = {}) => shown(id, { system: true, ...over });
+    const record = { turnId: "b", before: tl("screen"), hid: ["b", "c"] };
+
+    it("still offers the restore, past one of them or several", () => {
+      expect(restoreOffer(record, [shown("a"), hidden("b"), hidden("c"), app("j")])).toBe(record);
+      expect(restoreOffer(record, [shown("a"), hidden("b"), hidden("c"), app("j"), app("k")])).toBe(
+        record,
+      );
+    });
+
+    it("without a record, offers the first hidden turn alone, with the timeline it ended on", () => {
+      expect(restoreOffer(null, [shown("a"), hidden("b"), hidden("c"), app("j")])).toEqual({
+        turnId: "b",
+        before: tl("b-after"),
+        hid: ["b"],
+      });
+      // A turn that never recorded an end comes back to where the next hidden turn began, never where the app's began.
+      const cut = { timelineAfter: null };
+      expect(
+        restoreOffer(null, [shown("a"), hidden("b", cut), hidden("c"), app("j")])?.before,
+      ).toEqual(tl("c-before"));
+      expect(restoreOffer(null, [shown("a"), hidden("b", cut), app("j")])?.before).toBeNull();
+    });
+
+    it("with turns hidden on both sides of an app's turn, offers the ones at the end", () => {
+      const turns = [shown("a"), hidden("b"), app("j"), hidden("c")];
+      const onB = { turnId: "b", before: tl("screen"), hid: ["b"] };
+      expect(restoreOffer(onB, turns)).toEqual({ turnId: "c", before: tl("c-after"), hid: ["c"] });
+      const onC = { turnId: "c", before: tl("screen"), hid: ["c"] };
+      expect(restoreOffer(onC, turns)).toBe(onC);
+    });
+
+    it("ends at the person's own message, before or after them: what was hidden is then gone for good", () => {
+      for (const turns of [
+        [shown("a"), hidden("b"), hidden("c"), app("j"), shown("d")],
+        [shown("a"), hidden("b"), hidden("c"), shown("d"), app("j")],
+      ]) {
+        expect(restoreOffer(record, turns)).toBeNull();
+        expect(restoreOffer(null, turns)).toBeNull();
+      }
+    });
+
+    // "Continue" under a reply cut at its length limit is a message the app writes, but the person pressed it, and it
+    // carries on the reply the restore left last: brought back, the hidden turns would come between that reply and the
+    // rest of it. It ends the way back as the person's own message does.
+    it("ends at the Continue the person pressed, as at their own message; a restore made after one is still offered", () => {
+      const pressed = app("k", { userText: CONTINUE_PROMPT });
+      for (const turns of [
+        [shown("a"), hidden("b"), hidden("c"), pressed],
+        [shown("a"), hidden("b"), hidden("c"), app("j"), pressed],
+        [shown("a"), hidden("b"), hidden("c"), pressed, app("j")],
+      ]) {
+        expect(restoreOffer(record, turns)).toBeNull();
+        expect(restoreOffer(null, turns)).toBeNull();
+      }
+      expect(restoreOffer(record, [shown("a"), pressed, hidden("b"), hidden("c")])).toBe(record);
+    });
+
+    // A summary made in the app's turn was made without the hidden turns, and the model reads only what comes after the
+    // summary in force: turns brought back before it would be shown to the person and never to the model.
+    it("ends at an app's turn holding a summary in force; not at one whose summary was undone, nor one that only cleared", () => {
+      const compaction = (method: "summary" | "cleared", over: Record<string, unknown> = {}) => ({
+        kind: "compaction",
+        id: `k-${method}`,
+        method,
+        cleared: [],
+        ...(method === "summary" ? { summary_text: "what was said before" } : {}),
+        ...over,
+      });
+      const after = (part: Record<string, unknown>) => [
+        shown("a"),
+        hidden("b"),
+        hidden("c"),
+        app("j", { parts: [part as Any] }),
+      ];
+      expect(restoreOffer(record, after(compaction("summary")))).toBeNull();
+      expect(restoreOffer(null, after(compaction("summary")))).toBeNull();
+      expect(restoreOffer(record, after(compaction("summary", { undone: true })))).toBe(record);
+      expect(restoreOffer(record, after(compaction("cleared")))).toBe(record);
+    });
+  });
+});
+
+describe("isRestoreRecord", () => {
+  it("accepts a record with the restore it was made on top of, and refuses one whose earlier restore is malformed", () => {
+    const base = { turnId: "a", before: null, hid: ["a"] };
+    expect(isRestoreRecord({ ...base, prev: { turnId: "b", before: null, hid: ["b"] } })).toBe(
+      true,
+    );
+    expect(isRestoreRecord({ ...base, prev: { turnId: 7, hid: [] } })).toBe(false);
+    expect(isRestoreRecord(base)).toBe(true); // what an older build wrote
   });
 });

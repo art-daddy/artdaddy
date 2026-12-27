@@ -15,8 +15,18 @@ function normalize(url: string): string {
 // Not a secret — the build inlines it, so it is readable from any installed app. Committing it
 // means a production build with no .env still reaches a real server, and every route there requires
 // a session, so an unsigned caller gets 401 rather than anything we pay for.
-const PRODUCTION_API =
-  "https://akaru-server.ambitioustree-4d826744.centralindia.azurecontainerapps.io";
+// Our own name, not the hosting provider's: an installed app keeps this address until it updates, so
+// the server can move behind it without a new app, as the update feed can (docs/ARCHITECTURE.md).
+// Earlier apps call the same server by the provider's own name. There is no fallback to that name:
+// once the server moves it reaches the old one, or nothing, so one person's requests would be split
+// between two servers, and a name of ours that stopped answering would go unnoticed.
+const PRODUCTION_API = "https://api.artdaddy.app";
+
+/** The production server's earlier name, the hosting provider's own. Never called from here: a generation an earlier
+ *  app recorded names it (src/tools/genJobs.ts), and its orders are the production server's wherever that server runs. */
+const EARLIER_PRODUCTION_APIS: readonly string[] = [
+  "https://akaru-server.ambitioustree-4d826744.centralindia.azurecontainerapps.io",
+];
 
 /** The local server: the qa skill's QA server, .env.example and the dispatch tool's .env files. */
 const LOCAL_API = "http://127.0.0.1:8000";
@@ -53,6 +63,16 @@ export function apiBase(): string {
 /** What the build shipped, for "reset to default" and for showing the user. */
 export function defaultApiBase(): string {
   return BUILD_DEFAULT;
+}
+
+/** Whether two server addresses are one server: the production server is one under each of its names, so what was
+ *  recorded against its earlier name is its own. Any other pair is compared as written. */
+export function sameServer(a: string, b: string): boolean {
+  const server = (url: string) => {
+    const base = normalize(url);
+    return EARLIER_PRODUCTION_APIS.includes(base) ? PRODUCTION_API : base;
+  };
+  return server(a) === server(b);
 }
 
 export function isApiBaseOverridden(): boolean {

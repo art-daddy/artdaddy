@@ -167,7 +167,7 @@ describe("list_models", () => {
     expect(r.defaults).toEqual({
       image: "nano-banana-pro",
       video: "veo-3.1-fast",
-      tts: "gemini-tts-flash",
+      tts: "gemini-3.8-flash-tts",
       music: "lyria",
     });
     expect(proxy).not.toHaveBeenCalled();

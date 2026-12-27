@@ -5,9 +5,16 @@
 // Local only: nothing in the bar is sent anywhere. A failure is reported to us by the indexer, as it always was.
 import { useEffect, useId, useState, useSyncExternalStore } from "react";
 
-import { creditsTitle, formatCredits, getUsage, refreshUsage, subscribeUsage } from "../api/usage";
+import {
+  creditsTitle,
+  formatCreditsLeft,
+  getUsage,
+  refreshUsage,
+  subscribeUsage,
+} from "../api/usage";
+import { requestBillingScreen } from "../billing/returnLink";
 import { openDiscord } from "../lib/community";
-import { CREDITS_PAUSED } from "../lib/outOfCredits";
+import { CREDITS_PAUSED, FREE_AI_PAUSED, GET_MORE_CREDITS } from "../lib/outOfCredits";
 import {
   ENGINE_FAILURE_ID,
   retrySpeechFailures,
@@ -166,15 +173,39 @@ function Credits(): JSX.Element | null {
   }, []);
   if (!usage.metered) return null;
   if (usage.globalPaused)
-    return (
+    // Where paid plans are open for the account, the pause is of free AI, and a paid plan keeps working: the way to one.
+    return usage.billing !== undefined ? (
+      <>
+        <span className="whitespace-nowrap tabular-nums text-amber-400" title={FREE_AI_PAUSED}>
+          {`Free AI paused - ${formatCreditsLeft(Math.max(0, usage.remaining))} cr left`}
+        </span>
+        <button
+          type="button"
+          onClick={() => requestBillingScreen("open")}
+          className="whitespace-nowrap font-medium text-amber-400 underline underline-offset-2 hover:text-amber-300"
+        >
+          {GET_MORE_CREDITS}
+        </button>
+      </>
+    ) : (
       <span className="tabular-nums text-amber-400" title={CREDITS_PAUSED}>
-        AI paused - {formatCredits(Math.max(0, usage.remaining))} cr left
+        AI paused - {formatCreditsLeft(Math.max(0, usage.remaining))} cr left
       </span>
     );
   if (usage.over)
     // At zero the number is the least useful thing we can show: it states the dead end
-    // without the way out, which is the one thing someone stuck here needs.
-    return (
+    // without the way out, which is the one thing someone stuck here needs. Where the server says
+    // paid plans are open for the account, that is the plans screen; otherwise the Discord.
+    return usage.billing !== undefined ? (
+      <button
+        type="button"
+        onClick={() => requestBillingScreen("open")}
+        title={creditsTitle(usage)}
+        className="whitespace-nowrap font-medium text-red-400 underline underline-offset-2 hover:text-red-300"
+      >
+        {`0 cr — ${GET_MORE_CREDITS}`}
+      </button>
+    ) : (
       <button
         type="button"
         onClick={() => void openDiscord()}
@@ -186,7 +217,7 @@ function Credits(): JSX.Element | null {
     );
   return (
     <span className="tabular-nums text-neutral-400" title={creditsTitle(usage)}>
-      {formatCredits(Math.max(0, usage.remaining))} cr left
+      {formatCreditsLeft(Math.max(0, usage.remaining))} cr left
     </span>
   );
 }

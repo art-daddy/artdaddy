@@ -13,10 +13,19 @@
 // Carries NO identity: the server takes that from the authenticated request.
 import { apiBase } from "./config";
 import { reportExport } from "./exportEvents";
+import { exportOwnerOf } from "./exportOwner";
 import type { ExportLimit, ExportStarter, TraceEvent } from "./exportVocabulary";
 import { authedFetch, hasSession } from "./auth";
+import { accountFetch, isSomeoneElses, owned, workNow, type Work } from "./sessionGate";
 import type { TurnSummary } from "../agent/turnTiming";
-import type { LookReport } from "../tools/lookReport";
+import {
+  LOOK_METHODS,
+  SEEK_INDEX_WORDS,
+  type LookMethod,
+  type LookReport,
+  type SeekIndexWord,
+} from "../tools/lookReport";
+import { readFileRecord } from "../tools/read/record";
 import { legalText } from "../observability/recentFailures";
 import { isAbortFailure, STOPPED_ERROR, stoppedAnswer } from "../lib/stopped";
 import { hostInfo } from "../platform/host";
@@ -88,6 +97,31 @@ export const LOOK_COUNT_FIELDS = [
 export const LOOK_MS_FIELDS = ["frames_ms", "slowest_ms"] as const;
 /** Rounded facts about the source of a look's slowest frame: pixels, seconds, and kilobits a second. (Its codec is one label.) */
 export const LOOK_FACT_FIELDS = ["width", "height", "dur_s", "kbps"] as const;
+/** Where a look's slowest made frame spent its time, whole milliseconds (tools/lookReport.ts `LookPhases`): waiting for a
+ *  turn to run, before its process, the process, the decoding ffmpeg said it did, and after it. Each only when measured. */
+export const LOOK_PHASE_FIELDS = ["wait_ms", "prep_ms", "run_ms", "write_ms"] as const;
+/** More counts of a look, each only when known: frames ffmpeg itself said the graphics chip decoded (`gpu` counts the frames
+ *  it was asked to), and the most other looks that ran beside it at once. */
+export const LOOK_SEEN_FIELDS = ["gpu_seen", "together"] as const;
+/** More facts about the source, each only when known: frames a second (whole), the gap between keyframes the look met
+ *  (ms) and the megabytes its seek probe read (tools/seekIndex.ts). */
+export const LOOK_SOURCE_FIELDS = ["fps", "gop_ms", "seek_mb"] as const;
+/** Where the time of ALL of a look's processes went, added up over them (tools/lookReport.ts `LookWork`): waiting for a
+ *  slot, ffprobe, and ffmpeg opening (seeking included), decoding, compositing, encoding and finishing; their processor
+ *  time; and how long an inspect_media waited for its words and sound after its frames. Whole milliseconds. */
+export const LOOK_WORK_FIELDS = [
+  "slot_ms",
+  "probe_ms",
+  "open_ms",
+  "decode_ms",
+  "composite_ms",
+  "encode_ms",
+  "close_ms",
+  "cpu_ms",
+  "words_ms",
+] as const;
+/** Whole MB the look's ffmpeg processes read from their files (a seek that reads a file from its start shows here). */
+export const LOOK_READ_FIELDS = ["read_mb"] as const;
 /** The most the server accepts: a number past these refuses the whole flush, so every number is clamped to them
  *  here first. A person may leave an approval open for days, hence a week for times. */
 export const MAX_TURN_MS = 604_800_000;
@@ -98,6 +132,9 @@ export const MAX_CALL_MS = 86_400_000;
 export const MAX_LOOK_DIM = 100_000;
 export const MAX_LOOK_SECONDS = 31_536_000;
 export const MAX_LOOK_KBPS = 10_000_000;
+/** The most frames a second and megabytes a seek probe may say. */
+export const MAX_LOOK_FPS = 1_000;
+export const MAX_LOOK_SEEK_MB = 10_000_000;
 
 /** What the person did, soon after, to an edit the agent made (timeline/agentUndo.ts): took it back, or brought it back again.
  *  A list of their own and not part of AGENT_EVENT_KINDS, so a server that predates them drops these two kinds and keeps the
@@ -112,6 +149,56 @@ export const UNDO_VIAS = ["editor", "chat", "hand"] as const;
  *  agentEvents.undoDisclosure.test.ts holds them to it (art-daddy/backlog#131). A build that carries it must not reach
  *  users before the website's privacy page says it. */
 export const UNDO_EVENTS_SHIPPED = true;
+
+/** Whether a look's event says where its time went and what explains it: the slowest frame's phases, the other looks
+ *  beside it, the frames the chip really decoded, the source's frame rate, keyframe gap, container and seek index, how the
+ *  frames were read, and where all its processes' time went (LOOK_PHASE_FIELDS, LOOK_SEEN_FIELDS, LOOK_SOURCE_FIELDS,
+ *  LOOK_WORK_FIELDS, LOOK_READ_FIELDS, `container`, `method`, `index`). Off: the look item of both privacy documents
+ *  says only how long a look took and four facts about its source (the wiki's rule 7: a kind of data the policy does
+ *  not disclose stays unsent until the owner approves the words in both, art-daddy/backlog#273). The look keeps
+ *  measuring them all the same (tools/lookReport.ts), so turning this on is the wording's change and this word. */
+export const LOOK_TIMING_SHIPPED = false;
+
+let lookTimingShipped: boolean = LOOK_TIMING_SHIPPED;
+
+/** Whether a look's event carries where its time went (see {@link LOOK_TIMING_SHIPPED}) in this build right now. */
+export function lookTimingOn(): boolean {
+  return lookTimingShipped;
+}
+
+/** Tests only. */
+export function __setLookTimingShipped(value: boolean): void {
+  lookTimingShipped = value;
+}
+
+/** The context ring under the message box (components/ContextRing.tsx) and the longer-sessions choice beside the effort
+ *  (components/EffortWindowPanel.tsx), art-daddy/backlog#229. A list of its own and not part of AGENT_EVENT_KINDS, so a
+ *  server that predates it drops the kind and keeps the rest of the flush. */
+export const CONTEXT_METER_KINDS = ["context_meter"] as const;
+/** What the person did: opened the ring's details, pressed "Compact now" or "Start a new chat" in them, or pressed
+ *  longer sessions while they cannot be chosen yet. */
+export const CONTEXT_METER_ACTIONS = ["open", "compact_now", "new_chat", "long_sessions"] as const;
+/** How the details opened: the pointer resting on the ring, or a click (or the keys). */
+export const CONTEXT_METER_VIAS = ["hover", "click"] as const;
+/** The largest window an event may name, in tokens; a number past it is clamped, never sent. */
+export const MAX_CONTEXT_WINDOW = 100_000_000;
+
+/** Whether this build sends the context ring's events. Off: neither privacy document says them yet (the wiki's rule 7:
+ *  a kind of data the policy does not disclose stays unsent until the owner approves the words in both). Turned on in
+ *  one change with that wording, once the server keeps the kind. */
+export const CONTEXT_METER_EVENTS_SHIPPED = false;
+
+let contextMeterShipped: boolean = CONTEXT_METER_EVENTS_SHIPPED;
+
+/** Whether the context ring's events are told by this build right now. */
+export function contextMeterEventsOn(): boolean {
+  return contextMeterShipped;
+}
+
+/** Tests only. */
+export function __setContextMeterEventsShipped(value: boolean): void {
+  contextMeterShipped = value;
+}
 
 let undoShipped: boolean = UNDO_EVENTS_SHIPPED;
 
@@ -129,6 +216,9 @@ export function __setUndoEventsShipped(value: boolean): void {
 export type AgentEventKind = (typeof AGENT_EVENT_KINDS)[number];
 export type UndoEventKind = (typeof UNDO_EVENT_KINDS)[number];
 export type UndoVia = (typeof UNDO_VIAS)[number];
+export type ContextMeterKind = (typeof CONTEXT_METER_KINDS)[number];
+export type ContextMeterAction = (typeof CONTEXT_METER_ACTIONS)[number];
+export type ContextMeterVia = (typeof CONTEXT_METER_VIAS)[number];
 export type TurnOutcome = (typeof TURN_OUTCOMES)[number];
 export type TurnTrigger = (typeof TURN_TRIGGERS)[number];
 export type TurnStateRead = (typeof TURN_STATE_READS)[number];
@@ -142,11 +232,16 @@ export interface AgentEvent extends Partial<
     | (typeof TURN_SERVER_FIELDS)[number]
     | (typeof LOOK_COUNT_FIELDS)[number]
     | (typeof LOOK_MS_FIELDS)[number]
-    | (typeof LOOK_FACT_FIELDS)[number],
+    | (typeof LOOK_FACT_FIELDS)[number]
+    | (typeof LOOK_PHASE_FIELDS)[number]
+    | (typeof LOOK_SEEN_FIELDS)[number]
+    | (typeof LOOK_SOURCE_FIELDS)[number]
+    | (typeof LOOK_WORK_FIELDS)[number]
+    | (typeof LOOK_READ_FIELDS)[number],
     number
   >
 > {
-  kind: AgentEventKind | UndoEventKind;
+  kind: AgentEventKind | UndoEventKind | ContextMeterKind;
   at: number;
   name?: string;
   call_id?: string;
@@ -169,8 +264,19 @@ export interface AgentEvent extends Partial<
   bytes_up?: number;
   /** A look: its source's codec, one short label (tools/lookReport.ts `codecLabel`). */
   codec?: string;
-  /** An undo event: where the person undid or brought back the agent's edit. */
-  via?: UndoVia;
+  /** A look: its source's container, one short label as ffprobe names it first ("matroska", "mov"). */
+  container?: string;
+  /** A look: how it read its frames, and whether a seek in its source reads only near where it lands. */
+  method?: LookMethod;
+  index?: SeekIndexWord;
+  /** An undo event: where the person undid or brought back the agent's edit. A context ring event: how its details
+   *  opened. */
+  via?: UndoVia | ContextMeterVia;
+  /** A context ring event: the whole percent of the window in use, the window in tokens, and whether the app had to
+   *  estimate them (no server had said). */
+  pct?: number;
+  window?: number;
+  estimated?: boolean;
 }
 
 /** Matches AgentEventItem on the server. Truncating HERE as well keeps a pathological
@@ -192,9 +298,11 @@ export interface AgentEventContext {
   mcp_client_name?: string;
   mcp_client_version?: string;
   readonly generation: number;
+  /** Who was signed in when it was recorded; it is sent for them only. */
+  readonly work?: Work;
 }
 
-let context: Omit<AgentEventContext, "generation"> = {
+let context: Omit<AgentEventContext, "generation" | "work"> = {
   surface: "app",
   model: "",
   project_id: "",
@@ -235,7 +343,7 @@ function watchSession(): void {
 
 export function agentEventContext(): AgentEventContext {
   watchSession();
-  return { ...context, generation };
+  return { ...context, generation, work: workNow() };
 }
 
 export function setAgentContext(next: Partial<typeof context>): void {
@@ -255,12 +363,20 @@ export interface ExportRefusalFacts {
 }
 
 /** What an export that was refused before it began is reported as: the same whether a tool call or the chat
- *  card's Try again asked for it, so the two can never describe a refusal differently. */
+ *  card's Try again asked for it, so the two can never describe a refusal differently. `work` is the call that
+ *  asked: the refusal is its account's, also when another has signed in by the time it is refused. */
 export function refusalReport(
   facts: ExportRefusalFacts | undefined,
-  base: { elapsed_ms: number; operation: "render" | "copy" | "unknown"; error: string },
+  base: {
+    elapsed_ms: number;
+    operation: "render" | "copy" | "unknown";
+    error: string;
+    work: Work | undefined;
+  },
 ): Parameters<typeof reportExport>[0] {
+  const owner = exportOwnerOf(base.work);
   return {
+    ...(owner ? { owner } : {}),
     status: facts?.status ?? "blocked",
     elapsed_ms: base.elapsed_ms,
     operation: base.operation,
@@ -338,6 +454,7 @@ export function createToolTrace(
               elapsed_ms: Date.now() - started,
               operation: operations[index],
               error: String(object?.error ?? ""),
+              work: captured.work,
             }),
           ).catch(() => undefined);
         } catch {}
@@ -407,6 +524,8 @@ export function recordToolCall(
   },
   labels: AgentEventContext = agentEventContext(),
 ): void {
+  // A read_file call keeps the facts of the read and none of the document's words (tools/read/record.ts).
+  const kept = ev.name === "read_file" ? readFileRecord(ev) : ev;
   push(
     {
       kind: "tool_call",
@@ -415,9 +534,9 @@ export function recordToolCall(
       call_id: ev.call_id ?? "",
       ok: ev.ok,
       ms: Math.max(0, Math.round(ev.ms)),
-      args: preview(ev.args, MAX_ARGS),
-      result: preview(ev.result, MAX_RESULT),
-      error: (ev.error ?? "").slice(0, 500),
+      args: preview(kept.args, MAX_ARGS),
+      result: preview(kept.result, MAX_RESULT),
+      error: (kept.error ?? "").slice(0, 500),
     },
     labels,
   );
@@ -489,7 +608,8 @@ export interface ServerTimingSums extends ServerTiming {
 }
 
 /** A look at footage ended: how, how its frames came to exist, and where the time went. Words and numbers only: the
- *  source's codec is one short label, never a name or a path. The call itself is the `tool_call` this joins by `call_id`. */
+ *  source's codec is one short label, never a name or a path. The call itself is the `tool_call` this joins by `call_id`.
+ *  What the privacy documents do not name yet is said only while {@link lookTimingOn}. */
 export function recordLook(
   report: LookReport,
   callId = "",
@@ -511,9 +631,40 @@ export function recordLook(
       height: clampTo(source?.height, MAX_LOOK_DIM),
       dur_s: clampTo(source?.dur_s, MAX_LOOK_SECONDS),
       kbps: clampTo(source?.kbps, MAX_LOOK_KBPS),
+      ...(lookTimingOn() ? lookTiming(report) : {}),
     },
     labels,
   );
+}
+
+/** Where a look's time went and what explains it (see {@link LOOK_TIMING_SHIPPED}), each only when the look knew it: a look
+ *  from a path that does not measure it says nothing (not 0). */
+function lookTiming(report: LookReport): Partial<AgentEvent> {
+  const source = report.source;
+  const known = <K extends keyof LookReport>(keys: readonly K[]) =>
+    keys.filter((key) => typeof report[key] === "number");
+  return {
+    ...Object.fromEntries(
+      known(LOOK_PHASE_FIELDS).map((key) => [key, clampTo(report[key], MAX_CALL_MS)]),
+    ),
+    ...Object.fromEntries(
+      known(LOOK_SEEN_FIELDS).map((key) => [key, clampCount(report[key] as number)]),
+    ),
+    ...Object.fromEntries(
+      known(LOOK_WORK_FIELDS).map((key) => [key, clampTo(report[key], MAX_CALL_MS)]),
+    ),
+    ...Object.fromEntries(
+      known(LOOK_READ_FIELDS).map((key) => [key, clampTo(report[key], MAX_LOOK_SEEK_MB)]),
+    ),
+    ...(typeof source?.fps === "number" ? { fps: clampTo(source.fps, MAX_LOOK_FPS) } : {}),
+    ...(typeof source?.gop_ms === "number" ? { gop_ms: clampTo(source.gop_ms, MAX_CALL_MS) } : {}),
+    ...(typeof source?.seek_mb === "number"
+      ? { seek_mb: clampTo(source.seek_mb, MAX_LOOK_SEEK_MB) }
+      : {}),
+    ...(source?.container ? { container: legalText(source.container, 20) } : {}),
+    ...(report.method && LOOK_METHODS.includes(report.method) ? { method: report.method } : {}),
+    ...(source?.index && SEEK_INDEX_WORDS.includes(source.index) ? { index: source.index } : {}),
+  };
 }
 
 /** A turn began: who started it and how it is set up. Nothing of what was typed. */
@@ -669,6 +820,56 @@ export function recordAgentEditUndo(
   );
 }
 
+/** What the context ring's details showed when the person acted on them. */
+export interface ContextMeterReading {
+  /** Whole percent of the window in use. */
+  pct: number;
+  /** The window, in tokens. */
+  window: number;
+  /** The app's estimate rather than a server's count. */
+  estimated: boolean;
+}
+
+/** The chat a context ring event belongs to: the chat view's own, whatever round last labelled the agent's events. */
+export type ContextMeterChat = Pick<AgentEventContext, "model" | "project_id" | "transcript_id">;
+
+/** The person opened the context ring's details (and how), pressed one of their buttons, or pressed longer sessions
+ *  while they cannot be chosen yet: the action's word, how full the window was, and nothing of the chat. Sent only by a
+ *  build that tells it (CONTEXT_METER_EVENTS_SHIPPED), filed under the chat it belongs to; a build that does not tell
+ *  it does nothing at all here. */
+export function recordContextMeter(
+  action: ContextMeterAction,
+  reading: ContextMeterReading,
+  chat?: ContextMeterChat,
+  via?: ContextMeterVia,
+): void {
+  if (!contextMeterShipped) return;
+  // The words are a closed list on the wire whatever a caller passed: anything else is not told.
+  if (!(CONTEXT_METER_ACTIONS as readonly string[]).includes(action)) return;
+  const how = via && (CONTEXT_METER_VIAS as readonly string[]).includes(via) ? via : undefined;
+  const labels = agentEventContext();
+  push(
+    {
+      kind: "context_meter",
+      at: Date.now() / 1000,
+      name: action,
+      ...(how ? { via: how } : {}),
+      pct: clampTo(reading.pct, 100),
+      window: clampTo(reading.window, MAX_CONTEXT_WINDOW),
+      estimated: reading.estimated === true,
+    },
+    chat
+      ? {
+          ...labels,
+          surface: "app",
+          model: chat.model,
+          project_id: chat.project_id,
+          transcript_id: chat.transcript_id,
+        }
+      : labels,
+  );
+}
+
 /** Send whatever is buffered. Never throws and never blocks a turn. */
 export async function flushAgentEvents(): Promise<void> {
   if (flushTimer) clearTimeout(flushTimer);
@@ -710,10 +911,11 @@ async function deliverAgentEvents(
     // unauthenticated flush is a guaranteed 401 carrying data we could not file anyway.
     if (!(await hasSession()) || controller.signal.aborted) return;
     const { os, arch } = hostInfo();
-    for (const group of groups)
+    for (const group of groups) {
+      if (isSomeoneElses(group.context.work)) continue;
       await authedFetch(
         `${apiBase()}/telemetry/agent`,
-        {
+        owned(group.context.work, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -734,18 +936,19 @@ async function deliverAgentEvents(
             app_version: __ARTDADDY_RELEASE__,
           }),
           signal: controller.signal,
-        },
+        }),
         (url, init) => {
           if (controller.signal.aborted || group.context.generation !== generation) {
             throw new Error("trace session ended before delivery");
           }
           const body = JSON.parse(init.body as string) as Record<string, unknown>;
-          return fetch(url, {
+          return accountFetch(url, {
             ...init,
             body: JSON.stringify({ ...body, sent_at: Date.now() / 1000 }),
           });
         },
       );
+    }
   } catch {
     // Offline, signed out, server down. A trace is never worth a visible failure, and
     // retrying would grow unboundedly in exactly the conditions that caused the failure.
@@ -788,6 +991,7 @@ export function __resetAgentEvents(): void {
   inFlight.clear();
   context = { surface: "app", model: "", project_id: "", transcript_id: "" };
   undoShipped = UNDO_EVENTS_SHIPPED;
+  contextMeterShipped = CONTEXT_METER_EVENTS_SHIPPED;
 }
 
 /** Tests only. */

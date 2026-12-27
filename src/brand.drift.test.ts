@@ -8,7 +8,10 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { BRAND, IDENTITY } from "./brand";
-import { brandRatio, endcardFile, watermarkFile } from "./timeline/branding";
+import { HANG_TIMEOUT_MS, readAhead } from "./test/busyPc";
+import { PRODUCTION_HOSTS } from "./test/networkGuard";
+import { brandRatio, endcardFile, watermarkFile, type BrandRatio } from "./timeline/branding";
+import { MARK_CORNER } from "./timeline/brandingChoice";
 
 const root = resolve(__dirname, "..");
 const read = (p: string): string => readFileSync(resolve(root, p), "utf8");
@@ -186,20 +189,27 @@ describe("the app's names have one source of truth", () => {
     for (const line of fine) expect(shippedDataPaths(line), line).toEqual([]);
   });
 
-  it("no real-app lane builds a path into the shipped app's data folder itself", () => {
-    const lanes: string[] = [];
-    const walk = (dir: string): void => {
-      for (const e of readdirSync(resolve(root, dir), { withFileTypes: true })) {
-        const rel = `${dir}/${e.name}`;
-        if (e.isDirectory()) walk(rel);
-        else if (/\.(mjs|cjs|js|ts|ps1)$/.test(e.name)) lanes.push(rel);
-      }
-    };
-    for (const dir of ["e2e/desktop", "scripts/uisweep", "scripts/qa"]) walk(dir);
-    expect(lanes.length).toBeGreaterThan(50);
-    const found = lanes.flatMap((f) => shippedDataPaths(read(f)).map((hit) => `${f}: ${hit}`));
-    expect(found).toEqual([]);
-  });
+  it(
+    "no real-app lane builds a path into the shipped app's data folder itself",
+    async () => {
+      const lanes: string[] = [];
+      const walk = (dir: string): void => {
+        for (const e of readdirSync(resolve(root, dir), { withFileTypes: true })) {
+          const rel = `${dir}/${e.name}`;
+          if (e.isDirectory()) walk(rel);
+          else if (/\.(mjs|cjs|js|ts|ps1)$/.test(e.name)) lanes.push(rel);
+        }
+      };
+      for (const dir of ["e2e/desktop", "scripts/uisweep", "scripts/qa"]) walk(dir);
+      expect(lanes.length).toBeGreaterThan(50);
+      const text = await readAhead(lanes.map((f) => resolve(root, f)));
+      const found = lanes.flatMap((f) =>
+        shippedDataPaths(text(resolve(root, f))).map((hit) => `${f}: ${hit}`),
+      );
+      expect(found).toEqual([]);
+    },
+    HANG_TIMEOUT_MS,
+  );
 
   it("no desktop e2e lane hardcodes the app binary name either", () => {
     // Same failure, different constant: the product rename left `app.exe` in target/debug,
@@ -271,31 +281,93 @@ describe("the app's names have one source of truth", () => {
     }
   });
 
-  it("every build path talks to the same backend", () => {
-    // The backend hostname is inlined at BUILD time and lives in nine copies no bundler can
-    // reach: the production default, three CI lanes, codemagic and the auth broker. The brand
-    // rename rewrote all of them to a host that was never created, so a released build would
-    // 404 on every call and sign-in would be impossible — while a developer's .env kept
-    // pointing at the real one, so nothing looked wrong locally.
-    const files = [
-      "src/api/config.ts",
-      "auth-broker/index.html",
-      "scripts/auth-broker.test.ts",
-      ".github/workflows/macos-release.yml",
-      ".github/workflows/macos-e2e.yml",
-      "codemagic.yaml",
-      "vitest.config.ts",
-      "vitest.smoke.config.ts",
-    ];
-    const hosts = new Map<string, string[]>();
-    for (const file of files) {
-      for (const [, host] of read(file).matchAll(
-        /https:\/\/([a-z0-9.-]+\.azurecontainerapps\.io)/g,
+  it("the update feed stays where every installed app looks for it, apart from the API's name", () => {
+    // Polled for ever by every installed app, so it never moves: it is a file the website serves. The API has a name of
+    // its own for a server that may move behind it, and moving one must not take the other along.
+    expect(readJson("src-tauri/tauri.conf.json").plugins.updater.endpoints).toEqual([
+      `https://${BRAND.site}/updates/latest.json`,
+    ]);
+  });
+
+  /** The production server as src/api/config.ts writes it: what the shipped app calls when no variable names one. */
+  const shippedServer = (): string => {
+    const value = read("src/api/config.ts").match(/const PRODUCTION_API\s*=\s*"([^"]+)"/)?.[1];
+    if (!value) throw new Error("src/api/config.ts no longer writes PRODUCTION_API as one string");
+    return value;
+  };
+  const isLoopback = (url: string): boolean =>
+    /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?(\/|$)/i.test(url);
+  /** Every server a build or a lane is pointed at, where it is set; the lanes' stand-ins on this machine left out. Every
+   *  workflow is read, not a list of them: the list this replaced missed windows-release.yml and linux-release.yml. */
+  const buildPaths = (): { where: string; value: string }[] => {
+    const paths: { where: string; value: string }[] = [];
+    const workflows = readdirSync(resolve(root, ".github/workflows"))
+      .filter((name) => /\.ya?ml$/.test(name))
+      .map((name) => `.github/workflows/${name}`);
+    for (const file of [...workflows, "codemagic.yaml"]) {
+      const text = read(file);
+      for (const match of text.matchAll(
+        /^[ \t]*(VITE_API_BASE_URL|ARTDADDY_SERVER):[ \t]*["']?([^"'\s#]+)/gm,
       )) {
-        hosts.set(host, [...(hosts.get(host) ?? []), file]);
+        const line = text.slice(0, match.index).split("\n").length;
+        if (!isLoopback(match[2]))
+          paths.push({ where: `${file}:${line} ${match[1]}`, value: match[2] });
       }
     }
-    expect(hosts.size, `these name different backends: ${JSON.stringify([...hosts])}`).toBe(1);
+    for (const file of ["vitest.config.ts", "vitest.smoke.config.ts"]) {
+      const value = read(file).match(/VITE_API_BASE_URL:\s*"([^"]+)"/)?.[1];
+      if (!value) throw new Error(`${file} no longer sets VITE_API_BASE_URL`);
+      paths.push({ where: `${file} VITE_API_BASE_URL`, value });
+    }
+    return paths;
+  };
+
+  it("the shipped app's server is on a domain we own, not the hosting provider's", () => {
+    // An installed app keeps the address it shipped with until it updates. Ours, the server can move behind it (another
+    // region, another provider) the way the update feed can; a provider's name ends where its server does.
+    expect(new URL(shippedServer()).origin).toBe(`https://api.${BRAND.site}`);
+  });
+
+  it("every build path talks to the same backend", () => {
+    // The backend's address is inlined at BUILD time and lives in copies no bundler can reach:
+    // the production default, the release and end-to-end workflows, codemagic and the test
+    // configs. The brand rename rewrote all of them to a host that was never created, so a
+    // released build would 404 on every call and sign-in would be impossible — while a
+    // developer's .env kept pointing at the real one, so nothing looked wrong locally.
+    const shipped = shippedServer();
+    const paths = buildPaths();
+    const releases = readdirSync(resolve(root, ".github/workflows")).filter((name) =>
+      /-release\.ya?ml$/.test(name),
+    );
+    expect(releases.length).toBeGreaterThan(0);
+    for (const name of releases) {
+      const named = paths.some(({ where }) => where.startsWith(`.github/workflows/${name}:`));
+      expect(named, `${name} names no server for what it builds`).toBe(true);
+    }
+    const elsewhere = paths.filter(({ value }) => value.replace(/\/+$/, "") !== shipped);
+    expect(elsewhere, `these name another backend than ${shipped}`).toEqual([]);
+  });
+
+  it("the website's sign-in page and its test name the production server by one of its names", () => {
+    // The page is the website's (the landing repo serves a byte-for-byte copy, checked below), so it moves to our own
+    // name with the website, in a change of its own once that name answers and before the server moves. Until then it
+    // may name the hosting provider's, which reaches the same server.
+    const page = read("auth-broker/index.html").match(/const API_BASE = "([^"]+)"/)?.[1];
+    if (!page) throw new Error("auth-broker/index.html no longer sets API_BASE");
+    expect(read("scripts/auth-broker.test.ts")).toContain(`"${page}"`);
+    const host = new URL(page).hostname;
+    expect(PRODUCTION_HOSTS.has(host), `${host} is not a name of the production server`).toBe(true);
+  });
+
+  it("the test network guard refuses every server a build path names", () => {
+    // A server a build or a lane is pointed at is one a test could reach (src/test/networkGuard.ts).
+    for (const { where, value } of [
+      { where: "src/api/config.ts PRODUCTION_API", value: shippedServer() },
+      ...buildPaths(),
+    ]) {
+      const host = new URL(value).hostname;
+      expect(PRODUCTION_HOSTS.has(host), `${where}: ${host} is not refused`).toBe(true);
+    }
   });
 
   it("the sign-in page the website serves is the one this repo maintains", () => {
@@ -326,6 +398,8 @@ describe("the app's names have one source of truth", () => {
     const rs = read("src-tauri/src/build_profile.rs");
     expect(rs).toContain(`pub const SHIPPED_LINK_SCHEME: &str = "${IDENTITY.linkScheme}";`);
     expect(rs).toContain(`pub const DEV_LINK_SCHEME: &str = "${dev.linkScheme}";`);
+    // What comes back through the app's own door (sign_in_return.rs) reaches the page as the link it takes, below.
+    expect(rs).toContain('format!("{}://auth/callback"');
     expect(rs).toContain(`pub const TEST_IDENTIFIER: &str = "${dev.bundleIdentifier}";`);
     const bundle = read("src-tauri/src/bundle_identity.rs");
     expect(bundle).toContain(
@@ -376,7 +450,7 @@ describe("the app's names have one source of truth", () => {
 
   /** Every `tauri build` this repository runs or tells someone to run: in a workflow, a script, a package script or a
    *  document, with its continuation lines joined. A mention in prose ("what `tauri build` bundles") is not one. */
-  const tauriBuilds = (): { file: string; section: string; command: string }[] => {
+  const tauriBuilds = async (): Promise<{ file: string; section: string; command: string }[]> => {
     const files: string[] = [];
     const walk = (dir: string): void => {
       for (const e of readdirSync(resolve(root, dir), { withFileTypes: true })) {
@@ -389,9 +463,11 @@ describe("the app's names have one source of truth", () => {
     };
     for (const dir of [".github", "scripts", "e2e", "docs"]) walk(dir);
     files.push("package.json", "codemagic.yaml", "README.md", "CONTRIBUTING.md");
+    const present = files.filter((f) => existsSync(resolve(root, f)));
+    const text = await readAhead(present.map((f) => resolve(root, f)));
     const found: { file: string; section: string; command: string }[] = [];
-    for (const file of files.filter((f) => existsSync(resolve(root, f)))) {
-      const lines = read(file).split(/\r?\n/);
+    for (const file of present) {
+      const lines = text(resolve(root, file)).split(/\r?\n/);
       let section = "";
       for (let i = 0; i < lines.length; i++) {
         if (/^ {2}[A-Za-z0-9_-]+:\s*$/.test(lines[i])) section = lines[i].trim().slice(0, -1);
@@ -437,52 +513,57 @@ describe("the app's names have one source of truth", () => {
       expect(buildsABundle(prose), prose).toBe(false);
   });
 
-  it("every bundle this repository builds is the release, or is made with the dev overlay", () => {
-    const builds = tauriBuilds();
-    const release = (b: { file: string; section: string }) =>
-      [
-        ".github/workflows/windows-release.yml",
-        ".github/workflows/macos-release.yml",
-        ".github/workflows/linux-release.yml",
-        "package.json",
-      ].includes(b.file) ||
-      (b.file === "codemagic.yaml" && b.section === "macos-release");
-    const releases = builds
-      .filter(release)
-      .map((b) => `${b.file}${b.file === "codemagic.yaml" ? `#${b.section}` : ""}`);
-    // The release builds, each where it has always been. One that moves must be looked at again, not missed.
-    expect(releases.sort()).toEqual(
-      [
-        ".github/workflows/linux-release.yml",
-        ".github/workflows/linux-release.yml",
-        ".github/workflows/macos-release.yml",
-        ".github/workflows/windows-release.yml",
-        "codemagic.yaml#macos-release",
-        "package.json",
-      ].sort(),
-    );
-    for (const b of builds.filter(release)) {
-      for (const identity of [
-        "tauri.dev.conf.json",
-        "identifier",
-        "productName",
-        "mainBinaryName",
-        "deep-link",
-      ])
-        expect(b.command, `${b.file}: the release build changes ${identity}`).not.toContain(
-          identity,
-        );
-    }
-    const others = builds.filter((b) => !release(b));
-    expect(others.length, "no other build was found: the search is broken").toBeGreaterThanOrEqual(
-      4,
-    );
-    for (const b of others)
+  it(
+    "every bundle this repository builds is the release, or is made with the dev overlay",
+    async () => {
+      const builds = await tauriBuilds();
+      const release = (b: { file: string; section: string }) =>
+        [
+          ".github/workflows/windows-release.yml",
+          ".github/workflows/macos-release.yml",
+          ".github/workflows/linux-release.yml",
+          "package.json",
+        ].includes(b.file) ||
+        (b.file === "codemagic.yaml" && b.section === "macos-release");
+      const releases = builds
+        .filter(release)
+        .map((b) => `${b.file}${b.file === "codemagic.yaml" ? `#${b.section}` : ""}`);
+      // The release builds, each where it has always been. One that moves must be looked at again, not missed.
+      expect(releases.sort()).toEqual(
+        [
+          ".github/workflows/linux-release.yml",
+          ".github/workflows/linux-release.yml",
+          ".github/workflows/macos-release.yml",
+          ".github/workflows/windows-release.yml",
+          "codemagic.yaml#macos-release",
+          "package.json",
+        ].sort(),
+      );
+      for (const b of builds.filter(release)) {
+        for (const identity of [
+          "tauri.dev.conf.json",
+          "identifier",
+          "productName",
+          "mainBinaryName",
+          "deep-link",
+        ])
+          expect(b.command, `${b.file}: the release build changes ${identity}`).not.toContain(
+            identity,
+          );
+      }
+      const others = builds.filter((b) => !release(b));
       expect(
-        b.command,
-        `${b.file}${b.section ? ` (${b.section})` : ""} builds a bundle of the shipped app`,
-      ).toContain("--config src-tauri/tauri.dev.conf.json");
-  });
+        others.length,
+        "no other build was found: the search is broken",
+      ).toBeGreaterThanOrEqual(4);
+      for (const b of others)
+        expect(
+          b.command,
+          `${b.file}${b.section ? ` (${b.section})` : ""} builds a bundle of the shipped app`,
+        ).toContain("--config src-tauri/tauri.dev.conf.json");
+    },
+    HANG_TIMEOUT_MS,
+  );
 
   it("the installer hook, if wired, uninstalls every product name the app shipped under", () => {
     // NSIS keys its uninstall entry and install dir by PRODUCT NAME, not by the bundle
@@ -540,6 +621,24 @@ describe("the app's names have one source of truth", () => {
       expect(() =>
         readFileSync(resolve(root, "src-tauri/resources/brand", endcardFile(r))),
       ).not.toThrow();
+    }
+  });
+
+  it("a mark drawn smaller keeps the corner the artwork puts the bug in, for every ratio", () => {
+    // A paid plan's mark is the same artwork drawn smaller (art-daddy/backlog#12), placed so that the bug's right and bottom edges stay
+    // where brand-video.mjs draws them. The app holds that point in a table of its own: an artwork whose inset or edge moved would take
+    // the smaller mark out of its corner while every full-size export still looked right.
+    const gen = read("scripts/brand-video.mjs");
+    const inset = Number(/^const INSET = ([\d.]+);$/m.exec(gen)?.[1]);
+    expect(gen).toContain("const x = w * (1 - INSET) - (lw + gap + tw);");
+    expect(gen).toContain("const yMid = h * (1 - s.edgePct) - H / 2;");
+    const edges = [...gen.matchAll(/\{ id: "(\w+)", w: \d+, h: \d+, edgePct: ([\d.]+),/g)].map(
+      (m) => ({ ratio: m[1] as BrandRatio, edge: Number(m[2]) }),
+    );
+    expect(edges.map((e) => e.ratio).sort()).toEqual(Object.keys(MARK_CORNER).sort());
+    for (const { ratio, edge } of edges) {
+      expect(MARK_CORNER[ratio].x, ratio).toBeCloseTo(1 - inset, 12);
+      expect(MARK_CORNER[ratio].y, ratio).toBeCloseTo(1 - edge, 12);
     }
   });
 });

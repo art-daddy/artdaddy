@@ -6,7 +6,11 @@ import { chromium, type FullConfig } from "@playwright/test";
 
 export default async function warmup(config: FullConfig): Promise<void> {
   const baseURL = config.projects[0]?.use?.baseURL ?? "http://127.0.0.1:5199";
-  const browser = await chromium.launch();
+  // The chromium project's switches, so this browser on Windows does not randomize its local ports
+  // either (playwright.config.ts, art-daddy/backlog#734).
+  const args = config.projects.find((project) => project.name === "chromium")?.use?.launchOptions
+    ?.args;
+  const browser = await chromium.launch({ args });
   try {
     const page = await browser.newPage();
     for (const path of [

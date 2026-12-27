@@ -2,8 +2,9 @@
 //
 // Transient on purpose: none of it is saved with the conversation, and it describes the live turn
 // only. The chat store feeds it at the three places a wait begins and ends (a model round, a tool
-// call, an approval), and a tool that waits for speech says so itself (trackSpeechWait); the status
-// line reads it and works out the words (components/waitStatus.ts).
+// call, an approval), a tool that waits for speech says so itself (trackSpeechWait), and a running
+// call says how far it is through its tool context (tools/host.ts); the status line and the call's
+// row in the chat read it and work out the words (components/waitStatus.ts).
 import { create } from "zustand";
 
 /** Where a model round is: building its request, sent and waiting for the first word, or writing. */
@@ -27,16 +28,36 @@ export interface LiveRequest {
   answered: boolean;
 }
 
+/** How far a running tool call says it is, in its own unit: `done` of `total` frames (a look) or files (a folder
+ *  import). Only the call itself says it (tools/context.ts `progress`); a tool that says nothing has none. `work` is
+ *  a count that only grows while the call works inside one of them (the bytes an import has hashed): one film can
+ *  take longer to hash than an outside agent waits, and its count of files does not move meanwhile (backlog#747). */
+export interface CallProgress {
+  done: number;
+  total: number;
+  unit: "frames" | "files";
+  work?: number;
+}
+
 export interface LiveCall {
   id: string;
   name: string;
   startedAt: number;
+  progress?: CallProgress;
 }
 
 /** A tool call that is waiting for speech to be transcribed, or for the speech model to download. */
 export interface SpeechWait {
   id: number;
   tool: string;
+}
+
+/** Auto is trying a failed round again by itself (art-daddy/backlog#899): retry `attempt` of `of`, since `since` (the
+ *  start of the wait before it). */
+export interface LiveRetry {
+  attempt: number;
+  of: number;
+  since: number;
 }
 
 interface LiveWaitState {
@@ -49,6 +70,8 @@ interface LiveWaitState {
   speechWaits: SpeechWait[];
   /** When the turn began waiting for the person's answer to an approval, else null. */
   approvalSince: number | null;
+  /** Auto's retry of a failed round, from the wait before it until the round answers, else null. */
+  retry: LiveRetry | null;
   roundStarted: (now?: number) => void;
   roundSent: () => void;
   /** The request's body is going out on the streaming route, the one route that can tell a server that has not answered from a model that is thinking. */
@@ -60,10 +83,17 @@ interface LiveWaitState {
   roundNoted: (note: RoundNote | null) => void;
   roundEnded: () => void;
   callStarted: (id: string, name: string, now?: number) => void;
+  /** The running call `id` says how far it is. Ignored for a call that is not running: one that ended (a tool that
+   *  went on after its answer, or after Stop), one of another turn, or one the chat never showed (an outside agent's). */
+  callProgress: (id: string, progress: CallProgress) => void;
   callEnded: (id: string) => void;
   speechWaitStarted: (id: number, tool: string) => void;
   speechWaitEnded: (id: number) => void;
   approvalAsked: (now?: number) => void;
+  /** Auto is waiting to try a failed round again, or has sent it and it has not answered yet. */
+  retrying: (retry: LiveRetry) => void;
+  /** The retried round answered. */
+  retryEnded: () => void;
   /** The turn stopped to ask the person (an approval, or the continue cap): nothing is running. */
   pausedForInput: () => void;
   /** The turn is over, or retired. */
@@ -72,13 +102,14 @@ interface LiveWaitState {
 
 const empty = (): Pick<
   LiveWaitState,
-  "round" | "request" | "calls" | "speechWaits" | "approvalSince"
+  "round" | "request" | "calls" | "speechWaits" | "approvalSince" | "retry"
 > => ({
   round: null,
   request: null,
   calls: [],
   speechWaits: [],
   approvalSince: null,
+  retry: null,
 });
 
 export const useLiveWait = create<LiveWaitState>((set) => ({
@@ -113,6 +144,25 @@ export const useLiveWait = create<LiveWaitState>((set) => ({
       calls: [...s.calls.filter((c) => c.id !== id), { id, name, startedAt: now }],
       approvalSince: null,
     })),
+  callProgress: (id, progress) =>
+    set((s) => {
+      const done = Math.floor(progress.done);
+      const total = Math.floor(progress.total);
+      if (!(Number.isFinite(total) && total > 0 && done >= 0 && done <= total)) return s;
+      const call = s.calls.find((c) => c.id === id);
+      if (
+        !call ||
+        (call.progress?.done === done &&
+          call.progress.total === total &&
+          call.progress.unit === progress.unit)
+      )
+        return s;
+      return {
+        calls: s.calls.map((c) =>
+          c === call ? { ...c, progress: { done, total, unit: progress.unit } } : c,
+        ),
+      };
+    }),
   callEnded: (id) =>
     set((s) =>
       s.calls.some((c) => c.id === id) ? { calls: s.calls.filter((c) => c.id !== id) } : s,
@@ -126,7 +176,9 @@ export const useLiveWait = create<LiveWaitState>((set) => ({
         : s,
     ),
   approvalAsked: (now = Date.now()) => set({ approvalSince: now }),
-  pausedForInput: () => set({ round: null, request: null, calls: [] }),
+  retrying: (retry) => set({ retry: { ...retry } }),
+  retryEnded: () => set((s) => (s.retry ? { retry: null } : s)),
+  pausedForInput: () => set({ round: null, request: null, calls: [], retry: null }),
   clear: () => set(empty()),
 }));
 

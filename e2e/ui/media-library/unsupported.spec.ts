@@ -301,7 +301,7 @@ test.describe("a file of a type ArtDaddy does not take", () => {
     // The same answer from the chat's paperclip, the other Open dialog in a project.
     await notice(qa.page).getByRole("button", { name: "Dismiss" }).click();
     qa.shell.pickFiles([raw]);
-    await qa.page.getByTitle("Attach images, video, or audio").click();
+    await qa.page.getByTitle("Attach", { exact: true }).click();
     expect(await told(qa.page)).toBe(R3D);
     await expect(qa.pane.getByRole("button", { name: "remove attachment" })).toHaveCount(0);
     expect(reads(qa) - readsBefore, "bytes read of the refused file").toBe(0);

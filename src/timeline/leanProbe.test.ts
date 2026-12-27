@@ -1,6 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import fc from "fast-check";
-import type { CommandRunner } from "../tools/command";
+import type { CommandResult, CommandRunner } from "../tools/command";
 import { parseShowinfo, probeLean, probedFromLog } from "./leanProbe";
 
 const frameLine = (instance: number, n: number, fmt: string, size: string): string =>
@@ -13,6 +13,8 @@ const noise = (instance: number): string[] => [
 // The shape of the log ffmpeg printed for a real 1920x1080 screen recording with the probe's filter text: BOTH filters report frame 0 and then frame 1 (the second frame gets through before
 // ffmpeg stops at -frames:v 1). The first version of the parser required exactly two lines and so never answered for a video clip.
 const VIDEO_LOG = [
+  "Stream mapping:",
+  "  Stream #0:0 -> #0:0 (h264 (native) -> wrapped_avframe (native))",
   "[Parsed_showinfo_1 @ 000001ff1b7ae080] config in time_base: 1/15360, frame_rate: 60/1",
   "[Parsed_showinfo_3 @ 000001ff1c55a180] config in time_base: 1/15360, frame_rate: 60/1",
   frameLine(1, 0, "yuv420p", "1920x1080"),
@@ -29,14 +31,72 @@ describe("the size probe's log reading (leanProbe)", () => {
       fmt: "yuv420p",
       source: [1920, 1080],
       scaled: [5462, 3072],
+      codec: "h264",
+      single: false,
     });
   });
 
   it("answers for a picture that gives one frame per filter, and carries the source's pixel format (an alpha format is the caller's refusal)", () => {
-    const log = [frameLine(1, 0, "rgba", "800x600"), frameLine(3, 0, "rgba", "2560x1920")].join(
-      "\n",
-    );
-    expect(probedFromLog(log)).toEqual({ fmt: "rgba", source: [800, 600], scaled: [2560, 1920] });
+    const log = [
+      "  Stream #0:0 -> #0:0 (png (native) -> wrapped_avframe (native))",
+      frameLine(1, 0, "rgba", "800x600"),
+      frameLine(3, 0, "rgba", "2560x1920"),
+    ].join("\n");
+    expect(probedFromLog(log)).toEqual({
+      fmt: "rgba",
+      source: [800, 600],
+      scaled: [2560, 1920],
+      codec: "png",
+      single: true,
+    });
+  });
+
+  // Review of art-daddy/artdaddy#296 (round 2): a PNG or ProRes file can turn see-through after an opaque first frame, so the masks also need the codec
+  // (whether the file can carry alpha at all) and whether the first frame is the only one.
+  it("names the codec only when ffmpeg's own decoder reads the stream and the log names exactly one", () => {
+    const frames = [frameLine(1, 0, "yuv420p", "1920x1080"), frameLine(3, 0, "yuv420p", "640x360")];
+    const codecOf = (...mapping: string[]) =>
+      probedFromLog([...mapping, ...frames].join("\n"))?.codec;
+    const native = (codec: string) =>
+      `  Stream #0:1 -> #0:0 (${codec} (native) -> wrapped_avframe (native))`;
+    expect(codecOf(native("hevc"))).toBe("hevc");
+    expect(codecOf(native("prores"))).toBe("prores");
+    expect(
+      codecOf("  Stream #0:0 -> #0:0 (av1 (libdav1d) -> wrapped_avframe (native))"),
+    ).toBeNull();
+    expect(codecOf()).toBeNull();
+    // a path echoed in the log can hold a line of its own: two names are no answer
+    expect(codecOf(native("h264"), native("prores"))).toBeNull();
+    expect(codecOf(`Input #0, mov, from 'x ${native("h264")}'`, native("prores"))).toBe("prores");
+  });
+
+  it("calls a file a single picture only when no filter saw a second frame", () => {
+    const first = [frameLine(1, 0, "yuv420p", "1920x1080"), frameLine(3, 0, "yuv420p", "640x360")];
+    expect(probedFromLog(first.join("\n"))?.single).toBe(true);
+    expect(
+      probedFromLog([...first, frameLine(1, 1, "yuv420p", "1920x1080")].join("\n"))?.single,
+    ).toBe(false);
+    expect(
+      probedFromLog([...first, frameLine(3, 1, "yuv420p", "640x360")].join("\n"))?.single,
+    ).toBe(false);
+  });
+
+  // Review of #296 (round 3): when a frame's format changes (RGB24, then RGBA), ffmpeg builds both filters again and their numbers restart, so a
+  // two-frame PNG movie says `n:0` twice in each filter. The real log of that file: 1:0:rgb24 / 3:0:rgb24 / 1:0:rgba / 3:0:rgba.
+  it("calls a file a single picture only when each filter printed one frame, whatever the frames' own numbers say", () => {
+    const png = "  Stream #0:0 -> #0:0 (png (native) -> wrapped_avframe (native))";
+    const picture = [png, frameLine(1, 0, "rgb24", "320x180"), frameLine(3, 0, "rgb24", "240x135")];
+    expect(probedFromLog(picture.join("\n"))).toMatchObject({ codec: "png", single: true });
+    const movie = [
+      ...picture,
+      frameLine(1, 0, "rgba", "320x180"),
+      frameLine(3, 0, "rgba", "240x135"),
+    ];
+    expect(probedFromLog(movie.join("\n"))).toMatchObject({
+      fmt: "rgb24",
+      codec: "png",
+      single: false,
+    });
   });
 
   it("gives no answer when it is not the two sizes of one first frame", () => {
@@ -98,13 +158,17 @@ describe("the size probe's log reading (leanProbe)", () => {
         return { code: 0, stdout: "", stderr: VIDEO_LOG };
       },
     };
-    await probeLean(runner, [
-      { key: "a.mp4\nscale", path: "a.mp4", filters: "setsar=1,showinfo,scale=1:1,showinfo" },
-    ]);
+    await probeLean(
+      runner,
+      [{ key: "a.mp4\nscale", path: "a.mp4", filters: "setsar=1,showinfo,scale=1:1,showinfo" }],
+      undefined,
+    );
     const map = seen.indexOf("-map");
     expect(map).toBeGreaterThan(seen.indexOf("-i"));
     expect(seen[map + 1]).toBe("0:v:0");
     expect(map).toBeLessThan(seen.indexOf("-vf"));
+    // two frames: a file whose first filter saw only one is a single picture, and the masks trust its first frame for every frame
+    expect(seen[seen.indexOf("-frames:v") + 1]).toBe("2");
   });
 
   it("probeLean asks once per distinct key, leaves a failed probe out of the answers, and never throws", async () => {
@@ -123,13 +187,17 @@ describe("the size probe's log reading (leanProbe)", () => {
       path: name,
       filters: "setsar=1,showinfo,scale=1:1,showinfo",
     });
-    const answers = await probeLean(runner, [
-      request("a.mp4"),
-      request("a.mp4"),
-      request("broken.mp4"),
-      request("throws.mp4"),
-      request("b.mp4"),
-    ]);
+    const answers = await probeLean(
+      runner,
+      [
+        request("a.mp4"),
+        request("a.mp4"),
+        request("broken.mp4"),
+        request("throws.mp4"),
+        request("b.mp4"),
+      ],
+      undefined,
+    );
     expect([...answers.keys()].sort()).toEqual(["a.mp4\nscale", "b.mp4\nscale"]);
     expect(asked.filter((p) => p === "a.mp4")).toHaveLength(1);
   });
@@ -186,5 +254,46 @@ describe("the size probe's log reading (leanProbe)", () => {
     );
     expect(answers.size).toBe(0);
     expect(started).toBe(0);
+  });
+
+  // A runner wrapper that replaced the probe's signal with its own (the chat's, an MCP request's) left the process running past the
+  // deadline, and the export waited on it (art-daddy/backlog#474, the review of fix 4): the read must end without the runner's help.
+  it("probeLean ends at its deadline and at the export's Cancel even when the runner never stops the process, and drops an answer after it", async () => {
+    vi.useFakeTimers();
+    try {
+      const answers: ((result: CommandResult) => void)[] = [];
+      const runner: CommandRunner = {
+        run: () => new Promise<CommandResult>((resolve) => answers.push(resolve)),
+      };
+      const request = {
+        key: "late.mp4\nscale",
+        path: "late.mp4",
+        filters: "setsar=1,showinfo,scale=1:1,showinfo",
+      };
+      let ended = false;
+      const read = probeLean(runner, [request], undefined, 100).then((map) => {
+        ended = true;
+        return map;
+      });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(ended, "the deadline ended the read").toBe(true);
+      answers[0]({ code: 0, stdout: "", stderr: VIDEO_LOG });
+      await vi.advanceTimersByTimeAsync(0);
+      expect([...(await read).keys()], "the late answer is left out").toEqual([]);
+
+      const stop = new AbortController();
+      let stopped = false;
+      const cancelled = probeLean(runner, [request], stop.signal, 10_000).then((map) => {
+        stopped = true;
+        return map;
+      });
+      await vi.advanceTimersByTimeAsync(5);
+      stop.abort();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(stopped, "the Cancel ended the read at once").toBe(true);
+      expect((await cancelled).size).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

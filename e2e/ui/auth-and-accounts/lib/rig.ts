@@ -21,7 +21,9 @@ import { performance } from "node:perf_hooks";
 
 import { test as base, expect, type Page, type Route, type TestInfo } from "@playwright/test";
 
+import { openApp, testStarted } from "../../agent-and-models/lib/appReady";
 import { FakeArtDaddy } from "../../agent-and-models/lib/fakeServer";
+import { claimQaHome, watchPaths } from "../../agent-and-models/lib/qaHome";
 import { QaShell } from "../../agent-and-models/lib/qaShell";
 
 export { expect };
@@ -52,12 +54,20 @@ export function knownBug(title: string, shows: RegExp): void {
   test.fail(true, title);
 }
 
-function checkKnownBug(info: TestInfo): void {
+/** A known-bug test that ended any other way than its bug shows is a real failure: say so. `extra` are errors the
+ *  fixture is about to raise itself. */
+function checkKnownBug(info: TestInfo, extra: Error[] = []): void {
   const bug = knownBugs.get(info);
   if (!bug || info.expectedStatus !== "failed") return;
-  const messages = info.errors.map((e) => (e.message ?? e.value ?? "").replace(COLOUR, ""));
+  const messages = [
+    ...info.errors.map((e) => (e.message ?? e.value ?? "").replace(COLOUR, "")),
+    ...extra.map((e) => e.message),
+  ];
   const other = messages.filter((m) => !bug.shows.test(m));
-  if (info.status === "passed" || (info.status === "failed" && messages.length && !other.length))
+  if (
+    (info.status === "passed" && !extra.length) ||
+    (info.status === "failed" && messages.length && !other.length)
+  )
     return;
   info.expectedStatus = "passed";
   throw new Error(
@@ -191,15 +201,15 @@ export class Rig {
     };
   }
 
-  /** Start the app: the lane's own page (sign-in bypassed) unless `at` names the signed-out app's address. */
+  /** Start the app, the lane's own page (sign-in bypassed) unless `at` names the signed-out app's address, and wait for
+   *  its first screen, whichever it is (appReady.ts). */
   async open(at?: string): Promise<void> {
-    await this.page.goto(at ? `${at}/` : "/");
+    await openApp(this.page, at ? `${at}/` : "/", "screen");
   }
 
-  /** Start the app and wait for its menu bar. */
+  /** Start the app and wait for the editor, its menu bar up (appReady.ts). */
   async openToMenu(at?: string): Promise<void> {
-    await this.open(at);
-    await expect(this.menu("File")).toBeVisible({ timeout: 90_000 });
+    await openApp(this.page, at ? `${at}/` : "/", "editor");
   }
 
   menu(name: string) {
@@ -214,10 +224,17 @@ export class Rig {
 
   /** File > New Project, named `name`, then wait for the editor. Returns the project's id. */
   async newProject(name = "sweep_qa_auth"): Promise<string> {
+    // With a project open, the app closes it before it goes to the new one. Until then the address and the timeline
+    // are the old project's, so wait for a new address and for the old timeline to go (art-daddy/backlog#614).
+    const from = this.page.url();
+    const closing = await this.page.locator("[data-track-id]").elementHandles();
     await this.choose("File", /New Project/);
     await this.page.getByPlaceholder("Project name…").fill(name);
     await this.page.getByRole("button", { name: /^Create$/ }).click();
-    await this.page.waitForURL(/\/p\//, { timeout: 30_000 });
+    await this.page.waitForURL((url) => /\/p\//.test(url.href) && url.href !== from, {
+      timeout: 30_000,
+    });
+    for (const track of closing) await track.waitForElementState("hidden", { timeout: 30_000 });
     // The editor itself, not only its address: the menus act on the open project only once its timeline is up.
     await this.page.locator("[data-track-id]").first().waitFor({ timeout: 60_000 });
     const m = /\/p\/([^/?#]+)/.exec(this.page.url());
@@ -230,7 +247,15 @@ export class Rig {
   }
 }
 
-export const test = base.extend<{ qa: Rig }, { signedOutApp: string }>({
+export const test = base.extend<{ qa: Rig; testClock: void }, { signedOutApp: string }>({
+  // Before the other fixtures, the page among them: their setting up counts against the test's limit too (appReady.ts).
+  testClock: [
+    async ({}, use, info) => {
+      testStarted(info);
+      await use();
+    },
+    { auto: true },
+  ],
   signedOutApp: [
     async ({ browser }, use, workerInfo) => {
       const app = await startSignedOutApp(workerInfo.project.outputDir, workerInfo.project.name);
@@ -262,9 +287,12 @@ export const test = base.extend<{ qa: Rig }, { signedOutApp: string }>({
     { scope: "worker", timeout: 600_000 },
   ],
   qa: async ({ page }, use, info) => {
+    const home = claimQaHome(info);
     const server = await FakeArtDaddy.start();
-    const shell = await QaShell.create(info.outputPath("qa-home"));
+    const shell = await QaShell.create(home);
     const rig = new Rig(page, server, shell, info);
+    // After the rig's own answers are in place, so it sees every command.
+    const paths = watchPaths(shell);
     await shell.install(page, server.origin, APP_VERSION);
     try {
       await use(rig);
@@ -288,6 +316,11 @@ export const test = base.extend<{ qa: Rig }, { signedOutApp: string }>({
       shell.dispose();
       await server.stop();
     }
-    checkKnownBug(info);
+    const failures = [server.unmodelledError(), paths.error()].filter(
+      (e): e is Error => e !== null,
+    );
+    checkKnownBug(info, failures);
+    if (failures.length > 1) throw new Error(failures.map((e) => e.message).join("\n"));
+    if (failures.length) throw failures[0];
   },
 });

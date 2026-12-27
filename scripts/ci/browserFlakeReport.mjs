@@ -1,4 +1,5 @@
-// Say, on the run itself, which browser tests passed only because they were run again.
+// Say, on the run itself, which browser tests passed only because they were run again, and how much of the
+// step's time limit the run used.
 //
 // macOS CI runs a failed test again on a fresh page (src/test/browserRunPolicy.ts). That keeps one
 // stumble of a GPU-less VM from turning the whole run red, but a run that is green BECAUSE of a retry
@@ -8,6 +9,11 @@
 //   - a ::warning:: annotation per test (the first 10: GitHub shows no more than that per step),
 //   - a table in the job summary,
 //   - one plain line in the log either way, so a clean run is visibly a clean one.
+//
+// The suite only grows, and on 13 Dec 2026 the macOS 26 job was stopped at its 120-minute limit with no test
+// failed (art-daddy/backlog#637). So the same line says how long the run took against the step's limit
+// (ARTDADDY_BROWSER_STEP_MINUTES, which ci.yml sets to the step's timeout-minutes), the job summary records
+// it, and past NEAR_LIMIT of it a warning says so, before the limit stops a run.
 //
 //   node scripts/ci/browserFlakeReport.mjs reports/qa/browser/results.json
 //
@@ -69,6 +75,32 @@ export const escapeProperty = (text) => escapeData(text).replace(/:/g, "%3A").re
 
 const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 
+/** The share of the browser step's time limit past which the run's time is a warning. */
+export const NEAR_LIMIT = 0.75;
+
+/** How long the browser tests ran (the report's `stats.duration`) against the step's limit in minutes, or null when
+ *  either is unknown (a trimmed report, a run outside CI). */
+export function runTime(stats, limitMinutes) {
+  const took = Number(stats?.duration);
+  const limit = Number(limitMinutes);
+  if (!Number.isFinite(took) || took < 0 || !Number.isFinite(limit) || limit <= 0) return null;
+  const minutes = took / 60_000;
+  return { minutes, limit, share: minutes / limit, near: minutes / limit >= NEAR_LIMIT };
+}
+
+const tookText = (time) =>
+  `${Math.round(time.minutes)} of the step's ${time.limit} minutes (${Math.round(time.share * 100)}%)`;
+
+/** The warning that puts a run past {@link NEAR_LIMIT} of its time on the run page. */
+export function nearLimitAnnotation(time, os = "") {
+  const title = escapeProperty(`Browser tests near their time limit${os ? ` (${os})` : ""}`);
+  return `::warning title=${title}::${escapeData(
+    `The browser tests took ${tookText(time)}. Past ${Math.round(NEAR_LIMIT * 100)}% of it, the suite's next growth ` +
+      "stops a run that failed nothing: split the tests over more jobs or raise the step's limit in ci.yml with the " +
+      "variable beside it.",
+  )}`;
+}
+
 /** The workflow commands that put `flaky` on the run page. */
 export function annotations(flaky, os = "") {
   const title = escapeProperty(`Flaky browser test${os ? ` (${os})` : ""}`);
@@ -125,9 +157,18 @@ export function reportFlakyTests(path, env, io) {
   const flaky = flakyTests(parsed);
   const stats = parsed.stats ?? {};
   const retries = parsed.config?.projects?.[0]?.retries ?? 0;
+  const time = runTime(stats, env.ARTDADDY_BROWSER_STEP_MINUTES);
   io.log(
-    `Browser tests: ${stats.expected ?? 0} passed, ${stats.flaky ?? 0} passed only on a retry, ${stats.unexpected ?? 0} failed, ${stats.skipped ?? 0} skipped; retries per failed test: ${retries}.`,
+    `Browser tests: ${stats.expected ?? 0} passed, ${stats.flaky ?? 0} passed only on a retry, ${stats.unexpected ?? 0} failed, ${stats.skipped ?? 0} skipped; retries per failed test: ${retries}.${time ? ` They took ${tookText(time)}.` : ""}`,
   );
+  if (time) {
+    if (time.near) io.log(nearLimitAnnotation(time, os));
+    if (env.GITHUB_STEP_SUMMARY)
+      io.summary(
+        env.GITHUB_STEP_SUMMARY,
+        `Browser tests${os ? ` (${os})` : ""} took ${tookText(time)}${time.near ? ": near the limit" : ""}.\n`,
+      );
+  }
   if (!flaky.length) return 0;
   for (const line of annotations(flaky, os)) io.log(line);
   if (env.GITHUB_STEP_SUMMARY) io.summary(env.GITHUB_STEP_SUMMARY, summaryMarkdown(flaky, os));

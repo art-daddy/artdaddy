@@ -34,7 +34,8 @@ mod platform {
 
     pub fn path(&self) -> &str { &self.path }
 
-    pub fn copy(mut self, source: &mut impl Read, wake: &Wake) -> io::Result<()> {
+    /// Copy `source` into the pipe until it ends. The pipe stays open: its reader hears the end only when the pipe is dropped.
+    pub fn copy(&mut self, source: &mut impl Read, wake: &Wake) -> io::Result<()> {
       let mut buffer = [0u8; 65536];
       loop {
         let count = source.read(&mut buffer)?;
@@ -148,7 +149,8 @@ mod platform {
       Ok(transferred)
     }
 
-    pub fn copy(self, source: &mut impl Read, wake: &Wake) -> io::Result<()> {
+    /// Copy `source` into the pipe until it ends. The pipe stays open: its reader hears the end only when the pipe is dropped.
+    pub fn copy(&mut self, source: &mut impl Read, wake: &Wake) -> io::Result<()> {
       self.operation(wake, |operation, _| {
         (unsafe { ConnectNamedPipe(self.handle.as_raw_handle(), operation) }) != 0 || io::Error::last_os_error().raw_os_error() == Some(535)
       })?;

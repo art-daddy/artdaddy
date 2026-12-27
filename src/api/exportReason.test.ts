@@ -77,4 +77,69 @@ describe("reasonOfError", () => {
     ])
       expect(reasonOfError(text)).not.toBe("memory_limit");
   });
+
+  // The owner, 16 Dec 2026: "keep the message when export fails on memory". The app stops no export for memory any more; what ends one
+  // for memory is the system, and the app process says how a worker ended (src-tauri/src/jobs/stream.rs, `worker exited with ...`).
+  // Windows ends a process it could not give memory with STATUS_NO_MEMORY (0xC0000017); Linux's out-of-memory killer and macOS's
+  // memory kill end it with SIGKILL, which the app gives a worker only when it stops one itself, and then says so.
+  it.each([
+    [
+      "Windows",
+      "native render failed: worker exited with exit code: 0xc0000017; stderr: frame=  120 fps= 30 q=23.0",
+    ],
+    [
+      "Linux",
+      "native streaming render failed: final encoder failed: worker exited with signal: 9 (SIGKILL); stderr: frame=  120 fps= 30",
+    ],
+    ["macOS", "native render failed: worker exited with signal: 9 (SIGKILL)"],
+  ])(
+    "files a worker the system ended for lack of memory on %s under memory_limit",
+    (_system, text) => {
+      expect(reasonOfError(text)).toBe("memory_limit");
+    },
+  );
+
+  it("does not take the app's own stop, or any other end of a worker, for the system's memory kill", () => {
+    for (const text of [
+      "native streaming render failed: worker stopped by the app (signal: 9 (SIGKILL))",
+      "native render failed: worker exited with signal: 15 (SIGTERM)",
+      "native render failed: worker exited with signal: 11 (SIGSEGV) (core dumped)",
+      "native render failed: worker exited with exit status: 9",
+      "native render failed: worker exited with exit code: 0xc0000005",
+      "native render failed: worker exited with exit code: 0xc0000409",
+      "native render failed: worker exited with exit code: 1",
+    ])
+      expect(reasonOfError(text), text).not.toBe("memory_limit");
+  });
+
+  // art-daddy/backlog#591: a native render's text holds what every worker printed, and last the app process's own account of the
+  // failure that came first (src-tauri/src/jobs/stream.rs). The reason is read from that account: the workers' lines before it
+  // include what the app's stop did to the others, and the strongest word among them is not the reason the export stopped.
+  it("files a native render's failure under the app's own account of it, not under the other workers' words", () => {
+    const stopped = [
+      "[in#0 @ 0000021] Error opening input: No such file or directory",
+      "Error opening input file \\\\.\\pipe\\artdaddy-stream-4242-1.",
+      "Error opening input files: No such file or directory",
+      'native render resident: {"limit":3758096384,"sampled_peak":1288490188,"workers_at_peak":[]}',
+      "native streaming render failed: render memory floor crossed: the PC has 410 MiB left and keeps 768 MiB for itself",
+    ].join("\n");
+    expect(reasonOfError(stopped)).toBe("memory_limit");
+    // What the failing worker said travels inside the account, and still decides.
+    expect(
+      reasonOfError(
+        "[h264 @ 0000021] mmco: unref short failure\nnative streaming render failed: producer 1 failed: worker exited with " +
+          "exit code: 0xfffffffe; stderr: [in#0 @ 0000021] Error opening input: No such file or directory | Error opening " +
+          "input file C:/media/a.mp4. | Error opening input files: No such file or directory",
+      ),
+    ).toBe("source_unavailable");
+  });
+
+  it("reads the account of a long log, which comes after everything the workers printed", () => {
+    const text =
+      "[h264 @ 0000021] mmco: unref short failure\n".repeat(1_000) +
+      "native streaming render failed: final encoder failed: worker exited with exit code: 0xffffffe4; stderr: " +
+      "[out#0/mp4 @ 0000021] Error writing trailer: No space left on device | Conversion failed!";
+    expect(text.length).toBeGreaterThan(32_768);
+    expect(reasonOfError(text)).toBe("storage_full");
+  });
 });

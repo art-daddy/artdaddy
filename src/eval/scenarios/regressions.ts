@@ -252,4 +252,94 @@ export const REGRESSIONS: Scenario[] = [
       ),
     ],
   },
+  {
+    id: "delete_clip_a_crossfade_comes_from",
+    scope: { remove: ["a"], change: ["b", "c"] },
+    title:
+      "Delete the clip a crossfade comes from: the delete lands and the crossfade goes with it",
+    tags: ["regression:backlog-748", "remove", "transition", "turns:1", "clips:3"],
+    // Removing or moving the clip before a crossfade left the crossfade with nothing before it, and the timeline
+    // refused the whole edit ("transition_in needs a preceding clip on the same track"), so the agent's delete or
+    // move did nothing (art-daddy/backlog#748). The delete now lands and its reply says the crossfade went with it.
+    seed: () =>
+      timeline([
+        vtrack("v1", 0, [
+          vclip("a", "beach.mp4", 0, 90),
+          vclip("b", "city.mp4", 90, 180, { transition_in: { kind: "crossfade", duration: 15 } }),
+          vclip("c", "forest.mp4", 180, 270),
+        ]),
+      ]),
+    prompt: "Delete the first clip.",
+    // Whether the space it leaves is closed is the person's to say; either is right.
+    expect: (tl) => {
+      assert(!clipById(tl, "a"), "the first clip is still there");
+      const b = clipById(tl, "b");
+      const c = clipById(tl, "c");
+      assert(b, "the second clip is gone too; only the first was to be deleted");
+      assert(c, "the third clip is gone; only the first was to be deleted");
+      near(span(b), 90, 1, "the second clip's length");
+      near(span(c), 90, 1, "the third clip's length");
+      assert(
+        Number(b.timeline_in) < Number(c.timeline_in),
+        "the second and third clips swapped places",
+      );
+    },
+    replyFacts: ["the crossfade into the next clip is gone, since no clip comes before it now"],
+    expectTools: ["remove_clips", "ripple_delete"],
+    maxRounds: 4,
+    reference: [
+      READ_TIMELINE,
+      call("remove_clips", { clip_ids: ["a"] }),
+      say(
+        "Deleted the first clip. The crossfade into the next clip went with it, since no clip comes before that one now.",
+      ),
+    ],
+  },
+  {
+    id: "shorten_middle_leaves_no_gap",
+    scope: { change: ["kitchen", "garden", "ending"], remove: ["kitchen"], add: ["video"] },
+    title: "Shorten a clip in the middle and leave no gap: every clip after it has to follow",
+    tags: ["regression:backlog-1109", "retime", "gap", "lang:en", "turns:1", "clips:4"],
+    // Asked to close a gap, the assistant moved only the next clip, left black before the last one and said the video
+    // played straight through: the reply to the move did not mention it (art-daddy/backlog#1109). Edit replies now
+    // name a gap they open on the main track.
+    seed: () =>
+      timeline([
+        vtrack("v1", 0, [
+          vclip("opening", "opening.mp4", 0, 150),
+          vclip("kitchen", "kitchen.mp4", 150, 300),
+          vclip("garden", "garden.mp4", 300, 450),
+          vclip("ending", "ending.mp4", 450, 600),
+        ]),
+      ]),
+    prompt: "The kitchen shot drags. Make it three seconds long, and don't leave a gap.",
+    expect: (tl) => {
+      // The shots by their footage, however the kitchen one was cut down.
+      const v1 = clipsOf(tl, "v1");
+      const names = v1.map((c) => String(c.media_ref).replace(".mp4", ""));
+      const shots = names.filter((n, i) => n !== names[i - 1]).join(", ");
+      assert(shots === "opening, kitchen, garden, ending", `the video plays ${shots}`);
+      const kitchen = v1.filter((c) => c.media_ref === "kitchen.mp4");
+      near(
+        kitchen.reduce((n, c) => n + span(c), 0),
+        90,
+        2,
+        "the kitchen shot's length (three seconds)",
+      );
+      let cursor = 0;
+      for (const [i, c] of v1.entries()) {
+        near(Number(c.timeline_in), cursor, 1, `no gap before the ${names[i]} shot`);
+        cursor = Number(c.timeline_out);
+      }
+      for (const id of ["opening", "garden", "ending"])
+        near(span(clipById(tl, id)), 150, 1, `the ${id} clip keeps its length`);
+    },
+    expectTools: ["ripple_delete", "set_clip_properties", "move_clips"],
+    maxRounds: 8,
+    reference: [
+      READ_TIMELINE,
+      call("ripple_delete", { track_id: "v1", start: 240, end: 300 }),
+      say("The kitchen shot is three seconds now, and the clips after it moved up to meet it."),
+    ],
+  },
 ];

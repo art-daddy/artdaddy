@@ -25,6 +25,7 @@ import {
   STALL_LOG_SECONDS,
   STALL_STOP_SECONDS,
   STANDSTILL_SECONDS,
+  agreedSpanMs,
   type StallKind,
 } from "./exportTrace";
 
@@ -833,6 +834,64 @@ describe("RunWatch asking about a stalled export early only when it is idle (the
       { numRuns: 400 },
     );
   });
+
+  // Streams these properties found (art-daddy/backlog#763; the first on CI on 15 Dec 2026, seed 745557260), kept as examples. Each is a run whose
+  // steps go one after another and whose step marks come back to a step that ran before, or whose new step starts with the run's last block.
+  // What 0.27.0 asked on each is what its own RunWatch (v0.27.0) asks: with the idle rule off the watch asks exactly that, and with it on never
+  // sooner.
+  const idleWait = (seconds: number): Step => ({ kind: "wait", seconds, activity: IDLE });
+  it.each<[string, Scenario, Stop | null]>([
+    [
+      "a block after a mark that came back is the run moving: 5 s later nothing is asked",
+      {
+        startMark: false,
+        steps: [
+          { kind: "step", value: 1 },
+          { kind: "step", value: 0 },
+          { kind: "step", value: 1 },
+          idleWait(185),
+          { kind: "block", frame: 0, outMs: 0 },
+          idleWait(5),
+        ],
+      },
+      null,
+    ],
+    [
+      "a mark that came back is life: the slow start is counted from it",
+      {
+        startMark: true,
+        steps: [
+          { kind: "step", value: 4 },
+          { kind: "step", value: 0 },
+          idleWait(5),
+          { kind: "step", value: 4 },
+          idleWait(305),
+        ],
+      },
+      { atMs: 305_000, kind: "slow_start", seconds: 300 },
+    ],
+    [
+      "a step that starts with the run's last block has not moved: the 3 minutes are counted from its mark",
+      {
+        startMark: true,
+        steps: [
+          { kind: "block", frame: 0, outMs: 3000 },
+          { kind: "step", value: 1 },
+          idleWait(5),
+          { kind: "block", frame: 0, outMs: 3000 },
+          idleWait(185),
+        ],
+      },
+      { atMs: 180_000, kind: "frozen", seconds: 180 },
+    ],
+  ])("is 0.27.0's question on a stream the properties found: %s", (_, scenario, asked027) => {
+    expect(playOld(scenario)).toEqual(asked027);
+    expect(playNew(scenario, false).stop).toEqual(asked027);
+    const early = playNew(scenario, true).stop;
+    expect(early?.atMs ?? Number.POSITIVE_INFINITY).toBeGreaterThanOrEqual(
+      asked027?.atMs ?? Number.POSITIVE_INFINITY,
+    );
+  });
 });
 
 describe("RunWatch's no-progress question: asked, never a stop", () => {
@@ -1306,6 +1365,55 @@ describe("SleepWatch: whether the PC slept after the render, while the file was 
     expect(watch.slept()).toBe(false);
     pass(5);
     expect(watch.slept()).toBe(false);
+  });
+});
+
+// The time the estimate learns of a run is the span the monotonic clock measured, and only when the wall clock agrees with it
+// (art-daddy/backlog#366, round 2's review): a wall clock set back two minutes made a three-minute export one minute long.
+describe("agreedSpanMs: the span of a run both clocks agree on", () => {
+  const at = (wall: number, mono: number) => ({ wall, mono });
+  const START = at(1_700_000_000_000, 5_000);
+
+  it("is the monotonic span when the two clocks moved together", () => {
+    expect(agreedSpanMs(START, at(START.wall + 180_000, START.mono + 180_000))).toBe(180_000);
+  });
+
+  it("is nothing for a three-minute run whose wall clock was set back two minutes: the wall clock alone says one", () => {
+    expect(agreedSpanMs(START, at(START.wall + 60_000, START.mono + 180_000))).toBeNull();
+  });
+
+  it("is the run's own time for a wall clock set forward by less than a sleep, not the time plus the jump", () => {
+    expect(agreedSpanMs(START, at(START.wall + 200_000, START.mono + 180_000))).toBe(180_000);
+  });
+
+  it("is nothing past the gap a watch reads as a sleep, either way: a clock set, or a PC suspended while its monotonic clock stood", () => {
+    const gap = SLEEP_GAP_SECONDS * 1000;
+    expect(agreedSpanMs(START, at(START.wall + 180_000 + gap, START.mono + 180_000))).toBe(180_000);
+    expect(agreedSpanMs(START, at(START.wall + 180_001 + gap, START.mono + 180_000))).toBeNull();
+    expect(agreedSpanMs(START, at(START.wall + 179_999 - gap, START.mono + 180_000))).toBeNull();
+    expect(agreedSpanMs(START, at(START.wall + 2 * 3_600_000, START.mono + 180_000))).toBeNull();
+  });
+
+  it("is nothing for a span the monotonic clock cannot give: backwards, or not a number", () => {
+    expect(agreedSpanMs(START, at(START.wall, START.mono - 1))).toBeNull();
+    expect(agreedSpanMs(START, at(START.wall + 1000, Number.NaN))).toBeNull();
+    expect(agreedSpanMs(at(Number.NaN, 0), at(START.wall, 1000))).toBeNull();
+  });
+
+  it("whatever is done to the wall clock, gives the monotonic span or nothing: no setting of a clock moves what is learned", () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 0, max: 2 ** 40 }),
+        fc.integer({ min: 0, max: 2 ** 40 }),
+        fc.integer({ min: 0, max: 24 * 3_600_000 }),
+        fc.integer({ min: -24 * 3_600_000, max: 24 * 3_600_000 }),
+        (wall, mono, span, set) => {
+          const said = agreedSpanMs(at(wall, mono), at(wall + span + set, mono + span));
+          expect(said === null || said === span).toBe(true);
+          expect(said === span).toBe(Math.abs(set) <= SLEEP_GAP_SECONDS * 1000);
+        },
+      ),
+    );
   });
 });
 

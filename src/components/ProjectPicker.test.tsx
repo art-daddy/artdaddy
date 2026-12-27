@@ -23,11 +23,19 @@ const { pickMediaPaths } = vi.hoisted(() => ({
 vi.mock("../lib/upload", async (orig) => ({ ...(await orig<object>()), pickMediaPaths }));
 
 import ProjectPicker from "./ProjectPicker";
+import { identityChanged } from "../api/identity";
 import { OS_DROP_EVENT } from "../lib/osDrop";
-import { peekFirstFootage, peekFirstPrompt, setFirstPrompt } from "../store/firstPrompt";
+import { __resetComposer } from "../store/composer";
+import {
+  peekFirstFootage,
+  peekFirstPrompt,
+  setFirstPrompt,
+  takeFirstPrompt,
+} from "../store/firstPrompt";
 
 afterEach(() => {
   setFirstPrompt("", "");
+  __resetComposer();
   vi.clearAllMocks();
   listed = projects;
 });
@@ -339,5 +347,104 @@ describe("footage chosen on the start screen", () => {
     render(<ProjectPicker />);
     await userEvent.click(screen.getByRole("button", { name: /Add footage/ }));
     expect(await screen.findByText("dialog unavailable")).toBeInTheDocument();
+  });
+});
+
+// art-daddy/backlog#921 (first asked in the review of art-daddy/artdaddy#235): what the prompt on Home holds (the words,
+// the footage, the shape) is there when Home is made again, whatever took its place in between: the Credits screen, the
+// profile, a project. A prompt that went into a project is not a draft any more.
+describe("the prompt when Home is made again", () => {
+  const box = () => screen.getByLabelText(/Describe what you want/);
+
+  it("comes back with its words, footage and shape, and starts the project they describe", async () => {
+    pickMediaPaths.mockResolvedValueOnce(["C:/v/a.mp4"]);
+    const home = render(<ProjectPicker />);
+    await userEvent.click(screen.getByRole("button", { name: /Add footage/ }));
+    await screen.findByText("a.mp4");
+    await userEvent.selectOptions(screen.getByLabelText("Aspect"), "9:16");
+    await userEvent.type(box(), "A trailer for the trip");
+    home.unmount();
+
+    render(<ProjectPicker />);
+    expect(box()).toHaveValue("A trailer for the trip");
+    expect(screen.getByText("a.mp4")).toBeInTheDocument();
+    expect(screen.getByLabelText("Aspect")).toHaveValue("9:16");
+    await userEvent.click(screen.getByRole("button", { name: "Start" }));
+    await waitFor(() => expect(switchTo).toHaveBeenCalledWith("id-A trailer for the trip"));
+    expect(create).toHaveBeenCalledWith("A trailer for the trip", "9:16");
+    expect(peekFirstFootage("id-A trailer for the trip")).toEqual([
+      { name: "a.mp4", path: "C:/v/a.mp4" },
+    ]);
+  });
+
+  it("keeps the words as typed, spaces and lines included, when nothing about paid plans was opened", async () => {
+    const home = render(<ProjectPicker />);
+    await userEvent.type(box(), "  A trailer{Shift>}{Enter}{/Shift}for the trip ");
+    await userEvent.selectOptions(screen.getByLabelText("Aspect"), "1:1");
+    home.unmount();
+    render(<ProjectPicker />);
+    expect(box()).toHaveValue("  A trailer\nfor the trip ");
+    expect(screen.getByLabelText("Aspect")).toHaveValue("1:1");
+  });
+
+  it("starts empty once the person cleared it", async () => {
+    const home = render(<ProjectPicker />);
+    await userEvent.type(box(), "A trailer");
+    await userEvent.clear(box());
+    home.unmount();
+    render(<ProjectPicker />);
+    expect(box()).toHaveValue("");
+    expect(screen.getByLabelText("Aspect")).toHaveValue("auto");
+  });
+
+  it("does not bring back a prompt that went into a project, and does bring back one that could not", async () => {
+    const started = render(<ProjectPicker />);
+    await userEvent.type(box(), "Make my reel");
+    await userEvent.click(screen.getByRole("button", { name: "Start" }));
+    await waitFor(() => expect(switchTo).toHaveBeenCalledWith("id-Make my reel"));
+    started.unmount();
+    const after = render(<ProjectPicker />);
+    expect(box()).toHaveValue("");
+
+    create.mockRejectedValueOnce(new Error("disk full"));
+    await userEvent.type(box(), "Make my other reel");
+    await userEvent.click(screen.getByRole("button", { name: "Start" }));
+    expect(await screen.findByText("disk full")).toBeInTheDocument();
+    after.unmount();
+    render(<ProjectPicker />);
+    expect(box()).toHaveValue("Make my other reel");
+  });
+});
+
+// The editor can open before its saved sign-in is confirmed (art-daddy/backlog#224), so the server can refuse the account, and
+// someone else can sign in, while the disk is still making the project of a prompt.
+describe("a prompt whose project is still being made when someone else signs in", () => {
+  /** Home, with Start pressed, and the disk's answer. */
+  async function started() {
+    let finish!: (project: { id: string }) => void;
+    create.mockReturnValueOnce(new Promise((resolve) => (finish = resolve)));
+    const home = render(<ProjectPicker />);
+    await userEvent.type(screen.getByLabelText(/Describe what you want/), "Make my reel");
+    await userEvent.click(screen.getByRole("button", { name: "Start" }));
+    return { home, made: () => act(async () => finish({ id: "p1" })) };
+  }
+
+  it("goes to its project as words for the person to send, not as a prompt that sends itself", async () => {
+    const { made } = await started();
+    identityChanged();
+    await made();
+    expect(switchTo).toHaveBeenCalledWith("p1");
+    expect(peekFirstPrompt("p1")).toBe("Make my reel");
+    expect(takeFirstPrompt("p1")).toBeNull();
+  });
+
+  it("is still in the box when Home is built again before the project is there", async () => {
+    const { home, made } = await started();
+    home.unmount();
+    identityChanged();
+    render(<ProjectPicker />);
+    await made();
+    expect(screen.getByLabelText(/Describe what you want/)).toHaveValue("Make my reel");
+    expect(peekFirstPrompt("p1")).toBeNull();
   });
 });

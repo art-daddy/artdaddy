@@ -21,6 +21,8 @@ import {
   type AgentEventContext,
   type ToolTrace,
 } from "../api/agentEvents";
+import { useLiveWait } from "../store/liveWait";
+import type { Work } from "../api/sessionGate";
 
 export interface ToolRunOptions {
   surface: "app" | "mcp";
@@ -31,6 +33,13 @@ export interface ToolRunOptions {
   trace?: ToolTrace;
   exportMode?: ClientToolContext["exportMode"];
   exportRoute?: ClientToolContext["exportRoute"];
+  /** Where an outside agent's call says how far it is (mcp/bridge.ts): it has no row in the chat, but the
+   *  bridge keeps the agent's wait alive while the call moves. An in-app call's progress goes to its row. */
+  progress?: ClientToolContext["progress"];
+  /** Whose call it is (tools/context.ts): who was signed in when the door it came through took it (the chat's turn, the
+   *  MCP bridge, the Export dialog). Always given, undefined where nothing is held: a call waits here for its project,
+   *  and another account can sign in while it does. */
+  work: Work | undefined;
 }
 
 /** A tool runtime bound to ONE project. The agent runner captures the host for
@@ -66,6 +75,14 @@ async function buildContext(
   } catch {
     /* best-effort seed */
   }
+  // What this project's chats attached is learned before any message is composed (send awaits
+  // `ready`), so every round shows the model the same words about a document (agent/documents.ts).
+  try {
+    const { hydrateDocuments } = await import("../agent/documents");
+    await hydrateDocuments(c.store);
+  } catch {
+    /* best-effort: an unknown document ref is still described, and read_file looks it up again */
+  }
 }
 
 class ProjectToolHost implements ToolHost {
@@ -79,8 +96,11 @@ class ProjectToolHost implements ToolHost {
   private currentExportMode: ClientToolContext["exportMode"];
   private currentExportRoute: ClientToolContext["exportRoute"];
   private currentSurface: ToolRunOptions["surface"] | undefined;
+  private currentWork: Work | undefined;
   // Where the running tool's look reports go: tied to this call and to who made it (tools/lookReport.ts).
   private currentLook: ClientToolContext["look"];
+  // Where the running tool says how far it is: the row of this call in the chat (store/liveWait.ts).
+  private currentProgress: ClientToolContext["progress"];
   // The running tool call, which its edits are made in the name of (timeline/agentUndo.ts).
   private currentCall: AgentEditCall | undefined;
   constructor(readonly projectId: string) {
@@ -99,7 +119,9 @@ class ProjectToolHost implements ToolHost {
         exportMode: this.currentExportMode,
         exportRoute: this.currentExportRoute,
         surface: this.currentSurface,
+        work: this.currentWork,
         look: this.currentLook,
+        progress: this.currentProgress,
       },
       this.currentSignal,
       this.currentOrigin,
@@ -117,6 +139,7 @@ class ProjectToolHost implements ToolHost {
     const submitted = agentEventContext();
     const labels: AgentEventContext = {
       ...submitted,
+      work: options.work,
       surface: options.surface,
       project_id: this.projectId,
       model: options.surface === "mcp" ? "" : (options.model ?? submitted.model),
@@ -142,7 +165,7 @@ class ProjectToolHost implements ToolHost {
     options: ToolRunOptions,
     trace: ToolTrace,
   ): Promise<unknown> {
-    const { signal, origin, exportMode, exportRoute, surface } = options;
+    const { signal, origin, exportMode, exportRoute, surface, progress, work } = options;
     await this.ready;
     if (!this.has(name)) return { ok: false, error: `unknown agent tool: ${name}` };
     this.currentOrigin = origin;
@@ -165,10 +188,22 @@ class ProjectToolHost implements ToolHost {
             exportMode,
             surface,
             exportRoute,
+            progress,
+            work,
           ),
         );
       }
-      return await this.runTool(name, args, trace, signal, exportMode, surface, exportRoute);
+      return await this.runTool(
+        name,
+        args,
+        trace,
+        signal,
+        exportMode,
+        surface,
+        exportRoute,
+        progress,
+        work,
+      );
     } catch (e) {
       // The job scope refused admission because the project began closing — report a clean tool
       // failure rather than reject the turn (the registry path already returns { ok:false } too).
@@ -189,12 +224,24 @@ class ProjectToolHost implements ToolHost {
     exportMode?: ClientToolContext["exportMode"],
     surface?: ToolRunOptions["surface"],
     exportRoute?: ClientToolContext["exportRoute"],
+    progress?: ToolRunOptions["progress"],
+    work?: Work,
   ): Promise<unknown> {
     this.currentSignal = signal;
     this.currentExportMode = exportMode;
     this.currentExportRoute = exportRoute;
     this.currentSurface = surface;
+    this.currentWork = work;
     this.currentLook = (report) => recordLook(report, trace.callId ?? "", trace.context);
+    // Only the in-app chat shows a call's row; an outside agent's call has none to update, and its progress
+    // goes only where the bridge asked (the wait for its answer, mcp/bridge.ts).
+    const callId = trace.callId ?? "";
+    this.currentProgress =
+      surface === "app" && callId
+        ? (told) => useLiveWait.getState().callProgress(callId, told)
+        : surface === "mcp"
+          ? progress
+          : undefined;
     this.currentCall = { tool: name, callId: trace.callId ?? "", labels: trace.context };
     try {
       return await this.registry.run(name, args, trace.context, trace);
@@ -203,7 +250,9 @@ class ProjectToolHost implements ToolHost {
       this.currentExportMode = undefined;
       this.currentExportRoute = undefined;
       this.currentSurface = undefined;
+      this.currentWork = undefined;
       this.currentLook = undefined;
+      this.currentProgress = undefined;
       this.currentCall = undefined;
     }
   }

@@ -16,7 +16,7 @@
 // therefore NOT yet structurally enforced here. Parity is guaranteed *for looks*, not claimed for
 // compositing.
 import type { Animatable, Clip, Timeline } from "./model";
-import { canvasFps, isNum, toSecondsView } from "./frames";
+import { canvasFps, isNum, stepCentiseconds, toSecondsView, wholeCentiseconds } from "./frames";
 import { clipPlays, outputGate } from "./visibility";
 import { parseTransitionIn, TRANSITION_KINDS, type TransitionKind } from "./transition";
 import { lineWidthPx } from "./fontMetrics";
@@ -123,19 +123,26 @@ export interface ResolvedText {
     readonly scalePct: number;
   } | null;
   /** A karaoke caption's words with their highlight durations in centiseconds: a `build:"word-highlight"` caption's
-   *  content[] a run per syllable, and a reveal's steps (a run each, a word each under word-by-word when no run carries
-   *  its own look). The exporter builds one \k line (words dim until the sweep reaches them), or one Dialogue per step
-   *  for a reveal; the preview sweeps the same words. null = not a karaoke clip. */
-  readonly karaoke: readonly { readonly word: string; readonly durCs: number }[] | null;
+   *  content[] a run per syllable, and a reveal's steps (a run each, a word each under word-by-word). They are counted
+   *  from the caption's start as the export writes it (wholeCentiseconds of its start), so word k's start is that plus
+   *  the durations before it, the one time both painters read: the export writes it, and the preview shows the word
+   *  from the first frame at or after it. They add up to the caption's own whole centiseconds at most, so every word
+   *  comes on before the caption ends (resolveKaraoke); a word may take none (it comes on with the next). The exporter
+   *  builds one \k line (words dim until the sweep reaches them), or one Dialogue per step for a reveal. `run`, set on
+   *  every word of a word-by-word caption whose runs carry their own look, is the index in `runs` of the run the word
+   *  comes from: the export draws the word in that run's look. null = not a karaoke clip. */
+  readonly karaoke:
+    readonly { readonly word: string; readonly durCs: number; readonly run?: number }[] | null;
   /** Word-REVEAL karaoke (word-by-word / append / typewriter): unsung words are INVISIBLE until the \k
    *  sweep reaches them (secondary transparent), vs word-highlight's DIM unsung. Only meaningful when
    *  `karaoke != null`. */
   readonly karaokeReveal: boolean;
-  /** A multi-run caption's content[] resolved into per-run styled runs (whole-line build): each run
-   *  carries its FULL resolved style (base + per-run override) + emphasis flag. null for a single-run /
-   *  plain caption (the flat `text` + base style is identical and simpler). The exporter composes one
-   *  Dialogue with per-run inline overrides; the preview draws the joined base-styled line (per-run
-   *  styling is export-authoritative — a NAMED residual, like curves/LUT). */
+  /** A multi-run caption's content[] resolved into per-run styled runs (every build but phrase-chunks and
+   *  word-highlight, which own their timed paths): each run carries its FULL resolved style (base + per-run override)
+   *  + emphasis flag. null for a single-run / plain caption (the flat `text` + base style is identical and simpler). The
+   *  exporter composes one Dialogue with per-run inline overrides, or under word-by-word one per step, each word in its
+   *  run's look (`karaoke[].run`); the preview draws the joined base-styled line (per-run styling is export-authoritative
+   *  — a NAMED residual, like curves/LUT). */
   readonly runs: readonly ResolvedRun[] | null;
   readonly rawAss: string; // a clip's raw_ass override string (verbatim escape hatch), or ""
   readonly rawStyle: Record<string, unknown>;
@@ -585,9 +592,9 @@ function resolveEmphasis(anim: Record<string, unknown>): ResolvedText["emphasis"
 }
 
 /** Builds that step a WORD at a time (art-daddy/backlog#467): a run holding several words is split into them, so a
- *  caption written as one run ("Like and subscribe") reveals word by word instead of all at once. The owner's
- *  choice of 7 Dec 2026 is for the word-by-word build (the word-reveal preset sets it); append and typewriter still
- *  step a run at a time. */
+ *  caption written as one run ("Like and subscribe") reveals word by word instead of all at once, whatever look its
+ *  runs carry (art-daddy/backlog#480). The owner's choices of 7 and 8 Dec 2026 are for the word-by-word build (the
+ *  word-reveal preset sets it); append and typewriter still step a run at a time. */
 const WORD_STEP_BUILDS: ReadonlySet<unknown> = new Set(["word-by-word"]);
 
 /** A caption written as one string, `content` as a string or a title's `text`: one run, as the tool text says ("a
@@ -605,7 +612,8 @@ function oneRun(clip: Clip): Array<{ text: string }> | null {
 }
 
 /** Whether any run of a caption carries a look of its own: a `style`, or `emphasis` (a hero run). The export then
- *  draws the caption from its runs (resolveRuns), whole, under every build that has no timed path of its own. */
+ *  draws the caption from its runs (resolveRuns), each in its look: whole under every build that has no timed path of
+ *  its own, and a word per step under word-by-word, where every word names its run (resolveKaraoke). */
 function runsCarryLook(content: unknown): boolean {
   return (
     Array.isArray(content) &&
@@ -623,19 +631,34 @@ function runsCarryLook(content: unknown): boolean {
  *  (unsung INVISIBLE until reached). The exporter builds one \k line; the preview approximates by drawing
  *  the joined line (a NAMED residual). null when the build isn't a karaoke build.
  *
- *  Each run takes its time as before: an even share of the caption, or its own t_in to t_out. Under a word-by-word
- *  build a run of several words is split into them (WORD_STEP_BUILDS), and its words take exactly the run's
- *  centiseconds: word j of m comes on at the even share j/m of them, rounded, and the last word at least a centisecond
- *  before the run ends. So the run ends where it did, no other run moves, and every word is drawn before its run ends;
- *  a word left with no centisecond of its own (more words than centiseconds) comes on with the next one. Where the
- *  centiseconds divide evenly among the words, a caption written as one run draws exactly as the same words written
- *  one per run. Runs that carry their own look are not split (runsCarryLook): the export draws such a caption whole
- *  from its runs, so a split would reveal in the preview what the export never reveals. Such a caption draws as it did
- *  before the split (one run: whole in both; several: whole in the export, run by run in the preview, a known gap). */
+ *  The runs share the caption's time exactly, in whole centiseconds of the caption as the export writes it (`capCs`,
+ *  counted from `lo`, its start as the export writes it), each run's start placed once. Under even timing run k starts
+ *  at k/n of them, rounded (the rule a run's words follow, below). Under explicit or transcript timing it starts at its
+ *  own time on the timeline: the caption's start plus the spans of the runs before it (each span its own t_in to t_out,
+ *  or to the next run's t_in, or the caption's end: durations that add up, as before, art-daddy/backlog#468), cut once
+ *  to the centisecond (stepCentiseconds: as assTime cuts, a float's error forgiven). Cutting the caption's start and
+ *  the offset apart let the two cuts add up: a word due on frame 109 at 60 fps, in a caption from frame 69, was written
+ *  at 1.80 s, frame 108 (round 3 of art-daddy/artdaddy#145). So a time that falls on a frame comes on on that frame. No
+ *  run starts at or past the caption's last centisecond. Rounding each run's share on its own let the shares add up past
+ *  the caption, and the steps past its end were never drawn (art-daddy/backlog#479: sixty one-word runs over 441 frames
+ *  took 1,500 of its 1,470 centiseconds). So the last word always comes on at least a centisecond before the caption
+ *  ends; a run left no centisecond comes on with the next.
+ *  Under a word-by-word build a run of several words is split into them (WORD_STEP_BUILDS), and its words take exactly
+ *  the run's centiseconds: word j of m comes on at the even share j/m of them, rounded, and the last word at least a
+ *  centisecond before the run ends. So a caption written as one run draws exactly as the same words written one per run
+ *  under even timing. Runs that carry their own look are split the same way (art-daddy/backlog#480: the owner's
+ *  choice of 8 Dec 2026, "the export reveals them word by word, keeping each word's style"), and each of their words
+ *  names its run (`run`, its index in content[] and so in resolveRuns' runs), so the export draws it in that run's
+ *  look. Both painters read one start per word, `lo` plus the words' centiseconds before it: the export writes it, and
+ *  the preview shows the word from the first frame at or after it. The preview draws the revealed words all in the
+ *  caption's look, or all in the emphasis colour when one is set (it draws no run's own look: the named residual above,
+ *  the preview hub's row 11). */
 function resolveKaraoke(
   clip: Clip,
   caseMode: "upper" | "lower" | "none",
   durSec: number,
+  capCs: number,
+  inSec: number,
 ): ResolvedText["karaoke"] {
   const anim = mergeAnimation(clip.animation);
   if (
@@ -645,48 +668,62 @@ function resolveKaraoke(
     anim.build !== "typewriter"
   )
     return null;
-  const byWord = WORD_STEP_BUILDS.has(anim.build) && !runsCarryLook(clip.content);
+  const byWord = WORD_STEP_BUILDS.has(anim.build);
   const content: readonly unknown[] | null = Array.isArray(clip.content)
     ? clip.content
     : byWord
       ? oneRun(clip)
       : null;
   if (!content || content.length < 1) return null;
+  const looks = byWord && runsCarryLook(content);
   const explicit = anim.timing === "explicit" || anim.timing === "transcript";
   const n = content.length;
-  return content.flatMap((rawItem, i) => {
-    const it = (rawItem ?? {}) as Record<string, unknown>;
+  const items = content.map((rawItem) => (rawItem ?? {}) as Record<string, unknown>);
+  const timed = explicit && items.some((it) => isNum(it.t_in));
+  /** Run i's span in seconds: its own t_in to t_out (or to the next run's t_in, or the caption's end) under explicit or
+   *  transcript timing, else an even share. */
+  const spanSec = (i: number): number => {
+    const it = items[i];
+    if (!explicit || !isNum(it.t_in)) return durSec / n;
+    const nextIn = i + 1 < n ? items[i + 1].t_in : undefined;
+    const end = isNum(it.t_out) ? it.t_out : isNum(nextIn) ? nextIn : durSec;
+    return end - it.t_in;
+  };
+  const total = Math.max(1, capCs);
+  const lo = wholeCentiseconds(inSec);
+  /** Where a timed run starts, after `lo`: its own time on the timeline, cut once. */
+  const at = (offSec: number): number => stepCentiseconds(inSec + offSec) - lo;
+  const starts: number[] = [];
+  let spent = 0;
+  for (let k = 0; k < n; k++) {
+    starts.push(
+      k === 0
+        ? 0
+        : Math.min(total - 1, timed ? Math.max(0, at(spent)) : Math.round((total * k) / n)),
+    );
+    spent += Math.max(0, spanSec(k));
+  }
+  const end = Math.min(total, Math.max(starts[n - 1], timed ? at(spent) : total));
+  return items.flatMap((it, i) => {
     const t = typeof it.text === "string" ? it.text : "";
     const word =
       caseMode === "upper" ? t.toUpperCase() : caseMode === "lower" ? t.toLowerCase() : t;
-    let spanSec: number;
-    if (explicit && isNum(it.t_in)) {
-      const start = it.t_in as number;
-      const nextIn =
-        i + 1 < n ? ((content[i + 1] ?? {}) as Record<string, unknown>).t_in : undefined;
-      const end = isNum(it.t_out)
-        ? (it.t_out as number)
-        : isNum(nextIn)
-          ? (nextIn as number)
-          : durSec;
-      spanSec = end - start;
-    } else {
-      spanSec = durSec / n;
-    }
-    const durCs = Math.max(1, Math.round(spanSec * 100));
+    const durCs = (i + 1 < n ? starts[i + 1] : end) - starts[i];
+    const run = looks ? { run: i } : {};
     const words = byWord ? splitWords(word) : [];
-    if (words.length < 2) return [{ word, durCs }];
+    if (words.length < 2) return [{ word, durCs, ...run }];
     const m = words.length;
     const startCs = (j: number): number =>
-      j === m ? durCs : Math.min(durCs - 1, Math.round((durCs * j) / m));
-    return words.map((w, j) => ({ word: w, durCs: startCs(j + 1) - startCs(j) }));
+      j === m ? durCs : durCs < 1 ? 0 : Math.min(durCs - 1, Math.round((durCs * j) / m));
+    return words.map((w, j) => ({ word: w, durCs: startCs(j + 1) - startCs(j), ...run }));
   });
 }
 
-/** Parse a multi-run caption's content[] into per-run styled runs (whole-line build only — phrase-chunks
- *  and word-highlight own their timed paths). Each run's style resolves the item's `style` ON TOP of the
- *  clip base (unset fields inherit base). Returns null unless a per-run style/emphasis is actually
- *  present, so a plain content array still uses the simpler joined-text path. */
+/** Parse a multi-run caption's content[] into per-run styled runs (every build but phrase-chunks and word-highlight,
+ *  which own their timed paths: the export draws the runs whole, or under word-by-word a word per step, each word in
+ *  its run's look). Each run's style resolves the item's `style` ON TOP of the clip base (unset fields inherit base).
+ *  Returns null unless a per-run style/emphasis is actually present, so a plain content array still uses the simpler
+ *  joined-text path. */
 function resolveRuns(
   clip: Clip,
   base: {
@@ -788,7 +825,14 @@ export function planCanvas(timeline: Pick<Timeline, "canvas">): { w: number; h: 
  *  (resolution-relative, not a fixed 48), `font ?? "Poppins"` (a concrete bundled family — never
  *  `sans-serif`, which libass can't resolve without fontconfig), `color ?? white`. Box + align +
  *  per-edge safe margins + hardBreaks are the target constraints each backend lays out within. */
-function resolveText(clip: Clip, cw: number, ch: number, durSec: number): ResolvedText {
+function resolveText(
+  clip: Clip,
+  cw: number,
+  ch: number,
+  durSec: number,
+  capCs: number,
+  inSec: number,
+): ResolvedText {
   const { style, sizePx, font, spacingPx, caseMode, safeMarginXPx, wPx } = textBox(clip, cw, ch);
   const color =
     typeof style.color === "string"
@@ -863,7 +907,11 @@ function resolveText(clip: Clip, cw: number, ch: number, durSec: number): Resolv
   const chunks =
     resolveChunks(clip, caseMode, durSec)?.map((c) => ({ ...c, text: fit(c.text) })) ?? null;
   const karaoke = fitWords(
-    resolveKaraoke(clip, caseMode, durSec) as Array<{ word: string; durCs: number }> | null,
+    resolveKaraoke(clip, caseMode, durSec, capCs, inSec) as Array<{
+      word: string;
+      durCs: number;
+      run?: number;
+    }> | null,
     (k) => k.word,
     (k, word) => ({ ...k, word }),
   );
@@ -1063,7 +1111,18 @@ export function resolveRenderPlan(timeline: Timeline): SecondsRenderPlan {
         srcClipId: clip.id ?? `@${idx}`,
         transition: resolveTransition(clip),
         visibility: { inSec, outSec, holdSec: resolveHoldSec(tclips, idx, outSec) },
-        text: clip.kind === "text" ? resolveText(clip, w, h, Math.max(0, outSec - inSec)) : null,
+        text:
+          clip.kind === "text"
+            ? resolveText(
+                clip,
+                w,
+                h,
+                Math.max(0, outSec - inSec),
+                // The caption's time in the export's own whole centiseconds, which its words share out.
+                Math.max(0, wholeCentiseconds(outSec) - wholeCentiseconds(inSec)),
+                inSec,
+              )
+            : null,
         media: {
           fit: resolveFit(clip.fit),
           blend: resolveBlend(clip.blend),

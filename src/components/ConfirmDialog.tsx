@@ -81,7 +81,7 @@ export default function ConfirmDialog({
         <h1 id={titleId} className="text-lg font-semibold tracking-tight">
           {title}
         </h1>
-        <div id={bodyId} className="mt-2 text-sm text-neutral-400">
+        <div id={bodyId} className="for-person mt-2">
           {children}
         </div>
         <div className="mt-5 flex items-center justify-end gap-2">

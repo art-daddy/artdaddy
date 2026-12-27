@@ -198,6 +198,28 @@ describe("the export beacon", () => {
     expect(sentError.endsWith("Conversion failed!")).toBe(true);
   });
 
+  // art-daddy/backlog#591: a streamed render's text holds every worker's lines, among them what the app's own stop did to the
+  // others, and last the app process's account of the failure that happened first. The report carries that account, from the
+  // start that says which process failed and how, and files the failure under it.
+  it("sends a streamed render's failure from the app's own account of the failure that came first", async () => {
+    const account =
+      "native streaming render failed: producer 2 failed: worker exited with exit code: 0xfffffff4; stderr: " +
+      "[fc#0 @ 000002052b65d140] Error while filtering: Cannot allocate memory | [fc#0 @ 000002052b65d140] Task finished " +
+      "with error: Cannot allocate memory | [fc#0 @ 000002052b65d140] Terminating thread with error: Cannot allocate memory";
+    const error =
+      "ffmpeg render failed (code=1): " +
+      "[in#0 @ 0000021] Error opening input: No such file or directory\n".repeat(30) +
+      account;
+    const body = await sentBody(error);
+    const sentError = String(body.error);
+    expect(sentError.length).toBeLessThanOrEqual(MAX_EXPORT_ERROR);
+    expect(sentError).toMatch(
+      /^native streaming render failed: producer 2 failed: worker exited with/,
+    );
+    expect(sentError.endsWith("Terminating thread with error: Cannot allocate memory")).toBe(true);
+    expect(body.reason_code).toBe("memory_limit");
+  });
+
   it("sends a short failure, and a success's empty error, untouched", async () => {
     expect((await sentBody("ffmpeg died")).error).toBe("ffmpeg died");
     expect((await sentBody("")).error).toBe("");

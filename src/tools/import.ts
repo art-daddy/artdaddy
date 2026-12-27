@@ -7,9 +7,16 @@
 // `media_<sha256(bytes)[:12]>`, matching the backend library so the desktop client
 // + server agree on ids (byte-identical media dedups to one entry/file).
 import { isWebUrl } from "../../scripts/webUrl.mjs";
+import { ArtDaddyError } from "../lib/errors";
 import type { ClientToolContext } from "./context";
 import type { ClientToolRegistry } from "./registry";
-import { INTERNAL_DIR, joinPath, type DirEntry, type ProjectStoreAccess } from "./store";
+import {
+  INTERNAL_DIR,
+  joinPath,
+  type DirEntry,
+  type LibraryClip,
+  type ProjectStoreAccess,
+} from "./store";
 import { isMutationRejected, runProjectMutation } from "./coordinator";
 import {
   MutationAbortedError,
@@ -19,6 +26,12 @@ import {
 import { encodeVideoForGemini } from "./geminiEncode";
 import { undecodableImageReason } from "./imageDims";
 import { missingIndexReason } from "../media/mp4Index";
+import {
+  appleDoubleLeftOut,
+  appleDoubleText,
+  isAppleDoubleHead,
+  isAppleDoubleName,
+} from "../media/appleDouble";
 import { drawSvgBytes, stillPicturePath } from "../media/stillPicture";
 import type { DrawnSvg } from "../media/svgDraw";
 import {
@@ -34,7 +47,14 @@ import { ImportRefusal, importDoor, importReasonOf } from "../media/importReason
 import { reportMediaImport } from "../api/appEvents";
 import { recordImport, type ImportReason } from "../api/editorEvents";
 import { projectIdOfDir } from "./dataRoot";
-import { writeLibraryCatalog } from "./libraryCatalog";
+import {
+  checkLibraryReadable,
+  holdLibraryAnnouncements,
+  openLibraryForAppend,
+  writeLibraryCatalog,
+} from "./libraryCatalog";
+import type { CallProgress } from "../store/liveWait";
+import { stoppedAnswer } from "../lib/stopped";
 import { projectReferences } from "./mediaGc";
 import { indexImportedSource, transcriptQueueStatus, type QueueStatus } from "./transcriptQueue";
 import {
@@ -58,7 +78,7 @@ const VIDEO_EXT = new Set(VIDEO_EXTS.map((e) => `.${e}`));
 const IMAGE_EXT = new Set(IMAGE_EXTS.map((e) => `.${e}`));
 const AUDIO_EXT = new Set(AUDIO_EXTS.map((e) => `.${e}`));
 const SUBTITLE_EXT = new Set(SUBTITLE_EXTS.map((e) => `.${e}`));
-const MIME_EXT: Record<string, string> = {
+export const MIME_EXT: Record<string, string> = {
   "video/mp4": ".mp4",
   "video/quicktime": ".mov",
   "video/webm": ".webm",
@@ -75,7 +95,67 @@ const MIME_EXT: Record<string, string> = {
   "image/bmp": ".bmp",
   "image/avif": ".avif",
   "image/svg+xml": ".svg",
+  // Names servers also send for the same types.
+  "video/x-m4v": ".m4v",
+  "video/x-matroska": ".mkv",
+  "video/x-msvideo": ".avi",
+  "audio/mp3": ".mp3",
+  "audio/x-wav": ".wav",
+  "audio/wave": ".wav",
+  "audio/vnd.wave": ".wav",
+  "audio/x-m4a": ".m4a",
+  "audio/x-flac": ".flac",
+  "audio/opus": ".opus",
+  "audio/aiff": ".aiff",
+  "audio/x-aiff": ".aiff",
+  "image/jpg": ".jpg",
+  "image/pjpeg": ".jpg",
+  "image/tiff": ".tiff",
+  "image/heic": ".heic",
+  "image/heif": ".heif",
+  "application/x-subrip": ".srt",
+  "text/vtt": ".vtt",
 };
+/** What a server sends when it does not say what a file is. */
+const UNTYPED = new Set([
+  "",
+  "application/octet-stream",
+  "binary/octet-stream",
+  "application/download",
+  "application/x-download",
+  "application/force-download",
+]);
+
+/** The extension a MIME type names when it is media we take, else "". */
+function mediaExtOf(mimeType: string): string {
+  const ext = MIME_EXT[mimeType.split(";")[0].trim().toLowerCase()] ?? "";
+  return kindOf(ext) ? ext : "";
+}
+
+/** Whether a server's answer can be the file at all, from the type it declared, before any of it is
+ *  read. Nothing the caller says (its mimeType, the name, a kind) can make a declared web page,
+ *  document or data into a picture, video or sound: only an answer that declares a media type, or
+ *  says nothing about its type, goes on to be named and filed. */
+function answerCanBeMedia(type: string, kind: MediaKind | null): boolean {
+  if (UNTYPED.has(type) || /^(video|audio|image)\//.test(type)) return true;
+  if (["application/mp4", "application/ogg", "application/x-subrip", "text/vtt"].includes(type))
+    return true;
+  // Subtitle files are plain text, and many servers say so.
+  return type === "text/plain" && kind === "subtitle";
+}
+
+/** A caller's name for an import, with the extension of what the file is when the name has none.
+ *  The name is a label ("Morning Run, A. Composer (CC BY 4.0)"); the kind comes from the caller's
+ *  mimeType, else the type the server sent, else, when the server did not say, the link's own
+ *  extension. A name that already ends in a media extension is kept as it is. */
+function mediaName(label: string, mime: string, served = "", link = ""): string {
+  if (kindOf(extOf(label))) return label;
+  const type = served.split(";")[0].trim().toLowerCase();
+  const linkExt = extOf(link);
+  const ext =
+    mediaExtOf(mime) || mediaExtOf(type) || (UNTYPED.has(type) && kindOf(linkExt) ? linkExt : "");
+  return label + ext;
+}
 
 function extOf(name: string): string {
   const m = /\.[a-z0-9]+$/i.exec(name.replace(/\\/g, "/"));
@@ -291,9 +371,14 @@ export interface StagedFile {
   /** Where the content is until it is committed: the one place a check that needs all of it (an SVG's drawing)
    *  reads it from. */
   path: string;
-  /** Put the content at `dest`. Not called for an external (referenced) import. */
+  /** Whether the import may delete it: a spool or a copy made for the import alone (a download, a dropped file, a
+   *  tool's output copied for the library). A file that is not the import's own (a recording's take, its only copy) is
+   *  never deleted by it: {@link discard} leaves it, and moved into the library for a row that is then not written, it
+   *  is moved back to {@link path}, or the failure says where it was left. */
+  readonly owned: boolean;
+  /** Put the content at `dest` (a move). Not called for an external (referenced) import. */
   commit(dest: string): Promise<void>;
-  /** Drop anything staged when the import is rejected. */
+  /** Drop anything staged when the import is rejected: only what is the import's {@link owned} own. */
   discard(): Promise<void>;
 }
 
@@ -301,12 +386,53 @@ function isStaged(v: Uint8Array | StagedFile): v is StagedFile {
   return !(v instanceof Uint8Array);
 }
 
+/** A file that is not the import's own ({@link StagedFile.owned}) was moved into the library for a row that was not
+ *  written, and could not be moved back: it was left in the project's library folder, and this says so, by the file's
+ *  name there and never a path. Why the row was not written is the `cause`. */
+export class ImportBytesKeptError extends ArtDaddyError {
+  readonly code = "import_bytes_kept";
+  constructor(
+    readonly fileName: string,
+    cause: unknown,
+  ) {
+    super(
+      `The file could not be added to the library, nor put back where it was: it was kept in the project's library folder as ${fileName}.`,
+      { cause },
+    );
+    this.name = "ImportBytesKeptError";
+  }
+}
+
+/** The waits before a move back is tried again: a file that just arrived may be held for a moment by another program
+ *  (a virus scan, an indexer). */
+const MOVE_BACK_WAITS_MS = [20, 60, 150] as const;
+
+/** Move the file at `from` back to `to`; false when it is still not there once the waits are over. */
+async function moveBack(store: ProjectStoreAccess, from: string, to: string): Promise<boolean> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await store.rename(from, to);
+      return true;
+    } catch {
+      // A move that was made though it was reported failed is not tried again.
+      if (
+        !(await store.exists(from).catch(() => true)) &&
+        (await store.exists(to).catch(() => false))
+      )
+        return true;
+      if (attempt === MOVE_BACK_WAITS_MS.length) return false;
+      await new Promise((resolve) => setTimeout(resolve, MOVE_BACK_WAITS_MS[attempt]));
+    }
+  }
+}
+
 /** Leading bytes: enough for the image-header check, nothing like enough to hurt. */
 const HEAD_BYTES = 64 * 1024;
 
 /** Describe a file already on disk WITHOUT loading it: the id and size come from a native
- *  streaming hash and only the header is materialised. `owned` means WE staged it, so it is
- *  ours to move or delete; a referenced import is never copied, so its commit is never reached.
+ *  streaming hash and only the header is materialised. `owned` means WE staged it for this import
+ *  alone, so it is ours to move or delete; one that is not owned is moved at most, never deleted
+ *  ({@link StagedFile.owned}). A referenced import is never copied, so its commit is never reached.
  *
  *  Lives here, beside the only consumer of StagedFile, so the import tool and the drop path
  *  describe a file the same way instead of keeping a copy each. */
@@ -314,14 +440,16 @@ export async function stageByPath(
   store: ProjectStoreAccess,
   path: string,
   owned: boolean,
+  onRead?: (read: number, total: number) => void,
 ): Promise<StagedFile> {
-  const probe = await store.probeMedia(path, HEAD_BYTES);
+  const probe = await store.probeMedia(path, HEAD_BYTES, onRead);
   if (!probe) throw new Error("this platform cannot import without loading the file");
   return {
     id12: probe.id12,
     size: probe.size,
     head: probe.head,
     path,
+    owned,
     // Rename, not copy: the bytes are already in the project, so this is a metadata
     // operation rather than a second pass over a gigabyte.
     commit: (dest) => store.rename(path, dest),
@@ -340,8 +468,9 @@ export async function stageByPath(
 export async function fileForLibrary(
   store: ProjectStoreAccess,
   path: string,
+  onRead?: (read: number, total: number) => void,
 ): Promise<Uint8Array | StagedFile> {
-  return store.canStreamImport ? stageByPath(store, path, false) : store.readBytes(path);
+  return store.canStreamImport ? stageByPath(store, path, false, onRead) : store.readBytes(path);
 }
 
 /** Where ONE execution of a tool writes its output: a folder of its own in the project's cache, made
@@ -405,6 +534,7 @@ async function stageOwnedCopy(store: ProjectStoreAccess, path: string): Promise<
       size: probe.size,
       head: probe.head,
       path: copy,
+      owned: true,
       commit: (dest) => store.rename(copy, dest),
       discard: drop,
     };
@@ -601,6 +731,17 @@ async function registerLibraryClipInner(
   const raw = staged ? null : (bytes as Uint8Array);
   const head = staged ? staged.head : raw!;
   const size = staged ? staged.size : raw!.length;
+  // The hidden file a Mac makes beside each file it copies (`._clip.MOV`, media/appleDouble.ts) is never media, whichever
+  // producer brings it: told by the name it is given or linked from, or, under any name, by what it holds. Refused before
+  // anything is drawn, staged or published.
+  const hiddenName = [filename, externalPath ?? ""].find((n) => isAppleDoubleName(n));
+  if (hiddenName !== undefined || isAppleDoubleHead(head)) {
+    await staged?.discard();
+    throw new ImportRefusal(
+      "unsupported_type",
+      appleDoubleText(hiddenName ?? (filename || externalPath || "file")),
+    );
+  }
   // An SVG is never read as it is (media/svgPicture.ts): whether a file is one is decided HERE, from what is in it, and
   // its picture is drawn here, before it may enter the library, so one that cannot be drawn is refused with why and
   // every consumer finds the PNG already made.
@@ -653,26 +794,61 @@ async function registerLibraryClipInner(
       throw e;
     }
   }
-  // Stage the bytes FIRST (content-addressed, lock-free — no two writers contend on a hash path); the
-  // authoritative catalog row is published through the gated commit below. `wroteBytes` tracks whether
-  // THIS call created the file, so a rejected publish cleans up only its own staged bytes.
+  // The bytes are put in place INSIDE the project's mutation gate, with the catalog row (below). A delete and a rescan
+  // run in the same gate, so neither sees a library file appear under it, and an import never reuses bytes a delete is
+  // removing, nor publishes a row for bytes a delete removed meanwhile (art-daddy/backlog#824). Content-addressed, so
+  // the commit is a rename or a small write and the gate is held briefly. `wroteBytes` tracks whether THIS call
+  // created the file, so a rejected publish cleans up only its own bytes; `bytesSettled`, whether what was spooled has
+  // been used or dropped.
   let wroteBytes = false;
-  if (dest && !(await store.exists(dest))) {
-    // Atomic temp+rename so a crash mid-write never leaves a PARTIAL file (which exists() would treat
-    // as a complete copy, making a re-import skip the corrupt file). An SVG's bytes were read whole to draw it, and
-    // are written from that read: a linked one copied in is never moved away from where the person keeps it.
-    if (svg) {
-      await store.writeBytesAtomic(dest, svg.bytes);
+  let bytesSettled = false;
+  /** Where the bytes put in place were moved from, when that file is not the import's own ({@link StagedFile.owned}). */
+  let movedFrom: string | null = null;
+  const placeBytes = async (): Promise<void> => {
+    if (dest && !(await store.exists(dest))) {
+      // Atomic temp+rename so a crash mid-write never leaves a PARTIAL file (which exists() would treat
+      // as a complete copy, making a re-import skip the corrupt file). An SVG's bytes were read whole to draw it, and
+      // are written from that read: a linked one copied in is never moved away from where the person keeps it.
+      if (svg) {
+        await store.writeBytesAtomic(dest, svg.bytes);
+        wroteBytes = true;
+        await staged?.discard();
+      } else if (staged) {
+        await staged.commit(dest);
+        if (!staged.owned) movedFrom = staged.path;
+      } else await store.writeBytesAtomic(dest, raw!);
+      wroteBytes = true;
+    } else {
+      // Duplicate content, or referenced in place: nothing to copy, so drop what was spooled.
       await staged?.discard();
-    } else if (staged) await staged.commit(dest);
-    else await store.writeBytesAtomic(dest, raw!);
-    wroteBytes = true;
-  } else {
-    // Duplicate content, or referenced in place: nothing to copy, so drop what was spooled.
-    await staged?.discard();
-  }
+    }
+    bytesSettled = true;
+  };
+  // A publish that did not happen leaves no bytes of its own behind. Run in the gate, so no other import can take them
+  // for its own meanwhile; even so, they go only when nothing the project keeps names them, by the one answer the
+  // close sweeps use: the catalog, the timeline and every chat, and none of them damaged or kept aside
+  // (art-daddy/backlog#26). Best-effort for the import's own bytes: a failure to remove them never masks the rejection.
+  // Bytes MOVED in from a file that is not the import's own (a recording's take, its only copy) are never removed: they
+  // go back where they came from unless the project names them now, and bytes that cannot go back stay where they are,
+  // with a failure that says where ({@link ImportBytesKeptError}, the rejection its cause) in place of the rejection.
+  const dropOwnBytes = async (failure: unknown): Promise<void> => {
+    if (!wroteBytes || !dest) return;
+    const name = dest.slice(dest.lastIndexOf("/") + 1);
+    let named: boolean | null = null;
+    try {
+      const refs = await projectReferences(store);
+      named = refs.names(name) || refs.clips.some((c) => c && c.id === id);
+    } catch {
+      /* a project file cannot say what it names: the import's own bytes stay for the close sweep */
+    }
+    if (movedFrom === null) {
+      if (named === false) await store.remove(dest).catch(() => undefined);
+      return;
+    }
+    if (named !== true && (await moveBack(store, dest, movedFrom))) return;
+    throw new ImportBytesKeptError(name, failure);
+  };
 
-  const catPath = joinPath(store.projectDir, INTERNAL_DIR, "library.json");
   // The catalog row is authoritative document state, so its READ-MODIFY-WRITE commits through the
   // SHARED project-mutation executor (the AUTHORITY document's MutationGate) — the SAME boundary as
   // timeline + library_op edits — NOT a private lock. During close the gate REJECTS it (blocker 1: a
@@ -680,108 +856,105 @@ async function registerLibraryClipInner(
   // signal fence rejects a superseded/Stopped agent publish; and the write honors sessionLive so a
   // stale store (a zombie job whose session ended post-eviction, past the drain window) is abandoned
   // even on the no-document fallback. registerLibraryClip never nests inside a lease, so no self-deadlock.
+  // The catalog is read once for the append, once the bytes are in place, and one that cannot be read refuses
+  // it: before the bytes go in, with nothing written (libraryCatalog.ts; review-230 r4 of backlog#740, blocker 1).
   try {
     const entry = await runProjectMutation(
       store.projectDir,
       "library.import",
       async (_doc, gctx) => {
-        const cat = await store.readJson<{
-          version?: number;
-          clips?: Record<string, unknown>[];
-          folders?: unknown[];
-        }>(catPath, { version: 1, clips: [], folders: [] });
-        cat.clips ??= [];
-        const already = cat.clips.find((c) => c && c.id === id);
-        if (source?.kind === "export") {
-          const expected = source.identity as
-            { sha256?: unknown; size?: unknown } | null | undefined;
-          if (
-            !external ||
-            typeof source.job_id !== "string" ||
-            !source.job_id.trim() ||
-            typeof expected?.sha256 !== "string" ||
-            !/^[a-f0-9]{64}$/.test(expected.sha256) ||
-            typeof expected.size !== "number" ||
-            !Number.isSafeInteger(expected.size) ||
-            expected.size < 0
-          )
-            throw new Error("export registration requires its published artifact identity");
-          if (size !== expected.size || id !== `media_${expected.sha256.slice(0, 12)}`)
-            throw new Error("delivered export changed before library registration");
-          const paths = [rel];
-          if (already) {
-            const existing = await store.resolveMediaRef(id);
-            if (!existing) throw new Error("existing export media reference is unavailable");
-            paths.push(existing);
-          }
-          for (const currentPath of new Set(paths)) {
-            let actual: { sha256: string; size: number } | null = await store.probeMedia(
-              currentPath,
-              0,
-            );
-            if (!actual) {
-              const current = await store.readBytes(currentPath);
-              actual = { sha256: await sha256Hex(current), size: current.length };
+        try {
+          // A library that cannot be read refuses a copy before its bytes are put in place, so nothing is written
+          // (checkLibraryReadable). The library is opened for the row only once they are there: their waits (is the
+          // file there, the copy itself) let a writer outside this gate commit, as an export that a reopened
+          // project's recovery links under the lock of a project without its document does, and a row appended to
+          // the library as it was before them would drop that writer's row.
+          if (dest) await checkLibraryReadable(store);
+          await placeBytes();
+          const library = await openLibraryForAppend(store);
+          const already = library.find(id);
+          if (source?.kind === "export") {
+            const expected = source.identity as
+              { sha256?: unknown; size?: unknown } | null | undefined;
+            if (
+              !external ||
+              typeof source.job_id !== "string" ||
+              !source.job_id.trim() ||
+              typeof expected?.sha256 !== "string" ||
+              !/^[a-f0-9]{64}$/.test(expected.sha256) ||
+              typeof expected.size !== "number" ||
+              !Number.isSafeInteger(expected.size) ||
+              expected.size < 0
+            )
+              throw new Error("export registration requires its published artifact identity");
+            if (size !== expected.size || id !== `media_${expected.sha256.slice(0, 12)}`)
+              throw new Error("delivered export changed before library registration");
+            const paths = [rel];
+            if (already) {
+              const existing = await store.resolveMediaRef(id);
+              if (!existing) throw new Error("existing export media reference is unavailable");
+              paths.push(existing);
             }
-            if (actual.sha256 !== expected.sha256 || actual.size !== expected.size)
-              throw new Error(
-                "delivered export media identity changed before library registration",
+            for (const currentPath of new Set(paths)) {
+              let actual: { sha256: string; size: number } | null = await store.probeMedia(
+                currentPath,
+                0,
               );
+              if (!actual) {
+                const current = await store.readBytes(currentPath);
+                actual = { sha256: await sha256Hex(current), size: current.length };
+              }
+              if (actual.sha256 !== expected.sha256 || actual.size !== expected.size)
+                throw new Error(
+                  "delivered export media identity changed before library registration",
+                );
+            }
           }
-        }
-        if (already)
-          return {
-            id,
-            path: String(already.path ?? rel),
-            filename: String(already.filename ?? filename),
-            kind,
-            existed: true,
-          };
+          if (already)
+            return {
+              id,
+              path: String(already.path ?? rel),
+              filename: String(already.filename ?? filename),
+              kind,
+              existed: true,
+            };
 
-        cat.clips.push({
-          id,
-          filename: filename || `${id}${ext}`,
-          path: rel,
-          kind,
-          ...(external ? { external: true } : {}),
-          size_bytes: size,
-          added_by: external ? "import_reference" : "import_media",
-          added_at: Date.now() / 1000,
-          ...(source ? { source } : {}),
-          ...(opts?.notes ? { notes: opts.notes } : {}),
-        });
-        // sessionLive guard: a write for a closed/superseded session is ABANDONED (returns false), not
-        // torn — reject cleanly so the caller maps it + the staged bytes are cleaned below.
-        const committed = await writeLibraryCatalog(store, cat);
-        if (!committed)
-          throw new ProjectClosingError("library.import abandoned — the project session ended");
-        gctx?.markCommitted(); // a real catalog change advances the document revision
-        return { id, path: rel, filename: filename || `${id}${ext}`, kind, existed: false };
+          const row: LibraryClip = {
+            id,
+            filename: filename || `${id}${ext}`,
+            path: rel,
+            kind,
+            ...(external ? { external: true } : {}),
+            size_bytes: size,
+            added_by: external ? "import_reference" : "import_media",
+            added_at: Date.now() / 1000,
+            ...(source ? { source } : {}),
+            ...(opts?.notes ? { notes: opts.notes } : {}),
+          };
+          // sessionLive guard: a write for a closed/superseded session is ABANDONED (returns false), not
+          // torn — reject cleanly so the bytes this call put in place are cleaned below.
+          const committed = await library.append(row);
+          if (!committed)
+            throw new ProjectClosingError("library.import abandoned — the project session ended");
+          gctx?.markCommitted(); // a real catalog change advances the document revision
+          return { id, path: rel, filename: filename || `${id}${ext}`, kind, existed: false };
+        } catch (e) {
+          // The catalog was NOT written (the library could not be read: before the bytes were put in place, or after,
+          // when it stopped being readable meanwhile; the bytes could not be put in place; or the sessionLive guard
+          // abandoned the atomic write before its rename).
+          await dropOwnBytes(e);
+          throw e;
+        }
       },
       { origin: opts?.origin, signal: opts?.signal },
     );
     return entry;
   } catch (e) {
-    // Rejected/abandoned late publish (closing / superseded / aborted / stale session): the catalog was
-    // NOT written (the gate rejects before the commit; the sessionLive guard abandons the atomic write
-    // before its rename), so clean the bytes THIS call staged rather than orphan them (owner Q3).
-    // Re-check references first so a concurrent import of the SAME content-addressed bytes that DID
-    // commit keeps its file; a residual commit landing in that gap is the deferred two-file-atomicity
-    // class (IDEA-CLIENT-PERSIST-001), with the fail-closed close GC as the backstop. The bytes go only
-    // when nothing the project keeps names them, by the one answer the close sweeps use: the catalog,
-    // the timeline and every chat, and none of them damaged or kept aside (art-daddy/backlog#26).
+    // Rejected late publish (closing / superseded / aborted / stale session): the gate rejects before
+    // the commit runs, so nothing was put in place, as a library that could not be read refuses before the
+    // bytes are placed; drop what was spooled rather than orphan it (owner Q3).
     // Best-effort — a cleanup failure never masks the original rejection.
-    if (wroteBytes && dest) {
-      try {
-        const refs = await projectReferences(store);
-        const named =
-          refs.names(dest.slice(dest.lastIndexOf("/") + 1)) ||
-          refs.clips.some((c) => c && c.id === id);
-        if (!named) await store.remove(dest);
-      } catch {
-        /* a project file cannot say what it names: the bytes stay for the close sweep */
-      }
-    }
+    if (!bytesSettled) await staged?.discard().catch(() => undefined);
     throw e;
   }
 }
@@ -1019,6 +1192,15 @@ function joinExternal(dir: string, name: string): string {
   return `${dir.replace(/[\\/]+$/, "")}/${name}`;
 }
 
+/** Tell a caller how far its call has got. A watcher that cannot be told must never cost the import. */
+function tellCaller(progress: ((p: CallProgress) => void) | undefined, p: CallProgress): void {
+  try {
+    progress?.(p);
+  } catch {
+    /* never cost the import */
+  }
+}
+
 /** import_media `source.path`: LINK a local file — or every media file in a local
  *  directory — into the library IN PLACE (read-only reference, never copied). Bytes
  *  are read ONLY to compute the content-hash id; the recorded path stays the external
@@ -1031,7 +1213,13 @@ async function importFromPath(
   args: Args,
   mime: string,
   note: string | undefined,
-  opts?: { origin?: MutationOrigin; signal?: AbortSignal },
+  opts?: {
+    origin?: MutationOrigin;
+    signal?: AbortSignal;
+    /** Told as each file of a folder settles and as the bytes of a file are hashed (tools/context.ts
+     *  `progress`). */
+    progress?: (progress: CallProgress) => void;
+  },
 ): Promise<Result> {
   if (!(await store.exists(path))) return { ok: false, error: `no file or directory at '${path}'` };
   const provenance =
@@ -1047,6 +1235,9 @@ async function importFromPath(
   if (!isDir) {
     const name = typeof args.name === "string" ? args.name.trim() : "";
     let filename = name || baseName(path);
+    // The hidden file a Mac makes beside each file it copies is never media: refused by its name, before a byte is read.
+    const hidden = [filename, path].find((n) => isAppleDoubleName(n));
+    if (hidden !== undefined) return { ok: false, error: appleDoubleText(hidden) };
     if (!extOf(filename) && mime && MIME_EXT[mime]) filename += MIME_EXT[mime];
     const explicitKind =
       args.kind === "video" || args.kind === "image" || args.kind === "audio" ? args.kind : null;
@@ -1060,19 +1251,26 @@ async function importFromPath(
     }
     // Referenced in place, so the bytes are never copied — they only need hashing for a stable
     // media_ref, which the native probe does by streaming. `readBytes` is the fallback for
-    // platforms with no probe, and its own ceiling refuses anything media-sized.
+    // platforms with no probe, and its own ceiling refuses anything media-sized. The bytes hashed
+    // are told as they go: one film can take longer to hash than an outside agent waits (#747).
+    if (opts?.signal?.aborted) return stoppedAnswer();
     let src: Uint8Array | StagedFile;
     try {
-      src = await fileForLibrary(store, path);
+      src = await fileForLibrary(store, path, (read) =>
+        tellCaller(opts?.progress, { done: 0, total: 1, unit: "files", work: read }),
+      );
     } catch (e) {
+      if (opts?.signal?.aborted) return stoppedAnswer();
       return { ok: false, error: `could not read '${path}': ${(e as Error)?.message ?? e}` };
     }
+    if (opts?.signal?.aborted) return stoppedAnswer();
     if (src instanceof Uint8Array && !src.length)
       return { ok: false, error: `linked file '${path}' was empty` };
     let entry: LibEntry;
     try {
       entry = await registerLibraryClip(store, src, filename, kind, provenance, path, opts);
     } catch (e) {
+      if (opts?.signal?.aborted) return stoppedAnswer();
       if (isMutationRejected(e))
         return { ok: false, error: "link: not written — the project is closing" };
       throw e;
@@ -1105,41 +1303,102 @@ async function importFromPath(
     return { ok: false, error: `couldn't read '${path}' as a file or directory: ${String(e)}` };
   }
   const files = entries.filter((e) => !e.isDirectory);
-  const mediaFiles = files.filter((e) => kindOf(extOf(e.name)) !== null);
+  // A Mac leaves a hidden `._` file beside each file it copies (media/appleDouble.ts): never media, so never linked nor counted
+  // as a type ArtDaddy cannot use. The ones named like media are said, so a card of clips does not look half imported.
+  const visible = files.filter((e) => !isAppleDoubleName(e.name));
+  const hidden = files
+    .filter((e) => isAppleDoubleName(e.name) && kindOf(extOf(e.name)) !== null)
+    .map((e) => e.name);
+  const hiddenText = hidden.length ? appleDoubleLeftOut(hidden) : "";
+  const mediaFiles = visible.filter((e) => kindOf(extOf(e.name)) !== null);
   // What it skips is said in the words every door uses, so a folder of camera raw is not just "nothing supported".
-  const skipped = files
+  const skipped = visible
     .filter((e) => kindOf(extOf(e.name)) === null && typeExtOf(e.name) !== "")
     .map((e) => e.name);
   const skippedText = skipped.length ? unsupportedTypeText(skipped) : "";
   if (!mediaFiles.length) {
     return {
       ok: false,
-      error: `no supported media files in directory '${path}' (only the files directly inside it are looked at, not its subfolders).${skippedText ? ` ${skippedText}` : ""} ArtDaddy imports ${acceptedMediaSummary()}.`,
+      error: `no supported media files in directory '${path}' (only the files directly inside it are looked at, not its subfolders).${skippedText ? ` ${skippedText}` : ""}${hiddenText ? ` ${hiddenText}` : ""} ArtDaddy imports ${acceptedMediaSummary()}.`,
     };
   }
   const imported: Result[] = [];
   const libEntries: LibEntry[] = [];
   const failed: { filename: string; error: string }[] = [];
-  for (const e of mediaFiles) {
-    const child = joinExternal(path, e.name);
-    try {
-      const src = await fileForLibrary(store, child);
-      if ((isStaged(src) ? src.size : src.length) === 0) {
-        failed.push({ filename: e.name, error: "empty file" });
-        continue;
+  // Each file's catalog write announces, and every announcement re-reads the project in the
+  // editor, the library panel and the chat: held to one a second for the folder (backlog#740).
+  // Each file is reported as it settles, and the bytes hashed as they go, so a caller's wait can
+  // tell a long folder, or one long film, from a stuck one (backlog#747).
+  const total = mediaFiles.length;
+  let settled = 0;
+  /** Bytes hashed: of the files settled, and of the one being hashed. Only ever grows. */
+  let hashed = 0;
+  let reading = 0;
+  const tell = (): void =>
+    tellCaller(opts?.progress, { done: settled, total, unit: "files", work: hashed + reading });
+  const onRead = (read: number): void => {
+    if (!(read > reading)) return;
+    reading = read;
+    tell();
+  };
+  // Stop ends the folder where it is: no file after it is hashed or written, what is already in the
+  // library stays there, and the answer is Stop's (lib/stopped.ts), not one failure per file left.
+  let stopped = false;
+  const stopping = (): boolean => (stopped ||= opts?.signal?.aborted === true);
+  const release = holdLibraryAnnouncements();
+  try {
+    tell();
+    for (const e of mediaFiles) {
+      if (stopping()) break;
+      const child = joinExternal(path, e.name);
+      reading = 0;
+      try {
+        const src = await fileForLibrary(store, child, onRead);
+        if (stopping()) break;
+        const size = isStaged(src) ? src.size : src.length;
+        reading = Math.max(reading, size);
+        if (size === 0) failed.push({ filename: e.name, error: "empty file" });
+        else {
+          const kind = kindOf(extOf(e.name))!;
+          const entry = await registerLibraryClip(
+            store,
+            src,
+            e.name,
+            kind,
+            provenance,
+            child,
+            opts,
+          );
+          libEntries.push(entry);
+          imported.push({
+            media_ref: entry.id,
+            filename: entry.filename,
+            kind: entry.kind,
+            existed: entry.existed,
+          });
+        }
+      } catch (err) {
+        if (stopping()) break; // Stop's own abort: this file did not fail
+        failed.push({ filename: e.name, error: String(err) });
       }
-      const kind = kindOf(extOf(e.name))!;
-      const entry = await registerLibraryClip(store, src, e.name, kind, provenance, child, opts);
-      libEntries.push(entry);
-      imported.push({
-        media_ref: entry.id,
-        filename: entry.filename,
-        kind: entry.kind,
-        existed: entry.existed,
-      });
-    } catch (err) {
-      failed.push({ filename: e.name, error: String(err) });
+      hashed += reading;
+      reading = 0;
+      settled += 1;
+      tell();
     }
+  } finally {
+    release();
+  }
+  if (stopped) {
+    return {
+      ...stoppedAnswer(),
+      imported,
+      count: imported.length,
+      ...(failed.length ? { failed } : {}),
+      note:
+        `Stopped after ${settled} of ${total} files: ${imported.length} linked into the library stay ` +
+        `there, and the rest of '${path}' was not linked.`,
+    };
   }
   if (!imported.length) {
     return {
@@ -1151,6 +1410,7 @@ async function importFromPath(
   const notes = [
     note,
     skipped.length ? `Not imported from this folder: ${filesInWords(skipped)}. ${skippedText}` : "",
+    hiddenText,
   ]
     .filter(Boolean)
     .join(" ");
@@ -1201,6 +1461,7 @@ export async function importMediaTool(args: Args, ctx: ClientToolContext | null)
     return importFromPath(ctx.store, pathIn, args, mime, linkNote, {
       origin: ctx.origin,
       signal: ctx.signal,
+      progress: ctx.progress,
     });
   }
   // url/bytes are alternative COPY sources (path was handled above). Keep the most concrete USABLE
@@ -1234,6 +1495,11 @@ export async function importMediaTool(args: Args, ctx: ClientToolContext | null)
         : `used ${kept}; ignored ${dropped.join(" and ")} — set just one source (url downloads, bytes is inline base64).`;
   }
   const name = typeof args.name === "string" ? args.name.trim() : "";
+  // An explicit kind (generated media persisted via the gateway) is authoritative; otherwise the
+  // kind is inferred from the filename's extension (user imports), and where the name says nothing,
+  // from what is in it: an SVG is a picture whatever it is called.
+  const explicitKind =
+    args.kind === "video" || args.kind === "image" || args.kind === "audio" ? args.kind : null;
 
   // A desktop download spools to a StagedFile on disk; only the web fallback yields a buffer.
   let bytes: Uint8Array | StagedFile;
@@ -1266,6 +1532,22 @@ export async function importMediaTool(args: Args, ctx: ClientToolContext | null)
           ok: false,
           error: `that download is ${(declared / 1e9).toFixed(1)} GB; the limit is 5 GB. Download it yourself and import the file.`,
         };
+      // What the file is is known from the answer's headers, so a link that is not media is refused
+      // before a byte of it is written to disk, whatever the caller's mimeType or name claims. One
+      // that nothing names is told by what is in it once it is here, as every import is (an SVG is a
+      // picture whatever it is called).
+      const type = (resp.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
+      const linkPath = new URL(url).pathname;
+      filename = mediaName(name || baseName(linkPath), mime, type, linkPath);
+      if (!answerCanBeMedia(type, explicitKind ?? kindOf(extOf(filename)))) {
+        await resp.body?.cancel().catch(() => {});
+        return {
+          ok: false,
+          error:
+            `that link sent ${type}, not a picture, video, sound or subtitle file, so there is nothing to import. ` +
+            `Use the file's own link; for a video page (YouTube and similar) use download_video.`,
+        };
+      }
       // Desktop spools to disk; only the web fallback, which has none, builds a buffer.
       const capped = ctx.store.canStreamImport
         ? await downloadToDisk(ctx.store, resp, MAX_DOWNLOAD_BYTES)
@@ -1277,7 +1559,6 @@ export async function importMediaTool(args: Args, ctx: ClientToolContext | null)
             "download stopped: the file is over the 5 GB limit. Download it yourself and import the file.",
         };
       bytes = capped;
-      filename = name || baseName(new URL(url).pathname);
     } else {
       if (bytesB64.length > MAX_INLINE_B64_CHARS)
         return {
@@ -1285,7 +1566,7 @@ export async function importMediaTool(args: Args, ctx: ClientToolContext | null)
           error: `source.bytes is too large (${bytesB64.length} chars; max ${MAX_INLINE_B64_CHARS}). Use url or path for anything larger.`,
         };
       bytes = b64ToBytes(bytesB64);
-      filename = name || "";
+      filename = mediaName(name, mime);
     }
   } catch (e) {
     return { ok: false, error: `import failed: ${String(e)}` };
@@ -1293,14 +1574,8 @@ export async function importMediaTool(args: Args, ctx: ClientToolContext | null)
   // A staged download reports its size without a buffer to measure.
   if (!(isStaged(bytes) ? bytes.size : bytes.length))
     return { ok: false, error: "imported media was empty" };
-  if (!extOf(filename) && mime && MIME_EXT[mime]) filename += MIME_EXT[mime];
   if (!filename) filename = `import${MIME_EXT[mime] ?? ""}`;
 
-  // An explicit kind (generated media persisted via the gateway) is
-  // authoritative; otherwise infer from the filename extension (user imports), and where the name says nothing, from
-  // what is in it: an SVG is a picture whatever it is called.
-  const explicitKind =
-    args.kind === "video" || args.kind === "image" || args.kind === "audio" ? args.kind : null;
   const kind =
     explicitKind ??
     kindOf(extOf(filename)) ??
@@ -1308,6 +1583,8 @@ export async function importMediaTool(args: Args, ctx: ClientToolContext | null)
       ? kindByContent(bytes.head, bytes.head.length >= bytes.size)
       : kindByContent(bytes.subarray(0, HEAD_BYTES), bytes.length <= HEAD_BYTES));
   if (!kind) {
+    // A download that turns out to be nothing ArtDaddy takes leaves nothing of itself behind.
+    if (isStaged(bytes)) await bytes.discard().catch(() => {});
     return { ok: false, error: unsupportedMediaMessage(filename) };
   }
   const provenance =

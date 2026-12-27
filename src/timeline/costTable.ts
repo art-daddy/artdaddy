@@ -37,11 +37,12 @@ export const FIXED = { seconds: 3, perInputSeconds: 0.15 } as const;
  *  read-and-mix gets a small saving (the lab: 5 to 10 percent on busy projects) and a plain one a large saving.
  *  - The faster setting: the lab's 2.1 (exportEncoder.ts `FASTER_X264_GAIN`); a PC whose speed test measured it lower uses its own.
  *  - A chip, per maker. AMD from the lab (3.8 times on one plain clip, 1.0 to 1.9 times on real projects) with a margin; NVIDIA and Intel are
- *    cautious because they cannot be measured here (design I-8). A chip export measured on this PC replaces these: history wins. */
+ *    cautious because they cannot be measured here (design I-8); Apple too (a Mac's VideoToolbox ran 10 to 25 times x264's one thread on a
+ *    hosted Mac runner, art-daddy/backlog#597, not on a person's Mac). A chip export measured on this PC replaces these: history wins. */
 export const ENCODE = {
   quality: { high: 1.15, medium: 1, low: 0.9 },
   fasterGain: FASTER_X264_GAIN,
-  chipGain: { amd: 4, nvidia: 2, intel: 2 } satisfies Record<ChipMaker, number>,
+  chipGain: { amd: 4, nvidia: 2, intel: 2, apple: 2 } satisfies Record<ChipMaker, number>,
 } as const;
 
 /** The streamed engine runs every filter of a partition on one core, one partition at a time (FILTER-MAP.md section 1, `stream.rs`), so its

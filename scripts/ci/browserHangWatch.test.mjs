@@ -311,17 +311,31 @@ describe("the CI step it guards", () => {
   );
   const step =
     /- name: Real browser UI and compositor pixels\n([\s\S]*?)(?=\n {6}- )/.exec(ci)?.[1] ?? "";
+  // The browser job, from its key to the next job's.
+  const job = /^ {2}browser:\n([\s\S]*?)(?=^ {2}[a-z][\w-]*:$)/m.exec(ci)?.[1] ?? "";
+  const minutes = (text, indent) =>
+    Number(new RegExp(`^ {${indent}}timeout-minutes:\\s*(\\d+)\\s*$`, "m").exec(text)?.[1]);
 
   it("runs the browser tests with the hang watch as one of their reporters", () => {
     expect(step, "the real-browser step is missing from ci.yml").not.toBe("");
     expect(step).toMatch(/npm run e2e:ui -- --reporter=\S*\.\/scripts\/ci\/browserHangWatch\.mjs/);
   });
 
-  it("has a limit of its own, under the job's six hours, that leaves the watch time to stop a hang first", () => {
-    const limit = Number(/^\s*timeout-minutes:\s*(\d+)\s*$/m.exec(step)?.[1]);
+  it("has a limit of its own, inside the job's, that leaves the watch time to stop a hang first", () => {
+    const limit = minutes(step, 8);
+    const jobLimit = minutes(job, 4);
     expect(limit).toBeGreaterThan(0);
-    expect(limit).toBeLessThan(360);
+    // The job's limit is at most GitHub's six hours and leaves room for the setup before the step and the
+    // uploads after it (about 5 and 2 minutes on 13 Dec 2026), so a run stopped at the step's limit keeps its reports.
+    expect(jobLimit).toBeLessThanOrEqual(360);
+    expect(jobLimit - limit).toBeGreaterThanOrEqual(15);
     // After the watch stops the run, Playwright waits up to 5 minutes for the stuck worker to leave.
     expect(STOP_MS / MIN + 5).toBeLessThan(limit);
+  });
+
+  it("tells the report after it the step's own limit, so the time a run used is measured against the real one", () => {
+    const told = /^ {6}ARTDADDY_BROWSER_STEP_MINUTES:\s*"?(\d+)"?\s*$/m.exec(job)?.[1];
+    expect(told, "the browser job does not set ARTDADDY_BROWSER_STEP_MINUTES").toBeDefined();
+    expect(Number(told)).toBe(minutes(step, 8));
   });
 });

@@ -33,8 +33,9 @@ export interface ExportTemporarySpace {
   readonly entryLimit: number;
 }
 
-/** A graphics chip the PC has, as the app process reports it (Windows only): the maker the exporter has an encoder for,
- *  the PCI device number and the installed driver. They key the chip test's local cache; only the maker is ever reported. */
+/** A graphics chip the PC has, as the app process reports it (Windows, and an Apple silicon Mac's own encoder): the maker the
+ *  exporter has an encoder for, the device number and the driver (a Mac's processor family and system version). They key the
+ *  chip test's local cache; only the maker is ever reported. */
 export interface GraphicsAdapter {
   readonly maker: ChipMaker;
   readonly device: string;

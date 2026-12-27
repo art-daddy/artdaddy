@@ -3,6 +3,7 @@
 // automatic rotation from the file's orientation) is re-implemented here, because the mask must be EXACTLY the size of the picture it is merged into.
 // A probe that fails, times out or says something unexpected simply has no answer: the caller keeps 0.27.0's recipe for that clip.
 import type { CommandRunner } from "../tools/command";
+import { READ_DEADLINE_MS, readDeadline, readForExport, type ReadStop } from "./exportReads";
 import type { LeanProbed, LeanProbeRequest } from "./leanOptions";
 
 const PROBE_TIMEOUT_MS = 20_000;
@@ -38,13 +39,17 @@ export function parseShowinfo(log: string): ShowInfo[] {
   return out;
 }
 
+/** The stream mapping's line for the probed stream when ffmpeg's own decoder reads it: `Stream #0:1 -> #0:0 (h264 (native) -> wrapped_avframe ...`. */
+const MAPPING = /^\s*Stream #0:\d+ -> #0:0 \(([\w-]+) \(native\) -> /;
+
 /**
- * What the probe's two `showinfo` filters say about the FIRST frame, or null when the answer is not the two sizes of one frame. A video input lets a second
- * frame through both filters before ffmpeg stops at `-frames:v 1` (seen on a screen recording), so each filter's frame number 0 is the one that counts.
+ * What the probe's two `showinfo` filters say about the FIRST frame, or null when the answer is not the two sizes of one frame. The probe lets two
+ * frames through (`-frames:v 2`; a video can even let a third reach the filters), so each filter's frame number 0 is the one that counts.
  */
 export function probedFromLog(log: string): LeanProbed | null {
+  const lines = parseShowinfo(log);
   const first = new Map<number, ShowInfo>();
-  for (const line of parseShowinfo(log)) {
+  for (const line of lines) {
     const seen = first.get(line.instance);
     if (!seen || line.frame < seen.frame) first.set(line.instance, line);
   }
@@ -53,10 +58,15 @@ export function probedFromLog(log: string): LeanProbed | null {
   if (before.frame !== 0 || after.frame !== 0) return null;
   const ok = (n: number): boolean => Number.isInteger(n) && n > 0 && n <= 32768;
   if (![before.width, before.height, after.width, after.height].every(ok)) return null;
+  // A path with a newline could echo another mapping line: two names are no answer.
+  const codecs = new Set(log.split(/\r?\n/).flatMap((line) => MAPPING.exec(line)?.[1] ?? []));
   return {
     fmt: before.fmt,
     source: [before.width, before.height],
     scaled: [after.width, after.height],
+    codec: codecs.size === 1 ? [...codecs][0] : null,
+    // one line per filter: a frame in another format makes ffmpeg build both filters again, and their numbers start again at 0
+    single: lines.length === first.size,
   };
 }
 
@@ -85,8 +95,9 @@ async function probeOne(
         "0:v:0",
         "-vf",
         request.filters,
+        // two: a file that gives one frame only is a single picture (LeanProbed `single`)
         "-frames:v",
-        "1",
+        "2",
         "-f",
         "null",
         "-",
@@ -104,37 +115,36 @@ async function probeOne(
 }
 
 /** The whole probing phase gets this long (a probe that hangs or a slow disk must not hold an export back: every clip left without an answer keeps today's recipe). */
-export const PROBE_DEADLINE_MS = 10_000;
+export const PROBE_DEADLINE_MS = READ_DEADLINE_MS;
 
-/** Answer the builder's requests (distinct by key), a few at a time, within one overall deadline. A request with no answer is left out of the map. Never throws. */
+/** Answer the builder's requests (distinct by key), a few at a time, within one overall deadline. A request with no answer is left out of the map. Never throws.
+ *  Every probe is a read of the export's preparation (exportReads.ts `readForExport`): it ends at the deadline or at the export's Cancel (`cancel`,
+ *  required), whatever its process does, and an answer after either is dropped. */
 export async function probeLean(
   runner: CommandRunner,
   requests: readonly LeanProbeRequest[],
-  signal?: AbortSignal,
+  cancel: AbortSignal | undefined,
   deadlineMs: number = PROBE_DEADLINE_MS,
 ): Promise<Map<string, LeanProbed>> {
   const distinct = [...new Map(requests.map((r) => [r.key, r])).values()];
   const answers = new Map<string, LeanProbed>();
-  const deadline = new AbortController();
-  const timer = setTimeout(() => deadline.abort(), deadlineMs);
-  const onAbort = (): void => deadline.abort();
-  signal?.addEventListener("abort", onAbort, { once: true });
-  if (signal?.aborted) deadline.abort();
+  const deadline = readDeadline(deadlineMs);
+  const stop: ReadStop = { deadline: deadline.signal, cancel };
+  const over = (): boolean => deadline.signal.aborted || cancel?.aborted === true;
   let next = 0;
   const worker = async (): Promise<void> => {
     for (;;) {
-      if (deadline.signal.aborted) return;
+      if (over()) return;
       const request = distinct[next++];
       if (!request) return;
-      const probed = await probeOne(runner, request, deadline.signal);
-      if (probed && !deadline.signal.aborted) answers.set(request.key, probed);
+      const probed = await readForExport(stop, (signal) => probeOne(runner, request, signal), null);
+      if (probed && !over()) answers.set(request.key, probed);
     }
   };
   try {
     await Promise.all(Array.from({ length: Math.min(PROBE_CONCURRENCY, distinct.length) }, worker));
   } finally {
-    clearTimeout(timer);
-    signal?.removeEventListener("abort", onAbort);
+    deadline.done();
   }
   return answers;
 }

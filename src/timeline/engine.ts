@@ -30,8 +30,10 @@ import { noteHandEdit, noteHistoryMove } from "./agentUndo";
 import { emitTimelineChange } from "./bus";
 import { clampTimelineValues } from "./clamp";
 import { OpError, timelineUnreadable } from "./errors";
+import { newMainTrackGaps } from "./gaps";
 import { normalizeLinks } from "./helpers";
 import { emptyTimeline, starterTracks, type Timeline } from "./model";
+import { settleTransitions } from "./settleTransitions";
 import { diffTimeline } from "./shape";
 import { validateTimeline } from "./validate";
 
@@ -493,6 +495,10 @@ export function applyTimelineTransition(
   }
 
   const clampNotes = normalizeTimeline(timeline);
+  // An edit that leaves a transition with no clip before it, or longer than what is left of its two clips, drops or
+  // shortens it here, with a note in the reply, instead of the validator refusing the whole edit (art-daddy/backlog#748).
+  // After normalizing, so each track's clips are in timeline order as the validator walks them.
+  const transitionNotes = settleTransitions(timeline);
   const errors = validateTimeline(timeline);
   if (errors.length) {
     return {
@@ -511,6 +517,12 @@ export function applyTimelineTransition(
     ...diffTimeline(before, timeline),
   };
   if (clampNotes.length) receipt.clamped = clampNotes;
+  // What the edit did beyond what was asked: transitions it took or cut short, black it left on the main track.
+  const sideNotes = [...transitionNotes, ...newMainTrackGaps(before, timeline)];
+  if (sideNotes.length) {
+    const opNotes = receipt.notes === undefined ? [] : [receipt.notes].flat();
+    receipt.notes = [...opNotes, ...sideNotes];
+  }
   return { ok: true, before, next: timeline, receipt };
 }
 
@@ -746,6 +758,8 @@ async function doUndoLocked(
     remaining_undo: r.remainingUndo,
     ...diffTimeline(before, session.current()),
   };
+  const gapNotes = newMainTrackGaps(before, session.current());
+  if (gapNotes.length) receipt.notes = gapNotes;
   if (undoWarning) receipt.warning = undoWarning;
   return receipt;
 }
@@ -798,6 +812,8 @@ async function doRedoLocked(
     remaining_redo: r.remainingRedo,
     ...diffTimeline(before, session.current()),
   };
+  const gapNotes = newMainTrackGaps(before, session.current());
+  if (gapNotes.length) receipt.notes = gapNotes;
   if (redoWarning) receipt.warning = redoWarning;
   return receipt;
 }

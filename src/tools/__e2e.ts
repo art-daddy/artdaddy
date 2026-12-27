@@ -231,6 +231,13 @@ export const nodeFs: FsLike = {
     const s = await fsp.stat(p);
     return { isDirectory: s.isDirectory(), size: s.size, mtimeMs: s.mtimeMs };
   },
+  // As the app's `file_record` (src-tauri/src/jobs.rs): another after any write, even one that puts the
+  // write time back.
+  async fileRecord(p) {
+    const s = await fsp.stat(p, { bigint: true });
+    if (!s.isFile()) throw new Error(`not a file: ${p}`);
+    return `${s.size}:${s.mtimeNs}:${s.ctimeNs}:${s.dev}:${s.ino}`;
+  },
   async probeMedia(p, headBytes) {
     const hash = createHash("sha256");
     const head = new Uint8Array(headBytes);
@@ -307,17 +314,24 @@ export function mkCtx(dir: string): ClientToolContext {
   return { store: new ProjectStoreAccess(dir, nodeFs), runner: nodeRunner };
 }
 
+/** Run a streamed or sequenced export, or a one-command export, through the native render program (`cargo test`, so its test-only
+ *  seams apply; one command runs as the app runs it, through the native worker): `env` adds to its environment, for example
+ *  `ARTDADDY_QA_RENDER_WAIT_MS` to wait longer than two minutes for it to end. */
 export async function runNativeRenderSequence(
   spec: JobSpec,
+  env: Record<string, string> = {},
 ): Promise<{ code: number | null; stderr: string }> {
-  if (!spec.cwd) throw new Error("native render fixture requires a private working directory");
-  const file = path.join(spec.cwd, "native-spec.json");
+  // A sequence brings its scratch (its parts, graphs and captions); one command with none has no folder of its own, as in the app.
+  if (!spec.cwd && spec.steps?.length)
+    throw new Error("native render fixture requires a private working directory");
+  const file = path.join(spec.cwd ?? (await freshDir("artdaddy-native-spec-")), "native-spec.json");
   await fsp.writeFile(file, JSON.stringify(spec));
   return new Promise((resolve, reject) => {
     const child = spawn(NATIVE_RENDER_PROGRAM, nativeRenderCargoArgs("run"), {
       cwd: path.resolve(process.cwd(), "src-tauri"),
       env: {
         ...process.env,
+        ...env,
         ARTDADDY_QA_RENDER_SPEC: file,
         ARTDADDY_QA_FFMPEG: shippedSidecar("ffmpeg") ?? shippedSidecarPath("ffmpeg"),
       },

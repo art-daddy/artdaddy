@@ -1,7 +1,7 @@
 {
   "name": "artdaddy-client",
   "private": true,
-  "version": "0.30.1",
+  "version": "0.32.2",
   "type": "module",
   "license": "GPL-3.0-or-later",
   "description": "ArtDaddy editor client (web-first React app; Tauri desktop shell wraps the same bundle later). Talks to the ArtDaddy FastAPI server over REST + SSE + WS.",
@@ -18,6 +18,7 @@
     "fontmetrics": "vite-node scripts/genFontMetrics.ts",
     "fixtures:rotation": "vite-node scripts/genRotationFixtures.ts",
     "fixtures:parity": "vite-node scripts/genParityFixtures.ts",
+    "kit:segments": "vite-node scripts/qa/segmentKit.ts",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
@@ -46,6 +47,7 @@
     "fetch:sidecars": "node scripts/fetch-sidecars.mjs",
     "bump:yt-dlp": "node scripts/bumpYtDlp.mjs",
     "bundle:browser": "node scripts/bundle-browser.mjs",
+    "licences": "node scripts/licences.mjs",
     "release": "npm run fetch:sidecars && npm run build:sidecar && npm run build:mcpb && npm run bundle:browser && npm run smoke && tauri build",
     "release:verify": "node scripts/verify-release-signature.mjs"
   },
@@ -58,6 +60,7 @@
     "@tauri-apps/plugin-shell": "^2.3.5",
     "fflate": "^0.8.3",
     "mp4box": "^0.5.2",
+    "pdfjs-dist": "5.4.624",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "react-resizable-panels": "^2.1.9",

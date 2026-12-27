@@ -2,6 +2,7 @@
 // corpus, `render.corpus.test.ts`, builds without it). The two production boundaries (`prepareRender`, `exportItems.ts`) pass it, with the six
 // switches read from the export flags and whatever the builder asked ffmpeg about before they build again.
 import { exportFlag, type ExportFlagName } from "../api/exportFlags";
+import type { DecodedFrameFacts } from "./decoderBudget";
 import type { LeanFix } from "./leanRecord";
 
 /** The six remote switches, by the name lane L2 added on both sides (`FLAGS-AND-FACTS.md` Table A, rows 14 to 19, in this order); the type makes a name that is not in `EXPORT_FLAG_NAMES` a compile error. */
@@ -28,12 +29,20 @@ export interface LeanProbed {
   fmt: string;
   source: readonly [number, number];
   scaled: readonly [number, number];
+  /** The codec its stream mapping names when ffmpeg's own decoder reads it (`h264`, `png`, ...), else null. */
+  codec: string | null;
+  /** The file gave one frame only: a single picture, which is every frame the export reads of it. */
+  single: boolean;
 }
 
-/** What the lean masks have spent in one export so far (graph text and drawbox filters); one object is shared by every part of a streamed export. */
+/** What the lean masks have spent in one export so far (graph text and drawbox filters); one object is shared by every part of a streamed export.
+ *  `chars` and `boxes` are what the masks of zooms without a glow took; `glowChars` and `glowBoxes` what glowing zooms took, which may only use the
+ *  room the others leave (leanZoom.ts `ownMaskBudget`, art-daddy/backlog#739). The caps hold for the two together. */
 export interface LeanMaskBudget {
   chars: number;
   boxes: number;
+  glowChars: number;
+  glowBoxes: number;
 }
 
 export interface LeanOptions {
@@ -50,6 +59,20 @@ export interface LeanOptions {
   probed?: ReadonlyMap<string, LeanProbed>;
   /** Filled by the builder with the probes it wanted and did not have; the async boundary answers them and builds again. */
   requests?: LeanProbeRequest[];
+  /** Fix 4 of the faster exports (joinSpans.ts, art-daddy/backlog#474), which is not one of the six switched paths: the sources the builder would
+   *  show by themselves if they decode without see-through areas. The async boundary reads them with the app's one reader of that
+   *  (sourceFacts.ts) and builds again with the answers in `opaque`. */
+  spanAsks?: string[];
+  /** What the source-facts reader said about the sources asked about: true when the picture decodes without see-through areas, false when it has
+   *  them. A source it could not read is not in the map, and is drawn as before. */
+  opaque?: ReadonlyMap<string, boolean>;
+  /** Filled by the builder with the sources of a long export the chip encodes in segments whose joins would move onto the key frame grid by
+   *  what the load's cache knows of them (render.ts `joinsMayMove`): the async boundary reads them again (decodedFrames.ts `readFramesNow`)
+   *  and builds again with the answers in `colour`. */
+  colourAsks?: string[];
+  /** The frame and colour of each source asked about, read from the file during this export's preparation: the only facts a join moves on.
+   *  A source whose read failed or did not end in time is not in the map, and its export keeps today's parts. */
+  colour?: ReadonlyMap<string, DecodedFrameFacts>;
   /** The mask budget of the whole export (DESIGN-3a 2.1 item 6): the builder of one command spends from it, and a streamed export passes the same object to every part. */
   budget?: LeanMaskBudget;
 }

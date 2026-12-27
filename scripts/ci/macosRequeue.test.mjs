@@ -176,6 +176,144 @@ describe("what is never re-queued", () => {
   });
 });
 
+const BROWSER = "real-browser UI + compositor pixels";
+/** NEVER_RAN_MAIN as ci.yml runs the browser suite now (scripts/ci/ciParts.mjs): 3 parts per OS, and per OS a closing job
+ *  on Linux under the old name. The macOS job that never got a runner is part 1 (the real job, renamed), its other two
+ *  parts passed, and its closing job failed because part 1 did not pass. */
+function inParts(fixture = NEVER_RAN_MAIN()) {
+  const jobs = [];
+  for (const job of fixture.jobs) {
+    const os = new RegExp(`^${BROWSER.replace(/[+]/g, "\\+")} \\((.+)\\)$`).exec(job.name)?.[1];
+    if (!os) {
+      jobs.push(job);
+      continue;
+    }
+    const passed = job.conclusion === "success";
+    for (let part = 1; part <= 3; part++) {
+      const name = `${BROWSER} (${os}, part ${part} of 3)`;
+      jobs.push(
+        !passed && part === 1
+          ? { ...job, name }
+          : { id: job.id * 10 + part, name, conclusion: "success", labels: job.labels, steps: [{ name: "Real browser UI and compositor pixels", conclusion: "success" }] },
+      );
+    }
+    jobs.push({
+      id: job.id * 10,
+      name: `${BROWSER} (${os})`,
+      conclusion: passed ? "success" : "failure",
+      labels: ["ubuntu-22.04"],
+      steps: [{ name: "Every part of this OS passed", conclusion: passed ? "success" : "failure" }],
+    });
+  }
+  return { ...fixture, jobs };
+}
+const MAC_WHOLE = `${BROWSER} (macos-14)`;
+const macPart = (fixture, part) => fixture.jobs.find((j) => j.name === `${BROWSER} (macos-14, part ${part} of 3)`);
+
+describe("a suite CI runs in parts: the closing job of a part that never got a runner", () => {
+  it("goes with the part: both are re-queued, and the closing job is named as following from it", () => {
+    const d = decide(inParts());
+    expect(d.rerun).toBe(true);
+    expect(d.requeue).toEqual([`${BROWSER} (macos-14, part 1 of 3)`]);
+    expect(d.follows).toEqual([MAC_WHOLE]);
+    expect(d.summary).toMatch(/1 closing job that failed only because of it \(real-browser UI \+ compositor pixels \(macos-14\)\)/);
+  });
+
+  it("stays red when one of the parts ran and failed, even beside the one that never started", () => {
+    const fixture = inParts();
+    Object.assign(macPart(fixture, 2), { conclusion: "failure", steps: [{ name: "Real browser UI and compositor pixels", conclusion: "failure" }] });
+    const d = decide(fixture);
+    expect(d.rerun).toBe(false);
+    expect(d.follows).toEqual([]);
+    expect(d.summary).toMatch(/part 2 of 3\) failure after it ran/);
+    expect(d.summary).toMatch(/real-browser UI \+ compositor pixels \(macos-14\) is not a macOS job \(failure\)/);
+  });
+
+  it("stays red when a part is missing, is in the run twice, or was skipped", () => {
+    const missing = inParts();
+    missing.jobs = missing.jobs.filter((j) => j !== macPart(missing, 3));
+    const twice = inParts();
+    twice.jobs.push({ ...macPart(twice, 2), id: 1 });
+    const skipped = inParts();
+    macPart(skipped, 3).conclusion = "skipped";
+    for (const [what, fixture] of Object.entries({ missing, twice, skipped })) {
+      const d = decide(fixture);
+      expect(d.rerun, what).toBe(false);
+      expect(d.follows, what).toEqual([]);
+      expect(d.summary, what).toMatch(/\(macos-14\) is not a macOS job \(failure\)/);
+    }
+  });
+
+  it("stays red when its parts all passed and it failed anyway: then the failure is its own", () => {
+    const fixture = inParts();
+    Object.assign(macPart(fixture, 1), { conclusion: "success", steps: [{ name: "Real browser UI and compositor pixels", conclusion: "success" }] });
+    // another macOS job never got a runner, so that the closing job is the one thing in the way
+    Object.assign(fixture.jobs.find((j) => j.name === "cargo test (macos-14)"), { conclusion: "cancelled", steps: [], annotations: NEVER_RAN_MAIN().jobs.find((j) => j.conclusion === "cancelled").annotations });
+    const d = decide(fixture);
+    expect(d.rerun).toBe(false);
+    expect(failedCheck(d)).toBe("nothing else is wrong");
+    expect(d.summary).toMatch(/\(macos-14\) is not a macOS job \(failure\)/);
+  });
+
+  it("does not excuse a closing job of a Windows or Linux part that never got a runner", () => {
+    const fixture = inParts();
+    for (const part of [1, 2, 3]) macPart(fixture, part).labels = ["ubuntu-22.04"];
+    const d = decide(fixture);
+    expect(d.rerun).toBe(false);
+    expect(d.summary).toMatch(/part 1 of 3\) is not a macOS job \(cancelled\)/);
+  });
+
+  it("follows only when every part is in the run once and passed or never started, with one that never started", () => {
+    const state = fc.constantFrom("success", "never-ran", "ran-and-failed", "skipped", "cancelled-after-start");
+    const job = (name, s) => ({
+      id: 1,
+      name,
+      labels: ["macos-15"],
+      conclusion: { success: "success", "never-ran": "cancelled", "ran-and-failed": "failure", skipped: "skipped", "cancelled-after-start": "cancelled" }[s],
+      steps: s === "never-ran" || s === "skipped" ? [] : [{ name: "step", conclusion: null }],
+      annotations: s === "never-ran" || s === "cancelled-after-start" ? NEVER_RAN_MAIN().jobs.find((j) => j.conclusion === "cancelled").annotations : [],
+    });
+    // half the time a well-formed set of parts 1..of, so that the closing job can follow at all; else any numbers at all
+    const run = fc.integer({ min: 2, max: 4 }).chain((of) =>
+      fc.tuple(
+        fc.constant(of),
+        fc.oneof(
+          fc.array(state, { minLength: of, maxLength: of }).map((states) => states.map((s, i) => ({ part: i + 1, state: s }))),
+          fc.array(fc.record({ part: fc.integer({ min: 0, max: 5 }), state }), { minLength: 1, maxLength: 6 }),
+        ),
+      ),
+    );
+    let followed = 0;
+    fc.assert(
+      fc.property(
+        run,
+        fc.constantFrom("", "macOS jobs / "),
+        ([of, parts], prefix) => {
+          const jobs = parts.map((p) => job(`${prefix}export suite (macos-15, part ${p.part} of ${of})`, p.state));
+          jobs.push({ id: 2, name: `${prefix}export suite (macos-15)`, conclusion: "failure", labels: ["ubuntu-22.04"], steps: [{ name: "x", conclusion: "failure" }] });
+          const d = decideRequeue({
+            repository: REPO,
+            run: { ...NEVER_RAN_MAIN().run },
+            live: { status: "completed", run_attempt: 1 },
+            jobs,
+            tip: NEVER_RAN_MAIN().run.head_sha,
+            active: [],
+          });
+          const numbers = parts.map((p) => p.part).sort((a, b) => a - b);
+          const once = numbers.length === of && numbers.every((n, i) => n === i + 1);
+          const fine = parts.every((p) => p.state === "success" || p.state === "never-ran");
+          const never = parts.some((p) => p.state === "never-ran");
+          expect(d.rerun).toBe(once && fine && never);
+          expect(d.follows).toEqual(once && fine && never ? [`${prefix}export suite (macos-15)`] : []);
+          if (d.rerun) followed++;
+        },
+      ),
+      { numRuns: 400 },
+    );
+    expect(followed).toBeGreaterThan(0);
+  });
+});
+
 describe("the rules hold for any run at all", () => {
   const annotation = fc.constantFrom(
     { annotation_level: "failure", message: "The job was not acquired by Runner of type hosted even after multiple attempts" },
@@ -391,6 +529,14 @@ describe("the whole procedure, against GitHub's real answers", () => {
       expect((await t.promise).requeued).toBe(false);
       expect(t.posts).toEqual([]);
     }
+  });
+
+  it("re-runs a part that never got a runner, and with it the closing job that failed because of it", async () => {
+    const t = runRequeue(inParts());
+    const result = await t.promise;
+    expect(result.requeued).toBe(true);
+    expect(t.posts).toEqual([{ method: "POST", path: RERUN_PATH }]);
+    expect(t.log.join("\n")).toContain(`re-ran the failed jobs of run 40729832767: ${BROWSER} (macos-14, part 1 of 3), ${MAC_WHOLE}`);
   });
 
   it("fails loudly when GitHub refuses the re-run, instead of reporting it done", async () => {

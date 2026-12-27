@@ -13,18 +13,30 @@ import { JobLedger, JobLedgerUnreadableError, type JobRecord } from "../project/
 import { ProjectClosingError, type MutationOrigin } from "../project/MutationGate";
 import type { AiProxyResult } from "../api/ai";
 import { reportAppError } from "../api/appEvents";
-import { apiBase } from "../api/config";
+import { apiBase, sameServer } from "../api/config";
 import { signedInUser } from "../api/exportOwner";
+import {
+  accountOfWork,
+  isSomeoneElses,
+  whenOwnerConfirmed,
+  whenSessionVerified,
+  workOfAccount,
+  type Work,
+} from "../api/sessionGate";
 import { CreditLimitError, getUsage, refreshUsage } from "../api/usage";
+import { RateLimitError } from "../api/http";
 import {
   ackOrder,
   acknowledgeAcceptedOrder,
   downloadOrderResult,
   isOrderVerdict,
   newOrderId,
+  OrderFailedError,
   OrderNotFoundError,
+  OrderOwnerAwayError,
   orderPolling,
   OrderWaitSuspended,
+  takeDeliveredCharge,
   waitForOrder,
 } from "../api/orders";
 import { notifyJobSettled } from "../store/jobNotes";
@@ -134,6 +146,7 @@ export function openProjectJobs(
   if (!existing) {
     existing = (async () => {
       const ledger = await JobLedger.open(store);
+      jobsChanged(key);
       if (!opts.reconciled) await reconcilePendingMedia(store).catch(() => []);
       await failOrphanedPlaceholders(store, ledger).catch(() => []);
       for (const rec of ledger.adopted())
@@ -148,6 +161,33 @@ export function openProjectJobs(
 const NO_RECORD =
   "this generation did not finish, and the app has no record of it still running. It may still have been charged";
 const LANDED_NOWHERE = "the finished file could not be found in the project";
+
+/** The project's job ledger if the project has already opened it, without opening it: for a reader (the chat's credits) that must
+ *  not start the reconciliation an open does. */
+export function openedProjectJobs(projectDir: string): Promise<JobLedger> | null {
+  return ledgers.get(projectDir) ?? null;
+}
+
+const changeWatchers = new Set<(projectDir: string) => void>();
+
+/** Hear when a project's job ledger changes: read for the first time this launch, a generation begun, a job settled. A reader of
+ *  the records (the chat's credits) reads them again then. */
+export function onProjectJobsChanged(watch: (projectDir: string) => void): () => void {
+  changeWatchers.add(watch);
+  return () => {
+    changeWatchers.delete(watch);
+  };
+}
+
+function jobsChanged(projectDir: string): void {
+  for (const watch of [...changeWatchers]) {
+    try {
+      watch(projectDir);
+    } catch {
+      // a reader's trouble is its own: the job goes on
+    }
+  }
+}
 
 /** Fail the placeholders no running job is making any more, with the reason the job's own record gives. A generation that failed
  *  while its project was closed could not say so in the catalog (the gate refuses a write from a session that ended), so its clip
@@ -210,6 +250,8 @@ export interface GenerationRunContext {
   /** Call this once the server has taken the call as an order. From then on the SERVER owns the wait, so the deadline (a guard
    *  against a call that never answers) stops applying: an order is never given up on by the app's own clock. */
   orderAccepted: () => void;
+  /** Whose generation it is (api/sessionGate.ts): the paid call is theirs, and goes to the server for them or not at all. */
+  work?: Work;
 }
 
 export interface SubmitSpec {
@@ -230,6 +272,11 @@ export interface SubmitSpec {
   origin?: MutationOrigin;
   /** Provider model id, so concurrency is capped PER MODEL as well as overall. */
   model?: string;
+  /** Whose generation it is (tools/context.ts): the call's that asked for it, never whoever is signed in by the time it is
+   *  submitted. Always said, undefined where nothing is held. */
+  work: Work | undefined;
+  /** The turn's Stop, heard only while the submit waits for the sign-in to be confirmed: nothing is recorded or paid for yet. */
+  signal?: AbortSignal;
   /** Makes the paid call. Runs detached; must not take the turn's signal. */
   run: (ctx: GenerationRunContext) => Promise<GeneratedOutput[]>;
 }
@@ -264,7 +311,12 @@ async function refuseIfOutOfCredit(): Promise<void> {
 
 /** Publish placeholders, record the job, fire the paid call, and return immediately. */
 export async function submitGeneration(spec: SubmitSpec): Promise<SubmitResult> {
-  const { store } = spec;
+  const { store, work } = spec;
+  // The record says whose order it is, and only they are ever asked about it: so not before the server has confirmed them, and
+  // read from the call that asked for it, not from who is signed in by the time it is written.
+  await whenSessionVerified(spec.signal, work);
+  const owner = accountOfWork(work) || signedInUser();
+  const sentAs = { ...(owner ? { owner } : {}), api: work?.server ?? apiBase() };
   await refuseIfOutOfCredit();
   const ledger = await openProjectJobs(store);
   const ids = Array.from({ length: Math.max(1, spec.count) }, () => newPendingMediaId());
@@ -288,7 +340,6 @@ export async function submitGeneration(spec: SubmitSpec): Promise<SubmitResult> 
   // Only THIS chat's tool calls carry an origin (host.run passes the chat execution); the menu and an external MCP agent do not, and
   // neither is part of the conversation to resume.
   const orderId = newOrderId();
-  const sentAs = { ...(signedInUser() ? { owner: signedInUser() } : {}), api: apiBase() };
   let jobId: string;
   try {
     jobId = await ledger.begin({
@@ -307,6 +358,7 @@ export async function submitGeneration(spec: SubmitSpec): Promise<SubmitResult> 
     await Promise.allSettled(ids.map((id) => failPendingClip(store, id, why)));
     throw e;
   }
+  jobsChanged(store.projectDir);
 
   const task = settleLater(spec, ledger, jobId, ids, orderId, sentAs).finally(refreshUsage);
   inflight.add(task);
@@ -368,7 +420,13 @@ interface JobInfo {
 function askedAsSomeoneElse(job: JobInfo): boolean {
   const now = signedInUser();
   if (job.owner && now && job.owner !== now) return true;
-  return !!job.api && job.api !== apiBase();
+  return !!job.api && !sameServer(job.api, apiBase());
+}
+
+/** The account and the server the order of `job` is asked about for, whoever is signed in by then. A record that does not say (one
+ *  from before they were kept) names nobody, and is asked about for nobody. */
+function orderOwner(job: JobInfo): Work | undefined {
+  return workOfAccount(job.api ?? "", job.owner ?? "");
 }
 
 async function settleLater(
@@ -389,8 +447,10 @@ async function settleLater(
     startedBy: spec.origin ? "chat" : "elsewhere",
     ...sentAs,
   };
-  let outputs: GeneratedOutput[];
-  let overdue: GenerationOverdue | null = null;
+  let outputs: GeneratedOutput[] = [];
+  // Set when nobody here waits for the call any more while the server may still hold its order: it ran out of time, or the account
+  // that asked for it is no longer the one signed in.
+  let left: GenerationOverdue | OrderOwnerAwayError | null = null;
   // Set once the server has taken the call as an order. From then on the result is charged for and the server holds it, so nothing
   // the APP trips over ends the job: only the server's own verdict does (see `isOrderVerdict`).
   let accepted = false;
@@ -405,6 +465,7 @@ async function settleLater(
             accepted = true;
             disarm();
           },
+          work: spec.work,
         }),
       spec.label,
     );
@@ -417,43 +478,70 @@ async function settleLater(
       keepRunning(job, e);
       return;
     }
-    if (accepted && !endsTheJob(e)) {
+    if (e instanceof GenerationOverdue || e instanceof OrderOwnerAwayError) left = e;
+    else if (accepted && !endsTheJob(e)) {
       keepRunning(job, e);
       return;
-    }
-    if (!(e instanceof GenerationOverdue)) {
-      await failJob(job, e instanceof Error ? e.message : String(e));
+    } else {
+      await failJob(
+        job,
+        e instanceof Error ? e.message : String(e),
+        chargeOf(orderId, e, accepted),
+      );
       return;
     }
-    overdue = e;
-    outputs = [];
   } finally {
     // Only the paid call is capped; writing the bytes is local and must not hold a slot.
     releaseSlot();
     releaseModelSlot(spec.model);
   }
 
-  if (overdue) {
+  if (left) {
     // A tool whose results cannot be brought back has no order to ask about: it is simply given up on, as it always was.
-    if (!isResultTool(job.tool)) await failJob(job, overdue.message);
+    if (!isResultTool(job.tool)) await failJob(job, left.message, chargeOf(orderId, left, true));
     else
       await takeOverOrder(job, orderId, {
-        notFound: { message: overdue.message, status: "failed" },
+        notFound: {
+          message:
+            left instanceof GenerationOverdue
+              ? left.message
+              : new OrderNotFoundError(orderId).message,
+          status: "failed",
+        },
       });
     return;
   }
 
   // The server keeps the finished file until the app says it has it, so say so only once it is on disk and the job is settled.
-  const landed = await landOutputs(job, outputs);
-  if (landed.ok > 0 && landed.deferred === 0) await acknowledgeAcceptedOrder(orderId);
+  const landed = await landOutputs(job, outputs, chargeOf(orderId));
+  if (landed.ok > 0 && landed.deferred === 0)
+    await acknowledgeAcceptedOrder(orderId, orderOwner(job));
+}
+
+/** What a generation was charged, for its chat's "Credits used by this chat" (agent/toolCredits.ts), said once its job ends.
+ *  The server's own figure when the app saw its order delivered (null while the server says the bill is not settled); nothing
+ *  when the server refused the call or failed the order, as a failed order is never charged, save a result lost after it may
+ *  have been; otherwise not known to the app (null): an answer given inline has no order to say what it cost, and an order the
+ *  server took but the app never heard the end of may have been charged. */
+function chargeOf(orderId: string, failed?: unknown, accepted = false): number | null {
+  const seen = takeDeliveredCharge(orderId);
+  if (seen !== undefined) return seen;
+  if (failed === undefined) return null;
+  if (failed instanceof OrderFailedError) return failed.code === "result_lost" ? null : 0;
+  if (failed instanceof RateLimitError || failed instanceof CreditLimitError) return 0;
+  if (failed instanceof GeneratedResultError || failed instanceof OrderNotFoundError) return null;
+  return accepted ? null : 0;
 }
 
 /** Something went wrong after the server took the order, and it was not the server's verdict: the result is charged for and still
  *  there, so the job is left as it is (its ledger row running, its placeholders as they were) and the next run, which adopts it,
- *  collects it. Not told to the chat: nothing has failed that the person could act on. */
+ *  collects it. Not told to the chat: nothing has failed that the person could act on. Not reported while someone else is
+ *  signed in: the report would carry their name. */
 function keepRunning(job: JobInfo, e: unknown): void {
+  if (isSomeoneElses(orderOwner(job))) return;
   const why = e instanceof Error ? e.message : String(e);
-  reportAppError(`generation_left_running: ${job.tool}: ${why}`.slice(0, 300));
+  // Not cut here: the report takes names out first, then cuts.
+  reportAppError(`generation_left_running: ${job.tool}: ${why}`);
 }
 
 /** What ends a job once the server has taken its order: the server's verdict, or a result that holds no usable file. */
@@ -462,10 +550,11 @@ function endsTheJob(e: unknown): boolean {
 }
 
 /** Fail a job: its placeholders still being made are failed (one that already landed is not undone by a job that failed for the
- *  rest), the ledger row is closed and the chat is told. */
+ *  rest), the ledger row is closed with what it was charged (see chargeOf) and the chat is told. */
 async function failJob(
   job: JobInfo,
   error: string,
+  charge: number | null,
   status: "failed" | "interrupted" = "failed",
 ): Promise<void> {
   const { store, ledger, jobId } = job;
@@ -475,13 +564,15 @@ async function failJob(
         await failPendingClip(store, id, error);
     }),
   );
-  await ledger.settle(jobId, { status, error });
+  await ledger.settle(jobId, { status, error, charged_credits: charge });
+  jobsChanged(store.projectDir);
   notifyJobSettled(store.projectDir, {
     id: jobId,
     tool: job.tool,
     label: job.label,
     status: "failed",
     startedBy: job.startedBy,
+    work: orderOwner(job),
     error,
   });
 }
@@ -525,6 +616,7 @@ interface Landing {
 async function landOutputs(
   job: JobInfo,
   outputs: GeneratedOutput[],
+  charge: number | null,
   alreadyLanded: ReadonlySet<number> = new Set(),
 ): Promise<Landing> {
   const { store, ledger, jobId, ids } = job;
@@ -569,13 +661,16 @@ async function landOutputs(
     status: ok.length ? "done" : "failed",
     media_refs: ok.length ? ok : ids,
     ...(failures.length ? { error: failures.join("; ") } : {}),
+    charged_credits: charge,
   });
+  jobsChanged(store.projectDir);
   notifyJobSettled(store.projectDir, {
     id: jobId,
     tool: job.tool,
     label: job.label,
     status: ok.length ? "done" : "failed",
     startedBy: job.startedBy,
+    work: orderOwner(job),
     ...(ok.length ? { media_refs: ok } : {}),
     ...(failures.length ? { error: failures.join("; ") } : {}),
   });
@@ -622,45 +717,43 @@ async function resumeOrderJob(
     ...(rec.api ? { api: rec.api } : {}),
   };
   if (!isResultTool(rec.tool)) {
-    await failJob(job, `${rec.label} cannot be brought back by this version of the app.`);
+    // Its order was taken and never heard the end of: what it cost is not known to the app.
+    await failJob(job, `${rec.label} cannot be brought back by this version of the app.`, null);
     return;
   }
   await takeOverOrder(job, rec.order_id as string, { notFound: CLOSED_BEFORE_IT_FINISHED });
 }
 
-/** Take a generation over from whoever started it (an app that was closed, or a call that never answered in time): ask the server
- *  for the order and finish the job from its answer. It never gives up on the order itself (see waitForOrder); only the server's
- *  verdict, or a result that holds nothing usable, ends it. Any other trouble leaves the job running for the next run. */
+/** Take a generation over from whoever started it (an app that was closed, a call that never answered in time, or one whose account
+ *  is no longer signed in): ask the server for the order and finish the job from its answer. It never gives up on the order itself
+ *  (see waitForOrder); only the server's verdict, or a result that holds nothing usable, ends it. Any other trouble leaves the job
+ *  running for the next run. All of it happens for the account that placed the order: while another one is signed in, or nobody
+ *  is, the job waits, and nothing is asked, fetched or said about it. */
 async function takeOverOrder(
   job: JobInfo,
   orderId: string,
   opts: { notFound: NotFound },
 ): Promise<void> {
   const { store, ids } = job;
+  const owner = orderOwner(job);
   try {
     const states = await Promise.all(ids.map((id) => pendingMediaState(store, id)));
     const alreadyLanded = new Set(states.flatMap((s, i) => (s === "ready" ? [i] : [])));
     if (ids.length > 0 && alreadyLanded.size === ids.length) {
       // The app stopped after the files landed and before it said so: only the bookkeeping is left.
-      await landOutputs(job, [], alreadyLanded);
-      await ackOrder(orderId);
+      if (owner) await whenOwnerConfirmed(owner);
+      await landOutputs(job, [], chargeOf(orderId), alreadyLanded);
+      await ackOrder(orderId, owner);
       return;
     }
-    const ready = await waitForOrder(orderId);
-    // Waiting costs nothing, but fetching, decoding and writing a result do, in memory: a project that comes back to many finished
-    // generations must not do all of them at once, any more than live ones do.
-    await acquireSlot();
-    try {
-      const dto = (await downloadOrderResult(ready)) as AiProxyResult<unknown>;
-      const outputs = await decodeGenerated(job.tool as ResultTool, dto, {
-        store,
-        runner: await ffmpegOrNull(),
-        orderId,
-      });
-      const landed = await landOutputs(job, outputs, alreadyLanded);
-      if (landed.ok > 0 && landed.deferred === 0) await ackOrder(orderId);
-    } finally {
-      releaseSlot();
+    for (;;) {
+      try {
+        await collectOrder(job, orderId, owner, alreadyLanded);
+        return;
+      } catch (e) {
+        if (!owner || !(e instanceof OrderOwnerAwayError)) throw e;
+        await whenOwnerConfirmed(owner);
+      }
     }
   } catch (e) {
     if (e instanceof OrderWaitSuspended) return;
@@ -670,13 +763,40 @@ async function takeOverOrder(
         keepRunning(job, e);
         return;
       }
-      await failJob(job, opts.notFound.message, opts.notFound.status);
+      await failJob(job, opts.notFound.message, chargeOf(orderId, e, true), opts.notFound.status);
       return;
     }
     if (!endsTheJob(e)) {
       keepRunning(job, e);
       return;
     }
-    await failJob(job, e instanceof Error ? e.message : String(e));
+    await failJob(job, e instanceof Error ? e.message : String(e), chargeOf(orderId, e, true));
+  }
+}
+
+/** Wait for the order, fetch its result and land it. */
+async function collectOrder(
+  job: JobInfo,
+  orderId: string,
+  owner: Work | undefined,
+  alreadyLanded: ReadonlySet<number>,
+): Promise<void> {
+  const { store } = job;
+  // Taken over, the submit's answer may never have come (lost, or the app closed on it), so it may still be on its way.
+  const ready = await waitForOrder(orderId, { work: owner, mayStillArrive: true });
+  // Waiting costs nothing, but fetching, decoding and writing a result do, in memory: a project that comes back to many finished
+  // generations must not do all of them at once, any more than live ones do.
+  await acquireSlot();
+  try {
+    const dto = (await downloadOrderResult(ready, undefined, owner)) as AiProxyResult<unknown>;
+    const outputs = await decodeGenerated(job.tool as ResultTool, dto, {
+      store,
+      runner: await ffmpegOrNull(),
+      orderId,
+    });
+    const landed = await landOutputs(job, outputs, chargeOf(orderId), alreadyLanded);
+    if (landed.ok > 0 && landed.deferred === 0) await ackOrder(orderId, owner);
+  } finally {
+    releaseSlot();
   }
 }

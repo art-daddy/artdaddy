@@ -1,0 +1,20 @@
+{
+  "project": "Ember & Oak winter blend promo",
+  "fps": 30,
+  "export": {
+    "width": 1920,
+    "height": 1080,
+    "codec": "h264",
+    "audio": {
+      "rate": 48000,
+      "channels": 2
+    }
+  },
+  "notes": [
+    "Keep the snow white.",
+    "NEEDLE-JSON-PRETTY",
+    "Hold each shot long enough to smell it."
+  ],
+  "approved": false,
+  "reviewer": null
+}

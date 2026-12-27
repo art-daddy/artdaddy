@@ -319,13 +319,21 @@ export function pcmTone(seconds: number, rate = 24_000): Buffer {
   return out;
 }
 
-/** The voice-over proxy's answer: raw PCM and its mime, as the vendor returns it. */
-export function voiceAnswer(seconds = 1.5, rate = 24_000): Answer {
+/** The voice-over proxy's answer, as a server with the 3.8 voices gives it (art-daddy/Akaru#38): raw PCM, its mime, how long the
+ *  samples last (`sample_seconds`) and, apart from that, what was billed (`audio_seconds`, Google's audio tokens at 25 a second).
+ *  The two differ here by default, as they may in a real answer, so a length read from the bill shows up. */
+export function voiceAnswer(seconds = 1.5, rate = 24_000, audioTokens = 50): Answer {
+  const pcm = pcmTone(seconds, rate);
   return {
     result: {
       ok: true,
-      pcm_b64: b64(pcmTone(seconds, rate)),
-      mime: `audio/L16;codec=pcm;rate=${rate}`,
+      pcm_b64: b64(pcm),
+      mime: `audio/L16;rate=${rate};channels=1`,
+      audio_seconds: audioTokens / 25,
+      sample_seconds: pcm.length / (rate * 2),
+      input_tokens: 14,
+      output_tokens: audioTokens,
+      audio_tokens: audioTokens,
     },
   };
 }

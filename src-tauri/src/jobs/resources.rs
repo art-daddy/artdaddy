@@ -24,10 +24,10 @@ fn memory_limit(text: &str) -> Result<Option<u64>, String> {
   let value = text.trim();
   if value == "max" { return Ok(None); }
   if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-    return Err("cgroup memory limit is malformed".into());
+    return Err("cgroup memory.max is malformed".into());
   }
   value.parse::<u64>().ok().filter(|bytes| *bytes <= 9_007_199_254_740_991)
-    .map(Some).ok_or_else(|| "cgroup memory limit is outside the supported range".into())
+    .map(Some).ok_or_else(|| "cgroup memory.max is outside the supported range".into())
 }
 
 #[cfg(target_os = "linux")]
@@ -130,6 +130,8 @@ fn available_from(total: u64, reported: u64, kernel: impl FnOnce() -> Result<i64
 
 /// Total and available memory in bytes, or `None` for both when the system reports no memory at all. The one place either figure is decided.
 pub(super) fn memory_figures() -> (Option<u64>, Option<u64>) {
+  #[cfg(test)]
+  if let Some(figures) = tests::stand_in_figures() { return figures; }
   let mut system = sysinfo::System::new();
   system.refresh_memory();
   let total = system.total_memory();
@@ -153,14 +155,23 @@ pub(super) fn usable_memory(available: Option<u64>, cgroup_max: Option<u64>) -> 
   }
 }
 
-/// `usable_memory` as it is right now: the figure a starting export derives its limits from.
-pub(super) fn export_memory() -> Option<u64> {
-  usable_memory(memory_figures().1, memory_cgroup().and_then(|group| group.memory_max()))
-}
-
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  /// The PC's memory as a test process is told to see it, in place of the PC: `ARTDADDY_TEST_PC_MEMORY` holds the total, the bytes
+  /// available until a second after the first reading and the bytes available from then on, comma-separated. A test can so squeeze
+  /// the PC's memory without squeezing the machine it runs on. Only a test process started for it is given the variable (the
+  /// short-memory exports of jobs::stream::tests), so no other test of a run reads it.
+  pub(super) fn stand_in_figures() -> Option<(Option<u64>, Option<u64>)> {
+    static FIRST_READING: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let said = std::env::var("ARTDADDY_TEST_PC_MEMORY").ok()?;
+    let figures = said.split(',').map(|part| part.trim().parse::<u64>()).collect::<Result<Vec<_>, _>>()
+      .unwrap_or_else(|error| panic!("ARTDADDY_TEST_PC_MEMORY={said:?}: {error}"));
+    let [total, before, after] = figures[..] else { panic!("ARTDADDY_TEST_PC_MEMORY={said:?} needs three numbers") };
+    let first = *FIRST_READING.get_or_init(std::time::Instant::now);
+    Some((Some(total), Some(if first.elapsed() < std::time::Duration::from_secs(1) { before } else { after })))
+  }
 
   #[test]
   fn legitimate_nested_memberships_and_limit_values_are_not_discarded() {

@@ -8,8 +8,9 @@ import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 
+import { HANG_TIMEOUT_MS, readAhead } from "../test/busyPc";
 import * as facts from "../timeline/exportFacts3c";
 
 const SRC = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -34,13 +35,16 @@ interface Tree {
   read(file: string): string;
 }
 
+/** The real tree's text, read once for every scan below by the beforeAll after sourcesUnder, without holding the event loop (busyPc.ts says why). */
+let fromDisk = (file: string): string => readFileSync(file, "utf8");
+
 const disk: Tree = {
   list: (dir) =>
     readdirSync(join(SRC, dir), { withFileTypes: true }).map((entry) => ({
       name: entry.name,
       isDir: entry.isDirectory(),
     })),
-  read: (file) => readFileSync(join(SRC, file), "utf8"),
+  read: (file) => fromDisk(join(SRC, file)),
 };
 
 /** A tree made of the given files: path (relative to src, with "/") to content. */
@@ -68,6 +72,10 @@ function sourcesUnder(tree: Tree, dir: string): string[] {
     return /\.tsx?$/.test(name) && !/\.(test|spec|e2e)\.tsx?$/.test(name) ? [path] : [];
   });
 }
+
+beforeAll(async () => {
+  fromDisk = await readAhead(sourcesUnder(disk, "").map((file) => join(SRC, file)));
+}, HANG_TIMEOUT_MS);
 
 /** A name of the module, however it is written: a static import (on one line or across several), a dynamic import, a require, an export-from, a mock, a call, a type, a
  *  comment. Only the whole word matters: a longer name that merely starts with one is not it. */

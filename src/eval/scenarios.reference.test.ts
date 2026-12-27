@@ -5,7 +5,8 @@
 // reference that passes proves the task can be done with the tools the case offers and that its
 // checks accept the right result ("a reference solution ... proves that the task is solvable and
 // verifies graders are correctly configured", Anthropic's eval guide). The other half, that a run
-// doing nothing fails, is in scenarios.conformance.test.ts.
+// doing nothing fails, is in scenarios.conformance.test.ts. Every round a replay sends is held to the
+// app's own (store/chat.ts buildRound): the whole conversation as client history, never a chain.
 //
 // The recovery lane and the disabled cases are not in ALL_SCENARIOS, so not in scope here.
 import { promises as fsp } from "node:fs";
@@ -13,6 +14,8 @@ import path from "node:path";
 
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import type { TranscriptPart } from "../api/types";
+import type { InferenceRequest } from "./harness";
 import { driveReference, type ReferenceStep } from "./reference";
 import { ALL_SCENARIOS } from "./scenarios";
 import type { Scenario } from "./types";
@@ -37,6 +40,50 @@ afterEach(() => {
 });
 afterAll(() => fsp.rm(WORK, { recursive: true, force: true }));
 
+/** What is wrong with the rounds a run sent, held to what the app sends (store/chat.ts buildRound). Each carries the
+ *  whole conversation as client history (history_mode "client", transcript.requests, history_frames) and never a chain
+ *  the vendor keeps (provider_snapshot.previous_response_id), which the server refuses since art-daddy/Akaru#50 round 3.
+ *  The server rebuilds the model's input from that conversation alone, so it ends with the message of the turn the round
+ *  belongs to, as that turn's first round was given it; every call it holds is answered in it; and a round that answers
+ *  calls holds those answers in it too. (A turn's first round may also owe calls Stop left unrun, which the conversation
+ *  does not hold, as the app's does not.) Empty when every round is the app's. */
+function requestProblems(requests: readonly InferenceRequest[]): string[] {
+  const problems: string[] = [];
+  let message: string | undefined;
+  requests.forEach((req, k) => {
+    const round = `round ${k + 1}`;
+    const opening = req.round_input.user_text ?? req.round_input.extra_texts?.[0];
+    message = opening ?? message;
+    if (req.history_mode !== "client")
+      problems.push(`${round} was not sent as client history (history_mode "client")`);
+    const snapshot = req.provider_snapshot as { previous_response_id?: unknown } | null;
+    if (snapshot?.previous_response_id)
+      problems.push(`${round} carries a chain (provider_snapshot.previous_response_id)`);
+    if (!Array.isArray(req.history_frames)) problems.push(`${round} carries no history_frames`);
+    const conversation = req.transcript?.requests ?? [];
+    if (!conversation.length) {
+      problems.push(`${round} carries no conversation (transcript.requests)`);
+      return;
+    }
+    if (conversation[conversation.length - 1].message?.text !== message)
+      problems.push(`${round}: the conversation does not end with the message of its turn`);
+    const parts = conversation.flatMap((r) => r.response ?? []);
+    const answered = new Set(parts.filter((p) => p.kind === "tool_result").map((p) => p.call_id));
+    for (const p of parts)
+      if (p.kind === "tool_call" && !answered.has(p.call_id))
+        problems.push(
+          `${round}: the conversation holds call ${String(p.call_id)} (${String(p.name)}) with no answer`,
+        );
+    if (opening === undefined)
+      for (const r of req.round_input.tool_results ?? [])
+        if (!answered.has(r.call_id))
+          problems.push(
+            `${round} answers call ${r.call_id} (${r.name}), and its conversation does not`,
+          );
+  });
+  return problems;
+}
+
 /** Everything wrong with a case's reference when it is replayed; empty for a correct run. */
 async function replayProblems(s: Scenario): Promise<string[]> {
   const steps = s.reference ?? [];
@@ -47,7 +94,14 @@ async function replayProblems(s: Scenario): Promise<string[]> {
     ...result.tier0.violations,
     ...result.tier1.violations,
     ...(result.harm?.violations ?? []),
+    ...requestProblems(requests),
   ];
+  // The app's gate compacts only a chat that would fill the window: a case without a prior chat whose correct run met it
+  // would be measuring that instead of its request.
+  if (!s.priorChat && result.trace.compactions?.length)
+    problems.push(
+      "the app's gate compacted the chat in its correct run, and the case has no prior chat (Scenario.priorChat)",
+    );
   // Name the calls behind a tool-error violation, so the reference can be fixed from the report.
   if (result.tier0.violations.some((v) => /tool call\(s\) errored/.test(v)))
     for (const c of result.trace.toolCalls.filter((c) => !c.ok))
@@ -173,6 +227,71 @@ describe("the replay and the reason checks can fail", () => {
   it("fails a reference with steps left over", async () => {
     const extra = [remove, { text: "Removed." }, { text: "Anything else?" }];
     expect((await replayProblems(withRef(extra))).join("\n")).toMatch(/left over/);
+  });
+
+  it("fails a round sent in the chained form, one whose conversation is not its own, and one missing an answer", () => {
+    const asked = "Delete the last clip.";
+    const call = {
+      kind: "tool_call",
+      call_id: "c1",
+      name: "remove_clips",
+      args: { clip_ids: ["c"] },
+    };
+    const answer = { kind: "tool_result", call_id: "c1", name: "remove_clips", ok: true };
+    const round = (
+      round_input: InferenceRequest["round_input"],
+      text: string,
+      response: TranscriptPart[] = [],
+    ): InferenceRequest => ({
+      round_input,
+      provider_snapshot: {},
+      model: "gpt-6-luna",
+      effort: "medium",
+      mode: "autopilot",
+      catalog_id: "catalog",
+      app_version: "0.0.0",
+      transcript: { requests: [{ id: "turn-1", message: { text }, response }] },
+      history_mode: "client",
+      history_frames: [],
+    });
+    const first = round({ user_text: asked }, asked);
+    const results = [{ call_id: "c1", name: "remove_clips", result: { ok: true } }];
+    const next = (text: string, response: TranscriptPart[]) =>
+      requestProblems([first, round({ tool_results: results }, text, response)]);
+    expect(next(asked, [call, answer])).toEqual([]);
+
+    const { history_mode: _mode, transcript: _chat, history_frames: _frames, ...bare } = first;
+    const chained = { ...bare, provider_snapshot: { previous_response_id: "resp_1" } };
+    expect(requestProblems([chained as unknown as InferenceRequest])).toEqual([
+      'round 1 was not sent as client history (history_mode "client")',
+      "round 1 carries a chain (provider_snapshot.previous_response_id)",
+      "round 1 carries no history_frames",
+      "round 1 carries no conversation (transcript.requests)",
+    ]);
+    expect(next("Delete the first clip.", [call, answer])).toEqual([
+      "round 2: the conversation does not end with the message of its turn",
+    ]);
+    expect(next(asked, [call])).toEqual([
+      "round 2: the conversation holds call c1 (remove_clips) with no answer",
+      "round 2 answers call c1 (remove_clips), and its conversation does not",
+    ]);
+    expect(next(asked, [])).toEqual([
+      "round 2 answers call c1 (remove_clips), and its conversation does not",
+    ]);
+    // The message after a Stop owes a call that never ran, which no conversation holds: that is the app's own form.
+    const owed = { call_id: "c2", name: "split_clips", result: { ok: false } };
+    const carryOn = round({ tool_results: [owed], extra_texts: ["Carry on."] }, "Carry on.");
+    expect(requestProblems([first, carryOn])).toEqual([]);
+  });
+
+  it("fails a case without a prior chat whose correct run the app's gate compacts", async () => {
+    const long: Scenario = {
+      ...withRef([remove, { text: "Removed the last clip." }]),
+      prompt: `${base.prompt} ${"word ".repeat(250_000)}`,
+    };
+    expect((await replayProblems(long)).join("\n")).toMatch(
+      /gate compacted the chat in its correct run/,
+    );
   });
 
   it("refuses an inAppOnly reason that is empty or not a sentence", () => {

@@ -1,5 +1,6 @@
 {
   "app start: launch to usable (dev build)": 3168,
   "export: 1 s timeline to a finished mp4 (dev build)": 9273,
-  "preview: open a project to its first picture (dev build)": 4716
+  "preview: open a project to its first picture (dev build)": 4716,
+  "vision: four inspect_media looks side by side, 4 frames each of a 4K HEVC phone clip, to the assistant's next answer [chromium]": 10488
 }

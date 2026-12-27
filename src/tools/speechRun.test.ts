@@ -212,6 +212,34 @@ describe("the watcher of one run", () => {
     expect(stop).not.toHaveBeenCalled();
   });
 
+  describe("shows one part of a longer request (speechParts.ts) as the request it is for", () => {
+    /** The third part of an hour: 300 s, 600 s heard before it and 2,700 s after it. */
+    const PART = { spanS: 300, heardS: 600, leftS: 2700 };
+
+    it("its length, what of it has words, and the time to its end", () => {
+      const w = watch(PART);
+      expect(the()).toMatchObject({ spanS: 3600, doneS: 600 });
+      slowRun(w, 2);
+      expect(the().doneS).toBe(660);
+      expect(the().etaS).toBeCloseTo(240 + 2700, 6);
+    });
+
+    it("no length and no time while nobody knows how long the request is", () => {
+      const w = watch({ ...PART, leftS: null });
+      slowRun(w, 2);
+      expect(the()).toMatchObject({ spanS: null, doneS: 660, etaS: null });
+      expect(the().rate).toBeCloseTo(1, 9);
+    });
+
+    it("too slow when all of it would be, as one run over it is", () => {
+      slowRun(watch({ spanS: 300 }), 10);
+      expect(stop, "300 s and nothing after them").not.toHaveBeenCalled();
+      __resetSpeechJobs();
+      slowRun(watch(PART), 5);
+      expect(stop).toHaveBeenCalledExactlyOnceWith("too_slow");
+    });
+  });
+
   it("hands back the start-up it measured, corrected for the work behind the first words, and none before a speed is known", () => {
     const w = watch();
     at(25);
@@ -588,6 +616,23 @@ describe("a run of the real engine", () => {
     expect(the().purpose).toBe("transcript");
     exits(rig, whisperJobs()[3], "");
     await transcript;
+  });
+
+  // art-daddy/backlog#273: a look took 7 to 51 s beside the speech engine at the same priority, 3 s alone. The index's run is
+  // work nobody waits on: its job says so, and the app runs it below normal priority (background.rs). A run somebody asked
+  // for never says so.
+  it("says an index run is background work, and never a run somebody asked for", async () => {
+    const rig = speechRig({ audioSeconds: 30 });
+    const index = runWhisper(rig.ctx({ background: true }), freshSource());
+    await until(() => whisperJobs().length === 1);
+    expect(whisperJobs()[0].meta).toMatchObject({ background: true });
+    exits(rig, whisperJobs()[0], "");
+    await index;
+    const look = runWhisper(rig.ctx(), freshSource());
+    await until(() => whisperJobs().length === 2);
+    expect(whisperJobs()[1].meta).not.toHaveProperty("background");
+    exits(rig, whisperJobs()[1], "");
+    await look;
   });
 
   it("keeps the start-up it measured with the pace sample of the run, in the sample's own format", async () => {

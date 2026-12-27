@@ -1,6 +1,7 @@
 // The person's Try again after an export that ran a lean render path builds 0.27.0's recipe (Phase 3a: DESIGN-3a section 7, rollback layer 2): the one
 // click that makes sure a lean path cannot fail the same project twice. The plumbing has four links, and each test below fails if its link is missing:
-//   1. the queue remembers, on the export's record, that its plan ran a lean path (`ExportRecord.lean`, from `meta.plan.lean.ran`),
+//   1. the queue remembers, on the export's record, that its plan ran a lean path (`ExportRecord.lean`, from `meta.plan.lean.ran`) or joined spans
+//      (fix 4 of art-daddy/backlog#474, from `meta.plan.lean.joined`),
 //   2. `retryExport` hands `plain` to the retry function when the failed record has it,
 //   3. the export tool (`retryOf` -> `exportTool` -> `exportTimelineTool` -> `prepareRender`) builds the plan with `lean: { plain: true }`, and
 //   4. the export the tool starts as a plain retry offers its own Try again as plain too (`retryOf`'s `staysPlain`): a plain export ran no lean path, so its
@@ -20,6 +21,7 @@ import { useAuth } from "../store/auth";
 import { useExportJob } from "../store/exportJob";
 import { __resetJobNotes } from "../store/jobNotes";
 import { FakeJobs } from "../test/fakeJobs";
+import { withoutKeptGraph } from "../test/keptGraph";
 import { findClipById, MemFs, registerTestDocument, resetTestDocuments } from "../test/timelineKit";
 import { agentToolContext } from "../tools/agentStore";
 import type { CommandResult, CommandRunner } from "../tools/command";
@@ -32,6 +34,7 @@ import { ctxApplyOp, ensureTimeline, loadTimeline } from "./engine";
 import { attempts } from "./exportAttempts";
 import {
   __resetExportQueue,
+  ExportRunError,
   listExportRecords,
   localDeliveryPort,
   offerExportRetry,
@@ -158,6 +161,8 @@ interface Failure {
   lean?: LeanRecord;
   /** The export ran on a graphics chip (what makes a driver error the chip's fault). */
   chip?: true;
+  /** The error is the page's own check of the finished file finding its picture broken (render.ts `validateRendered`). */
+  checkFailed?: true;
 }
 
 const META = {
@@ -276,6 +281,16 @@ describe("the queue: Try again is plain exactly when the failed export ran a lea
       error: GRAPH_REFUSED,
       plan: { rung: 0 },
       lean: { ran: [fix], kept: [] },
+    });
+    expect(record.lean).toBe(true);
+    expect(call.options.plain).toBe(true);
+  });
+
+  it("a plan that ran no lean path but joined spans (fix 4) keeps that on its record and is retried plain", async () => {
+    const { record, call } = await retriedAfter({
+      error: GRAPH_REFUSED,
+      plan: { rung: 0 },
+      lean: { ran: [], kept: ["flag_off"], joined: true },
     });
     expect(record.lean).toBe(true);
     expect(call.options.plain).toBe(true);
@@ -519,7 +534,9 @@ describe("the queue: the app's own restart on the processor asks for what Try ag
       },
       run: async () => {
         await failing;
-        throw new Error(failure.error);
+        throw failure.checkFailed
+          ? new ExportRunError(failure.error, undefined, true)
+          : new Error(failure.error);
       },
     });
     // The way to start again is there before the failure, as it is for an export the tool started: the app decides on it when the export fails.
@@ -538,16 +555,24 @@ describe("the queue: the app's own restart on the processor asks for what Try ag
   }
 
   const RAN: LeanRecord = { ran: ["zoom", "stills"], kept: [] };
-  // The chip's three triggers are a failed encoder, a failed check of the file and a stop for standing still while idle; the last needs the watch's clock and is driven in exportChipRestart.test.ts.
-  const CHIP_FAILURES: Array<[string, string]> = [
-    ["the driver fails in the middle of the render", DRIVER],
-    ["the finished file fails its check", "artifact verification failed: frame count 59 of 60"],
+  // The chip's three triggers are a failed encoder, a failed check of the file's picture and a stop for standing still while idle; the last needs the watch's clock and is
+  // driven in exportChipRestart.test.ts. A check that failed is the page's own (an event it saw), never a word of the failure (review 187-r3, round 7).
+  const CHIP_FAILURES: Array<[string, Failure]> = [
+    ["the driver fails in the middle of the render", { error: DRIVER }],
+    [
+      "the finished file fails its check",
+      {
+        error:
+          "rendered video failed validation (ffprobe decoded 59 pictures of the 60 frames it read from the whole file)",
+        checkFailed: true,
+      },
+    ],
   ];
 
-  describe.each(CHIP_FAILURES)("when %s", (_what, error) => {
+  describe.each(CHIP_FAILURES)("when %s", (_what, failure) => {
     it("after a lean export the restart is on the processor and plain, as the click is", async () => {
       const { record, byApp, byPerson } = await startedAgainAfter({
-        error,
+        ...failure,
         plan: { rung: 0 },
         lean: RAN,
         chip: true,
@@ -570,7 +595,7 @@ describe("the queue: the app's own restart on the processor asks for what Try ag
       "after %s the restart is on the processor and as it always was: no plain, not even an empty key",
       async (_name, lean) => {
         const { byApp, byPerson } = await startedAgainAfter({
-          error,
+          ...failure,
           plan: { rung: 0 },
           ...(lean ? { lean } : {}),
           chip: true,
@@ -623,7 +648,7 @@ function leanSwitches(on: boolean): void {
 
 type Retrying = NonNullable<Parameters<typeof exportTimelineTool>[2]>;
 
-async function world() {
+async function world(shape: { zoom?: boolean; opaque?: boolean } = {}) {
   const fs = new Fs();
   const store = new ProjectStoreAccess(DIR, fs);
   registerTestDocument(DIR);
@@ -658,7 +683,10 @@ async function world() {
                 height: output.height,
                 avg_frame_rate: `${output.fps}/1`,
                 nb_read_frames: String(Math.ceil(duration * output.fps)),
+                nb_read_packets: String(Math.ceil(duration * output.fps)),
                 duration: String(duration),
+                // What fix 4's reader of a source asks (sourceFacts.ts): an opaque picture.
+                ...(!spec && shape.opaque ? { pix_fmt: "yuv420p", codec_name: "h264" } : {}),
               },
               ...(plan?.audioExpected ? [{ codec_type: "audio", duration: String(duration) }] : []),
             ],
@@ -677,19 +705,21 @@ async function world() {
   )) as Any;
   const clipId = String(added.created[0].clip_id);
   // A Ken-Burns push-in on a cover-fit clip: the shape fix 1 takes the mask for.
-  const zoomed = (await ctxApplyOp(base, "give the clip a zoom", (timeline) => {
-    const clip = findClipById(timeline, clipId);
-    clip.fit = "cover";
-    clip.transform = {
-      position: { x: 0.5, y: 0.5 },
-      scale: [
-        { t: 0, v: 1 },
-        { t: 60, v: 1.2 },
-      ],
-    };
-    return {};
-  })) as Any;
-  expect(zoomed.ok, JSON.stringify(zoomed)).toBe(true);
+  if (shape.zoom !== false) {
+    const zoomed = (await ctxApplyOp(base, "give the clip a zoom", (timeline) => {
+      const clip = findClipById(timeline, clipId);
+      clip.fit = "cover";
+      clip.transform = {
+        position: { x: 0.5, y: 0.5 },
+        scale: [
+          { t: 0, v: 1 },
+          { t: 60, v: 1.2 },
+        ],
+      };
+      return {};
+    })) as Any;
+    expect(zoomed.ok, JSON.stringify(zoomed)).toBe(true);
+  }
   jobs = new FakeJobs();
   liveJobs.push(jobs);
   jobs.delivery = localDeliveryPort(store);
@@ -768,7 +798,8 @@ describe("the export tool: the retry builds 0.27.0's command", () => {
     const tried = await t.look(t.jobs.submitted[0]);
     expect(tried.lean?.ran).toContain("zoom");
     expect(tried.graph).toContain("alphamerge");
-    expect(tried.graph).not.toContain("gte(X,(W-");
+    // today's aperture geq stays only where the picture is not the size the mask was drawn for (art-daddy/backlog#965)
+    expect(tried.graph).not.toMatch(/gte\(X,\(W-[^']*'(?!:enable='not\(eq\(w,)/);
     expect(t.probes).toHaveLength(1);
 
     expect(await t.failWith(first.job_id, GRAPH_REFUSED)).toMatchObject({
@@ -1001,6 +1032,33 @@ describe("the export tool: the retry builds 0.27.0's command", () => {
     expect(tried.graph).not.toContain("alphamerge");
     expect(tried.graph).toBe(await t.todaysGraph());
     expect(t.probes).toHaveLength(0);
+  });
+
+  // Fix 4 (joinSpans.ts) is not one of the six switched paths and puts no word in either list, but its graph is not 0.27.0's: a failure of an export
+  // that joined spans must be tried again plain too, or the same project would fail on every click (fix 4 has no switch of its own to turn it off).
+  it("(f) an export that joined spans (fix 4) and failed: the record says so, and the person's click builds today's graph with nothing joined", async () => {
+    const t = await world({ zoom: false, opaque: true });
+    leanSwitches(true);
+    const first = await t.exportNow("j");
+    expect(first.ok, JSON.stringify(first)).toBe(true);
+    await flush();
+    const tried = await t.look(t.jobs.submitted[0]);
+    expect(tried.graph).toContain("[joined]");
+    expect(tried.lean?.ran).toEqual([]);
+    expect(tried.lean?.joined).toBe(true);
+
+    expect(await t.failWith(first.job_id, GRAPH_REFUSED)).toMatchObject({
+      state: "failed",
+      canRetry: true,
+      lean: true,
+    });
+    await retryExport(first.job_id);
+    await flush();
+    const retried = await t.look(t.jobs.submitted[1]);
+    expect(retried.lean).toEqual({ ran: [], kept: [] });
+    expect(retried.graph).not.toContain("[joined]");
+    // `todaysGraph` builds without the sources' description, which only adds art-daddy/backlog#1100's two additions (keptGraph.ts).
+    expect(withoutKeptGraph(retried.graph)).toBe(await t.todaysGraph());
   });
 });
 

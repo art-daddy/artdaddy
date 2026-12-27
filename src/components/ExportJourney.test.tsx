@@ -117,8 +117,9 @@ afterEach(async () => {
   useEditor.setState({ projectId: null, store: null });
 });
 
+// The owner, 16 Dec 2026: "dont pause exports on low memory, let the pc handle it. ... keep the message when export fails on memory."
 describe("an assistant's export on a PC that is short of memory", () => {
-  it("is asked in plain words, answered on the card, followed while it runs and waits, and explained when it stops", async () => {
+  it("asks nothing and starts, is followed while it runs and waits, and is explained in plain words when the PC runs out", async () => {
     vi.useFakeTimers({ now: 9_000_000, toFake: ["Date", "setInterval", "clearInterval"] });
     render(
       <>
@@ -164,31 +165,13 @@ describe("an assistant's export on a PC that is short of memory", () => {
       };
     };
 
-    // 1. The assistant asks for the export. Nothing starts; the person is asked, in the dialog. The
-    //    dialog is modal and covers the chat, so the card does not repeat the question underneath it.
-    const firstRequest = submitExports([spec("reel.mp4", () => failing)]);
-    const dialog = await screen.findByRole("dialog", { name: "Not enough free memory" });
-    expect(within(dialog).getByText("about 2.2 GB")).toBeVisible();
-    expect(within(dialog).getByText("about 1.9 GB")).toBeVisible();
+    // 1. The assistant asks for the export on a PC with far less memory free than this project's exports
+    //    are known to need. Nobody is asked anything: the export starts at once (on the gentlest setting the
+    //    plan chose), and the PC handles its memory.
+    await submitExports([spec("reel.mp4", () => failing)]);
+    expect(screen.queryByRole("dialog")).toBeNull();
     expect(screen.queryByRole("group", { name: "export question" })).toBeNull();
-    expect(attention.askForAttention).toHaveBeenCalled(); // the window may be behind another
-    expect(ran).toBe(0);
-    expect(listExportRecords()).toHaveLength(0);
-
-    // 2. The person wants the chat in view, so they put the dialog away: the same question is now on the
-    //    card above the message box. They close their browser and press Continue there. The PC is
-    //    measured again, the question goes away, and the export starts.
-    fireEvent.click(within(dialog).getByRole("button", { name: "Answer in chat" }));
-    const onCard = await screen.findByRole("group", { name: "export question" });
-    expect(screen.queryByRole("dialog")).toBeNull();
-    expect(within(onCard).getByText(/Needed about 2\.2 GB/)).toBeVisible();
-    pc = { ...pc, available_memory_bytes: 6 * GB };
-    fireEvent.click(within(onCard).getByRole("button", { name: "Continue" }));
-    await firstRequest;
-    await vi.waitFor(() =>
-      expect(screen.queryByRole("group", { name: "export question" })).toBeNull(),
-    );
-    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(attention.askForAttention).not.toHaveBeenCalled();
     await vi.waitFor(() => expect(ran).toBe(1));
     expect(screen.getByText("Exporting “reel.mp4”")).toBeVisible();
     expect(useExportJob.getState().phase).toBe("idle"); // the Export dialog's job was never begun
@@ -266,8 +249,8 @@ describe("an assistant's export on a PC that is short of memory", () => {
     });
     expect(ran).toBe(2);
 
-    // 7. The report tells the whole story: who asked, what the person was asked and answered (on the
-    //    card), the stage it reached, the limit that ended it.
+    // 7. The report tells the whole story: who asked, the setting it ran at, the stage it reached, and that the
+    //    system refused it memory.
     const report = exportBeacon.mock.calls
       .map((call) => call[0] as Any)
       .find((event) => event.status === "failed");
@@ -278,15 +261,12 @@ describe("an assistant's export on a PC that is short of memory", () => {
     expect(story).toEqual([
       "requested:chat",
       "plan_chosen:gentlest",
-      "dialog_shown:b1",
-      "dialog_choice:continue",
       "stage:preparing",
       "stall_detected",
       "heartbeat_gap",
       "guard_tripped:os_refusal",
       "outcome:failed",
     ]);
-    expect(report.trace[3]).toMatchObject({ m: 2 }); // answered on the card
     expect(report).toMatchObject({ started_by: "chat", limit: "os" });
   });
 });

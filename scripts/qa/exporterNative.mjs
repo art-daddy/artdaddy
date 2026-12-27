@@ -2,14 +2,14 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { createReadStream, createWriteStream, watch } from "node:fs";
-import { mkdir, mkdtemp, readFile, writeFile, realpath, readdir, readlink, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, writeFile, realpath, readdir, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createServer, normalizePath } from "vite";
-import { readLinuxMemoryCgroup, cgroupFits, sameCgroup, cgroupEncoderPids } from "./exporterLinuxMemory.mjs";
-import { qaServerOptionsForRun } from "./exporterVite.mjs";
-import { startRecovery } from "./exporterRecovery.mjs";
+import { readLinuxMemoryCgroup, cgroupFits, sameCgroup, observeCappedEncoders } from "./exporterLinuxMemory.mjs";
+import { listenOnFreePort, noFileWatcher, qaServerOptionsForRun } from "./exporterVite.mjs";
+import { crashOwned, launchProcessId, startRecovery } from "./exporterRecovery.mjs";
 import { BASE_OUTCOME_BUDGET_MS, captionsFadedIn, describePhotoFailures, describePictureFailures, estimateFailures, judgePhotoPictures, judgeSourcePictures, outcomeBudgetMs, photoSamples, sha256OfFile, temporarySpaceFailures } from "./exporterQualification.mjs";
 
 const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
@@ -22,7 +22,8 @@ const present = async (filename) => {
 // No check of the shipped app's data folders: the app runs under a QA identity, a test build, which never moves or opens
 // them (src-tauri/src/build_profile.rs).
 const executable = (program) => path.join(repository, "src-tauri", "binaries", `${program}-${target}${process.platform === "win32" ? ".exe" : ""}`);
-// The same -count_frames check the product runs on every finished file. ffprobe decodes on ONE thread unless told otherwise, so the 30-minute
+// The harness decodes every frame of a promise output (-count_frames), as the product's own check did until 9 Dec 2026 (it now counts every
+// frame and decodes a sample: src/timeline/finishedFileSample.ts). ffprobe decodes on ONE thread unless told otherwise, so the 30-minute
 // 4K lines spent about 16 minutes per verified output in it; `-threads 0` counts the same frames several times faster. A ffprobe that does not
 // know the option fails loudly and is retried once without it, exactly as the product does.
 function probeFrames(args, options) {
@@ -387,7 +388,7 @@ const nativeCore = `/@fs/${normalizePath(path.join(repository, "node_modules", "
 const virtualCore = "\0exporter-qa-isolated-core";
 const vite = await createServer({ root: repository, configFile: path.join(repository, "vite.config.ts"),
   server: await qaServerOptionsForRun(),
-  plugins: [{ name: "exporter-qa-isolated-root", enforce: "pre",
+  plugins: [noFileWatcher(), { name: "exporter-qa-isolated-root", enforce: "pre",
     resolveId: (name) => name === "@tauri-apps/api/core" ? virtualCore : undefined,
     load: (name) => name === virtualCore ? `
       export * from ${JSON.stringify(nativeCore)};
@@ -405,6 +406,7 @@ const logs = [];
 function changedFile(filename, accept, child, budgetMs = BASE_OUTCOME_BUDGET_MS) {
   return new Promise((resolve, reject) => {
     let reading = false;
+    let changed = false;
     let completed = false;
     const watcher = watch(path.dirname(filename), () => void inspect());
     const finish = (error, result) => {
@@ -416,9 +418,19 @@ function changedFile(filename, accept, child, budgetMs = BASE_OUTCOME_BUDGET_MS)
       child.off("exit", exited);
       if (error) reject(error); else resolve(result);
     };
+    // A change heard during a read is read afterwards: the file may have been half written when it was read, and nothing
+    // else may happen in this folder until the work the file announces has ended.
     const inspect = async () => {
-      if (reading || completed) return;
+      changed = true;
+      if (reading) return;
       reading = true;
+      while (changed && !completed) {
+        changed = false;
+        await look();
+      }
+      reading = false;
+    };
+    const look = async () => {
       try {
         if (path.basename(filename) !== "native-report.json") {
           try {
@@ -433,7 +445,7 @@ function changedFile(filename, accept, child, budgetMs = BASE_OUTCOME_BUDGET_MS)
         else if (accept(report)) finish(null, report);
       } catch (error) {
         if (error.code !== "ENOENT" && !(error instanceof SyntaxError)) finish(error);
-      } finally { reading = false; }
+      }
     };
     const failed = (error) => finish(error);
     const exited = (code, signal) => finish(new Error(`Owned native QA exited before its outcome: code=${code} signal=${signal}; inspect native log`));
@@ -499,9 +511,10 @@ try {
     await collectSources("src");
     await collectSources("src-tauri/src");
     sourceFiles.push("package.json", "package-lock.json", "src-tauri/Cargo.toml", "src-tauri/Cargo.lock",
-      "src-tauri/tauri.conf.json", "scripts/qa/exporterNative.mjs", "scripts/qa/exporterNative.ts", "scripts/qa/exporterNative.html",
+      "src-tauri/tauri.conf.json", "scripts/qa/exporterNative.mjs", "scripts/qa/exporterNative.ts", "scripts/qa/exporterNative.html", "scripts/qa/exporterConformance.ts",
+      "scripts/qa/exporterHistory.ts",
       "scripts/qa/exporterMemory.ps1", "scripts/qa/exporterLinuxMemory.mjs", "scripts/qa/exporterPromiseCases.json",
-      "scripts/qa/exporterPromiseReport.mjs", "scripts/qa/exporterQualification.mjs", "scripts/qa/exporterVite.mjs", "scripts/qa/exporterColdStart.mjs",
+      "scripts/qa/exporterPromiseReport.mjs", "scripts/qa/exporterQualification.mjs", "scripts/qa/exporterVite.mjs", "scripts/qa/exporterRecovery.mjs", "scripts/qa/exporterColdStart.mjs",
       "scripts/qa/exporterLinuxMemory.test.mjs",
       "scripts/qa/exporterPromiseReport.test.mjs", ".github/workflows/exporter-native-qa.yml");
     proof.sourceFiles = await Promise.all(sourceFiles.sort().map(async (filename) => ({ path: filename.replaceAll(path.sep, "/"), sha256: await fileHash(path.join(repository, filename)) })));
@@ -509,7 +522,7 @@ try {
     proof.inputSha256 = await fileHash(source);
     proof.nodeVersion = process.version;
     console.log(`Isolated native QA: ${root}; output: ${output}`);
-  await vite.listen();
+  await listenOnFreePort(vite, vite.config.server.port);
   const address = vite.httpServer.address();
   assert.equal(typeof address, "object");
   const url = `http://127.0.0.1:${address.port}`;
@@ -523,31 +536,22 @@ try {
     plugins: { "deep-link": { desktop: { schemes: ["artdaddy-exporter-qa"] } } } }));
   const first = start(config, 1);
   const admitted = await changedFile(path.join(root, "native-armed.json"), (report) => Boolean(report.id), first);
+  // Kept before the look, so a failed one still says when the harness heard the job was armed.
+  proof.steps.push({ phase: "native-job-armed", atMs: Date.now() - started, ...admitted });
+  const app = launchProcessId(admitted.launch), encoders = [];
   if (proof.memoryCgroupEvidence) {
     const evidence = proof.memoryCgroupEvidence;
     evidence.nativeBefore = admitted.resources?.memory_cgroup;
     assert.ok(sameCgroup(evidence.nodeBefore, evidence.nativeBefore), "First native app did not inherit the kernel cap");
-    assert.deepEqual(await readLinuxMemoryCgroup(evidence.nativeBefore.process_id), evidence.nativeBefore,
-      "Native cgroup evidence did not match its actual process");
-    const workers = [];
-    const members = await cgroupEncoderPids(path.join("/sys/fs/cgroup", evidence.nodeBefore.path), "/proc");
-    for (const pid of members) {
-      let executablePath;
-      try { executablePath = await readlink(`/proc/${pid}/exe`); }
-      catch (error) { if (error.code === "ENOENT") continue; throw error; }
-      if (!/^artdaddy-ffmpeg(?:-|$)/.test(path.basename(executablePath))) continue;
-      const cgroup = await readLinuxMemoryCgroup(pid);
-      assert.ok(sameCgroup(evidence.nodeBefore, cgroup), "Actual encoder escaped the kernel cap");
-      const sha256 = await fileHash(executablePath);
-      assert.equal(sha256, await fileHash(executable("artdaddy-ffmpeg")), "Observed capped encoder is not the staged worker");
-      workers.push({ cgroup, sha256 });
-    }
-    assert.ok(workers.length > 0, "No actual encoder was observed inside the memory cgroup");
-    evidence.workers = workers;
+    assert.equal(evidence.nativeBefore.process_id, app, "Native cgroup evidence came from another process than the armed job's app");
+    assert.deepEqual(await readLinuxMemoryCgroup(app), evidence.nativeBefore, "Native cgroup evidence did not match its actual process");
+    evidence.workers = await observeCappedEncoders({ cgroupDirectory: path.join("/sys/fs/cgroup", evidence.nodeBefore.path),
+      expected: evidence.nodeBefore, stagedWorker: executable("artdaddy-ffmpeg"), hash: fileHash, app, command: admitted.command });
+    encoders.push(...evidence.workers.map((worker) => worker.cgroup.process_id));
+    proof.steps.push({ phase: "armed-encoder-observed", atMs: Date.now() - started, processes: encoders });
   }
-  proof.steps.push({ phase: "native-job-armed", ...admitted });
-  stopOwned(first);
-  proof.steps.push({ phase: "owned-native-process-crashed" });
+  const crash = await crashOwned(first, [app, ...encoders], stopOwned);
+  proof.steps.push({ phase: "owned-native-process-crashed", atMs: Date.now() - started, ...crash });
   const second = await startRecovery((label) => start(config, label), proof.steps);
   const report = await changedFile(path.join(root, "native-report.json"), (report) => report.ok === true, second, outcomeBudgetMs(promiseCase));
   if (proof.memoryCgroupEvidence) {
@@ -631,7 +635,7 @@ try {
     // The command's thread count and the history identity are two views of one product decision: assert that they agree instead of
     // carrying a second copy of the thread policy here (the product's own tests walk the policy for every preset).
     if (native.selection.backend === "partition-pipes-v1")
-      assert.equal(native.encoderThreads, native.calibrationEncoder === "x264-crf-threads2" ? "2" : "1",
+      assert.equal(native.encoderThreads, /-threads(\d+)$/.exec(native.calibrationEncoder ?? "")?.[1] ?? "1",
         `Final encoder threads ${native.encoderThreads} disagree with the recorded history identity ${native.calibrationEncoder}`);
     assert.ok(native.calibrationRecords > 0, "Validated published exports must populate encoder-specific local measured history");
     if (fastEncoderProbe) {

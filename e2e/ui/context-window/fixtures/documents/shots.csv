@@ -1,0 +1,302 @@
+﻿shot_id,scene,start_s,duration_s,description,notes,status
+S001,1,0.0,4.5,"Close-up, beans falling",,retake
+S002,1,4.5,4.0,Mira pours a rosetta,,cut
+S003,1,8.5,3.5,Snow on the step,,ok
+S004,1,12.0,3.0,"Wide, the whole counter",,retake
+S005,1,15.0,2.5,"Cup on the saucer, slow push",,cut
+S006,1,17.5,2.0,The sign at dusk,,ok
+S007,1,19.5,1.5,Steam by the window,,retake
+S008,1,21.0,4.5,"Close-up, beans falling",,cut
+S009,1,25.5,4.0,Mira pours a rosetta,"Mira says ""good morning"" to camera",ok
+S010,1,29.5,3.5,Snow on the step,,retake
+S011,1,33.0,3.0,"Wide, the whole counter",,cut
+S012,1,36.0,2.5,"Cup on the saucer, slow push",,ok
+S013,1,38.5,2.0,The sign at dusk,,retake
+S014,1,40.5,1.5,Steam by the window,,cut
+S015,1,42.0,4.5,"Close-up, beans falling",,ok
+S016,1,46.5,4.0,Mira pours a rosetta,,retake
+S017,1,50.5,3.5,Snow on the step,,cut
+S018,1,54.0,3.0,"Wide, the whole counter","Mira says ""good morning"" to camera",ok
+S019,1,57.0,2.5,"Cup on the saucer, slow push",,retake
+S020,1,59.5,2.0,The sign at dusk,,cut
+S021,1,61.5,1.5,Steam by the window,,ok
+S022,1,63.0,4.5,"Close-up, beans falling",,retake
+S023,1,67.5,4.0,Mira pours a rosetta,,cut
+S024,1,71.5,3.5,Snow on the step,,ok
+S025,1,75.0,3.0,"Wide, the whole counter",,retake
+S026,2,78.0,2.5,"Cup on the saucer, slow push",,cut
+S027,2,80.5,2.0,The sign at dusk,"Mira says ""good morning"" to camera",ok
+S028,2,82.5,1.5,Steam by the window,,retake
+S029,2,84.0,4.5,"Close-up, beans falling",,cut
+S030,2,88.5,4.0,Mira pours a rosetta,,ok
+S031,2,92.5,3.5,Snow on the step,,retake
+S032,2,96.0,3.0,"Wide, the whole counter",,cut
+S033,2,99.0,2.5,"Cup on the saucer, slow push",,ok
+S034,2,101.5,2.0,The sign at dusk,,retake
+S035,2,103.5,1.5,Steam by the window,,cut
+S036,2,105.0,4.5,"Close-up, beans falling","Mira says ""good morning"" to camera",ok
+S037,2,109.5,4.0,Mira pours a rosetta,,retake
+S038,2,113.5,3.5,Snow on the step,,cut
+S039,2,117.0,3.0,"Wide, the whole counter",,ok
+S040,2,120.0,2.5,"Cup on the saucer, slow push",,retake
+S041,2,122.5,2.0,The sign at dusk,,cut
+S042,2,124.5,1.5,Steam by the window,,ok
+S043,2,126.0,4.5,"Close-up, beans falling",,retake
+S044,2,130.5,4.0,Mira pours a rosetta,,cut
+S045,2,134.5,3.5,Snow on the step,"Mira says ""good morning"" to camera",ok
+S046,2,138.0,3.0,"Wide, the whole counter",,retake
+S047,2,141.0,2.5,"Cup on the saucer, slow push",,cut
+S048,2,143.5,2.0,The sign at dusk,,ok
+S049,2,145.5,1.5,Steam by the window,,retake
+S050,2,147.0,4.5,"Close-up, beans falling",,cut
+S051,3,151.5,4.0,Mira pours a rosetta,,ok
+S052,3,155.5,3.5,Snow on the step,,retake
+S053,3,159.0,3.0,"Wide, the whole counter",,cut
+S054,3,162.0,2.5,"Cup on the saucer, slow push","Mira says ""good morning"" to camera",ok
+S055,3,164.5,2.0,The sign at dusk,,retake
+S056,3,166.5,1.5,Steam by the window,,cut
+S057,3,168.0,4.5,"Close-up, beans falling",,ok
+S058,3,172.5,4.0,Mira pours a rosetta,,retake
+S059,3,176.5,3.5,Snow on the step,,cut
+S060,3,180.0,3.0,"Wide, the whole counter",,ok
+S061,3,183.0,2.5,"Cup on the saucer, slow push",,retake
+S062,3,185.5,2.0,The sign at dusk,,cut
+S063,3,187.5,1.5,Steam by the window,"Mira says ""good morning"" to camera",ok
+S064,3,189.0,4.5,"Close-up, beans falling",,retake
+S065,3,193.5,4.0,Mira pours a rosetta,,cut
+S066,3,197.5,3.5,Snow on the step,,ok
+S067,3,201.0,3.0,"Wide, the whole counter",,retake
+S068,3,204.0,2.5,"Cup on the saucer, slow push",,cut
+S069,3,206.5,2.0,The sign at dusk,,ok
+S070,3,208.5,1.5,Steam by the window,,retake
+S071,3,210.0,4.5,"Close-up, beans falling",,cut
+S072,3,214.5,4.0,Mira pours a rosetta,"Mira says ""good morning"" to camera",ok
+S073,3,218.5,3.5,Snow on the step,,retake
+S074,3,222.0,3.0,"Wide, the whole counter",,cut
+S075,3,225.0,2.5,"Cup on the saucer, slow push",,ok
+S076,4,227.5,2.0,The sign at dusk,,retake
+S077,4,229.5,1.5,Steam by the window,,cut
+S078,4,231.0,4.5,"Close-up, beans falling",,ok
+S079,4,235.5,4.0,Mira pours a rosetta,,retake
+S080,4,239.5,3.5,Snow on the step,,cut
+S081,4,243.0,3.0,"Wide, the whole counter","Mira says ""good morning"" to camera",ok
+S082,4,246.0,2.5,"Cup on the saucer, slow push",,retake
+S083,4,248.5,2.0,The sign at dusk,,cut
+S084,4,250.5,1.5,Steam by the window,,ok
+S085,4,252.0,4.5,"Close-up, beans falling",,retake
+S086,4,256.5,4.0,Mira pours a rosetta,,cut
+S087,4,260.5,3.5,Snow on the step,,ok
+S088,4,264.0,3.0,"Wide, the whole counter",,retake
+S089,4,267.0,2.5,"Cup on the saucer, slow push",,cut
+S090,4,269.5,2.0,The sign at dusk,"Mira says ""good morning"" to camera",ok
+S091,4,271.5,1.5,Steam by the window,,retake
+S092,4,273.0,4.5,"Close-up, beans falling",,cut
+S093,4,277.5,4.0,Mira pours a rosetta,,ok
+S094,4,281.5,3.5,Snow on the step,,retake
+S095,4,285.0,3.0,"Wide, the whole counter",,cut
+S096,4,288.0,2.5,"Cup on the saucer, slow push",,ok
+S097,4,290.5,2.0,The sign at dusk,,retake
+S098,4,292.5,1.5,Steam by the window,,cut
+S099,4,294.0,4.5,"Close-up, beans falling","Mira says ""good morning"" to camera",ok
+S100,4,298.5,4.0,Mira pours a rosetta,,retake
+S101,5,302.5,3.5,Snow on the step,,cut
+S102,5,306.0,3.0,"Wide, the whole counter",,ok
+S103,5,309.0,2.5,"Cup on the saucer, slow push",,retake
+S104,5,311.5,2.0,The sign at dusk,,cut
+S105,5,313.5,1.5,Steam by the window,,ok
+S106,5,315.0,4.5,"Close-up, beans falling",,retake
+S107,5,319.5,4.0,Mira pours a rosetta,,cut
+S108,5,323.5,3.5,Snow on the step,"Mira says ""good morning"" to camera",ok
+S109,5,327.0,3.0,"Wide, the whole counter",,retake
+S110,5,330.0,2.5,"Cup on the saucer, slow push",,cut
+S111,5,332.5,2.0,The sign at dusk,,ok
+S112,5,334.5,1.5,Steam by the window,,retake
+S113,5,336.0,4.5,"Close-up, beans falling",,cut
+S114,5,340.5,4.0,Mira pours a rosetta,,ok
+S115,5,344.5,3.5,Snow on the step,,retake
+S116,5,348.0,3.0,"Wide, the whole counter",,cut
+S117,5,351.0,2.5,"Cup on the saucer, slow push","Mira says ""good morning"" to camera",ok
+S118,5,353.5,2.0,The sign at dusk,,retake
+S119,5,355.5,1.5,Steam by the window,,cut
+S120,5,357.0,4.5,"Close-up, beans falling","Two notes for this shot:
+keep the second take NEEDLE-CSV-NEWLINE",ok
+S121,5,361.5,4.0,Mira pours a rosetta,,retake
+S122,5,365.5,3.5,Snow on the step,,cut
+S123,5,369.0,3.0,"Wide, the whole counter",,ok
+S124,5,372.0,2.5,"Cup on the saucer, slow push",,retake
+S125,5,374.5,2.0,The sign at dusk,,cut
+S126,6,376.5,1.5,Steam by the window,"Mira says ""good morning"" to camera",ok
+S127,6,378.0,4.5,"Close-up, beans falling",,retake
+S128,6,382.5,4.0,Mira pours a rosetta,,cut
+S129,6,386.5,3.5,Snow on the step,,ok
+S130,6,390.0,3.0,"Wide, the whole counter",,retake
+S131,6,393.0,2.5,"Cup on the saucer, slow push",,cut
+S132,6,395.5,2.0,The sign at dusk,,ok
+S133,6,397.5,1.5,Steam by the window,,retake
+S134,6,399.0,4.5,"Close-up, beans falling",,cut
+S135,6,403.5,4.0,Mira pours a rosetta,"Mira says ""good morning"" to camera",ok
+S136,6,407.5,3.5,Snow on the step,,retake
+S137,6,411.0,3.0,"Wide, the whole counter",,cut
+S138,6,414.0,2.5,"Cup on the saucer, slow push",,ok
+S139,6,416.5,2.0,The sign at dusk,,retake
+S140,6,418.5,1.5,Steam by the window,,cut
+S141,6,420.0,4.5,"Close-up, beans falling",,ok
+S142,6,424.5,4.0,Mira pours a rosetta,,retake
+S143,6,428.5,3.5,Snow on the step,,cut
+S144,6,432.0,3.0,"Wide, the whole counter","Mira says ""good morning"" to camera",ok
+S145,6,435.0,2.5,"Cup on the saucer, slow push",,retake
+S146,6,437.5,2.0,The sign at dusk,,cut
+S147,6,439.5,1.5,Steam by the window,,ok
+S148,6,441.0,4.5,"Close-up, beans falling",,retake
+S149,6,445.5,4.0,Mira pours a rosetta,,cut
+S150,6,449.5,3.5,Snow on the step,,ok
+S151,7,453.0,3.0,"Wide, the whole counter",,retake
+S152,7,456.0,2.5,"Cup on the saucer, slow push",,cut
+S153,7,458.5,2.0,The sign at dusk,"Mira says ""good morning"" to camera",ok
+S154,7,460.5,1.5,Steam by the window,,retake
+S155,7,462.0,4.5,"Close-up, beans falling",,cut
+S156,7,466.5,4.0,Mira pours a rosetta,,ok
+S157,7,470.5,3.5,Snow on the step,,retake
+S158,7,474.0,3.0,"Wide, the whole counter",,cut
+S159,7,477.0,2.5,"Cup on the saucer, slow push",,ok
+S160,7,479.5,2.0,The sign at dusk,,retake
+S161,7,481.5,1.5,Steam by the window,,cut
+S162,7,483.0,4.5,"Close-up, beans falling","Mira says ""good morning"" to camera",ok
+S163,7,487.5,4.0,Mira pours a rosetta,,retake
+S164,7,491.5,3.5,Snow on the step,,cut
+S165,7,495.0,3.0,"Wide, the whole counter",,ok
+S166,7,498.0,2.5,"Cup on the saucer, slow push",,retake
+S167,7,500.5,2.0,The sign at dusk,,cut
+S168,7,502.5,1.5,Steam by the window,,ok
+S169,7,504.0,4.5,"Close-up, beans falling",,retake
+S170,7,508.5,4.0,Mira pours a rosetta,,cut
+S171,7,512.5,3.5,Snow on the step,"Mira says ""good morning"" to camera",ok
+S172,7,516.0,3.0,"Wide, the whole counter",,retake
+S173,7,519.0,2.5,"Cup on the saucer, slow push",,cut
+S174,7,521.5,2.0,The sign at dusk,,ok
+S175,7,523.5,1.5,Steam by the window,,retake
+S176,8,525.0,4.5,"Close-up, beans falling",,cut
+S177,8,529.5,4.0,Mira pours a rosetta,,ok
+S178,8,533.5,3.5,Snow on the step,,retake
+S179,8,537.0,3.0,"Wide, the whole counter",,cut
+S180,8,540.0,2.5,"Cup on the saucer, slow push","Mira says ""good morning"" to camera",ok
+S181,8,542.5,2.0,The sign at dusk,,retake
+S182,8,544.5,1.5,Steam by the window,,cut
+S183,8,546.0,4.5,"Close-up, beans falling",,ok
+S184,8,550.5,4.0,Mira pours a rosetta,,retake
+S185,8,554.5,3.5,Snow on the step,,cut
+S186,8,558.0,3.0,"Wide, the whole counter",,ok
+S187,8,561.0,2.5,"Cup on the saucer, slow push",,retake
+S188,8,563.5,2.0,The sign at dusk,,cut
+S189,8,565.5,1.5,Steam by the window,"Mira says ""good morning"" to camera",ok
+S190,8,567.0,4.5,"Close-up, beans falling",,retake
+S191,8,571.5,4.0,Mira pours a rosetta,,cut
+S192,8,575.5,3.5,Snow on the step,,ok
+S193,8,579.0,3.0,"Wide, the whole counter",,retake
+S194,8,582.0,2.5,"Cup on the saucer, slow push",,cut
+S195,8,584.5,2.0,The sign at dusk,,ok
+S196,8,586.5,1.5,Steam by the window,,retake
+S197,8,588.0,4.5,"Close-up, beans falling",,cut
+S198,8,592.5,4.0,Mira pours a rosetta,"Mira says ""good morning"" to camera",ok
+S199,8,596.5,3.5,Snow on the step,,retake
+S200,8,600.0,3.0,"Wide, the whole counter",,cut
+S201,9,603.0,2.5,"Cup on the saucer, slow push",,ok
+S202,9,605.5,2.0,The sign at dusk,,retake
+S203,9,607.5,1.5,Steam by the window,,cut
+S204,9,609.0,4.5,"Close-up, beans falling",,ok
+S205,9,613.5,4.0,Mira pours a rosetta,,retake
+S206,9,617.5,3.5,Snow on the step,,cut
+S207,9,621.0,3.0,"Wide, the whole counter","Mira says ""good morning"" to camera",ok
+S208,9,624.0,2.5,"Cup on the saucer, slow push",,retake
+S209,9,626.5,2.0,The sign at dusk,,cut
+S210,9,628.5,1.5,Steam by the window,,ok
+S211,9,630.0,4.5,"Close-up, beans falling",,retake
+S212,9,634.5,4.0,Mira pours a rosetta,,cut
+S213,9,638.5,3.5,Snow on the step,,ok
+S214,9,642.0,3.0,"Wide, the whole counter",,retake
+S215,9,645.0,2.5,"Cup on the saucer, slow push",,cut
+S216,9,647.5,2.0,The sign at dusk,"Mira says ""good morning"" to camera",ok
+S217,9,649.5,1.5,Steam by the window,,retake
+S218,9,651.0,4.5,"Close-up, beans falling",,cut
+S219,9,655.5,4.0,Mira pours a rosetta,,ok
+S220,9,659.5,3.5,Snow on the step,,retake
+S221,9,663.0,3.0,"Wide, the whole counter",,cut
+S222,9,666.0,2.5,"Cup on the saucer, slow push",,ok
+S223,9,668.5,2.0,The sign at dusk,,retake
+S224,9,670.5,1.5,Steam by the window,,cut
+S225,9,672.0,4.5,"Close-up, beans falling","Mira says ""good morning"" to camera",ok
+S226,10,676.5,4.0,Mira pours a rosetta,,retake
+S227,10,680.5,3.5,Snow on the step,,cut
+S228,10,684.0,3.0,"Wide, the whole counter",,ok
+S229,10,687.0,2.5,"Cup on the saucer, slow push",,retake
+S230,10,689.5,2.0,The sign at dusk,,cut
+S231,10,691.5,1.5,Steam by the window,,ok
+S232,10,693.0,4.5,"Close-up, beans falling",,retake
+S233,10,697.5,4.0,Mira pours a rosetta,,cut
+S234,10,701.5,3.5,Snow on the step,"Mira says ""good morning"" to camera",ok
+S235,10,705.0,3.0,"Wide, the whole counter",,retake
+S236,10,708.0,2.5,"Cup on the saucer, slow push",,cut
+S237,10,710.5,2.0,The sign at dusk,,ok
+S238,10,712.5,1.5,Steam by the window,,retake
+S239,10,714.0,4.5,"Close-up, beans falling",,cut
+S240,10,718.5,4.0,Mira pours a rosetta,,ok
+S241,10,722.5,3.5,Snow on the step,,retake
+S242,10,726.0,3.0,"Wide, the whole counter",,cut
+S243,10,729.0,2.5,"Cup on the saucer, slow push","Mira says ""good morning"" to camera",ok
+S244,10,731.5,2.0,The sign at dusk,,retake
+S245,10,733.5,1.5,Steam by the window,,cut
+S246,10,735.0,4.5,"Close-up, beans falling",,ok
+S247,10,739.5,4.0,Mira pours a rosetta,,retake
+S248,10,743.5,3.5,Snow on the step,,cut
+S249,10,747.0,3.0,"Wide, the whole counter",,ok
+S250,10,750.0,2.5,"Cup on the saucer, slow push",NEEDLE-CSV-250 the best take of the day,retake
+S251,11,752.5,2.0,The sign at dusk,,cut
+S252,11,754.5,1.5,Steam by the window,"Mira says ""good morning"" to camera",ok
+S253,11,756.0,4.5,"Close-up, beans falling",,retake
+S254,11,760.5,4.0,Mira pours a rosetta,,cut
+S255,11,764.5,3.5,Snow on the step,,ok
+S256,11,768.0,3.0,"Wide, the whole counter",,retake
+S257,11,771.0,2.5,"Cup on the saucer, slow push",,cut
+S258,11,773.5,2.0,The sign at dusk,,ok
+S259,11,775.5,1.5,Steam by the window,,retake
+S260,11,777.0,4.5,"Close-up, beans falling",,cut
+S261,11,781.5,4.0,Mira pours a rosetta,"Mira says ""good morning"" to camera",ok
+S262,11,785.5,3.5,Snow on the step,,retake
+S263,11,789.0,3.0,"Wide, the whole counter",,cut
+S264,11,792.0,2.5,"Cup on the saucer, slow push",,ok
+S265,11,794.5,2.0,The sign at dusk,,retake
+S266,11,796.5,1.5,Steam by the window,,cut
+S267,11,798.0,4.5,"Close-up, beans falling",,ok
+S268,11,802.5,4.0,Mira pours a rosetta,,retake
+S269,11,806.5,3.5,Snow on the step,,cut
+S270,11,810.0,3.0,"Wide, the whole counter","Mira says ""good morning"" to camera",ok
+S271,11,813.0,2.5,"Cup on the saucer, slow push",,retake
+S272,11,815.5,2.0,The sign at dusk,,cut
+S273,11,817.5,1.5,Steam by the window,,ok
+S274,11,819.0,4.5,"Close-up, beans falling",,retake
+S275,11,823.5,4.0,Mira pours a rosetta,,cut
+S276,12,827.5,3.5,Snow on the step,,ok
+S277,12,831.0,3.0,"Wide, the whole counter",,retake
+S278,12,834.0,2.5,"Cup on the saucer, slow push",,cut
+S279,12,836.5,2.0,The sign at dusk,"Mira says ""good morning"" to camera",ok
+S280,12,838.5,1.5,Steam by the window,,retake
+S281,12,840.0,4.5,"Close-up, beans falling",,cut
+S282,12,844.5,4.0,Mira pours a rosetta,,ok
+S283,12,848.5,3.5,Snow on the step,,retake
+S284,12,852.0,3.0,"Wide, the whole counter",,cut
+S285,12,855.0,2.5,"Cup on the saucer, slow push",,ok
+S286,12,857.5,2.0,The sign at dusk,,retake
+S287,12,859.5,1.5,Steam by the window,,cut
+S288,12,861.0,4.5,"Close-up, beans falling","Mira says ""good morning"" to camera",ok
+S289,12,865.5,4.0,Mira pours a rosetta,,retake
+S290,12,869.5,3.5,Snow on the step,,cut
+S291,12,873.0,3.0,"Wide, the whole counter",,ok
+S292,12,876.0,2.5,"Cup on the saucer, slow push",,retake
+S293,12,878.5,2.0,The sign at dusk,,cut
+S294,12,880.5,1.5,Steam by the window,,ok
+S295,12,882.0,4.5,"Close-up, beans falling",,retake
+S296,12,886.5,4.0,Mira pours a rosetta,,cut
+S297,12,890.5,3.5,Snow on the step,"Mira says ""good morning"" to camera",ok
+S298,12,894.0,3.0,"Wide, the whole counter",,retake
+S299,12,897.0,2.5,"Cup on the saucer, slow push",,cut
+S300,12,899.5,2.0,The sign at dusk,,ok

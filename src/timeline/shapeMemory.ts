@@ -5,7 +5,7 @@
 //
 // Phase 3c: the memory an export is expected to need, from the project's shape (DESIGN 5). Pure and fail-soft. It stands in only where this PC has
 // no measurement of the shape (the plan's `unmeasured` branch) and is never below one that was passed in. Units are MiB, the peak resident
-// set of the export's processes, the figure the native watcher's cap is about (exportPlan.ts `CEILING_CAP_BYTES`).
+// set of the export's processes, the figure the plan's ceiling is about (exportPlan.ts `CEILING_CAP_BYTES`).
 //
 // The structure follows what holds memory in an export, so the rung and the engine act through the code's own rules (`decoderThreads` and
 // `RUNG_THREAD_CAPS`, the ONE thread policy) and not through a copy of them: x264's look-ahead and one frame per encoder thread at the composite's
