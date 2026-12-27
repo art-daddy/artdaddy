@@ -1458,12 +1458,14 @@ async function wavOnDisk(ctx: ClientToolContext, wav: string): Promise<boolean> 
  *
  *  `onFileClock`: audio that begins later in the file than the window does is preceded by silence, as the export hears
  *  it. Without it every word of the window would be early by the gap, and two parts of one file would say some words
- *  twice where they meet. */
+ *  twice where they meet.
+ *
+ *  `fromStart`: `src` is read from its start and the window is taken from what is decoded, without a seek. */
 async function extractWav(
   ctx: ClientToolContext,
   src: string,
   wav: string,
-  span?: { start: number; end: number | null; onFileClock?: boolean },
+  span?: { start: number; end: number | null; onFileClock?: boolean; fromStart?: boolean },
 ): Promise<string> {
   if (await wavOnDisk(ctx, wav)) return wav;
   return once(`wav\u0000${wav}`, async () => {
@@ -1471,6 +1473,7 @@ async function extractWav(
     const seek: string[] = [];
     if (span && span.start > 0) seek.push("-ss", span.start.toFixed(3));
     if (span && span.end !== null) seek.push("-to", span.end.toFixed(3));
+    const input = span?.fromStart ? ["-i", src, ...seek] : [...seek, "-i", src];
     const conv = await ctx.runner.run(
       "ffmpeg",
       [
@@ -1478,9 +1481,7 @@ async function extractWav(
         "-hide_banner",
         "-loglevel",
         "error",
-        ...seek,
-        "-i",
-        src,
+        ...input,
         ...(span?.onFileClock ? ["-af", "aresample=first_pts=0"] : []),
         "-ar",
         "16000",
@@ -1725,8 +1726,8 @@ function answersIn(data: WhisperCppJson, lang: string): boolean {
 /** The transcript {@link runWhisper} would return for this request, WITHOUT running anything:
  *  this window's own, or the whole file's (which answers every window), or null. For a request that names a language,
  *  one made with the language detected answers too, when the engine heard that language ({@link readKeys}). So do
- *  stretches of the file that hold all of the request together ({@link planParts}): a clip trimmed after its words were
- *  made keeps them. */
+ *  stretches of the file that hold all of the request together ({@link planParts}): a clip cut down after its words were
+ *  made keeps them while what is left of it may still decide their language ({@link nextPart}). */
 export async function peekTranscript(
   ctx: ClientToolContext,
   src: string,
@@ -1850,7 +1851,15 @@ async function planParts(
   for (;;) {
     const kept = (await keptFor(ctx, keys)).filter((r) => !gone.has(r.key));
     const heard = new Set([...met, ...kept.map(partName)]);
-    const plan = nextPart({ kept, from, to, length, partMs, tried: heard });
+    const plan = nextPart({
+      kept,
+      from,
+      to,
+      length,
+      partMs,
+      tried: heard,
+      detect: keys.lang === "auto",
+    });
     if (plan.hear) {
       if (plan.hear.asAsked || !(await listKept(ctx, keys, plan.hear)))
         return { words: null, hear: plan.hear, kept };
@@ -2390,7 +2399,7 @@ async function runWhisperOnce(
     (part && win.key !== "" && out ? partKey(out, partTold) : out) ?? scratchBase,
     filterOn,
   );
-  const run = async (): Promise<ParsedTranscript> => {
+  const hear = async (fullWav: string): Promise<ParsedTranscript> => {
     // A run that ended after the look above and before this one was registered has kept its words by now.
     const meanwhile = await firstCached(ctx, readKeys(keys, part));
     if (meanwhile) return parseWhisperCpp(meanwhile);
@@ -2429,19 +2438,31 @@ async function runWhisperOnce(
     // clock, which the extract does not have, so that it may be joined to others where the filter says it pauses; so is a
     // window of a file with no extract while files are heard in parts.
     const audioOf = identity ?? src;
-    const fullWav = await wavPathFor(ctx, audioOf);
-    const onFileClock =
+    let onFileClock =
       win.key !== "" &&
       (part !== undefined ||
         (filterOn && exportFlag("speech_in_parts") && !(await wavOnDisk(ctx, fullWav))));
-    const winWav =
+    let winWav =
       win.key === ""
         ? null
         : await wavPathFor(ctx, audioOf, onFileClock ? `${win.key}|file` : win.key);
+    // The whole file's extract may have been published while the window's own path was prepared: a window that is not a
+    // part is then cut from it after all.
+    if (onFileClock && part === undefined && (await wavOnDisk(ctx, fullWav))) {
+      onFileClock = false;
+      winWav = await wavPathFor(ctx, audioOf, win.key);
+    }
     const { start, end } = win;
-    const wavs = winWav ? [fullWav, winWav] : [fullWav];
-    return holdingWavs(ctx.store, wavs, async () => {
-      const wav =
+    // A window cut from the source holds no audio where the file can only be read from its start (a broken index: ffmpeg
+    // seeks past what there is and ends as if all were well), or where its audio begins after the window ends. Read from
+    // its start on the file's own clock, the source gives the words of the one and silence for the other: the whole
+    // file's extract lacks that clock, and would put later words there. It is cut into a file of its own, so no run that
+    // shares the window's path sees it change.
+    const readWav = winWav && !part && start > 0 ? winWav.replace(/\.wav$/i, ".read.wav") : null;
+    // What the launch reads and removes; that second file joins it only when it is used.
+    const wavs = [fullWav, winWav].filter((w): w is string => w !== null);
+    return holdingWavs(ctx.store, readWav === null ? wavs : [...wavs, readWav], async () => {
+      let wav =
         winWav === null
           ? await extractWav(ctx, src, fullWav)
           : await extractWav(
@@ -2453,6 +2474,12 @@ async function runWhisperOnce(
       // Cut from another file than the one the part was planned for, it must not be heard as that one.
       if (part && (await ctx.store.fileIdentity(src, ctx.libraryRow?.(src))) !== part.identity)
         throw new FileReplaced();
+      if (readWav !== null && (await holdsNothing(ctx, wav))) {
+        const span = { start, end, onFileClock: true, fromStart: true };
+        wav = await extractWav(ctx, src, readWav, span);
+        onFileClock = false; // its words are filed as those of any window that is not a part
+        wavs.push(readWav);
+      }
       if (part && win.key !== "" && (await holdsNothing(ctx, wav))) {
         // Past the end of the file's audio, when the length it was given is wrong; or a file that can only be read from
         // its start. The audio a run over the whole file would hear says which.
@@ -2569,6 +2596,12 @@ async function runWhisperOnce(
       }
     });
   };
+  const run = async (): Promise<ParsedTranscript> => {
+    // Held before anything looks for it or waits: the run that made it lets it go only after its words are kept, so from
+    // here on they are found, or the extract stays for this run to cut.
+    const fullWav = await wavPathFor(ctx, identity ?? src);
+    return holdingWavs(ctx.store, [fullWav], () => hear(fullWav));
+  };
   if (joined) return run();
   try {
     return await riding(ctx.wordsHold, joinKey, run);
@@ -2606,10 +2639,11 @@ async function wavSeconds(ctx: ClientToolContext, wav: string): Promise<number |
 /** Less audio than this says nothing. */
 const NO_AUDIO_S = 0.25;
 
-/** Whether the extract `wav` has no audio in it to speak of; false when its size cannot be read. */
+/** Whether the extract `wav` has no audio in it to speak of; false when its size cannot be read, or when it is shorter
+ *  than a WAV's header, which ffmpeg writes even over no audio. */
 async function holdsNothing(ctx: ClientToolContext, wav: string): Promise<boolean> {
   const bytes = await ctx.store.byteSize(wav).catch(() => null);
-  return typeof bytes === "number" && (bytes - 44) / 32_000 < NO_AUDIO_S;
+  return typeof bytes === "number" && bytes >= 44 && (bytes - 44) / 32_000 < NO_AUDIO_S;
 }
 
 /** Keep that there is nothing more to hear from where this window starts: the file's audio has ended there. */
@@ -3220,6 +3254,10 @@ async function engineFor(
     const heard: Array<{ speech: unknown; record: SpeechRecord } | null> = [];
     for (const m of items) heard.push(await filterOutput(ctx.store, m));
     if (heard.every((h) => h === null)) {
+      // An engine writes nothing for audio that is not there (a window past the end of the file's audio), which says
+      // nothing of its patch.
+      const inputs = items.map((_, i) => nthFile(decoding, i) ?? "");
+      if ((await Promise.all(inputs.map((w) => holdsNothing(ctx, w)))).every(Boolean)) return null;
       engineUnpatched = true;
       reportVoiceFilter("engine_unpatched");
       return null;
