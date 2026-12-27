@@ -3941,6 +3941,34 @@ describe("the record of an export is finished once, whatever happened in between
     expect(isDestinationReserved(DEST)).toBe(false);
   });
 
+  // A "Save somewhere else" copy of a kept film carries `copyOf: "kept:<the film's job>"`, which is no library file.
+  it("a kept film's copy the library refused at first is registered by the next look, never given its own kept: id", async () => {
+    const t = await setup();
+    const source = `${DIR}/.kept-film.partial`;
+    await t.fs.writeTextFile(source, "a whole video");
+    const id = await (
+      await openProjectJobs(t.store)
+    ).begin({ kind: "export", tool: "export", label: "kept copy", session: t.jobs.launch });
+    await t.jobs.delivery!.prepare(id, DIR, `${DEST}.copy.partial`, DEST, {
+      kind: "copy",
+      path: source,
+      media_ref: "kept:film-1",
+    });
+    const library = await import("../tools/import");
+    vi.spyOn(library, "registerLibraryClip").mockRejectedValueOnce(new Error("project closed"));
+    pageCrashes(t.jobs);
+    expect(await adoptExports({ contextFor: t.nextPage })).toBe(1);
+    await whenExportEnds(id);
+    await whenExportsSettle();
+    expect(await openRecords(t.jobs)).toEqual([id]);
+
+    await look(t);
+    const row = listExportRecords().find((record) => record.job_id === id)!;
+    expect(row).toMatchObject({ state: "done" });
+    expect((await t.store.listClips()).map((clip) => clip.id)).toContain(row.mediaRef);
+    expect(await openRecords(t.jobs)).toEqual([]);
+  });
+
   /** An earlier launch of the app ended with a finished film that nobody saved and a record that does not say anybody was told of it. */
   async function filmUnsaved(t: Setup, state: "verified" | "publishing" | "prepared") {
     const id: string = (await t.exportNow()).job_id;

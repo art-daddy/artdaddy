@@ -4392,7 +4392,7 @@ async function closeTold(
       if (told && ledger) {
         await ledger.settle(v.id, { status: "done" });
         const mediaRef =
-          m.copyOf ??
+          (keptJobOf(m.copyOf) ? undefined : m.copyOf) ??
           (await registerExportInLibrary(
             store,
             { jobId: v.id, filename, destPath },
