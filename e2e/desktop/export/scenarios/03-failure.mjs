@@ -102,9 +102,10 @@ export const scenarios = [
       );
       await t.sleep(1500);
       t.check("the old file is untouched", (await sha256(file)) === oldHash);
+      // The kept video waits for the next try as the one hidden partial beside the destination.
       t.check(
-        "no partial is left beside it",
-        partialsIn(out).length === 0,
+        "the made video is kept beside it",
+        partialsIn(out).length === 1,
         partialsIn(out).join(", "),
       );
 
