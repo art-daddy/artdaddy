@@ -609,9 +609,9 @@ describe("a clip's own transcript, beside what parts hear", () => {
         },
       };
       let wavPaths = 0;
-      const clipStore: typeof store = {
+      const clipStore = {
         ...store,
-        prepareWork: async (rel) => {
+        prepareWork: async (rel: string) => {
           // The second WAV path the clip asks for is its own: the whole file's extract lands before it is answered.
           if (rel.endsWith(".wav") && ++wavPaths === 2) {
             publish.open();
@@ -628,7 +628,7 @@ describe("a clip's own transcript, beside what parts hear", () => {
         ]);
         const window = { start: 50, end: 80 };
         const clip = await transcribeSpan(
-          r.ctx({ runner: noSeek, store: clipStore }),
+          r.ctx({ runner: noSeek, store: clipStore as typeof store }),
           src,
           window,
         );
