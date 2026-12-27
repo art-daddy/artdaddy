@@ -1,8 +1,8 @@
 // Dev-only browser probe for a LOST graphics context (e2e/ui/lostContext.spec.ts).
 //
 // Runs the preview itself (previewRuntime.ts) on one stage that has everything it puts on the graphics chip: a photo,
-// an animated still, a tone curve, a layer that reads what is below it, a title, a video, and a video that has only its
-// poster. Then it takes the context away, truly (WEBGL_lose_context), and gives it back. The page says what the preview
+// an animated still, a tone curve, a blended layer, a title, a video, and a video that has only its poster. Then it
+// takes the context away, truly (WEBGL_lose_context), and gives it back. The page says what the preview
 // said meanwhile and which colours were on the stage; whether that is right is the spec's to say.
 //
 // Loaded twice: by the page, and as the worker the page starts, because the app draws in one.
@@ -45,7 +45,7 @@ const TILES: LostTile[] = [
   { name: "photo", at: middle(0, 0), want: [200, 60, 40], within: 3 },
   { name: "animated still", at: middle(1, 0), want: [40, 170, 90], within: 3 },
   { name: "tone curve", at: middle(2, 0), want: [217, 217, 217], within: 4 }, // 153 without it
-  { name: "overlay", at: middle(3, 0), want: [194, 194, 194], within: 3 }, // 153 over 179
+  { name: "multiply", at: middle(3, 0), want: [107, 107, 107], within: 3 }, // 153 over 179
   { name: "title", at: [150, 128], want: [30, 60, 200], within: 3 }, // its box, above the letters
   { name: "film", at: middle(2, 1), want: [200, 8, 28], within: 40 },
   { name: "poster", at: middle(3, 1), want: [160, 90, 200], within: 3 },
@@ -90,7 +90,7 @@ async function stage(): Promise<PreviewRenderMsg> {
       },
     }),
     clip("image", "lighter", middle(3, 0)),
-    clip("image", "light", middle(3, 0), { id: "over", blend: "overlay" }),
+    clip("image", "light", middle(3, 0), { id: "over", blend: "multiply" }),
     clip("video", "film", middle(2, 1)),
     clip("video", "uncopied", middle(3, 1)),
     {
