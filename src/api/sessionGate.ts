@@ -11,6 +11,10 @@
 // two checks, and never a token. Every other `fetch` of the app is listed, with why it carries no account, in
 // sendBoundary.test.ts.
 //
+// One question leaves before that yes: whether this build may go on, asked beside a sign-in so that both answers are
+// waited for at once. It is free and uploads nothing, it goes only while the check of that very sign-in is out
+// (`buildCheckFetch`), and its answer is used only once the server has said yes (src/update/compatibility.ts).
+//
 // Whose a request is, is settled when it is ACCEPTED: at the send button, at the approval, when an agent app's call
 // arrives. Where work waits on the way (for a project to open, for an answer of the person), what was written down then
 // goes along with it (`Work`), and nothing further down asks again who is signed in.
@@ -55,6 +59,8 @@ let confirmed: Confirmation | null = null;
 const accounts = new Map<number, string | null>();
 const waiters = new Set<Waiter>();
 const confirmedListeners = new Set<() => void>();
+/** The sessions the server is being asked about right now (verifyAccess, ./auth.ts). */
+const checksOut = new Set<Work>();
 let stopWatching: (() => void) | null = null;
 let askForCheck: () => boolean = () => true;
 
@@ -185,6 +191,33 @@ export function transferFetch(url: string, init: RequestInit = {}): Promise<Resp
         ? heldBack(workOf(init))
         : null;
   return sendUnless(error, url, init);
+}
+
+/** The server is being asked about the session of `work` until the returned function is called (verifyAccess,
+ *  ./auth.ts). */
+export function checkingSession(work: Work): () => void {
+  checksOut.add(work);
+  return () => {
+    checksOut.delete(work);
+  };
+}
+
+/** True while the server's check of exactly this sign-in is out and has not said yes. */
+function beingChecked(work: Work | undefined): boolean {
+  if (!work || isSomeoneElses(work) || confirmation()) return false;
+  return [...checksOut].some((c) => c.server === work.server && c.epoch === work.epoch);
+}
+
+/** `fetch` for the question beside a sign-in: whether this build may go on (src/update/compatibility.ts). While the
+ *  check of its own sign-in is out it goes before the yes, to that one path of the app's server and with a token; at
+ *  any other time, and for anything else, it is `accountFetch`. */
+export function buildCheckFetch(url: string, init: RequestInit = {}): Promise<Response> {
+  const early =
+    holding &&
+    url === `${apiBase()}/client/compatibility` &&
+    tokenOn(init) !== null &&
+    beingChecked(workOf(init));
+  return early ? fetch(url, init) : accountFetch(url, init);
 }
 
 /** The server said yes to the session asked about (verifyAccess, ./auth.ts). A yes about a session that is no longer the
@@ -320,6 +353,7 @@ export const __testing = {
     stopWatching = null;
     confirmed = null;
     accounts.clear();
+    checksOut.clear();
     holding = false;
   },
 };

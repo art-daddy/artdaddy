@@ -4,6 +4,7 @@
 // fs plugin in production, a mock/Node fs in tests. Ports the Python
 // `_resolve_media_ref` + `Library.resolve` logic (src/akaru).
 
+import { rememberPrivateNames } from "../api/privateText";
 import { type AppCache, appCacheFor, lighterCacheFor } from "./appCache";
 import { currentProjectSession } from "./coordinator";
 import { workRoot } from "./workFolder";
@@ -51,6 +52,10 @@ export interface FsLike {
   readHead?(path: string, maxBytes: number): Promise<Uint8Array>;
   /** `maxBytes` from `offset` on: short or empty past the end. Optional (desktop + e2e). */
   readRange?(path: string, offset: number, maxBytes: number): Promise<Uint8Array>;
+  /** The file system's record of a file (its size, its write and change times and which file it is) as one
+   *  string, without reading the file: a rewrite that puts the size and write time back still changes it.
+   *  Rejects where the file system keeps no change time. Optional (desktop + e2e). */
+  fileRecord?(path: string): Promise<string>;
   /** Size and file-vs-directory WITHOUT opening the file. Optional (desktop only).
    *  The cheap answer to both "how big is this?" and "is this a folder?" — asking either
    *  question by reading the file is what took a 16 GB machine down. `mtimeMs` is when the file
@@ -128,6 +133,12 @@ export interface LibraryClip {
    *  (imported by reference, not copied in). */
   external?: boolean;
   [k: string]: unknown;
+}
+
+/** The library's file names, so a report can take one out of an error's words (api/privateText.ts). */
+function rememberNames(clips: LibraryClip[]): LibraryClip[] {
+  rememberPrivateNames(clips.flatMap((c) => [c?.filename, c?.path]));
+  return clips;
 }
 
 function normSep(p: string): string {
@@ -491,7 +502,7 @@ export class ProjectStoreAccess {
     try {
       if (!(await this.fs.exists(p))) return [];
       const data = JSON.parse(await this.fs.readTextFile(p)) as { clips?: LibraryClip[] };
-      return Array.isArray(data.clips) ? data.clips : [];
+      return Array.isArray(data.clips) ? rememberNames(data.clips) : [];
     } catch {
       return [];
     }
@@ -517,7 +528,7 @@ export class ProjectStoreAccess {
       throw new Error(`${p} is not a library`);
     if (data.clips == null) return [];
     if (!Array.isArray(data.clips)) throw new Error(`${p} lists no clips`);
-    return data.clips as LibraryClip[];
+    return rememberNames(data.clips as LibraryClip[]);
   }
 
   /**
@@ -865,6 +876,12 @@ export class ProjectStoreAccess {
     if (!st || st.isDirectory) return null;
     const t = st.mtimeMs;
     return { size: st.size, mtimeMs: typeof t === "number" && Number.isFinite(t) ? t : null };
+  }
+
+  /** The file system's record of a file (FsLike.fileRecord), or null where there is none to be had. */
+  async fileRecord(path: string): Promise<string | null> {
+    if (!this.fs.fileRecord) return null;
+    return this.fs.fileRecord(path).catch(() => null);
   }
 
   /** One look at `path` that tells "nothing is there" (the file system said NotFound) from a look it refused; null

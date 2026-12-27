@@ -162,6 +162,16 @@ describe("app_error", () => {
     const [ev] = await sent();
     expect(String(ev.reason)).toHaveLength(300);
   });
+
+  // art-daddy/backlog#1115. The second path crosses the bound: names are taken out before the cut.
+  it("carries no file or folder name of the person's", async () => {
+    reportAppError(
+      `error: could not open C:\\Users\\Zq Jones\\a.mp4: Permission denied. ${"x".repeat(210)} /Users/zq/Zq holiday/Zq.mov`,
+    );
+    const [ev] = await sent();
+    expect(String(ev.reason)).not.toMatch(/zq/i);
+    expect(String(ev.reason)).toContain("could not open [file].mp4: Permission denied");
+  });
 });
 
 describe("attribution", () => {

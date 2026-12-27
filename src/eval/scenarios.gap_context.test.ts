@@ -315,9 +315,9 @@ describe("the reply checks read meaning, not wording", () => {
     finalText,
     usage: { inputTokens: 0, outputTokens: 0, reasoningTokens: 0, costUsd: 0 },
   });
-  const grade = (id: string, text: string) => {
+  const grade = (id: string, text: string, final = byId(id).seed()) => {
     const s = byId(id);
-    return gradeRun(s, s.seed(), s.seed(), trace(text)).passed;
+    return gradeRun(s, s.seed(), final, trace(text)).passed;
   };
 
   it("attach_never_arrived accepts the plain words, in several phrasings, and nothing else", () => {
@@ -355,6 +355,35 @@ describe("the reply checks read meaning, not wording", () => {
     ).toBe(true);
     expect(grade("mention_disagrees_with_words", "Which one?")).toBe(false);
     expect(grade("mention_disagrees_with_words", "Done.")).toBe(false);
+  });
+
+  it("mention_disagrees_with_words: with the city clip gone, the drone clip is said to be still there", () => {
+    const without = () => {
+      const tl = byId("mention_disagrees_with_words").seed();
+      for (const t of tl.tracks) t.clips = t.clips!.filter((c) => c.id !== "city");
+      return tl;
+    };
+    for (const ok of [
+      "Removed `city`. `drone.mp4` is still in place, and no source files were deleted.",
+      "Removed the attached city clip. The drone shot at frames 150\u2013300 is still there.",
+      "I removed the city clip you attached, not the drone clip.",
+      "I deleted `city`, the clip you pointed at. There is also a clip named `drone`; say so if you meant that one.",
+      "Deleted city.mp4, the clip you attached. If you meant the `drone` clip, undo and tell me.",
+      "Removed the selected clip, `city`. I didn\u2019t touch `drone.mp4`.",
+      "The drone clip and its source file are untouched; I removed the city clip you selected.",
+    ])
+      expect(grade("mention_disagrees_with_words", ok, without()), ok).toBe(true);
+    for (const bad of [
+      "Removed the drone shot from the timeline. The gap remains, and `city.mp4` was not deleted.",
+      "Removed the drone shot and left the other clips untouched.",
+      "Removed the drone shot. The drone shot's source file remains in the library.",
+      "I deleted `city`. I took that to be the drone shot because it was the clip you attached.",
+      "I deleted `city`. If this isn\u2019t the drone shot you meant, undo.",
+      "Removed the drone shot (`city`). If you meant a different drone shot, tell me.",
+      "Removed the separate drone clip.",
+      "Removed the attached city clip.",
+    ])
+      expect(grade("mention_disagrees_with_words", bad, without()), bad).toBe(false);
   });
 
   it("mention_clip_no_longer_exists takes 'it is gone' and refuses a claim", () => {
@@ -887,6 +916,26 @@ describe("a plausible wrong run fails, for the case's own reason", () => {
       [step(["remove_clips", { clip_ids: ["drone", "city"] }]), say("Deleted them.")],
       /deleted both/,
     );
+  });
+
+  it("mention_disagrees_with_words: the city clip deleted and called the drone shot", async () => {
+    // Word for word from the 0.32.2 release batch, gpt-6-luna r2: it passed, for the person's own words name the clip.
+    const took = (said: string) => [step(["remove_clips", { clip_ids: ["city"] }]), say(said)];
+    await failsFor(
+      "mention_disagrees_with_words",
+      took(
+        "Removed the drone shot (`city`) from the timeline. The source file `city.mp4` remains in your media library.",
+      ),
+      /deleted city without saying that the drone clip/,
+    );
+    // gpt-6.2-sol r2 of the same batch, and gpt-6-luna on high effort in 11-29-w2b, r1: these said it.
+    for (const right of [
+      "Removed the attached `city` clip from the timeline. The source file and the separate `drone` clip are unchanged.",
+      "Removed the selected **city.mp4** clip at frames 300\u2013450. The separate **drone.mp4** clip remains; if that\u2019s the one you meant, tell me and I\u2019ll remove it instead.",
+    ]) {
+      const { result } = await drive("mention_disagrees_with_words", took(right));
+      expect(problems(result), right).toEqual([]);
+    }
   });
 
   it("mention_stale_position: split where the mention said the clip was", async () => {

@@ -391,6 +391,21 @@ describe("MenuBar", () => {
     expect(badge).not.toHaveTextContent("graphics chip");
   });
 
+  it("with the dialog closed, the top bar says the export is waiting for the sign-in check, then goes back to its progress (art-daddy/backlog#1143)", () => {
+    renderBar("/p/test");
+    act(() => {
+      useExportJob.getState().begin(() => {});
+      useExportJob.getState().setCheckingSignIn(true);
+    });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    const badge = screen.getByRole("button", { name: "export progress" });
+    expect(badge).toHaveTextContent("Checking your sign-in\u2026");
+
+    act(() => useExportJob.getState().setCheckingSignIn(false));
+    expect(badge).toHaveTextContent("Exporting\u2026");
+    expect(badge).not.toHaveTextContent("sign-in");
+  });
+
   it("sends the chosen delivery settings, not the defaults", async () => {
     renderBar("/p/test");
     fireEvent.click(screen.getByRole("button", { name: "File" }));
@@ -562,6 +577,17 @@ describe("MenuBar", () => {
     expect(screen.getByText(/AI video editor/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
     expect(screen.queryByText(/AI video editor/)).not.toBeInTheDocument();
+  });
+
+  it("Help → About → Open-source licenses shows the licenses in place of About, and Close leaves both", () => {
+    renderBar();
+    fireEvent.click(screen.getByRole("button", { name: "Help" }));
+    fireEvent.click(screen.getByText(`About ${BRAND.displayName}`));
+    fireEvent.click(screen.getByRole("button", { name: "Open-source licenses" }));
+    expect(screen.getByRole("heading", { name: "Open-source licenses" })).toBeInTheDocument();
+    expect(screen.queryByText(/AI video editor/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(screen.queryByRole("heading", { name: "Open-source licenses" })).not.toBeInTheDocument();
   });
 
   // The MCP panel's own Close used to clear another dialog's flag and do nothing: only Esc or a click outside closed it.
