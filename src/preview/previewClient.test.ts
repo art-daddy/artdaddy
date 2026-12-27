@@ -358,6 +358,19 @@ describe("createPreviewClient", () => {
     expect(onStalled).toHaveBeenLastCalledWith(false);
   });
 
+  it("reports a picture drawn only while the worker names none missing", () => {
+    const worker = new FakeWorker();
+    const onDrawn = vi.fn();
+    const canvas = { transferControlToOffscreen: () => ({}) } as unknown as HTMLCanvasElement;
+    createPreviewClient(canvas, { createWorker: () => worker as unknown as Worker, onDrawn });
+    worker.emit({ type: "rendered", time: 1 });
+    worker.emit({ type: "stalled", stalled: true });
+    worker.emit({ type: "rendered", time: 2 });
+    worker.emit({ type: "stalled", stalled: false });
+    worker.emit({ type: "rendered", time: 3 });
+    expect(onDrawn.mock.calls).toEqual([[1], [3]]);
+  });
+
   it("does not mistake a stall for a render failure", () => {
     const { worker, onError } = setup();
     worker.emit({ type: "stalled", stalled: true });

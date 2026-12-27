@@ -169,9 +169,9 @@ export default function StagePanel({ projectId }: { projectId: string }) {
   useEffect(() => {
     if (showRendered || !playing || duration <= 0) return;
     const audio = audioRef.current;
-    const gate = stallRef.current;
-    gate?.reset();
+    const gate = stallRef.current!;
     let expected = useEditor.getState().playhead;
+    gate.reset(expected);
     audio?.play(expected);
     let raf = 0;
     let last = 0;
@@ -180,22 +180,22 @@ export default function StagePanel({ projectId }: { projectId: string }) {
       const cur = useEditor.getState().playhead;
       const dt = last ? ts - last : 0;
       last = ts;
-      const hold = gate?.hold(dt) ?? false;
+      // Moved from elsewhere (a scrub, an arrow key), however little: the sound goes there too, and the picture there
+      // is waited for as after Play. First, or this tick would run on the grace of the picture left behind.
+      if (cur !== expected) {
+        expected = cur;
+        audio?.seek(cur);
+        gate.reset(cur);
+      }
+      const { runMs, hold } = gate.tick(dt);
       if (hold !== holding) {
         holding = hold;
         // Audio has its own clock, so it must wait too or it drifts ahead of the picture.
         if (hold) audio?.pause();
-        else {
-          audio?.play(cur);
-          expected = cur;
-        }
+        else audio?.play(cur);
       }
-      if (dt && !hold) {
-        if (Math.abs(cur - expected) > 0.12) {
-          audio?.seek(cur); // external scrub while playing
-          gate?.reset(); // and wait for the new picture as after Play
-        }
-        const next = cur + dt / 1000;
+      if (runMs > 0) {
+        const next = cur + runMs / 1000;
         if (next >= duration) {
           setPlayhead(duration);
           setPlaying(false);
@@ -329,6 +329,7 @@ export default function StagePanel({ projectId }: { projectId: string }) {
             time={playhead}
             zoom={zoom}
             onStalled={(s) => stallRef.current?.setStarved(s)}
+            onDrawn={(at) => stallRef.current?.drew(at, useEditor.getState().playhead)}
           >
             <StageOverlay cropMode={cropMode} />
             {offlineHere.length > 0 && (

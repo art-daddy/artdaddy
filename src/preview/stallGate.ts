@@ -11,56 +11,70 @@
 // poster/stale-frame behaviour rather than delaying playback.
 export const MAX_STALL_MS = 100;
 
-// Once the picture has kept up this long, a lateness up to this long is let pass: a hold stops
-// the sound and starts it again, which is heard, and a picture a few frames late is hardly seen
-// (art-daddy/backlog#1152). Just after Play or a jump it holds at once.
+// Once a picture has been drawn and has kept up this long, a short lateness is let pass instead: a hold stops the sound
+// and starts it again, which is heard, and a picture a few frames late is hardly seen (art-daddy/backlog#1152). What is
+// let pass is spent, and earned back one for one by keeping up, this much at most. Just after Play or a jump, and before
+// the preview has drawn its first picture, it holds at once.
 export const HICCUP_MS = 100;
 
 export class StallGate {
   private starved = false;
   private waitedMs = 0;
-  private lateMs = 0;
-  private keptUpMs = 0;
+  // Since Play or the last jump: where it started, whether a picture has been drawn, whether it has kept up long enough
+  // to let lateness pass, and how much may still pass.
+  private fromSec = 0;
+  private drawn = false;
+  private armed = false;
+  private graceMs = 0;
 
   constructor(
     private readonly ceilingMs: number = MAX_STALL_MS,
     private readonly hiccupMs: number = HICCUP_MS,
   ) {}
 
-  /** Latest word from the preview worker. Recovery resets the budget, so a later stall
+  /** Latest word from the preview worker. A change gives the hold a fresh budget, so a later stall
    *  gets its own full wait rather than inheriting an exhausted one. */
   setStarved(v: boolean): void {
     if (v === this.starved) return;
     this.starved = v;
     this.waitedMs = 0;
-    this.lateMs = 0;
   }
 
-  /** Whether the clock should HOLD this tick. Call exactly once per frame: it spends the
-   *  wait budget. */
-  hold(dtMs: number): boolean {
+  /** The worker drew every picture due at `atSec`; the playhead is now at `nowSec`. */
+  drew(atSec: number, nowSec: number): void {
+    // One from before the last Play or jump says nothing of the picture now.
+    if (atSec >= this.fromSec && atSec <= nowSec) this.drawn = true;
+  }
+
+  /** Call exactly once per display frame, `dtMs` long: how much of it the clock may run, and whether
+   *  it holds for the rest. */
+  tick(dtMs: number): { runMs: number; hold: boolean } {
     const dt = dtMs > 0 ? dtMs : 0;
     if (!this.starved) {
-      this.keptUpMs += dt;
-      return false;
+      if (this.drawn) {
+        this.graceMs = Math.min(this.hiccupMs, this.graceMs + dt);
+        this.armed ||= this.graceMs >= this.hiccupMs;
+      }
+      return { runMs: dt, hold: false };
     }
-    if (this.keptUpMs >= this.hiccupMs && this.lateMs < this.hiccupMs) {
-      this.lateMs += dt;
-      return false;
-    }
-    if (this.waitedMs >= this.ceilingMs) return false;
-    this.waitedMs += dt;
-    return true;
+    // Only the grace left runs, so a delayed tick goes no further than a late picture may.
+    const passed = this.armed ? Math.min(dt, this.graceMs) : 0;
+    const covered = this.armed && this.graceMs > 0 && passed === dt;
+    this.graceMs -= passed;
+    if (covered || this.waitedMs >= this.ceilingMs) return { runMs: dt, hold: false };
+    this.waitedMs += dt - passed;
+    return { runMs: passed, hold: true };
   }
 
-  /** A fresh press of play, or a jump while playing, gets a full wait budget from the first frame.
+  /** A press of Play, or a jump while playing, to `fromSec`: a full wait budget, and no grace until a
+   *  picture is drawn from there and keeps up.
    *
    *  Deliberately does NOT clear `starved`: the worker owns that and only reports EDGES, so
    *  a gate that assumed "not starved" here would sit through the exact case this exists for
    *  - play pressed while the decoder is still cold, with no further message coming. */
-  reset(): void {
-    this.waitedMs = 0;
-    this.lateMs = 0;
-    this.keptUpMs = 0;
+  reset(fromSec: number): void {
+    this.fromSec = fromSec;
+    this.drawn = this.armed = false;
+    this.waitedMs = this.graceMs = 0;
   }
 }

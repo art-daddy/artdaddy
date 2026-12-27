@@ -1,11 +1,18 @@
 // art-daddy/backlog#1152: the preview's sound dropped out for about 40 ms while playing. A picture frame a few
-// milliseconds late held the clock, which stopped the sound and started it again 30 ms later.
+// milliseconds late held the clock, which stopped the sound and started it again 30 ms later. A late picture is
+// let pass instead only once one has been drawn and kept up, only briefly, and never across a jump.
 import { act, render } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+/** What the page hears from the preview worker. */
+type Heard = { onStalled?: (stalled: boolean) => void; onDrawn?: (atSec: number) => void };
+
 const h = vi.hoisted(() => ({
   playhead: 0,
-  stalled: null as ((v: boolean) => void) | null,
+  client: null as Heard | null,
+  // A worker still starting up draws nothing and names nothing; one that draws reports each picture it draws.
+  draws: true,
+  starved: false,
   timeline: {
     canvas: { width: 1080, height: 1920, fps: 30 },
     tracks: [
@@ -18,12 +25,13 @@ const h = vi.hoisted(() => ({
   },
 }));
 
-vi.mock("./PreviewCanvas", () => ({
-  default: ({ onStalled }: { onStalled: (v: boolean) => void }) => {
-    h.stalled = onStalled;
-    return null;
+vi.mock("../preview/previewClient", () => ({
+  createPreviewClient: (_canvas: unknown, deps: Heard) => {
+    h.client = deps;
+    return { render() {}, setStore() {}, capture: async () => null, dispose() {} };
   },
 }));
+vi.mock("./StageOverlay", () => ({ default: () => null }));
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 vi.mock("../store/chat", () => ({ useChat: (sel: any) => sel({ session: null }) }));
 vi.mock("../store/projects", () => ({
@@ -56,28 +64,57 @@ import { previewAudio } from "../preview/audioEngine";
 
 let due: FrameRequestCallback[] = [];
 let now = 0;
+/** Where the sound engine was last told to play from, and when; null while it is paused. */
+let sound: { from: number; at: number } | null = null;
 
-/** `n` display frames, 16 ms apart. */
-function frames(n: number): void {
+const drawn = (): void => {
+  if (h.draws && !h.starved) act(() => h.client!.onDrawn?.(h.playhead));
+};
+
+/** `n` display frames, `ms` apart, the picture drawn after each while there is one. */
+function frames(n: number, ms = 16): void {
   for (let i = 0; i < n; i++) {
     const run = due;
     due = [];
-    now += 16;
+    now += ms;
     act(() => run.forEach((cb) => cb(now)));
+    drawn();
   }
 }
 
-/** Presses Play and lets the picture keep up for a while, then watches what the sound is asked to do. */
+/** The worker names a missing picture, or its arrival, which it draws. */
+function starve(v: boolean): void {
+  h.starved = v;
+  if (!v) h.draws = true;
+  act(() => h.client!.onStalled!(v));
+  drawn();
+}
+
+/** Presses Play and runs ten frames, then watches what the sound is asked to do. */
 function playing() {
   render(<StagePanel projectId="p1" />);
   const audio = previewAudio()!;
+  const play = vi.spyOn(audio, "play").mockImplementation((from) => {
+    sound = { from, at: now };
+  });
+  const pause = vi.spyOn(audio, "pause").mockImplementation(() => {
+    sound = null;
+  });
+  vi.spyOn(audio, "seek").mockImplementation((to) => {
+    if (sound) sound = { from: to, at: now };
+  });
   act(() => void window.dispatchEvent(new Event("artdaddy:toggle-play")));
   frames(10);
-  return { play: vi.spyOn(audio, "play"), pause: vi.spyOn(audio, "pause") };
+  play.mockClear();
+  pause.mockClear();
+  return { play, pause };
 }
 
 beforeEach(() => {
   h.playhead = 0;
+  h.draws = true;
+  h.starved = false;
+  sound = null;
   due = [];
   now = 1000;
   vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => due.push(cb));
@@ -89,9 +126,9 @@ describe("StagePanel: sound while the picture is late", () => {
   it("plays on through a picture a frame or two late", () => {
     const { play, pause } = playing();
     const before = h.playhead;
-    act(() => h.stalled!(true));
+    starve(true);
     frames(2);
-    act(() => h.stalled!(false));
+    starve(false);
     frames(1);
     expect(pause).not.toHaveBeenCalled();
     expect(play).not.toHaveBeenCalled();
@@ -100,20 +137,62 @@ describe("StagePanel: sound while the picture is late", () => {
 
   it("still waits, sound and all, for a picture that stays late", () => {
     const { play, pause } = playing();
-    act(() => h.stalled!(true));
+    starve(true);
     frames(10);
     expect(pause).toHaveBeenCalledTimes(1);
-    act(() => h.stalled!(false));
+    starve(false);
     frames(1);
     expect(play).toHaveBeenCalledTimes(1);
   });
 
-  it("waits at once for the new picture after a jump while playing", () => {
+  it("lets a delayed display tick run no further than a late picture is let pass", () => {
+    const { pause } = playing();
+    const before = h.playhead;
+    starve(true);
+    frames(1, 280);
+    expect(h.playhead - before).toBeLessThanOrEqual(0.1001);
+    expect(pause).toHaveBeenCalled();
+  });
+
+  it("waits for the new picture after a jump, on the very tick that sees the jump", () => {
+    const { pause } = playing();
+    h.playhead = 149 / 30; // the last frame, which the worker already says it lacks
+    starve(true);
+    frames(1, 40);
+    expect(h.playhead).toBe(149 / 30);
+    expect(pause).toHaveBeenCalled();
+  });
+
+  it("waits at once for the new picture when its lack is named after the jump", () => {
     const { pause } = playing();
     h.playhead = 4;
     frames(1);
-    act(() => h.stalled!(true));
+    starve(true);
     frames(1);
     expect(pause).toHaveBeenCalled();
+  });
+
+  it("keeps the sound with the picture through small steps back", () => {
+    h.playhead = 2;
+    playing();
+    for (let i = 0; i < 12; i++) {
+      h.playhead -= 1 / 30;
+      starve(true);
+      frames(2);
+      starve(false);
+      frames(1);
+    }
+    frames(10);
+    expect(Math.abs(sound!.from + (now - sound!.at) / 1000 - h.playhead)).toBeLessThanOrEqual(0.1);
+  });
+
+  it("waits at once for the first picture of a worker still starting up", () => {
+    h.draws = false;
+    playing();
+    frames(4);
+    const before = h.playhead;
+    starve(true);
+    frames(6);
+    expect(h.playhead).toBe(before);
   });
 });
