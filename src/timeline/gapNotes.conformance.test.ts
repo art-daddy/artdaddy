@@ -265,6 +265,72 @@ const CASES: Case[] = [
     says: [],
   },
   {
+    title: "a clip that leaves the main track while the next is pulled up: its black is new",
+    tracks: () => [
+      video("v1", 0, [clip("O", 0, 150), clip("K", 150, 300), clip("E", 450, 600)]),
+      video("v2", 1, []),
+    ],
+    call: [
+      "move_clips",
+      {
+        moves: [
+          { clip_id: "K", to_track: "v2", to_timeline_in: 450 },
+          { clip_id: "E", to_timeline_in: 300 },
+        ],
+      },
+    ],
+    says: [
+      "new gap on main track v1: frames 150-300 (150 frames of black, 5 s), between clip 'O' and clip 'E'",
+    ],
+  },
+  {
+    title: "the first clip leaves the main track while the next is pulled up",
+    tracks: () => [video("v1", 0, [clip("A", 0, 150), clip("C", 300, 450)]), video("v2", 1, [])],
+    call: [
+      "move_clips",
+      {
+        moves: [
+          { clip_id: "A", to_track: "v2", to_timeline_in: 300 },
+          { clip_id: "C", to_timeline_in: 150 },
+        ],
+      },
+    ],
+    says: [
+      "new gap on main track v1: frames 0-150 (150 frames of black, 5 s), between the start of the timeline and clip 'C'",
+    ],
+  },
+  {
+    title: "undo that brings a clip back to the main track names the black beside it",
+    tracks: () => [video("v1", 0, [clip("A", 0, 150), clip("C", 300, 450)]), video("v2", 1, [])],
+    first: [
+      [
+        "move_clips",
+        {
+          moves: [
+            { clip_id: "A", to_track: "v2", to_timeline_in: 300 },
+            { clip_id: "C", to_timeline_in: 150 },
+          ],
+        },
+      ],
+    ],
+    call: ["undo", {}],
+    says: [
+      "new gap on main track v1: frames 150-300 (150 frames of black, 5 s), between clip 'A' and clip 'C'",
+    ],
+  },
+  {
+    title: "a ripple delete before two gaps only slides them",
+    tracks: () => [video("v1", 0, [clip("O", 0, 100), clip("K", 200, 250), clip("G", 300, 400)])],
+    call: ["ripple_delete", { track_id: "v1", ranges: [{ start: 0, end: 100 }] }],
+    says: [],
+  },
+  {
+    title: "an insert before two gaps only slides them",
+    tracks: () => [video("v1", 0, [clip("O", 0, 100), clip("K", 150, 250), clip("G", 350, 450)])],
+    call: ["insert_clips", { at: 0, entries: [{ media_ref: "z.mp4", duration: 150 }] }],
+    says: [],
+  },
+  {
     title: "removing a clip between two others names both",
     tracks: touching,
     call: ["remove_clips", { clip_ids: ["G"] }],

@@ -71,7 +71,8 @@ export function pictureGaps(track: Track | undefined): Gap[] {
   return track ? gapsOn({ ...track, clips: picturesOn(track) }) : [];
 }
 
-/** A gap and the nearest clips around it that the edit kept: what tells one that moved from a new one. */
+/** A gap and the nearest clips around it that the edit kept on the timeline: what tells one that moved from a new one.
+ */
 interface SidedGap extends Gap {
   left: string | null;
   right: string | null;
@@ -91,10 +92,13 @@ function sided(gap: Gap, clips: Clip[], kept: Set<string>): SidedGap {
   return { ...gap, left: left ? String(left.id) : null, right: right ? String(right.id) : null };
 }
 
-/** The ids in both lists. */
-function keptIds(was: Clip[], now: Clip[]): Set<string> {
-  const there = new Set(now.map((c) => String(c.id)));
-  return new Set(was.map((c) => String(c.id)).filter((id) => there.has(id)));
+/** The clips on the timeline both before and after, on any track: one that moved to another track still tells the
+ *  black it left from the black beside it. */
+function keptIds(before: Timeline, after: Timeline): Set<string> {
+  const ids = (t: Timeline) =>
+    tracksOf(t).flatMap((track) => (track.clips ?? []).map((c) => String(c.id)));
+  const there = new Set(ids(after));
+  return new Set(ids(before).filter((id) => there.has(id)));
 }
 
 /** The pictures that play on the video tracks that draw: what is on screen. */
@@ -170,18 +174,19 @@ function inRate(gap: SidedGap, rescaled: number): OldGap {
   return { ...gap, start, end, unused: end - start };
 }
 
-/** What was not there before: first the stretches still in frames that were one go, then the old ones that moved. */
+/** What was not there before: neither an old stretch that moved nor one inside frames that were black. The moved ones
+ *  are matched first: black that stayed in an old gap's frames must not use up that gap's own slid copy. */
 function unmatched(found: SidedGap[], old: OldGap[]): SidedGap[] {
   return found
-    .filter((g) => {
-      const there = old.find((o) => g.start >= o.start && g.end <= o.end);
-      if (there) there.unused -= g.end - g.start;
-      return !there;
-    })
     .filter((g) => {
       const from = old.find((o) => o.unused >= g.end - g.start && sameSides(o, g));
       if (from) from.unused -= g.end - g.start;
       return !from;
+    })
+    .filter((g) => {
+      const there = old.find((o) => g.start >= o.start && g.end <= o.end);
+      if (there) there.unused -= g.end - g.start;
+      return !there;
     });
 }
 
@@ -237,15 +242,14 @@ export function newMainTrackGaps(before: Timeline, after: Timeline): string[] {
   // sound played over was black already. After it, to where the last picture or title starts: past that is the end.
   const seenNow = [...onScreen(after), ...titlesOnScreen(after)];
   const seenBefore = [...onScreen(before), ...titlesOnScreen(before)];
-  const stillSeen = keptIds(seenBefore, seenNow);
+  const kept = keptIds(before, after);
   const lastStart = Math.max(0, ...seenNow.map((c) => Number(c.timeline_in) || 0));
   const wasBlack = blackUpTo(onScreen(before), canvasDuration(before)).map((g) =>
-    inRate(sided(g, seenBefore, stillSeen), rescaled),
+    inRate(sided(g, seenBefore, kept), rescaled),
   );
-  const black = blackUpTo(onScreen(after), lastStart).map((g) => sided(g, seenNow, stillSeen));
+  const black = blackUpTo(onScreen(after), lastStart).map((g) => sided(g, seenNow, kept));
   const isNew = (g: Gap) => !wasBlack.some((o) => g.start >= o.start && g.end <= o.end);
 
-  const kept = keptIds(picturesOn(was), picturesOn(now));
   const old = was
     ? pictureGaps(was).map((g) => inRate(sided(g, picturesOn(was), kept), rescaled))
     : [];
