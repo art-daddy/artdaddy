@@ -445,6 +445,29 @@ describe("a saved session that cannot be renewed reports why", () => {
     expect(reportsFor("refresh")).toEqual([{ ok: false, reason: "timeout" }]);
   });
 
+  // An export waits on this renewal (art-daddy/backlog#1143), so headers that arrived do not end the 90 s allowance.
+  it("gives up, as out of time, on a reply whose body stalls after its headers", async () => {
+    vi.useFakeTimers();
+    stored();
+    // The real fetch ends a body still being read when its signal is aborted.
+    fetchMock.mockImplementation(async (_url: string, init?: RequestInit) => ({
+      ok: true,
+      status: 200,
+      json: () =>
+        new Promise((_, reject) =>
+          init?.signal?.addEventListener("abort", () =>
+            reject(new DOMException("aborted", "AbortError")),
+          ),
+        ),
+    }));
+    const desktop = await importFresh();
+    let result: unknown;
+    void desktop.refreshDesktopSession().then((r) => (result = r));
+    await vi.advanceTimersByTimeAsync(90_000);
+    expect(result).toEqual({ status: "unavailable", hasStoredSession: true });
+    expect(reportsFor("refresh")).toEqual([{ ok: false, reason: "timeout" }]);
+  });
+
   it("says the keychain would not answer, before any saved token was read", async () => {
     invoke.mockImplementation(async (command: string) => {
       if (command === "load_refresh_token") throw new Error("keychain unavailable");

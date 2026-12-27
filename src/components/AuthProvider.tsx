@@ -28,7 +28,7 @@ import { handleBillingLink } from "../billing/returnLink";
 import { identifyUser } from "../observability/sentry";
 import { platform } from "../platform";
 import { hostInfo } from "../platform/host";
-import { useAuth, isSignedOutGate, authBypassed } from "../store/auth";
+import { useAuth, isSignedOutGate, authBypassed, holdSignInCheck } from "../store/auth";
 import { useSignInNotice } from "../store/signInNotice";
 import { askBesideSignIn } from "../update/compatibility";
 import SignInScreen from "./SignInScreen";
@@ -102,15 +102,21 @@ export default function AuthProvider({ children }: { children: React.ReactNode }
   const gate = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const restoreDesktopSession = async (): Promise<void> => {
-      const result = await refreshDesktopSession();
-      if (result.status === "superseded") return;
-      if (result.hasStoredSession !== null) {
-        useAuth.getState().setStoredSession(result.hasStoredSession);
+      // The check of the sign-in is out from here: the renewal first, then verify(), which counts itself (useAuth.checksPending).
+      const checked = holdSignInCheck();
+      try {
+        const result = await refreshDesktopSession();
+        if (result.status === "superseded") return;
+        if (result.hasStoredSession !== null) {
+          useAuth.getState().setStoredSession(result.hasStoredSession);
+        }
+        if (result.status === "refreshed") void useAuth.getState().verify();
+        else if (result.status === "missing" || result.status === "invalid")
+          useAuth.getState().markLocked();
+        else useAuth.getState().markOffline();
+      } finally {
+        checked();
       }
-      if (result.status === "refreshed") void useAuth.getState().verify();
-      else if (result.status === "missing" || result.status === "invalid")
-        useAuth.getState().markLocked();
-      else useAuth.getState().markOffline();
     };
     // A REVOKED token still 401s a live call, and that must not force a fresh sign-in while the
     // 60-day refresh token is good — so try a silent refresh first and only lock if THAT fails.
@@ -228,6 +234,8 @@ export default function AuthProvider({ children }: { children: React.ReactNode }
       useAuth.getState().setStoredSession(true);
       useAuth.getState().markOffline();
     }, BOOT_PATIENCE_MS);
+    // Out from here until verify() counts itself: the status can say offline while the renewal is still on its way.
+    const checked = holdSignInCheck();
     void (async () => {
       let result = await refreshDesktopSession();
       if (cancelled) return;
@@ -252,6 +260,7 @@ export default function AuthProvider({ children }: { children: React.ReactNode }
       else if (result.status === "missing" || result.status === "invalid")
         useAuth.getState().markLocked();
       else checking = useAuth.getState().verify();
+      checked();
       identifyUser(getDesktopUserId(), getDesktopUserEmail()); // so an issue names a real person
       // Fired here rather than at startup: before the session restores there is nobody to
       // attribute the launch to, and an unattributed launch answers none of the questions
@@ -259,6 +268,7 @@ export default function AuthProvider({ children }: { children: React.ReactNode }
       if (getDesktopUserId()) reportLaunchOnce();
       await checking;
     })().finally(() => {
+      checked();
       clearTimeout(patience);
       if (!cancelled) attemptInFlight.current = false;
     });

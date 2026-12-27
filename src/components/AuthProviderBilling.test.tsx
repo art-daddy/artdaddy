@@ -29,7 +29,12 @@ vi.mock("../store/auth", async () => {
   const useAuth = (selector?: (s: ReturnType<typeof state>) => unknown) =>
     selector ? selector(state()) : state();
   useAuth.getState = state;
-  return { useAuth, isSignedOutGate: actual.isSignedOutGate, authBypassed: () => false };
+  return {
+    useAuth,
+    isSignedOutGate: actual.isSignedOutGate,
+    holdSignInCheck: () => () => undefined,
+    authBypassed: () => false,
+  };
 });
 vi.mock("../api/auth", () => ({
   setClerkTokenProvider: () => () => undefined,

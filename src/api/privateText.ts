@@ -1,7 +1,7 @@
-// Takes the person's file names, folders and user name out of text a report sends. The words that say
-// what failed, the codecs, the file endings and the error codes stay. One fault met on two PCs, with two
-// different files, gives the same text, so reports still group. When a name's edge cannot be told, words
-// are lost rather than a name kept.
+// Takes the person's file names, folders, user name and web logins out of text a report sends. The words
+// that say what failed, the codecs, the file endings and the error codes stay. One fault met on two PCs,
+// with two different files, gives the same text, so reports still group. When a name's edge cannot be
+// told, words are lost rather than a name kept.
 
 import { AUDIO_EXTS, IMAGE_EXTS, SUBTITLE_EXTS, VIDEO_EXTS } from "../media/formats";
 
@@ -183,6 +183,23 @@ function replaceKnownNames(line: string): string {
 /** Our server, and the app's own pages and commands: a path there is a route. */
 const OUR_HOST = /(?:^|\.)(?:artdaddy\.app|(?:tauri|ipc)\.localhost)(?::\d+)?$/i;
 
+/** A web address's login: all up to the last "@" before its path, a password with a raw "?" or "#"
+ *  included. Right after a server name, "?" or "#" begins a query or fragment instead. What holds "&"
+ *  or "=" past that "@" is the rest of a query, not a server, and goes too. */
+const LOGIN =
+  /(:(?:\\*\/){2})(?!(?:\[[^\]\s]*\]|[^\s/?#:@"<>]+)(?::\d+)?[?#])[^\s/"<>]*@(?:[\p{L}\p{N}_.%:[\]-]*[&=][^\s"<>]*)?/giu;
+const withoutLogins = (text: string) => text.replace(LOGIN, "$1");
+
+/** A cut can leave the end of a login at the start of the line after it, and at the end of the line
+ *  before it a server that may be a login's start. */
+function scrubCutLogin(line: string, cutOpen: boolean, cutShort: boolean): string {
+  const out = cutOpen ? line.replace(/^((?:\\*\/)*)[^\s/"<>]*@/, "$1") : line;
+  if (!cutShort) return out;
+  return out.replace(/(:(?:\\*\/){2})([^\s/"<>]*)$/, (all, slashes: string, server: string) =>
+    OUR_HOST.test(server) ? all : slashes,
+  );
+}
+
 /** A web address keeps its server. Our own server's route stays; anyone else's path can carry names. */
 function scrubUrls(line: string): string {
   return line.replace(
@@ -196,7 +213,7 @@ function scrubUrls(line: string): string {
 }
 
 /** A request's address for an error's trail, under the same rule. A file on this PC is not named at all,
- *  and no address keeps a file's name. */
+ *  and no address keeps a file's name or a login. */
 export function scrubPrivateUrl(url: string): string {
   if (/^(?:asset:|file:|https?:\/\/asset\.localhost\b)/i.test(url)) return "[url]";
   if (/^https?:/i.test(url)) {
@@ -209,7 +226,7 @@ export function scrubPrivateUrl(url: string): string {
     if (!OUR_HOST.test(parsed.host))
       return `${parsed.origin}/${parsed.pathname === "/" ? "" : "[path]"}`;
   }
-  return url.replace(
+  return withoutLogins(url).replace(
     new RegExp(`[^/?#]*\\.(${FILE_ENDINGS})(?=$|[?#])`, "i"),
     (name, ending: string) =>
       ending.toLowerCase() === "json" ? name : `[file].${ending.toLowerCase()}`,
@@ -402,8 +419,8 @@ function scrubForReading(line: string): string {
 /** The longest text looked at, at each end: a report keeps far less. */
 const MAX_LOOKED_AT = 20_000;
 
-/** `text` without the person's file names, folders and user name. Run it BEFORE the text is cut to a
- *  report's bound; it is also safe on a text that was cut before (by an older version too).
+/** `text` without the person's file names, folders, user name and web logins. Run it BEFORE the text is
+ *  cut to a report's bound; it is also safe on a text that was cut before (by an older version too).
  *  `forReading`: for the rule that reads a failure's reason off the words (failureNames.ts), which sends
  *  nothing. Each path keeps its root, which tells a Windows path from another system's; a name that no
  *  rule takes for one in a report is taken too ({@link scrubForReading}); and the remembered names are
@@ -411,10 +428,11 @@ const MAX_LOOKED_AT = 20_000;
  *  failed row again as another export runs). */
 export function scrubPrivateText(text: string, { forReading = false } = {}): string {
   if (!text) return "";
+  const noLogins = withoutLogins(text); // before the middle is left out, which could split one
   const whole =
-    text.length <= 2 * MAX_LOOKED_AT
-      ? text
-      : `${text.slice(0, MAX_LOOKED_AT)} ... ${text.slice(-MAX_LOOKED_AT)}`;
+    noLogins.length <= 2 * MAX_LOOKED_AT
+      ? noLogins
+      : `${noLogins.slice(0, MAX_LOOKED_AT)} ... ${noLogins.slice(-MAX_LOOKED_AT)}`;
   const parts = forReading ? scrubSentences(whole).split(READ_BREAK) : whole.split(STATEMENT_BREAK);
   let midPath = false;
   for (let i = 0; i < parts.length; i += 2) {
@@ -433,6 +451,7 @@ export function scrubPrivateText(text: string, { forReading = false } = {}): str
       }
       if (cutOpen) line = line.replace(UP_TO_THE_LAST_ENDING, "");
     }
+    line = scrubCutLogin(line, cutOpen, cutShort);
     line = scrubUrls(forReading ? line : replaceKnownNames(line));
     if (cutOpen) line = scrubCutStart(line, midPath);
     line = scrubPathsIn(line, forReading ? { cutShort } : undefined)

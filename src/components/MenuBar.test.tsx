@@ -391,6 +391,21 @@ describe("MenuBar", () => {
     expect(badge).not.toHaveTextContent("graphics chip");
   });
 
+  it("with the dialog closed, the top bar says the export is waiting for the sign-in check, then goes back to its progress (art-daddy/backlog#1143)", () => {
+    renderBar("/p/test");
+    act(() => {
+      useExportJob.getState().begin(() => {});
+      useExportJob.getState().setCheckingSignIn(true);
+    });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    const badge = screen.getByRole("button", { name: "export progress" });
+    expect(badge).toHaveTextContent("Checking your sign-in\u2026");
+
+    act(() => useExportJob.getState().setCheckingSignIn(false));
+    expect(badge).toHaveTextContent("Exporting\u2026");
+    expect(badge).not.toHaveTextContent("sign-in");
+  });
+
   it("sends the chosen delivery settings, not the defaults", async () => {
     renderBar("/p/test");
     fireEvent.click(screen.getByRole("button", { name: "File" }));

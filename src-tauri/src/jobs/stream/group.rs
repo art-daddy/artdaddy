@@ -594,14 +594,20 @@ mod tests {
 
   /// The app's own door, minus the shell: the bundled ffmpeg for every step (its file named, so a launch hashes it once and
   /// each step checks its stamp, as `ShellSpawner` does), a group for the steps that run at once. Each step that runs at once is
-  /// watched from its start.
+  /// watched from its start. `joined` holds the pictures of the parts the join reads, in order: they are read as it starts,
+  /// since the export retires its parts when it ends.
   #[derive(Default)]
-  struct Bundled { registry: Registry, members: Mutex<Vec<(usize, Watched)>> }
+  struct Bundled { registry: Registry, members: Mutex<Vec<(usize, Watched)>>, joined: Mutex<Vec<u8>> }
 
   impl Spawner for Bundled {
     fn identity(&self, _: &str) -> Result<ArtifactIdentity, String> { artifact_identity(&ffmpeg()) }
     fn worker_file(&self, _: &str) -> Option<std::path::PathBuf> { Some(ffmpeg()) }
     fn spawn(&self, spec: &JobSpec, on_event: Observer, workspace: Arc<Workspace>) -> Result<u32, String> {
+      if spec.args.iter().any(|arg| arg == "segments.ffconcat") {
+        let scratch = Path::new(spec.cwd.as_deref().ok_or("the join has no scratch")?);
+        *self.joined.lock().unwrap() = (0..).map(|index| scratch.join(format!("seg{index}.nut"))).take_while(|part| part.exists())
+          .flat_map(|part| frames(&part)).collect();
+      }
       super::super::spawn_single(&ffmpeg(), spec, on_event, self.registry.clone(), workspace)
     }
     fn open_group(&self, spec: &JobSpec, on_event: Observer) -> Result<Option<StepGroup>, String> {
@@ -843,7 +849,7 @@ mod tests {
     assert!(!members.iter().any(|(_, watched)| watched.alive()), "a segment outlived the export");
     drop(members);
     // Delivered whole: the file holds every picture of the three segments, in order.
-    let parts = (0..3).flat_map(|index| frames(&run.scratch.join(format!("seg{index}.nut")))).collect::<Vec<_>>();
+    let parts = std::mem::take(&mut *run.spawner.joined.lock().unwrap());
     assert_eq!(parts.len(), 320 * 180 * 3 / 2 * 30 * 5);
     run.jobs.verify_delivery(&run.id).unwrap();
     run.jobs.publish_delivery(&run.id).unwrap();
