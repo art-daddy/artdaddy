@@ -114,6 +114,7 @@ export const FOR_THE_MODEL: readonly string[] = [
   // timeline/exportToolArgs.ts
   "Ask the user which they want.",
   "Ask the user whether to export at Quality (leave mode out).",
+  "leave mode out for them.",
   // timeline/exportQuestions.ts
   "choose Cancel, free up some space",
   // timeline/exportQueue.ts
