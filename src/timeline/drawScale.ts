@@ -4,7 +4,8 @@
 // in (the effect registry of the contract, the clip's schema, the animatable properties and the transition kinds) and records every field
 // of a clip, a track and the canvas the export reads, fails on one without a rule, and checks each rule against the command the export
 // builds: a 4K timeline drawn small must draw what its 1080p twin draws, except where a rule says the canvas's pixels are scaled, or
-// a moving zoom keeps the whole timeline at the canvas (`drawsAtCanvas`). Pure data and one pure reader; nothing here runs ffmpeg.
+// the timeline is drawn at the canvas (`drawsAtCanvas`: burned-in text, a moving zoom, a hand-written effect). Pure data and one pure
+// reader; nothing here runs ffmpeg.
 import type { Clip, Timeline } from "./model";
 import { clipPlays, outputGate } from "./visibility";
 
@@ -16,9 +17,6 @@ export type DrawRule =
   | "grain"
   /** A fraction of the canvas or of the clip's box (position, size, crop, a wipe's edge): the same fraction of the smaller canvas. */
   | "fraction"
-  /** Text: written in the caption script's own coordinates (the canvas's, `PlayResX`/`PlayResY`), and libass scales the font, the outline
-   *  and the shadow (`ScaledBorderAndShadow: yes`) to the picture it draws on. */
-  | "script"
   /** No size: an amount, a colour, an angle, a mode. */
   | "unitless"
   /** A fact of the source file (which file, how it opens, its own frames and pixel size): the same at any size the picture is drawn at. */
@@ -29,8 +27,9 @@ export type DrawRule =
   | "sound"
   /** Not read by the export. */
   | "unread"
-  /** Cannot be scaled (a hand-written ffmpeg filter: its pixel values cannot be read): a timeline that uses it is drawn at the canvas and
-   *  made smaller at the end, as every export was before. */
+  /** Cannot be drawn smaller: a hand-written ffmpeg filter (its pixel values cannot be read) or burned-in text (libass draws smaller
+   *  text with other letter shapes and boxes). A timeline that uses one is drawn at the canvas and made smaller at the end, as every
+   *  export was before. */
   | "canvas";
 
 /** Every parameter of every effect of the contract's registry (`allEffects()`), keyed `kind:id`. Sizes an effect holds in canvas pixels
@@ -94,8 +93,8 @@ export type ClipDrawRule = DrawRule | "each-effect";
 
 /** Every property of a clip in the timeline's schema (`$defs.clip.properties`) and every other field of a clip the export reads
  *  (drawScale.test.ts records each read). `layout` is the model's box in canvas pixels, which the export does not read (it draws
- *  `transform`); `stretch` and `audio_filter` are not read by the export either. `decoded_frame`, `decoded_as_stored` and `still_*` are
- *  what the export itself read in the source's bytes. */
+ *  `transform`); `stretch` and `audio_filter` are not read by the export either. `decoded_frame`, `decoded_as_stored`, `still_*` and
+ *  `picture_change` are what the export itself read in the source's bytes. */
 export const CLIP_DRAW_RULES: Readonly<Record<string, ClipDrawRule>> = {
   id: "unread",
   kind: "unitless",
@@ -104,10 +103,11 @@ export const CLIP_DRAW_RULES: Readonly<Record<string, ClipDrawRule>> = {
   decoded_as_stored: "source",
   still_reader: "source",
   still_facts: "source",
+  picture_change: "source",
   disabled: "unitless",
   fit: "fraction",
   audio_effects: "each-effect",
-  raw_ass: "script",
+  raw_ass: "canvas",
   source_in: "time",
   source_out: "time",
   timeline_in: "time",
@@ -129,11 +129,11 @@ export const CLIP_DRAW_RULES: Readonly<Record<string, ClipDrawRule>> = {
   loop: "sound",
   stretch: "unread",
   audio_filter: "unread",
-  content: "script",
-  text: "script",
-  style: "script",
+  content: "canvas",
+  text: "canvas",
+  style: "canvas",
   transform: "fraction",
-  animation: "script",
+  animation: "canvas",
 };
 
 /** Every animatable property (animProps.ts `ANIM_PROPS`), by its path. */
@@ -188,9 +188,9 @@ const CANVAS_EFFECTS: ReadonlySet<string> = new Set(
 /** Whether a clip's picture zooms as it plays: the box the render draws it in (`transform.scale_x ?? scale`, `scale_y ?? scale`,
  *  render.ts `transformAnims`) changes size from one keyframe to the next (a `hold` keyframe jumps instead of moving). The per-frame
  *  zoom rounds that box to even pixels of the picture it draws, so drawn small a slow zoom stands still for frames and then jumps
- *  (art-daddy/backlog#609). Audio has no picture, and libass scales text smoothly. */
+ *  (art-daddy/backlog#609). Audio has no picture. */
 function zooms(clip: Clip): boolean {
-  if (clip.kind === "audio" || clip.kind === "text") return false;
+  if (clip.kind === "audio") return false;
   const t = clip.transform;
   return [t?.scale_x ?? t?.scale, t?.scale_y ?? t?.scale].some(
     (size) =>
@@ -199,15 +199,19 @@ function zooms(clip: Clip): boolean {
   );
 }
 
-/** Whether a timeline must be drawn at its canvas: a picture it draws zooms as it plays (`zooms`), or a clip carries an enabled effect
- *  whose pixels cannot be scaled, with text in it (the hand-written filter `effectFilters` injects as written; `filter` is its older
- *  name). */
+/** Whether a timeline must be drawn at its canvas: it draws burned-in text (libass draws smaller text with other letter shapes and
+ *  boxes, not the canvas's made smaller: a 1080p timeline drawn at 720p scored 2.5 dB below the picture made smaller,
+ *  art-daddy/backlog#609), a picture it draws zooms as it plays (`zooms`), or a clip carries an enabled hand-written filter (the string
+ *  `effectFilters` injects as written, whose pixel values cannot be scaled; `filter` is its older name). */
 export function drawsAtCanvas(timeline: Timeline): boolean {
   const gate = outputGate(timeline);
   if (
     gate.tracks.some((track) =>
       (track.clips ?? []).some(
-        (clip) => clipPlays(clip) && gate.admits(track, String(clip.kind)) && zooms(clip),
+        (clip) =>
+          clipPlays(clip) &&
+          gate.admits(track, String(clip.kind)) &&
+          (clip.kind === "text" || zooms(clip)),
       ),
     )
   )

@@ -20,6 +20,7 @@ import {
   TRACK_DRAW_RULES,
   TRANSITION_DRAW_RULES,
 } from "./drawScale";
+import type { ExportOptions } from "./exportOptions";
 import { drawnWorkload } from "./exportRoute";
 import type { Clip, Timeline } from "./model";
 import { summarizeEstimateWorkload } from "./renderPlan";
@@ -270,6 +271,9 @@ const CLIP_SAMPLES: Record<string, { clips: Any[]; tracks?: Any[]; quiet?: true 
   },
   transform: { clips: [video({ transform: { position: { x: 0.3, y: 0.6 }, scale: 0.5 } })] },
   animation: { clips: [video(), text({ animation: { build: "word-by-word" } })] },
+  picture_change: {
+    clips: [video({ picture_change: { ends: null, resizes: true, sameShape: true } })],
+  },
 };
 /** The sample without the field, to show the field reaches the command. */
 const bareOf = (key: string, clips: Any[]): Any[] =>
@@ -501,14 +505,14 @@ describe("each rule is what the export draws: the 4K timeline drawn small agains
         drawn.forEach((n, i) => expect(n).toBeCloseTo(twin[i] * FACTOR, 3));
         expect(without(a.args, [glow.mask])).toEqual(without(b.args, [glow.mask]));
       });
-    else if (rule === "script")
-      it("script: the twin's command; the 4K script (the canvas's coordinates) that libass draws smaller", () => {
-        const { a, b, c } = got();
-        expect(a.args).toEqual(b.args);
-        expect(scriptsOf(a).length).toBeGreaterThan(0);
+    else if (rule === "canvas")
+      it("canvas: burned-in text is drawn at the canvas, so the export is Quality's, and the field reaches its script", () => {
+        expect(drawsAtCanvas(timeline(UHD, sample.clips, sample.tracks))).toBe(true);
+        const { a, c } = got();
+        expect(a.drawn).toBeUndefined();
+        expect(a.args).toEqual(c.args);
         expect(scriptsOf(a)).toEqual(scriptsOf(c));
         expect(scriptsOf(a)[0]).toContain("PlayResX: 3840");
-        expect(scriptsOf(a)[0]).toContain("ScaledBorderAndShadow: yes");
         expect(scriptsOf(a)).not.toEqual(scriptsOf(bare().a));
       });
     else
@@ -591,7 +595,6 @@ describe("a moving zoom is drawn at the canvas (art-daddy/backlog#609: drawn sma
       [zoomed({ scale: ramp, scale_x: 1, scale_y: 1 })],
       [],
     ],
-    ["a text's zoom", [video(), text({ transform: { scale: ramp } })], []],
     ["a disabled clip's", [video(), zoomed({ scale: ramp }, { disabled: true })], []],
     [
       "a hidden track's",
@@ -611,6 +614,71 @@ describe("a moving zoom is drawn at the canvas (art-daddy/backlog#609: drawn sma
     expect(drawnWorkload(asked, "1080p")).toMatchObject({ width: 3840, height: 2160 });
     const still = summarizeEstimateWorkload(timeline(UHD, [video()]));
     expect(still).not.toHaveProperty("drawsAtCanvas");
+  });
+});
+
+describe("burned-in text is drawn at the canvas (art-daddy/backlog#609: libass drew a 720p frame's text unlike the 1080p one made smaller)", () => {
+  it("a timeline with a title: drawn at the canvas", () => {
+    const titled = timeline(UHD, [video(), text({ style: { size: "xl" } })]);
+    expect(drawsAtCanvas(titled)).toBe(true);
+    expect(drawnComposite(titled, DRAWN_SMALL)).toBeNull();
+  });
+
+  it.each([
+    ["a disabled text's", [video(), text({ disabled: true })], []],
+    [
+      "a hidden track's",
+      [video()],
+      [{ id: "t9", kind: "text", z: 9, hidden: true, clips: [text()] }],
+    ],
+  ])("%s does not count: drawn small", (_, clips, tracks) => {
+    expect(drawsAtCanvas(timeline(UHD, clips, tracks))).toBe(false);
+  });
+});
+
+describe("a drawn-small export drops the source's colour tags where Quality's does (art-daddy/backlog#609: kept, a BT.709 clip's end card came out another colour)", () => {
+  // Past one pass at the canvas's size, the export is drawn as the streamed engine draws it (its parts, or its one pass on the graphics chip),
+  // and that keeps none of the source's colour tags.
+  const dropsTags = (plan: RenderPlan): boolean =>
+    plan.transport === "partition-pipes-v1" || graphOf(plan).includes("colorspace=unknown");
+  const TWO_LAYERS = [video(), video({ id: "v2", media_ref: "/top.mp4" })];
+  it.each([
+    ["a 4K canvas", UHD, [video()], "1080p", {}, true],
+    [
+      "a 4K canvas the chip encodes in one pass",
+      UHD,
+      [video()],
+      "1080p",
+      { mode: "fast", chip: "amd" },
+      true,
+    ],
+    [
+      "two layers on a 1440p canvas",
+      { width: 2560, height: 1440, fps: 30 },
+      TWO_LAYERS,
+      "1080p",
+      {},
+      true,
+    ],
+    ["a 1080p canvas", HD, [video()], "720p", {}, false],
+    [
+      "a 4K canvas under the standard policy",
+      UHD,
+      [video()],
+      "1080p",
+      { engine: "file-sequence-v1" },
+      false,
+    ],
+  ])("%s", (_, canvas, clips, resolution, extra, drops) => {
+    const options = { engine: "auto", resolution, ...extra } as ExportOptions;
+    const small = buildRenderCommand(timeline(canvas, clips), "/o.mp4", {
+      ...options,
+      drawSmall: true,
+    });
+    const quality = buildRenderCommand(timeline(canvas, clips), "/o.mp4", options);
+    expect(small.drawn).toBeDefined();
+    expect(dropsTags(quality)).toBe(drops);
+    expect(dropsTags(small)).toBe(drops);
   });
 });
 

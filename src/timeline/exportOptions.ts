@@ -1528,8 +1528,8 @@ export interface ExportOptions {
    *  `outputSize(canvas, resolution)`, as if the project had been made at that size, instead of drawn at the project's size and shrunk at
    *  the end. Every pixel-valued setting is scaled by the one factor (drawScale.ts holds the rule for each). Set by one place, `prepareRender`
    *  for a Fast export (the Export window's, or the `export` tool's `mode` 'fast' from the chat or MCP); absent (Quality, a clip on its own, a
-   *  working render) is today's plan, byte for byte. A size that would not shrink, or a clip with a hand-written ffmpeg effect, draws at the
-   *  project's size as before (render.ts `drawnComposite`). */
+   *  working render) is today's plan, byte for byte. A size that would not shrink, burned-in text, a moving zoom or a hand-written ffmpeg effect
+   *  draws at the project's size as before (render.ts `drawnComposite`). */
   drawSmall?: boolean;
   /** The logical processors this PC reports ({@link logicalProcessors}), read once by the export's door (render.ts `prepareRender`) for a
    *  deliverable: the processor's x264 draws a long export in segments only on a PC of SEGMENT_X264_MIN_PROCESSORS or more (exportSegments.ts,

@@ -1463,10 +1463,11 @@ function smallerComposite(
 
 /** The size a whole export draws its timeline at (ExportOptions `drawSmall`, art-daddy/backlog#609): Fast's drawn size (exportRoute.ts
  *  `drawnSize`: the delivered size `outputSize(canvas, resolution)` when that is smaller than the canvas both ways) when the export asks to draw
- *  small, else null (the canvas, as every export drew before). A timeline drawScale.ts `drawsAtCanvas` names (a moving zoom, or a setting whose
- *  pixels cannot be scaled: a hand-written ffmpeg effect) is drawn at the canvas too. The ONE reading of the drawn size in the render: the graph
- *  (`buildSingleRenderCommand`), the producers of a streamed export (`segmentedRenderPlan`) and the planner's picture (`planRenderCommand`)
- *  all take it from here. The delivered size's short side is the preset's exactly, so the graph adds no delivery scale after it. */
+ *  small, else null (the canvas, as every export drew before). A timeline drawScale.ts `drawsAtCanvas` names (burned-in text, a moving zoom, or a
+ *  setting whose pixels cannot be scaled: a hand-written ffmpeg effect) is drawn at the canvas too. The ONE reading of the drawn size in the
+ *  render: the graph (`buildSingleRenderCommand`), the producers of a streamed export (`segmentedRenderPlan`) and the planner's picture
+ *  (`planRenderCommand`) all take it from here. The delivered size's short side is the preset's exactly, so the graph adds no delivery scale after
+ *  it. */
 export function drawnComposite(
   timeline: Timeline,
   options: Pick<ExportOptions, "drawSmall" | "resolution">,
@@ -1477,6 +1478,19 @@ export function drawnComposite(
     options.resolution,
   );
   return size ? { w: size.width, h: size.height } : null;
+}
+
+/** Whether the same export at the project's size is past what one pass draws, as the processor's rule reads it (exportOptions.ts
+ *  `exceedsOnePass`): the Automatic policy then draws it as the streamed engine draws, on its parts or on the chip's one pass, and either
+ *  keeps none of the picture's colour tags. Read by a timeline drawn small, whose own picture may be under that rule. */
+function pastOnePassAtCanvas(
+  raw: Timeline,
+  options: ExportOptions,
+  canvas: { w: number; h: number },
+): boolean {
+  if (options.engine !== "auto") return false;
+  const workload = summarizeRenderWorkload(raw, options.range, options.maxDurationSec);
+  return exceedsOnePass(workload, { width: canvas.w, height: canvas.h }, "processor");
 }
 
 /** Frames back from a window's frame to the last one a clip stamps before it, which the overlay draws when none is
@@ -3648,8 +3662,7 @@ function buildSingleRenderCommandOnce(
       vrecs,
       bands: captionBands.map((band, index) => {
         const name = `${filePrefix}cap_band${index}.ass`;
-        // The script's coordinates are the canvas's, as for the bands drawn one after another (`emitBandsBelow`): a timeline drawn at
-        // its delivered size (`drawnComposite`) joins spans too, and libass scales the text to the picture it draws on.
+        // The script's coordinates are the canvas's, as for the bands drawn one after another (`emitBandsBelow`).
         assFiles.push({ name, content: buildBandAss(band.specs, canvasSize) });
         return { ord: band.ord, name, covers: bandCovers(band.specs, joined.window, fps) };
       }),
@@ -3849,12 +3862,15 @@ function buildSingleRenderCommandOnce(
   // tagged BT.709 gave another watermark and end card on every frame; a full-range photo scaled before its range was converted gave other
   // pixels.) The producers (a part's prefix), the final (composed) and a look at one frame are left as they are. A segment of a long export
   // (ExportOptions `segmentPart`, exportSegments.ts) is one part drawn as its producer draws it and finished as the final finishes it, under its
-  // own prefix, so it takes the same step.
+  // own prefix, so it takes the same step. A whole export drawn at its delivered size takes it too where the same export at the canvas's size is
+  // past one pass and so is drawn so (art-daddy/backlog#609: without it a 4K BT.709 clip drawn at 1080p kept its tags, and its end card came out
+  // about 1.5 levels of luma from the canvas's).
   if (
-    options.engine === "partition-pipes-v1" &&
     !composed &&
     !win &&
-    (filePrefix === "" || options.segmentPart === true)
+    (filePrefix === "" || options.segmentPart === true) &&
+    (options.engine === "partition-pipes-v1" ||
+      (composite !== null && pastOnePassAtCanvas(raw, options, canvasSize)))
   ) {
     chains.push(
       `[${last}]scale=out_range=tv,format=yuv420p,setparams=range=tv:colorspace=unknown:color_primaries=unknown:color_trc=unknown:chroma_location=unspecified[intermediate]`,
