@@ -22,17 +22,43 @@ const supportedBuilds = new Set<string>();
 const pendingChecks = new Map<string, number>();
 const key = (): string =>
   `artdaddy.compatibility:${apiBase()}:${catalogIdentity()}:${__ARTDADDY_RELEASE__}`;
+/** The verdict saved for this build. It only stands in for the server's answer, so a value that cannot be read as one
+ *  grants nothing and is removed: the check then asks the server, as on a first start (art-daddy/backlog#253). */
 function saved(cacheKey: string): SavedCompatibility | null {
+  let stored: string | null;
   try {
-    const value = JSON.parse(localStorage.getItem(cacheKey) ?? "null") as SavedCompatibility | null;
+    stored = localStorage.getItem(cacheKey);
+  } catch {
+    throw new CompatibilityStorageError(
+      "Couldn't read offline permission safely. Restore app storage access and retry.",
+    );
+  }
+  if (stored === null) return null;
+  const verdict = asVerdict(stored);
+  if (verdict === null) clearSaved(cacheKey);
+  return verdict;
+}
+
+function asVerdict(stored: string): SavedCompatibility | null {
+  try {
+    const value = JSON.parse(stored) as SavedCompatibility | null;
     return value?.id === catalogIdentity() &&
       value.build === __ARTDADDY_RELEASE__ &&
       typeof value.supported === "boolean"
       ? value
       : null;
   } catch {
+    return null;
+  }
+}
+
+function clearSaved(cacheKey: string): void {
+  try {
+    localStorage.removeItem(cacheKey);
+    if (localStorage.getItem(cacheKey) !== null) throw new Error("the old receipt was not cleared");
+  } catch {
     throw new CompatibilityStorageError(
-      "Couldn't read offline permission safely. Restore app storage access and retry.",
+      "Couldn't clear offline permission safely. Restore app storage access and retry.",
     );
   }
 }
@@ -57,15 +83,7 @@ class CompatibilityStorageError extends Error {}
 function beginCheck(cacheKey: string, alreadyAllowed: boolean): void {
   const previous = saved(cacheKey);
   if (previous?.supported) {
-    try {
-      localStorage.removeItem(cacheKey);
-      if (localStorage.getItem(cacheKey) !== null)
-        throw new Error("the old receipt was not cleared");
-    } catch {
-      throw new CompatibilityStorageError(
-        "Couldn't clear offline permission safely. Restore app storage access and retry.",
-      );
-    }
+    clearSaved(cacheKey);
     supportedBuilds.add(cacheKey);
   } else if (previous?.supported === false) {
     requiredBuilds.add(cacheKey);
