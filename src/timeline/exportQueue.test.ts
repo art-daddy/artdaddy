@@ -969,6 +969,8 @@ describe("export queue", () => {
       stagePath: STAGE,
       filename: "final.mp4",
       origin: AGENT,
+      // A Save As over that file: the one kind of export that replaces what is at its destination.
+      mayReplace: true,
       run: async () => {
         encoded = true;
         await fs.writeBytes(STAGE, new Uint8Array([1, 2, 3])); // a COMPLETE encode

@@ -25,7 +25,6 @@ import {
   exportLaneFiles,
   exportVia,
   FOLDER_REFUSAL,
-  isDestinationReserved,
   openExportLane,
   sealExportBatch,
   submitExport,
@@ -373,6 +372,8 @@ export interface Retrying {
   frugal?: true;
   restart?: RestartLink;
   clip?: ClipAgain;
+  /** A Try again the person asked for, or the app's own restart of one: a file already at its destination is never replaced. */
+  noReplace?: true;
   held?: AsAdmitted;
 }
 
@@ -463,7 +464,6 @@ async function exportClipAgain(
     new Set(),
     ctx.signal,
   );
-  if (isDestinationReserved(path)) return busy(filename);
   const stage = stagingPathFor(path);
   const plan = await planClip(
     ctx,
@@ -640,7 +640,6 @@ async function exportItemsTool(args: Args, ctx: ClientToolContext | null): Promi
       taken,
       ctx.signal,
     );
-    if (isDestinationReserved(path)) return busy(filename);
     planned.push({ kind: "media", ref: m.ref, src: m.src, filename, path, stage: stageOf(path) });
   }
   for (const c of clips) {
@@ -652,7 +651,6 @@ async function exportItemsTool(args: Args, ctx: ClientToolContext | null): Promi
       taken,
       ctx.signal,
     );
-    if (isDestinationReserved(path)) return busy(filename);
     const stage = stageOf(path);
     // The same rule as the whole timeline's, decided for this clip's own length and picture.
     const plan = await planClip(ctx, loaded!, args, { from: c.from, to: c.to }, stage);
@@ -693,32 +691,33 @@ async function exportItemsTool(args: Args, ctx: ClientToolContext | null): Promi
                 return { warnings: [] };
               },
             }
-          : // Nothing carried: a clip on its own has no Try again for the app's own restart to run through, so its final x264 runs the
-            // threads it ran before art-daddy/backlog#596 (render.ts `planned`).
-            await prepareRenderSubmission(ctx, {
-              plan: p.plan,
-              admission: loaded!.admission,
-              destPath: p.path,
-              stagePath: p.stage,
-              filename: p.filename,
-              quality: String(args.quality ?? ""),
-              batch,
-            });
+          : // A rendered clip can be started again on its own, as the whole timeline's export can: by the card's Try again, and by the
+            // app itself when the graphics chip fails it (the clip alone, on the processor, to the same file). It is not `restartable`:
+            // the app does not start it again after a memory stop, so its final x264 runs the threads it ran before
+            // art-daddy/backlog#596 (render.ts `planned`).
+            await prepareRenderSubmission(
+              ctx,
+              {
+                plan: p.plan,
+                admission: loaded!.admission,
+                destPath: p.path,
+                stagePath: p.stage,
+                filename: p.filename,
+                quality: String(args.quality ?? ""),
+                batch,
+              },
+              {
+                startAgain: retryOf(args, ctx, undefined, undefined, undefined, {
+                  clipId: p.clipId,
+                  dir: folder.dir,
+                  filename: p.filename,
+                }),
+              },
+            );
       requests.push({
         ...request,
         ...(typeof args.output_dir === "string" && args.output_dir.trim()
           ? { outputDirectory: folder.dir }
-          : {}),
-        // A rendered clip can be started again on its own, as the whole timeline's export can: by the card's Try again, and by the
-        // app itself when the graphics chip fails it (the clip alone, on the processor, to the same file).
-        ...(p.kind === "clip"
-          ? {
-              startAgain: retryOf(args, ctx, undefined, undefined, undefined, {
-                clipId: p.clipId,
-                dir: folder.dir,
-                filename: p.filename,
-              }),
-            }
           : {}),
       });
     }
@@ -794,13 +793,6 @@ function refusalMessage(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
   if (!message.startsWith(FOLDER_REFUSAL)) return message;
   return `${message.replace(/[.\s]+$/, "")}. Nothing was exported. Don't retry that folder: tell the user, and offer to put the files in their Downloads folder instead (leave output_dir out).`;
-}
-
-function busy(filename: string): Result {
-  return {
-    ok: false,
-    error: `an export to ${filename} is already queued or running; wait for it, or check it with manage_exports.`,
-  };
 }
 
 /** What a clip is called: its media's library name, or the words of a caption. */
