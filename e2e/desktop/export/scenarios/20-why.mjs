@@ -871,6 +871,57 @@ export const scenarios = [
       );
     },
   },
+  {
+    name: "why-elsewhere-name-taken",
+    group: "why",
+    named: true,
+    // The folder picked by Save somewhere else already has a file of that name: it is kept, after a new render and for a
+    // kept film alike.
+    async run(t) {
+      await rememberAccount(t.d);
+      for (const [label, share, base] of [
+        ["a new render", "Read", "Harbour promo.mp4"],
+        ["the kept film", "None", "Birthday film.mp4"],
+      ]) {
+        const { p } = await projectWith(t, `why elsewhere ${share}`, [
+          { file: t.fixtures.busy(30), at: 0 },
+        ]);
+        const file = path.join(outDir(t, "Client Acme folder"), base);
+        copyFileSync(t.fixtures.red(), file);
+        const other = outDir(t, `has one already ${share}`);
+        const theirs = path.join(other, base);
+        copyFileSync(t.fixtures.blue(), theirs);
+        const was = await sha256(theirs);
+        let release = async () => {};
+        try {
+          const a = await attempt(t, file, {
+            overwrite: true,
+            during: async () => (release = await holdFile(file, share)),
+          });
+          const row = a.card.find((r) => r.name === base);
+          t.check(`${label}: offers Save somewhere else`, !!row?.elsewhere, row?.text ?? "no row");
+          if (!row?.elsewhere) continue;
+          const r = await pressElsewhere(t, base, other, `${share}-picked-has-one`);
+          t.check(
+            `${label}: the file already there is untouched`,
+            existsSync(theirs) && (await sha256(theirs)) === was,
+            readdirSync(other).join(", "),
+          );
+          const added = mp4s(other).filter((n) => n !== base);
+          const got =
+            added.length === 1
+              ? whole(path.join(other, added[0]), 30)
+              : { ok: false, detail: `new files: ${added.join(", ") || "none"}` };
+          t.check(`${label}: saved whole beside it`, got.ok, `${got.detail}; ${short(r.card)}`);
+          if (got.ok)
+            await savedAndFiled(t, p, path.join(other, added[0]), `${label} beside`, r.card);
+        } finally {
+          await release();
+        }
+        await clearCard(t.d);
+      }
+    },
+  },
   cannotSave({
     name: "why-read-only",
     base: "Grandma Ruth 80th.mp4",
