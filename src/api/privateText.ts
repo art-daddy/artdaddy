@@ -233,14 +233,21 @@ export function scrubPrivateUrl(url: string): string {
   );
 }
 
-/** Where the path that starts at `start` ends, looking no further than `limit`. */
-function pathEnd(line: string, start: number, limit: number): number {
+/** Where the path that starts at `start` ends, looking no further than `limit`. `reading`: read for a
+ *  failure's reason, where `cutShort` says a cut took the end of the line. */
+function pathEnd(
+  line: string,
+  start: number,
+  limit: number,
+  reading?: { cutShort: boolean },
+): number {
   let region = line.slice(start, limit);
   if (/^[^\s'"]*(?:%5C|%2F|%3A)/i.test(region)) {
     const stop = region.search(/[\s'"]/);
     return start + (stop < 0 ? region.length : stop);
   }
-  if (/^(?:file:[\\/]*)?[A-Za-z]\\*:|^\\/i.test(region)) {
+  const onWindows = /^(?:file:[\\/]*)?[A-Za-z]\\*:|^\\/i.test(region);
+  if (onWindows) {
     const illegal = region.search(/["<|]|(?<!-)>/); // an arrow to the next name stays
     if (illegal >= 0) region = region.slice(0, illegal);
   }
@@ -257,6 +264,13 @@ function pathEnd(line: string, start: number, limit: number): number {
   }
   if (endings.length) return start + endings[endings.length - 1].end;
   const closer = CLOSER[line[start - 1] ?? ""];
+  // Read for a reason, a path with no ending runs to what is said of it, behind ": ": the first on Windows, whose names hold
+  // no colon, else the last. Cut short, it runs to the cut.
+  if (reading && (!closer || reading.cutShort)) {
+    let said = onWindows ? region.indexOf(": ") : region.lastIndexOf(": ");
+    if (said < 0 || (reading.cutShort && !onWindows)) said = region.length;
+    return start + region.slice(0, said).replace(/[\s.,;:]+$/, "").length;
+  }
   let quote = "";
   if (closer)
     quote = /['"’]/.test(closer)
@@ -272,16 +286,17 @@ function pathEnd(line: string, start: number, limit: number): number {
   return start + region.slice(0, end).replace(/[\s.,;:]+$/, "").length;
 }
 
-function scrubPathsIn(line: string): string {
-  const starts = [...line.matchAll(PATH_START)].map((m) => m.index);
+function scrubPathsIn(line: string, reading?: { cutShort: boolean }): string {
+  const starts = [...line.matchAll(PATH_START)];
   let out = "";
   let done = 0;
   for (let i = 0; i < starts.length; i++) {
-    const start = starts[i];
+    const start = starts[i].index;
     if (start < done) continue;
-    const end = pathEnd(line, start, starts[i + 1] ?? line.length);
+    const end = pathEnd(line, start, starts[i + 1]?.index ?? line.length, reading);
     if (end <= start) continue;
-    out += line.slice(done, start) + label(line.slice(start, end));
+    const root = reading ? starts[i][0] : "";
+    out += line.slice(done, start) + root + label(line.slice(start, end));
     done = end;
   }
   return out + line.slice(done);
@@ -357,19 +372,68 @@ const STATEMENT_BREAK = /(\r\n|\r|\n| \.\.\. |; stderr: | \| )/;
 /** The line that stands where a long text was cut (tools/command.ts, tools/jobSupervisor.ts). */
 const CUT_LINE = /^…\[\d+ (?:chars|bytes) elided\]…$/;
 
+// What a failure's reason is read from (failureNames.ts) loses more than a report does: it is never sent, and a word of a
+// name read as the system's would give the wrong reason.
+
+/** A reading breaks at " | " only behind "; stderr: ": the app process writes a "|" inside a worker's line without spaces, so a
+ *  name that holds " | " is not split. */
+const READ_BREAK = /(\r\n|\r|\n| \.\.\. |; stderr: |(?<=; stderr: [^\r\n]*) \| )/;
+/** The app's own sentences about a file, or a few, told by the words that stand right behind the name: a name can hold a quote,
+ *  a colon or a bar, so its own signs do not say where it ends (tools/refState.ts, timeline/render.ts, timeline/exportItems.ts). */
+const SENTENCE =
+  /^((?:Error: )?(?:ffmpeg render failed \(code=-?\d+\): )?(?:render aborted: )?')(.*)(?=' (?:is offline: its file |failed to generate|is still being (?:generated|imported)|could not be (?:decoded|drawn) into a picture|\d+x\d+ is past the video renderer's decode limit))/gm;
+const BARE_SENTENCE =
+  /^.*(?= is (?:offline: its file was moved or deleted\. Relink it in the library, then|not in the library\. media_refs take library ids) )/gm;
+const LISTED = /(\bmedia files? (?:is|are) offline \()(.*)(?=\)\. Relink )/g;
+const ALREADY_THERE = /(\ban export to )(.*)(?= is already queued or running)/g;
+/** Up to the ending of the last file named in a line whose front was cut off: the root of a path cut there is lost, its file's
+ *  ending is not. */
+const UP_TO_THE_LAST_ENDING = /^.*\.(?=[a-z0-9]*[a-z])[a-z0-9]{2,10}(?=[\s'".,:;)|\]]|$)/i;
+/** ffmpeg's line for a file it could not open: the name is the rest of it. */
+const COULD_NOT_OPEN = /\berror opening (?:in|out)put file /i;
+/** Anything else in single quotes that is more than a word is taken for a name. A word alone stays: ffmpeg quotes its own names
+ *  too (`Unknown encoder 'h264_amf'`). */
+const IN_QUOTES = /(^|[\s(:=[,])'([^']*)'(?=$|[\s.,;:)\]])/g;
+
+function scrubSentences(text: string): string {
+  const named = (_all: string, lead: string, name: string) => lead + label(name);
+  return text
+    .replace(SENTENCE, named)
+    .replace(BARE_SENTENCE, label)
+    .replace(LISTED, named)
+    .replace(ALREADY_THERE, named);
+}
+
+/** The names no rule above takes, after they have run. */
+function scrubForReading(line: string): string {
+  const unopened = COULD_NOT_OPEN.exec(line);
+  const said =
+    unopened && line.slice(0, unopened.index).search(PATH_START) < 0
+      ? line.slice(0, unopened.index + unopened[0].length)
+      : line;
+  return said.replace(IN_QUOTES, (quoted, before: string, inside: string) =>
+    /[./\\\s]/.test(inside) ? `${before}''` : quoted,
+  );
+}
+
 /** The longest text looked at, at each end: a report keeps far less. */
 const MAX_LOOKED_AT = 20_000;
 
 /** `text` without the person's file names, folders, user name and web logins. Run it BEFORE the text is
- *  cut to a report's bound; it is also safe on a text that was cut before (by an older version too). */
-export function scrubPrivateText(text: string): string {
+ *  cut to a report's bound; it is also safe on a text that was cut before (by an older version too).
+ *  `forReading`: for the rule that reads a failure's reason off the words (failureNames.ts), which sends
+ *  nothing. Each path keeps its root, which tells a Windows path from another system's; a name that no
+ *  rule takes for one in a report is taken too ({@link scrubForReading}); and the remembered names are
+ *  not used, so a text reads the same whatever the project holds (and quickly: the queue reads each
+ *  failed row again as another export runs). */
+export function scrubPrivateText(text: string, { forReading = false } = {}): string {
   if (!text) return "";
   const noLogins = withoutLogins(text); // before the middle is left out, which could split one
   const whole =
     noLogins.length <= 2 * MAX_LOOKED_AT
       ? noLogins
       : `${noLogins.slice(0, MAX_LOOKED_AT)} ... ${noLogins.slice(-MAX_LOOKED_AT)}`;
-  const parts = whole.split(STATEMENT_BREAK);
+  const parts = forReading ? scrubSentences(whole).split(READ_BREAK) : whole.split(STATEMENT_BREAK);
   let midPath = false;
   for (let i = 0; i < parts.length; i += 2) {
     const front = parts[i].startsWith("...") ? "..." : "";
@@ -378,9 +442,19 @@ export function scrubPrivateText(text: string): string {
     if (CUT_LINE.test(line)) continue;
     const cutOpen = !!front || parts[i - 1] === " ... " || CUT_LINE.test(parts[i - 2] ?? "");
     const cutShort = !!back || parts[i + 1] === " ... " || CUT_LINE.test(parts[i + 2] ?? "");
-    line = scrubUrls(replaceKnownNames(scrubCutLogin(line, cutOpen, cutShort)));
+    if (forReading) {
+      // Of a statement cut at both ends, nothing says which words are a name.
+      if (cutOpen && cutShort && line) {
+        parts[i] = "...";
+        midPath = false;
+        continue;
+      }
+      if (cutOpen) line = line.replace(UP_TO_THE_LAST_ENDING, "");
+    }
+    line = scrubCutLogin(line, cutOpen, cutShort);
+    line = scrubUrls(forReading ? line : replaceKnownNames(line));
     if (cutOpen) line = scrubCutStart(line, midPath);
-    line = scrubPathsIn(line)
+    line = scrubPathsIn(line, forReading ? { cutShort } : undefined)
       .replace(QUOTED_VALUE, (all, lead: string, value: string) =>
         /^\.[A-Za-z0-9]{1,8}$/.test(value) ? all : `${lead}'${label(value)}'`,
       )
@@ -392,7 +466,7 @@ export function scrubPrivateText(text: string): string {
       line = scrubCutEnd(line);
       midPath = /\[(?:path|file)\](?:\.[a-z0-9]+)?$/.test(line);
     }
-    parts[i] = front + line + back;
+    parts[i] = front + (forReading ? scrubForReading(line) : line) + back;
   }
   return parts.join("");
 }

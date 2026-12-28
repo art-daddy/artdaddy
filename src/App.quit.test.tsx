@@ -90,6 +90,7 @@ vi.mock("./update/updater", () => ({
 // The export queue as the quit guard sees it: what is still running, and stopping it.
 const exportsQ = vi.hoisted(() => ({
   running: [] as { job_id: string; filename: string; state: "running" | "queued" }[],
+  made: new Set<string>(), // exports whose video is made and waits to be checked
   cancel: vi.fn(),
   stuck: false, // an export that ignores being stopped and never settles
 }));
@@ -103,11 +104,14 @@ vi.mock("./timeline/exportQueue", () => {
     exportsQ.stuck ? new Promise<void>(() => {}) : Promise.resolve();
   return {
     listExports: () => [...exportsQ.running],
-    exportsInFlight: () => exportsQ.running.length > 0,
+    finishedFilms: async () => new Set(exportsQ.made),
+    exportsInFlight: (kept: ReadonlySet<string> = new Set()) =>
+      exportsQ.running.some((e) => !kept.has(e.job_id)),
     cancelExport,
     whenExportsSettle,
     stopExportsForQuit: async () => {
-      for (const e of [...exportsQ.running]) cancelExport(e.job_id);
+      for (const e of [...exportsQ.running])
+        if (!exportsQ.made.has(e.job_id)) cancelExport(e.job_id);
       await whenExportsSettle();
     },
   };
@@ -188,6 +192,7 @@ beforeEach(() => {
   });
   useEditor.setState({ projectId: "p1", dirty: false });
   exportsQ.running = [];
+  exportsQ.made.clear();
   exportsQ.stuck = false;
   exportsQ.cancel.mockReset().mockImplementation(() => order.push("export stopped"));
   ask.mockReset();
@@ -378,6 +383,20 @@ describe("quitting while an export runs", () => {
     await requestClose();
     for (let i = 0; i < 6; i++) await flush();
     expect(order).toEqual(["export stopped", "project closed"]);
+    expect(windowClosed).toBe(true);
+  });
+
+  it("neither stops nor threatens a video that is already made, and says it is saved next time", async () => {
+    running();
+    exportsQ.made.add("e1");
+    ask.mockResolvedValue(true);
+    await mount();
+    await requestClose();
+    for (let i = 0; i < 6; i++) await flush();
+    expect(ask).toHaveBeenCalledWith(
+      "An export is still being checked. Quit now? ArtDaddy checks and saves it the next time you open it.",
+    );
+    expect(exportsQ.cancel).not.toHaveBeenCalled();
     expect(windowClosed).toBe(true);
   });
 

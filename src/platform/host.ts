@@ -47,6 +47,10 @@ export interface ExportResources {
   readonly available_memory_bytes: number | null;
   readonly scratch_free_bytes: number | null;
   readonly destination_free_bytes: number | null;
+  /** The drive each of those two is measured on: the same text for the same drive, and nothing about which one it is. Absent when the PC
+   *  could not say. */
+  readonly scratch_volume?: string;
+  readonly destination_volume?: string;
   readonly budgets: ExportBudgets;
   /** The graphics chips of the makers the exporter knows; absent when the PC could not be asked (none then). */
   readonly adapters?: readonly GraphicsAdapter[];
@@ -186,12 +190,18 @@ export async function resolveExportResources(
         swap_max_bytes: swap,
       };
     }
+    const volume = (value: unknown): string | undefined =>
+      typeof value === "string" && /^[0-9a-f]{16}$/.test(value) ? value : undefined;
+    const scratchVolume = volume(raw.scratch_volume);
+    const destinationVolume = volume(raw.destination_volume);
     return {
       total_memory_bytes: total !== null && total > 0 ? total : null,
       available_memory_bytes:
         total !== null && total > 0 && available !== null && available <= total ? available : null,
       scratch_free_bytes: bytes("scratch_free_bytes"),
       destination_free_bytes: bytes("destination_free_bytes"),
+      ...(scratchVolume ? { scratch_volume: scratchVolume } : {}),
+      ...(destinationVolume ? { destination_volume: destinationVolume } : {}),
       budgets: {
         memoryBytes: limit("memoryBytes"),
         temporaryBytes: limit("temporaryBytes"),

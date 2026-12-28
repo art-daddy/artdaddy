@@ -18,7 +18,7 @@ import {
 } from "../timeline/exportQueue";
 import { useExportJob } from "../store/exportJob";
 import { displayFolder } from "../timeline/exportQuestions";
-import { describeFailureHere } from "../timeline/exportWords";
+import { describeFailureHere, KEPT_COPY_LINE, KEPT_FILM_LINE } from "../timeline/exportWords";
 import { cn } from "./ui";
 
 const LABEL: Record<ExportRecord["state"], string> = {
@@ -42,10 +42,19 @@ function timeOf(ms: number): string {
 }
 
 /** What a row that is not running says on its right: how it ended and, for a failure that left a text to read, the card's plain
- *  sentence for why (it wraps, where a label does not need to). The failure's own text is on the row's hover text, not on its face. */
+ *  sentence for why (it wraps, where a label does not need to); for a film made and kept, the kept sentence. The failure's own
+ *  text is on the row's hover text, not on its face. */
 function Outcome({ r }: { r: ExportRecord }): JSX.Element {
   const why =
-    r.state === "failed" && r.error ? describeFailureHere(r.error, r.chipFailed === true) : null;
+    r.state !== "failed"
+      ? null
+      : r.kept
+        ? r.copy
+          ? KEPT_COPY_LINE
+          : KEPT_FILM_LINE
+        : r.error
+          ? describeFailureHere(r.error, r.chipFailed === true)
+          : null;
   return (
     <span
       className={cn(
@@ -66,15 +75,17 @@ export default function ExportQueuePane(): JSX.Element | null {
   // running. Reading it per row would imply a per-job number the queue does not produce.
   const fraction = useExportJob((s) => s.fraction);
 
-  if (!rows.length) return null;
-  const settled = rows.some((r) => r.state !== "running" && r.state !== "queued");
+  // A kept film waiting for the export made in another folder is out of sight until that one ends.
+  const shown = rows.filter((r) => !r.replacedBy);
+  if (!shown.length) return null;
+  const settled = shown.some((r) => r.state !== "running" && r.state !== "queued");
 
   return (
     <section className="mt-4 border-t border-edge pt-3" aria-label="export queue">
       <div className="flex items-center justify-between">
         <h3 className="text-xs font-semibold text-neutral-300">
           Export queue
-          <span className="ml-1.5 text-[11px] font-normal text-neutral-500">{rows.length}</span>
+          <span className="ml-1.5 text-[11px] font-normal text-neutral-500">{shown.length}</span>
         </h3>
         {settled && (
           <button
@@ -87,7 +98,7 @@ export default function ExportQueuePane(): JSX.Element | null {
       </div>
 
       <ul className="mt-2 max-h-48 space-y-px overflow-y-auto">
-        {[...rows].reverse().map((r) => (
+        {[...shown].reverse().map((r) => (
           <li
             key={r.job_id}
             className="flex items-center gap-2 rounded px-1.5 py-1 text-[11px] hover:bg-neutral-900"

@@ -1,7 +1,7 @@
-// An export finished by a later launch of the app (a crash or a quit interrupted it) can find a file at its destination.
-// A recovery replaces nothing, so the app process keeps that file and saves the export beside it, under the next free
-// name (src-tauri jobs.rs `recovered_publication_target`). The page takes the name the export was saved as: the row, the
-// card's note, the assistant's row and wake, and the library entry and its tile all name it, and say why. The native
+// An export finished by a later launch of the app (a crash or a quit interrupted it), a queued one or one started again can
+// find a file at its destination. Those saves replace nothing, so the app process keeps that file and saves the export beside
+// it, under the next free name (src-tauri jobs.rs `move_into_place`). The page takes the name the export was saved as: the
+// row, the card's note, the assistant's row and wake, and the library entry and its tile all name it, and say why. The native
 // publication is played here by the delivery port, as the app process answers it.
 import { expect, it, vi } from "vitest";
 
@@ -38,7 +38,7 @@ it("takes the name the export was saved as beside a file already there, everywhe
   const said = savedBesideNote("final.mp4", "final 2.mp4");
   // Written out, so a change to the words is a change this file sees.
   expect(said).toBe(
-    "A file was already at “final.mp4” when ArtDaddy reopened, so this export was saved beside it as “final 2.mp4”. That file was not touched.",
+    "A file was already at “final.mp4”, so this export was saved beside it as “final 2.mp4”. That file was not touched.",
   );
   const [record] = listExportRecords();
   expect(record).toMatchObject({ state: "done", filename: "final 2.mp4", note: said });

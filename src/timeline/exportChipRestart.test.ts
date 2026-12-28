@@ -940,7 +940,7 @@ describe("a failure the chip does not explain is not restarted", () => {
       expect(listExportRecords()[0].chipFailed).toBeUndefined();
       expect(restartDecisions()).toEqual([]);
       const [row] = await outcomes();
-      expect(row).toMatchObject({ state: "failed", failure_code: "render_failed" });
+      expect(row).toMatchObject({ state: "failed", failure_code: "verification_failed" });
       expect(row).not.toHaveProperty("chip_failed");
       await whenExportsSettle();
       await whenExportTelemetrySettles();
@@ -992,7 +992,7 @@ describe("a failure the chip does not explain is not restarted", () => {
       const [row] = await outcomes();
       expect(row).toMatchObject({ state: "failed" });
       if (check) {
-        expect(row).toMatchObject({ failure_code: "render_failed" });
+        expect(row).toMatchObject({ failure_code: "verification_failed" });
         expect(row).not.toHaveProperty("chip_failed");
       } else expect(row).toMatchObject({ chip_failed: true });
     },

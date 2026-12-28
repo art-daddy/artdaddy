@@ -90,7 +90,10 @@ const REMOVALS: Record<string, { calls: number; names?: true; why: string }> = {
     calls: 10,
     why: "transcription's own outputs, markers and scratch (the voice filter's own output among them)",
   },
-  "src/timeline/exportQueue.ts": { calls: 4, why: "an export's own scratch and stage" },
+  "src/timeline/exportQueue.ts": {
+    calls: 5,
+    why: "an export's own scratch and stage, also a kept video's once a copy of it is saved elsewhere",
+  },
   "src/timeline/exportStaging.ts": { calls: 1, why: "stages an earlier export session left" },
   "src/timeline/render.ts": { calls: 1, why: "a render's own scratch folder" },
   "src/timeline/brandRecovery.ts": { calls: 1, why: "its own temporary file" },

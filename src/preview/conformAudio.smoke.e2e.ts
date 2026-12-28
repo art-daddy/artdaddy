@@ -543,6 +543,9 @@ describe("a trim, a split and an undo read the sound already extracted, at its o
   });
 });
 
+/** ffmpeg prints its peak as `maxrss=<n>KiB`, but on macOS the number is bytes. */
+const MAXRSS_PER_KIB = process.platform === "darwin" ? 1024 : 1;
+
 describe("sound that starts late, stops for a while or has six channels plays at its own times, as the export plays it (art-daddy/backlog#289)", () => {
   it("a video whose sound starts 2 s after its picture", async () => {
     const file = await write({ name: "late.nut", make: recording(4, "PTS+2/TB") });
@@ -641,7 +644,7 @@ describe("sound that starts late, stops for a while or has six channels plays at
             args[i - 1] === "-loglevel" || args[i - 1] === "-v" ? "repeat+info" : a,
           );
           const ran = await nodeRunner.run(program, ["-benchmark", ...told], ...rest);
-          most = Math.max(most, Number(/maxrss=(\d+)KiB/.exec(ran.stderr)?.[1]));
+          most = Math.max(most, Number(/maxrss=(\d+)KiB/.exec(ran.stderr)?.[1]) / MAXRSS_PER_KIB);
           return ran;
         },
       });
