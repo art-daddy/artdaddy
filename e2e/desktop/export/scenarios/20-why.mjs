@@ -547,6 +547,14 @@ export const scenarios = [
     kept: true,
   }),
   cannotSave({
+    name: "why-kept-refused-elsewhere",
+    base: "Diwali highlights.mp4",
+    existing: true,
+    cause: (file) => holdFile(file, "None"),
+    kept: true,
+    elsewhereRefusesToo: true,
+  }),
+  cannotSave({
     name: "why-held-read",
     base: "Lakshmi budget review.mp4",
     existing: true,
