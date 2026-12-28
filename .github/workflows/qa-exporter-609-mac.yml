@@ -1,0 +1,56 @@
+# QA only, on branch qa/exporter-609-mac, never merged: how much faster art-daddy/artdaddy#255's Fast export is on a
+# Mac (VideoToolbox and x264), base against candidate in same-window pairs (scripts/qa/mac255).
+name: Mac Fast export speed (QA)
+
+on:
+  push:
+    branches: [qa/exporter-609-mac]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qa-exporter-609-mac
+  cancel-in-progress: false
+
+jobs:
+  measure:
+    strategy:
+      fail-fast: false
+      matrix:
+        # E4's sources are long: its chip-on and chip-off runs are separate jobs so that each fits the time limit.
+        include:
+          - { project: E1, chips: "on off", part: all }
+          - { project: E4, chips: "on", part: chip-on }
+          - { project: E4, chips: "off", part: chip-off }
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      VITE_API_BASE_URL: http://127.0.0.1:9
+      VITE_SENTRY_DSN: ""
+      SENTRY_DSN: ""
+      TAURI_CONFIG: '{"bundle":{"externalBin":["binaries/artdaddy-ffmpeg","binaries/artdaddy-ffprobe"],"resources":[]}}'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - name: Measure
+        timeout-minutes: 38
+        run: bash scripts/qa/mac255/run.sh ${{ matrix.project }} "${{ matrix.chips }}"
+      - name: Report
+        if: always()
+        run: python3 scripts/qa/mac255/report.py ${{ matrix.project }} ${{ matrix.chips }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mac255-${{ matrix.project }}-${{ matrix.part }}-attempt-${{ github.run_attempt }}
+          path: reports/mac255/**
+          if-no-files-found: warn

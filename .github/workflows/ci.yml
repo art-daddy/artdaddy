@@ -22,7 +22,8 @@ on:
     # qa/**: throwaway branches that run this whole workflow before anything reaches main
     # (deleted after each run). main itself is only ever pushed by its owner.
     # staging: the macOS jobs alone (above).
-    branches: [main, staging, "qa/**"]
+    # Not qa/exporter-609-mac: that branch runs its own Mac speed measurement alone.
+    branches: [main, staging, "qa/**", "!qa/exporter-609-mac"]
   pull_request:
   # ci-macos-label.yml, when the label `mac` is added to a pull request.
   workflow_call:

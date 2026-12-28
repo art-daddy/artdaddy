@@ -3,7 +3,7 @@ name: Exporter native recovery QA
 on:
   workflow_dispatch:
   push:
-    branches: ["qa/exporter-*"]
+    branches: ["qa/exporter-*", "!qa/exporter-609-mac"]
 
 permissions:
   contents: read
