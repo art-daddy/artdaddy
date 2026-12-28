@@ -237,8 +237,7 @@ test.describe("a paid generation that is refused", () => {
     });
     const id = await qa.openProject("sweep_qa_gen_badmodel");
     await qa.send("Make an opening picture with imagen-9");
-    await expect(qa.pane.getByText("Generate an image")).toBeVisible({ timeout: 15_000 });
-    await gen.allowButton.click();
+    // No Allow card: the turn goes on to its reply on its own.
     await expect(qa.reply("That model is not available; I will use the default.")).toBeVisible({
       timeout: 20_000,
     });

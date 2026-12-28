@@ -1,0 +1,24 @@
+{
+  "units": "frames",
+  "canvas": {
+    "width": 1080,
+    "height": 1920,
+    "fps": 30
+  },
+  "tracks": [
+    {
+      "id": "v1",
+      "kind": "video",
+      "z": 0,
+      "clips": []
+    },
+    {
+      "id": "a1",
+      "kind": "audio",
+      "z": 0,
+      "clips": []
+    }
+  ],
+  "failures": [],
+  "canvas_auto": true
+}
