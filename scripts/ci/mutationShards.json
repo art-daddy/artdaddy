@@ -1,354 +1,391 @@
 {
-  "note": "Hours: what GitHub is planned to take per file or part = its mutants (counted with Stryker's instrumenter, 28 Dec) x the seconds a mutant its shard really took: src/timeline from run 52187387603 (28 Dec, client main; a shard cut off at 350 min by its own estimate of the whole), src/tools from run 49247598505 (14 Dec), the last where they got past the first pass. Those runs showed the plan had drifted to half the real time (the timeline alone needed about 95 h), so every key moved until each shard plans at 3.9 h or less, and the folder's shard for new files at 3 h or less. Re-plan when a shard's job nears its limit.",
+  "note": "Hours: what GitHub is planned to take per file or part, measured on the full run of 28 Dec on staging (run 52329380957, 9e36cdca): each mutant's runner time from the progress lines of the job logs (finished and timed-out shards alike), for code that run did not reach the same mutant of run 52187387603 (28 Dec, main) or 49247598505 (14 Dec) scaled by how much dearer the same file's mutants were on staging, and for code no run has seen the file's or folder's mean. The rates differ about ten times between files, so no file is given a shard-wide rate. Every shard plans 3.5 h or less, so it can run 1.5 times slower than measured before the 350 minute job limit, but one: render.ts@buildSingleRenderCommandOnce/ownGraphs is one statement (the loop that draws each clip) that the cut rule cannot split; its estimate is 4.2 h, written as 4 (the cap of the test); about 1.25 times of margin. Each folder's shard for new files keeps room. Re-plan when a shard's job nears its limit.",
   "budgetHours": 4,
   "folders": {
     "src/timeline/": {
-      "newFilesGoTo": "timeline-15",
+      "newFilesGoTo": "timeline-01",
       "shards": {
         "timeline-01": {
-          "src/timeline/exportPreparation.ts": 0.02,
-          "src/timeline/exportQuestions.ts": 0.73,
-          "src/timeline/exportQueue.ts@__resetExportQueue": 1.84,
-          "src/timeline/frames.ts": 0.35,
-          "src/timeline/pcCheckController.ts": 0.13,
-          "src/timeline/shortcuts.ts": 0.83
+          "src/timeline/TimelineSession.ts": 0.28,
+          "src/timeline/drawScale.ts": 0.6,
+          "src/timeline/pack.ts": 0.11,
+          "src/timeline/shape.ts": 1.2
         },
         "timeline-02": {
-          "src/timeline/canvasAuto.ts": 1.58,
-          "src/timeline/engine.ts": 2.09,
-          "src/timeline/estimateRule.ts": 0.01,
-          "src/timeline/noProgressQuestion.ts": 0.01,
-          "src/timeline/sourceLength.ts": 0.21
+          "src/timeline/__captionKnobs.ts": 0.01,
+          "src/timeline/exportActivity.ts": 0.32,
+          "src/timeline/finishedFileSample.ts": 0.63,
+          "src/timeline/leanOptions.ts": 0.01,
+          "src/timeline/leanProbe.ts": 0.19,
+          "src/timeline/textPatch.ts": 0.06,
+          "src/timeline/validate.ts": 2.07
         },
         "timeline-03": {
-          "src/timeline/__fixtures__/chooseEncoderTable.ts": 0.13,
-          "src/timeline/exportReads.ts": 0.07,
-          "src/timeline/gaps.ts": 0.91,
-          "src/timeline/render.ts@seekStep": 2.45,
-          "src/timeline/subtitleParse.ts": 0.34
+          "src/timeline/__fixtures__/chooseEncoderTable.ts": 0.26,
+          "src/timeline/bus.ts": 0.01,
+          "src/timeline/clamp.ts": 0.53,
+          "src/timeline/exportQuestions.ts": 0.92,
+          "src/timeline/gaps.ts": 1.53,
+          "src/timeline/geometry.ts": 0.03
         },
         "timeline-04": {
-          "src/timeline/__captionKnobs.ts": 0.24,
-          "src/timeline/exportItems.ts": 0.59,
-          "src/timeline/ffmpegProgress.ts": 0.22,
-          "src/timeline/geometry.ts": 0.09,
-          "src/timeline/leanProbe.ts": 0.15,
-          "src/timeline/pcCheckStart.ts": 0.12,
-          "src/timeline/render.ts@^": 2.4,
-          "src/timeline/render.ts@buildSingleRenderCommandOnce/cmd": 0.02,
-          "src/timeline/sourceDims.ts": 0.05
+          "src/timeline/__fixtures__/estimateLegacyMoves.ts": 0.03,
+          "src/timeline/exportPlan.ts": 1.6,
+          "src/timeline/invariants.ts": 0.57,
+          "src/timeline/leanMasks.ts": 0.25,
+          "src/timeline/leanRecord.ts": 0.02,
+          "src/timeline/sourceWindow.ts": 0.81
         },
         "timeline-05": {
-          "src/timeline/exportTimeLeft.ts": 1.8,
-          "src/timeline/helpers.ts@^": 1.27,
-          "src/timeline/leanWindows.ts": 0.82
+          "src/timeline/__fixtures__/replay.ts": 0.07,
+          "src/timeline/anim.ts": 0.32,
+          "src/timeline/estimateRule.ts": 0.0,
+          "src/timeline/exportToolArgs.ts": 0.68,
+          "src/timeline/exportTrace.ts": 2.01,
+          "src/timeline/transition.ts": 0.19
         },
         "timeline-06": {
-          "src/timeline/canvas.ts": 0.44,
-          "src/timeline/chipRow.ts": 0.16,
-          "src/timeline/exportEncoder.ts": 0.37,
-          "src/timeline/exportHelpWatch.ts": 0.5,
-          "src/timeline/exportRestart.ts": 1.6,
-          "src/timeline/leanExpr.ts": 0.68,
-          "src/timeline/pictureGate.ts": 0.14
+          "src/timeline/__fixtures__/timeLeftRuns.ts": 0.07,
+          "src/timeline/exportChoiceView.ts": 0.9,
+          "src/timeline/frames.ts": 0.21,
+          "src/timeline/routeWords.ts": 1.57,
+          "src/timeline/shapeMemory.ts": 0.52
         },
         "timeline-07": {
-          "src/timeline/edit.ts": 0.3,
-          "src/timeline/estimateAdmission.ts": 0.23,
-          "src/timeline/props.ts": 1.2,
-          "src/timeline/render.ts@exportTimeline": 2.17
+          "src/timeline/__leanTransitions.ts": 0.16,
+          "src/timeline/pictureChanges.ts": 2.61,
+          "src/timeline/segmentMakers.ts": 0.07,
+          "src/timeline/shapeRung.ts": 0.44
         },
         "timeline-08": {
-          "src/timeline/branding.ts": 0.11,
-          "src/timeline/bus.ts": 0.03,
-          "src/timeline/exportQueue.ts@startRestart": 3.14,
-          "src/timeline/keyframe.ts": 0.19,
-          "src/timeline/leanGrade.ts": 0.37,
-          "src/timeline/model.ts": 0.06
+          "src/timeline/agentUndo.ts": 0.12,
+          "src/timeline/estimateAdmission.ts": 0.28,
+          "src/timeline/exportQueue.ts@reportSettledExport": 2.88
         },
         "timeline-09": {
-          "src/timeline/estimateStart.ts": 0.02,
-          "src/timeline/invariants.ts": 0.58,
-          "src/timeline/lowerWords.ts": 0.04,
-          "src/timeline/operations.ts": 2.02,
-          "src/timeline/pcCheckHandle.ts": 0.01,
-          "src/timeline/placement.ts": 1.22
+          "src/timeline/aggregate.ts": 0.01,
+          "src/timeline/decoderBudget.ts": 0.18,
+          "src/timeline/edit.ts": 0.06,
+          "src/timeline/exportChoice.ts": 0.64,
+          "src/timeline/exportTypes3c.ts": 0.0,
+          "src/timeline/placement.ts": 2.06,
+          "src/timeline/props.ts": 0.33
         },
         "timeline-10": {
-          "src/timeline/estimateDeps.ts": 0.08,
-          "src/timeline/exportRoute.ts": 1.12,
-          "src/timeline/exportStaging.ts": 0.28,
-          "src/timeline/exportTrace.ts": 1.6,
-          "src/timeline/validate.ts": 0.79,
-          "src/timeline/volumeBand.ts": 0.03
+          "src/timeline/animProps.ts": 0.13,
+          "src/timeline/checkFirst.ts": 0.0,
+          "src/timeline/exportEncoder.ts": 0.42,
+          "src/timeline/exportEstimates.ts": 0.07,
+          "src/timeline/leanZoom.ts": 0.69,
+          "src/timeline/render.ts@glowFormat": 1.96
         },
         "timeline-11": {
-          "src/timeline/exportQueue.ts@listExportOutcomes": 2.46,
-          "src/timeline/leanDecoders.ts": 0.06,
-          "src/timeline/nativeDiagnostics.ts": 0.59,
-          "src/timeline/pcPace.ts": 0.09,
-          "src/timeline/shape.ts": 0.64,
-          "src/timeline/textPatch.ts": 0.06
+          "src/timeline/assCaption.ts": 0.51,
+          "src/timeline/exportWords.ts": 0.77,
+          "src/timeline/renderPlan.ts": 1.73,
+          "src/timeline/routeEstimates.ts": 0.19,
+          "src/timeline/sourceFacts.ts": 0.08
         },
         "timeline-12": {
-          "src/timeline/exportOptions.ts": 2.52,
-          "src/timeline/mentions.ts": 0.41,
-          "src/timeline/pcClass.ts": 0.66,
-          "src/timeline/sourceWindow.ts": 0.3
+          "src/timeline/brandRecovery.ts": 0.08,
+          "src/timeline/branding.ts": 0.17,
+          "src/timeline/costShape.ts": 0.29,
+          "src/timeline/exportQueue.ts@settle/markTold": 2.74
         },
         "timeline-13": {
-          "src/timeline/aggregate.ts": 0.03,
-          "src/timeline/checkFirst.ts": 0.05,
-          "src/timeline/chipTest.ts": 1.8,
-          "src/timeline/errors.ts": 0.01,
-          "src/timeline/estimator.ts": 1.35,
-          "src/timeline/paceLog.ts": 0.65,
-          "src/timeline/quickAvailable.ts": 0.01
+          "src/timeline/brandingChoice.ts": 0.24,
+          "src/timeline/errors.ts": 0.02,
+          "src/timeline/exportStart.ts": 0.51,
+          "src/timeline/leanDecoders.ts": 0.04,
+          "src/timeline/leanExpr.ts": 0.78,
+          "src/timeline/paceLog.ts": 1.7
         },
         "timeline-14": {
-          "src/timeline/exportHelp.ts": 0.67,
-          "src/timeline/render.ts@buildSingleRenderCommandOnce/chip": 3.19
+          "src/timeline/canvas.ts": 0.47,
+          "src/timeline/effectRegistry.ts": 0.1,
+          "src/timeline/estimateWords.ts": 0.14,
+          "src/timeline/render.ts@buildJoinCommand": 2.59
         },
         "timeline-15": {
-          "src/timeline/exportAttempts.ts": 0.43,
-          "src/timeline/exportChoiceView.ts": 0.51,
-          "src/timeline/exportKeepGoing.ts": 0.04,
-          "src/timeline/exportTypes3c.ts": 0.01,
-          "src/timeline/flags3c.ts": 0.02,
-          "src/timeline/leanOptions.ts": 0.04,
-          "src/timeline/renderPlan.ts": 1.76,
-          "src/timeline/shapeRung.ts": 0.19
+          "src/timeline/canvasAuto.ts": 1.12,
+          "src/timeline/exportHelp.ts": 0.24,
+          "src/timeline/exportPreparation.ts": 0.04,
+          "src/timeline/exportRestart.ts": 1.3,
+          "src/timeline/leanTransitions.ts": 0.56,
+          "src/timeline/lowerWords.ts": 0.03
         },
         "timeline-16": {
-          "src/timeline/__fixtures__/timeLeftRuns.ts": 0.01,
-          "src/timeline/exportAsk.ts": 0.09,
-          "src/timeline/exportQueue.ts@^": 1.92,
-          "src/timeline/leanRecord.ts": 0.06,
-          "src/timeline/render.ts@buildSingleRenderCommandOnce/aout": 1.31,
-          "src/timeline/routeEstimatesPort.ts": 0.17,
-          "src/timeline/TimelineSession.ts": 0.33
+          "src/timeline/captionChunk.ts": 0.07,
+          "src/timeline/exportQueue.ts@listExportOutcomes": 2.66,
+          "src/timeline/keyframeGrid.ts": 0.4,
+          "src/timeline/pcCheckHandle.ts": 0.0,
+          "src/timeline/routeEstimatesPort.ts": 0.16
         },
         "timeline-17": {
-          "src/timeline/render.ts@segmentedRenderPlan": 3.9
+          "src/timeline/chipAdvice.ts": 0.59,
+          "src/timeline/decodedFrames.ts": 0.94,
+          "src/timeline/dialogEstimate.ts": 0.26,
+          "src/timeline/flags3c.ts": 0.02,
+          "src/timeline/leanGrade.ts": 0.03,
+          "src/timeline/visibility.ts": 1.44
         },
         "timeline-18": {
-          "src/timeline/assCaption.ts": 1.09,
-          "src/timeline/chipAdvice.ts": 0.45,
-          "src/timeline/chipRestart.ts": 0.12,
-          "src/timeline/exportFacts3c.ts": 0.11,
-          "src/timeline/leanStills.ts": 0.08,
-          "src/timeline/mentionOptions.ts": 0.16,
-          "src/timeline/pictureChanges.ts": 1.42,
-          "src/timeline/pixelFormats.ts": 0.1,
-          "src/timeline/routeEstimates.ts": 0.37
+          "src/timeline/chipNotice.ts": 0.16,
+          "src/timeline/exportAttempts.ts": 0.08,
+          "src/timeline/nativeDiagnostics.ts": 0.43,
+          "src/timeline/render.ts@buildSingleRenderCommandOnce/aout": 2.61
         },
         "timeline-19": {
-          "src/timeline/clamp.ts": 0.23,
-          "src/timeline/estimateWords.ts": 0.3,
-          "src/timeline/helpers.ts@resolveTextTrack": 1.29,
-          "src/timeline/render.ts@renderFingerprint": 2.06
+          "src/timeline/chipPref.ts": 0.05,
+          "src/timeline/estimateDeps.ts": 0.21,
+          "src/timeline/exportParts.ts": 0,
+          "src/timeline/exportQueue.ts@^": 2.66,
+          "src/timeline/magnification.ts": 0.35,
+          "src/timeline/volumeBand.ts": 0.01
         },
         "timeline-20": {
-          "src/timeline/__fixtures__/replay.ts": 0.1,
-          "src/timeline/exportPlan.ts": 0.88,
-          "src/timeline/exportQueue.ts@track": 2.92
+          "src/timeline/chipRestart.ts": 0.26,
+          "src/timeline/estimateStart.ts": 0.01,
+          "src/timeline/exportHelpWatch.ts": 1.21,
+          "src/timeline/ops.ts": 1.16,
+          "src/timeline/pcCheckStart.ts": 0.04,
+          "src/timeline/shortcuts.ts": 0.6
         },
         "timeline-21": {
-          "src/timeline/__fixtures__/estimateLegacyMoves.ts": 0.27,
-          "src/timeline/costShape.ts": 1.41,
-          "src/timeline/exportActivity.ts": 1.05,
-          "src/timeline/exportWords.ts": 1.17
+          "src/timeline/chipRow.ts": 0.21,
+          "src/timeline/exportChoiceWords.ts": 0.03,
+          "src/timeline/operations.ts": 2.07,
+          "src/timeline/pcCheckSignals.ts": 0.05,
+          "src/timeline/pcClass.ts": 0.64,
+          "src/timeline/wordJoin.ts": 0.3
         },
         "timeline-22": {
-          "src/timeline/effectRegistry.ts": 0.69,
-          "src/timeline/ops.ts": 1.02,
-          "src/timeline/routeWords.ts": 0.8,
-          "src/timeline/shapeMemory.ts": 0.8,
-          "src/timeline/wordJoin.ts": 0.59
+          "src/timeline/chipTest.ts": 1.36,
+          "src/timeline/exportKeepGoing.ts": 0.01,
+          "src/timeline/exportRoute.ts": 1.06,
+          "src/timeline/fontParse.ts": 0.54,
+          "src/timeline/mentionOptions.ts": 0.28,
+          "src/timeline/pcCheckController.ts": 0.03
         },
         "timeline-23": {
-          "src/timeline/decodedFrames.ts": 0.38,
-          "src/timeline/exportAwaiting.ts": 0.43,
-          "src/timeline/exportChoice.ts": 0.42,
-          "src/timeline/exportSegments.ts": 0.65,
-          "src/timeline/fontParse.ts": 0.39,
-          "src/timeline/leanFades.ts": 0.13,
-          "src/timeline/leanTransitions.ts": 0.42,
-          "src/timeline/leanZoom.ts": 0.66,
-          "src/timeline/visibility.ts": 0.42
+          "src/timeline/engine.ts": 3.06,
+          "src/timeline/model.ts": 0.11,
+          "src/timeline/pictureGate.ts": 0.14
         },
         "timeline-24": {
-          "src/timeline/agentUndo.ts": 0.26,
-          "src/timeline/anim.ts": 0.35,
-          "src/timeline/captionChunk.ts": 0.33,
-          "src/timeline/decoderBudget.ts": 0.33,
-          "src/timeline/finishedFileSample.ts": 0.26,
-          "src/timeline/fontMetrics.ts": 0.23,
-          "src/timeline/joinSpans.ts": 0.28,
-          "src/timeline/keyframeGrid.ts": 0.29,
-          "src/timeline/leanMasks.ts": 0.31,
-          "src/timeline/magnification.ts": 0.26,
-          "src/timeline/pack.ts": 0.29,
-          "src/timeline/segmentMakers.ts": 0.05,
-          "src/timeline/settleTransitions.ts": 0.35,
-          "src/timeline/sourceFacts.ts": 0.29
+          "src/timeline/estimator.ts": 1.36,
+          "src/timeline/exportFacts3c.ts": 0.01,
+          "src/timeline/exportRung.ts": 0.03,
+          "src/timeline/leanWindows.ts": 0.54,
+          "src/timeline/mentions.ts": 0.27,
+          "src/timeline/subtitleParse.ts": 1.08
         },
         "timeline-25": {
-          "src/timeline/__leanTransitions.ts": 0.12,
-          "src/timeline/animProps.ts": 0.21,
-          "src/timeline/brandingChoice.ts": 0.17,
-          "src/timeline/brandRecovery.ts": 0.22,
-          "src/timeline/chipNotice.ts": 0.12,
-          "src/timeline/chipPref.ts": 0.1,
-          "src/timeline/dialogEstimate.ts": 0.13,
-          "src/timeline/exportChoiceWords.ts": 0.21,
-          "src/timeline/exportRung.ts": 0.15,
-          "src/timeline/handRevert.ts": 0.18,
-          "src/timeline/pcCheckSignals.ts": 0.16,
-          "src/timeline/routeDecide.ts": 0.1,
-          "src/timeline/segmentsRestart.ts": 0.12,
-          "src/timeline/transition.ts": 0.17,
-          "src/timeline/zoombar.ts": 0.12
+          "src/timeline/exportAsk.ts": 0.13,
+          "src/timeline/exportSegments.ts": 0.7,
+          "src/timeline/exportStaging.ts": 0.42,
+          "src/timeline/exportTimeLeft.ts": 1.95,
+          "src/timeline/sourceDims.ts": 0.1
+        },
+        "timeline-26": {
+          "src/timeline/exportAwaiting.ts": 0.33,
+          "src/timeline/handRevert.ts": 0.07,
+          "src/timeline/quickAvailable.ts": 0.0,
+          "src/timeline/render.ts@buildSingleRenderCommandOnce/usedFontFiles": 2.7,
+          "src/timeline/sourceLength.ts": 0.18
+        },
+        "timeline-27": {
+          "src/timeline/exportItems.ts": 0.75,
+          "src/timeline/fastFigure.ts": 0.08,
+          "src/timeline/ffmpegProgress.ts": 0.34,
+          "src/timeline/fontMetrics.ts": 0.17,
+          "src/timeline/render.ts@^": 1.94
+        },
+        "timeline-28": {
+          "src/timeline/exportOptions.ts": 3.32
+        },
+        "timeline-29": {
+          "src/timeline/exportQueue.ts@confirmExportRequest/admitted": 3.09,
+          "src/timeline/leanStills.ts": 0.02,
+          "src/timeline/pcPace.ts": 0.13,
+          "src/timeline/zoombar.ts": 0.04
+        },
+        "timeline-30": {
+          "src/timeline/exportQueue.ts@savedBeside/filename": 2.74,
+          "src/timeline/leanFades.ts": 0.09,
+          "src/timeline/routeDecide.ts": 0.29,
+          "src/timeline/segmentsRestart.ts": 0.17
+        },
+        "timeline-31": {
+          "src/timeline/exportReads.ts": 0.15,
+          "src/timeline/joinSpans.ts": 0.07,
+          "src/timeline/noProgressQuestion.ts": 0.0,
+          "src/timeline/render.ts@unresolvedMediaBlockers": 2.58,
+          "src/timeline/settleTransitions.ts": 0.47
+        },
+        "timeline-32": {
+          "src/timeline/helpers.ts": 3.24,
+          "src/timeline/keyframe.ts": 0.01,
+          "src/timeline/pixelFormats.ts": 0.03
+        },
+        "timeline-33": {
+          "src/timeline/render.ts@buildSingleRenderCommandOnce/ownGraphs": 4
+        },
+        "timeline-34": {
+          "src/timeline/render.ts@exportDestination/filename": 3.49
+        },
+        "timeline-35": {
+          "src/timeline/render.ts@validateRendered/produced": 3.49
         }
       }
     },
     "src/tools/": {
-      "newFilesGoTo": "tools-03",
+      "newFilesGoTo": "tools-10",
       "shards": {
         "tools-01": {
-          "src/tools/decode.ts": 0.02,
-          "src/tools/geminiEncode.ts": 0.2,
-          "src/tools/generation.ts": 0.32,
-          "src/tools/hash.ts": 0.01,
-          "src/tools/lookReport.ts": 0.37,
-          "src/tools/net.ts": 0.47,
-          "src/tools/speechBackend.ts": 0.09,
-          "src/tools/speechLiveCapture.ts": 0.86,
-          "src/tools/store.ts": 0.76,
-          "src/tools/tauri.ts": 0.24,
-          "src/tools/whisperFacts.ts": 0.3,
-          "src/tools/workGate.ts": 0.26
+          "src/tools/agentCall.ts": 0.0,
+          "src/tools/context.ts": 0,
+          "src/tools/helperBlocked.ts": 0.05,
+          "src/tools/index.ts": 0.0,
+          "src/tools/lookPhases.ts": 0.31,
+          "src/tools/lookReport.ts": 0.2,
+          "src/tools/read/chat.ts": 0.19,
+          "src/tools/read/pdfjs.ts": 0.03,
+          "src/tools/read/readFile.ts": 0.65,
+          "src/tools/speechEngineStart.ts": 0.04,
+          "src/tools/speechVoiceFilter.ts": 0.14,
+          "src/tools/storyboard.ts": 0.78,
+          "src/tools/transcriptWords.ts": 0.08,
+          "src/tools/vision.ts": 0.44
         },
         "tools-02": {
-          "src/tools/appCache.ts": 0.36,
-          "src/tools/dataRoot.ts": 0.14,
-          "src/tools/frameMeasures.ts": 0.17,
-          "src/tools/genModels.ts": 0.64,
-          "src/tools/holdInputs.ts": 0.12,
-          "src/tools/imageDims.ts": 0.32,
-          "src/tools/read/pager.ts": 0.22,
-          "src/tools/read/pdf.ts": 0.68,
-          "src/tools/registry.ts": 0.06,
-          "src/tools/slowNote.ts": 0.1,
-          "src/tools/speechAdmission.ts": 0.16,
-          "src/tools/speechModel.ts": 0.27,
-          "src/tools/speechRun.ts": 0.29,
-          "src/tools/speechTimeLine.ts": 0.23,
-          "src/tools/transcriptQueue.ts": 0.03,
-          "src/tools/videoEdge.ts": 0.01,
-          "src/tools/workFolder.ts": 0.09
+          "src/tools/agentStore.ts": 0.19,
+          "src/tools/artifacts.ts": 0.02,
+          "src/tools/hash.ts": 0.01,
+          "src/tools/launch.ts": 0.0,
+          "src/tools/loudness.ts": 0.06,
+          "src/tools/speechBackend.ts": 0.04,
+          "src/tools/store.ts": 2.38,
+          "src/tools/styleSchema.ts": 0.17,
+          "src/tools/transcribeBatch.ts": 0.05
         },
         "tools-03": {
-          "src/tools/assScratch.ts": 0.03,
-          "src/tools/captions.ts": 0.28,
-          "src/tools/captionTranscript.ts": 0.05,
-          "src/tools/command.ts": 0.1,
-          "src/tools/editorContext.ts": 0.01,
-          "src/tools/ffmpegPolicy.ts": 0.1,
-          "src/tools/inspect.ts": 1.01,
-          "src/tools/jobSupervisor.ts": 0.18,
-          "src/tools/media.ts": 0.35,
-          "src/tools/modelFailure.ts": 0.03,
-          "src/tools/speechFacts.ts": 0.04,
-          "src/tools/speechLeadingQuiet.ts": 0.13,
-          "src/tools/speechPlan.ts": 0.07,
-          "src/tools/speechPlanLog.ts": 0.01,
-          "src/tools/speechSpans.ts": 0.04,
-          "src/tools/speechWordTimes.ts": 0.06,
-          "src/tools/storyboard.ts": 0.19,
-          "src/tools/style.ts": 0.14,
-          "src/tools/whisperLanguages.ts": 0.18
+          "src/tools/appCache.ts": 0.17,
+          "src/tools/captions.ts": 0.2,
+          "src/tools/import.ts": 1.39,
+          "src/tools/inspect.ts": 0.55,
+          "src/tools/libraryCatalog.ts": 0.04,
+          "src/tools/read/decodeText.ts": 0.06,
+          "src/tools/speechFacts.ts": 0.03,
+          "src/tools/speechPace.ts": 0.12,
+          "src/tools/speechPlanLog.ts": 0.0,
+          "src/tools/tempNames.ts": 0.09,
+          "src/tools/video.ts": 0.27
         },
         "tools-04": {
-          "src/tools/audio.ts": 0.12,
-          "src/tools/genJobs.ts": 0.26,
-          "src/tools/import.ts": 1.06,
-          "src/tools/library.ts": 0.5,
-          "src/tools/mediaFrames.ts": 0.33,
-          "src/tools/project.ts": 0.59,
-          "src/tools/video.ts": 0.5,
-          "src/tools/vision.ts": 0.32,
-          "src/tools/web.ts": 0.22
+          "src/tools/assScratch.ts": 0.06,
+          "src/tools/ffmpegArgs.ts": 0.05,
+          "src/tools/genJobs.ts": 0.64,
+          "src/tools/library.ts": 0.19,
+          "src/tools/mediaFrames.ts": 0.34,
+          "src/tools/modelFailure.ts": 0.0,
+          "src/tools/read/docx.ts": 1.09,
+          "src/tools/speechLeadingQuiet.ts": 0.09,
+          "src/tools/speechModel.ts": 0.26,
+          "src/tools/speechTimeLine.ts": 0.17,
+          "src/tools/videoEdge.ts": 0.03
         },
         "tools-05": {
-          "src/tools/attachments.ts": 0.01,
-          "src/tools/context.ts": 0,
-          "src/tools/coordinator.ts": 0.03,
-          "src/tools/index.ts": 0.01,
-          "src/tools/inspectOverlay.ts": 0.1,
-          "src/tools/lookDecode.ts": 0.18,
-          "src/tools/loudness.ts": 0.14,
-          "src/tools/mediaGc.ts": 0.17,
-          "src/tools/modelManifest.ts": 0.15,
-          "src/tools/speechJobMatch.ts": 0.08,
-          "src/tools/speechMonitor.ts": 0.22,
-          "src/tools/styleSchema.ts": 0.11,
-          "src/tools/transcribe.ts": 2.7
+          "src/tools/attachments.ts": 0.08,
+          "src/tools/decode.ts": 0.01,
+          "src/tools/editorContext.ts": 0.0,
+          "src/tools/frameMeasures.ts": 1.51,
+          "src/tools/holdInputs.ts": 0.05,
+          "src/tools/imageDims.ts": 0.18,
+          "src/tools/noSpeechReply.ts": 0.03,
+          "src/tools/projectLock.ts": 0.01,
+          "src/tools/read/folder.ts": 0.28,
+          "src/tools/read/record.ts": 0.39,
+          "src/tools/speechDecoding.ts": 0.21,
+          "src/tools/workFolder.ts": 0.17
         },
         "tools-06": {
-          "src/tools/artifacts.ts": 0.12,
-          "src/tools/ffmpegArgs.ts": 0.12,
-          "src/tools/generationResults.ts": 0.17,
-          "src/tools/generationWait.ts": 0.03,
-          "src/tools/keyframePass.ts": 0.11,
-          "src/tools/libraryRemove.ts": 0.18,
-          "src/tools/lookPhases.ts": 0.17,
-          "src/tools/lookPool.ts": 0.1,
-          "src/tools/read/docx.ts": 0.6,
-          "src/tools/read/folder.ts": 0.16,
-          "src/tools/read/readFile.ts": 0.36,
-          "src/tools/read/record.ts": 0.21,
-          "src/tools/read/subtitles.ts": 0.14,
-          "src/tools/seekIndex.ts": 0.14,
-          "src/tools/speechPace.ts": 0.19,
-          "src/tools/speechParts.ts": 0.37,
-          "src/tools/speechPartsIndex.ts": 0.11,
-          "src/tools/speechVoiceFilter.ts": 0.35,
-          "src/tools/transcriptWait.ts": 0.1,
-          "src/tools/transcriptWords.ts": 0.16
+          "src/tools/audio.ts": 0.17,
+          "src/tools/generationWait.ts": 0.05,
+          "src/tools/mediaGc.ts": 0.06,
+          "src/tools/modelDecline.ts": 0.03,
+          "src/tools/sidecar.ts": 0.0,
+          "src/tools/speechLiveCapture.ts": 2.5,
+          "src/tools/unusableMedia.ts": 0.1
         },
         "tools-07": {
-          "src/tools/agentCall.ts": 0.01,
-          "src/tools/agentStore.ts": 0.06,
-          "src/tools/copyFolders.ts": 0.06,
-          "src/tools/helperBlocked.ts": 0.03,
-          "src/tools/host.ts": 0.07,
-          "src/tools/importing.ts": 0.04,
-          "src/tools/launch.ts": 0.01,
-          "src/tools/libraryAnnounce.ts": 0.04,
-          "src/tools/libraryCatalog.ts": 0.04,
-          "src/tools/lookLean.ts": 0.06,
-          "src/tools/modelDecline.ts": 0.03,
-          "src/tools/modelPrefetch.ts": 0.06,
-          "src/tools/noSpeechReply.ts": 0.08,
-          "src/tools/projectLock.ts": 0.04,
-          "src/tools/projectTemps.ts": 0.04,
-          "src/tools/read/chat.ts": 0.1,
-          "src/tools/read/decodeText.ts": 0.03,
-          "src/tools/read/limits.ts": 0.02,
-          "src/tools/read/lines.ts": 0.05,
-          "src/tools/read/pdfjs.ts": 0.02,
-          "src/tools/read/textRead.ts": 0.1,
+          "src/tools/captionTranscript.ts": 0.04,
+          "src/tools/command.ts": 0.66,
+          "src/tools/dataRoot.ts": 0.5,
+          "src/tools/lookLean.ts": 0.12,
+          "src/tools/read/limits.ts": 0.03,
+          "src/tools/read/textRead.ts": 0.18,
+          "src/tools/speechCardInput.ts": 0.27,
+          "src/tools/speechFailure.ts": 0.01,
+          "src/tools/speechPartsIndex.ts": 0.2,
+          "src/tools/speechRun.ts": 0.1,
+          "src/tools/whisperLanguages.ts": 0.05,
+          "src/tools/workGate.ts": 0.77
+        },
+        "tools-08": {
+          "src/tools/coordinator.ts": 0.05,
+          "src/tools/jobSupervisor.ts": 1.44,
+          "src/tools/lookPool.ts": 0.18,
+          "src/tools/modelManifest.ts": 0.06,
+          "src/tools/project.ts": 0.44,
+          "src/tools/read/lines.ts": 0.08,
+          "src/tools/slowNote.ts": 0.13,
+          "src/tools/speechJobMatch.ts": 0.01,
+          "src/tools/speechPlan.ts": 0.02,
+          "src/tools/style.ts": 0.3,
+          "src/tools/web.ts": 0.22
+        },
+        "tools-09": {
+          "src/tools/copyFolders.ts": 0.11,
+          "src/tools/generation.ts": 0.17,
+          "src/tools/importing.ts": 0.06,
+          "src/tools/libraryAnnounce.ts": 0.08,
+          "src/tools/media.ts": 0.76,
+          "src/tools/modelPrefetch.ts": 0.01,
+          "src/tools/read/pager.ts": 0.41,
+          "src/tools/read/subtitles.ts": 0.25,
+          "src/tools/speechAdmission.ts": 0.32,
+          "src/tools/speechParts.ts": 0.68,
+          "src/tools/speechWordTimes.ts": 0.02,
+          "src/tools/transcriptWait.ts": 0.05
+        },
+        "tools-10": {
+          "src/tools/ffmpegPolicy.ts": 0.06,
+          "src/tools/genModels.ts": 0.17,
+          "src/tools/inspectOverlay.ts": 0.03,
+          "src/tools/keyframePass.ts": 0.19,
+          "src/tools/lookDecode.ts": 0.04,
           "src/tools/read/types.ts": 0.01,
-          "src/tools/refState.ts": 0.07,
-          "src/tools/sidecar.ts": 0.01,
-          "src/tools/speechCardInput.ts": 0.05,
-          "src/tools/speechDecoding.ts": 0.09,
-          "src/tools/speechEngineStart.ts": 0.06,
-          "src/tools/speechFailure.ts": 0.03,
-          "src/tools/tempNames.ts": 0.04,
-          "src/tools/transcribeBatch.ts": 0.05,
-          "src/tools/unusableMedia.ts": 0.06
+          "src/tools/refState.ts": 0.09,
+          "src/tools/seekIndex.ts": 0.26,
+          "src/tools/speechMonitor.ts": 0.35,
+          "src/tools/tauri.ts": 0.62
+        },
+        "tools-11": {
+          "src/tools/geminiEncode.ts": 0.19,
+          "src/tools/generationResults.ts": 0.16,
+          "src/tools/host.ts": 0.07,
+          "src/tools/libraryRemove.ts": 0.32,
+          "src/tools/net.ts": 0.26,
+          "src/tools/projectTemps.ts": 0.01,
+          "src/tools/read/pdf.ts": 1.23,
+          "src/tools/registry.ts": 0.05,
+          "src/tools/speechSpans.ts": 0.02,
+          "src/tools/transcriptQueue.ts": 0.04,
+          "src/tools/whisperFacts.ts": 0.58
+        },
+        "tools-12": {
+          "src/tools/transcribe.ts": 2.94
         }
       }
     }

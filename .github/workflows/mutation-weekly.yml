@@ -22,8 +22,8 @@ name: Mutation (weekly)
 
 on:
   schedule:
-    # Saturday 14:00 UTC, which is 19:30 in India: at 12 shards at a time the run takes about half a day, on a day with
-    # little other CI, and the report is ready before the week starts.
+    # Saturday 14:00 UTC, which is 19:30 in India: at 12 shards at a time the run takes about 14 hours (48 shards, from
+    # the run of 28 Dec), on a day with little other CI, and the report is ready before the week starts.
     - cron: "0 14 * * 6"
   workflow_dispatch:
     inputs:
