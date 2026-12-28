@@ -14,7 +14,8 @@
 // art-daddy/artdaddy#236 round 2), their key frames still forced onto the grid.
 //
 // The grid is known only for the encoders and usages measured below; for any other command, or one that sets or moves key frames itself, it
-// is unknown and the export is not drawn in segments (render.ts `segmentedChipPlan`).
+// is unknown and the chip's export is not drawn in segments (render.ts `segmentedPlan`). The processor's x264 has none either: its segments
+// keep x264's own key frames at today's parts (render.ts `segmentedOnTheSameBudget`, art-daddy/backlog#606).
 //
 // AMD (`h264_amf`): AMD's documentation gives the transcoding usage an IDR period of 240 frames, and ffmpeg sets that period only from `-g`,
 // which no export command passes. Measured with the shipped ffmpeg on an AMD laptop's chip (18 Dec 2026): an IDR every 240 frames at 4, 24,

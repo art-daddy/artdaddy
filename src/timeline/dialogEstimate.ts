@@ -5,6 +5,7 @@ import { routeEstimatesHere } from "./estimateDeps";
 import type { ChipMaker } from "./exportEncoder";
 import {
   estimateForDialog,
+  logicalProcessors,
   type ExportCalibration,
   type ExportMode,
   type ExportQuality,
@@ -46,7 +47,11 @@ export function dialogEstimate(input: DialogEstimateInput): DialogEstimate {
     const { workload, settings, mode } = input;
     if (!workload) return NONE;
     if (!flags3cNow().estimate_v2) {
-      const route = mode === "fast" ? { chip: input.chip } : { faster: input.faster === true };
+      const processors = logicalProcessors();
+      const route =
+        mode === "fast"
+          ? { chip: input.chip, processors }
+          : { faster: input.faster === true, processors };
       return {
         ...NONE,
         line: describeExpected(
