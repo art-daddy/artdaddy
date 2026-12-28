@@ -7,7 +7,9 @@ import type { WordsWait } from "./workGate";
 import type { MutationOrigin } from "../project/MutationGate";
 import type { CallProgress } from "../store/liveWait";
 import type { ExportMode } from "../timeline/exportOptions";
+import type { RouteChange } from "../timeline/exportToolArgs";
 import type { ExplicitSettings, RouteKind } from "../timeline/exportTypes3c";
+import type { Timeline } from "../timeline/model";
 
 /** What the person chose about Quality or Fast before the export reached the tool (the Export dialog's choice). */
 export interface ExportRouteSlot {
@@ -16,6 +18,13 @@ export interface ExportRouteSlot {
    *  arguments cannot tell from one that was left). Absent, the call's own arguments say (`explicitOfCall` in exportRoute.ts). */
   explicit?: ExplicitSettings;
 }
+
+/** A plain export call's start (exportItems.ts): told the snapshot the render is built from, it answers the call instead of starting it, or says what becomes of the
+ *  Quality or Fast slot. */
+export type PlainStart = (
+  ctx: ClientToolContext,
+  snapshot: Timeline,
+) => Promise<{ readonly reply: Record<string, unknown> } | { readonly route: RouteChange }>;
 
 // What a client-side tool handler receives: the co-located project store (for
 // resolving refs + paths) and a command runner (to spawn binaries).
@@ -56,6 +65,8 @@ export interface ClientToolContext {
   /** The Export dialog's pick of Quality or Fast. Absent for an export nobody picked a route for (the chat, MCP): it runs as Quality, as it always did. A started-again export
    *  keeps it, because the detached context carries it. */
   exportRoute?: ExportRouteSlot;
+  /** A plain `export` call's Quality or Fast start (exportToolCall sets it): the render asks it, once it has read the project. */
+  plainStart?: PlainStart;
   /** Who is calling: the in-app agent ("app", the default) or an outside agent over MCP. The two
    *  differ in what the app can promise them: the in-app agent is told when background work lands,
    *  an MCP agent never is (`mcp/instructions.ts`). */

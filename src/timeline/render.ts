@@ -214,7 +214,7 @@ import { canonical } from "./handRevert";
 import type { ClipAgain } from "./exportItems";
 import { attempts, type RestartLink } from "./exportAttempts";
 import type { ExportStory } from "./exportTrace";
-import { CHIP_OFF_ARG } from "./exportToolArgs";
+import { CHIP_OFF_ARG, withRoute } from "./exportToolArgs";
 import { besideRetryNote, describeExpectedForAssistant } from "./exportWords";
 import type { ExportQuestionKind } from "./exportQuestions";
 import { sourceHasAudio } from "./placement";
@@ -5688,6 +5688,8 @@ async function prepareRender(
       branding?: Branding;
       admission: RenderAdmission;
       route?: RouteOutcome;
+      /** `ctx` as the plan was built: with the Quality or Fast slot a plain call was given. */
+      ctx: ClientToolContext;
     }
 > {
   const r = await loadForRender(
@@ -5698,7 +5700,11 @@ async function prepareRender(
     kept,
   );
   if (!r.ok) return r;
-  const routed = routing && kind === "deliverable" ? decideRoute(ctx, routing.args) : null;
+  // A plain call's Quality or Fast start (exportItems.ts), read from the same snapshot this render is built from.
+  const start = routing && !routing.again ? await ctx.plainStart?.(ctx, r.raw) : undefined;
+  if (start && "reply" in start) return { ok: false, result: start.reply };
+  const chosen = start ? withRoute(ctx, start.route) : ctx;
+  const routed = routing && kind === "deliverable" ? decideRoute(chosen, routing.args) : null;
   // A Fast export asks for Fast's encoder, except that a start again on the processor keeps the processor's own and Fast's size, rate and quality.
   const request: ModeRequest = routed?.quick ? (routing?.processor ? "full" : "quick") : r.request;
   const picked = await encoderOptions(
@@ -5732,6 +5738,7 @@ async function prepareRender(
     admission: r.admission,
     ...(r.branding ? { branding: r.branding } : {}),
     ...(routed ? { route: routed } : {}),
+    ctx: chosen,
   };
 }
 
@@ -5914,6 +5921,8 @@ export async function loadForRender(
   | { ok: false; result: Result }
   | {
       ok: true;
+      /** The snapshot as it was read, in frames; `seconds` is the same one. */
+      raw: Timeline;
       seconds: Timeline;
       branding?: Branding;
       warnings: string[];
@@ -6054,6 +6063,7 @@ export async function loadForRender(
   }
   return {
     ok: true,
+    raw,
     seconds,
     warnings: extraWarnings,
     admission,
@@ -7151,7 +7161,7 @@ async function exportTimeline(
   }
 
   const sub = await queueRenderJob(
-    ctx,
+    prepared.ctx,
     {
       plan: prepared.plan,
       admission: prepared.admission,
@@ -7180,7 +7190,7 @@ async function exportTimeline(
       // request, so the export has it from the moment it is admitted, however soon it fails.
       startAgain: retryOf(
         callArgs,
-        ctx,
+        prepared.ctx,
         moved,
         retrying?.plain,
         retrying?.unsegmented,

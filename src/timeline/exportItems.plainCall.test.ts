@@ -5,29 +5,42 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { __resetExportFlags, __setExportFlag, __setHeldOffByBuild } from "../api/exportFlags";
 import { __setExportConfirmationForTests } from "../lib/confirm";
+import * as host from "../platform/host";
 import { useAuth } from "../store/auth";
 import { useExportJob } from "../store/exportJob";
+import {
+  __resetExportQuestions,
+  answerQuestion,
+  chooseQuestionFolder,
+  mountQuestionHost,
+  useExportQuestions,
+} from "../store/exportQuestionHost";
 import { flush, longProject, setupExport, type Any, type ExportRig } from "../test/chipExportKit";
 import { resetTestDocuments } from "../test/timelineKit";
 import { agentToolContext } from "../tools/agentStore";
 import { _resetAppCaches } from "../tools/appCache";
 import type { ClientToolContext } from "../tools/context";
+import { endProjectSession } from "../tools/coordinator";
 import { __resetProjectJobs } from "../tools/genJobs";
 import { __resetJobSupervisor } from "../tools/jobSupervisor";
 import { __resetWorkGate } from "../tools/workGate";
 import { findChip } from "./chipTest";
 import type { ChoiceEstimates } from "./exportEstimates";
 import { __resetPlainCallAsks, exportToolCall } from "./exportItems";
+import type { ExportCalibration } from "./exportOptions";
 import {
   __resetExportQueue,
   cancelExport,
+  exportsInFlight,
   listExportRecords,
+  stopExportsForQuit,
   whenExportEnds,
   whenExportsSettle,
   whenExportTelemetrySettles,
 } from "./exportQueue";
 import { ASKED_FOR_MS, CHOOSE_NOTE } from "./exportStart";
 import { setCanvasTool } from "./ops";
+import { addClipsTool } from "./placement";
 
 // What the queue sends the server for each settled export stays here; it is never sent.
 vi.mock("../api/exportEvents", async (importOriginal) => ({
@@ -41,10 +54,11 @@ vi.mock("./chipTest", async (importOriginal) => ({
   markChipSuspect: vi.fn(),
 }));
 vi.mock("./brandRecovery", () => ({ recoverBrandAsset: async () => null }));
-// The two estimates the rule reads: the test's own where it sets them, else the real estimator's; `fail` makes the look throw.
+// The two estimates the rule reads: the test's own where it sets them, else the real estimator's; `fail` makes the look throw, `gate` holds it open.
 const forced = vi.hoisted(() => ({
   estimates: null as null | { quality: number | null; fast: number | null; guessed?: boolean },
   fail: false,
+  gate: null as null | { entered: () => void; opened: Promise<void> },
 }));
 vi.mock("./exportEstimates", async (importOriginal) => {
   const real = await importOriginal<typeof import("./exportEstimates")>();
@@ -52,6 +66,12 @@ vi.mock("./exportEstimates", async (importOriginal) => {
     ...real,
     choiceEstimates: vi.fn(
       async (...args: Parameters<typeof real.choiceEstimates>): Promise<ChoiceEstimates | null> => {
+        const gate = forced.gate;
+        if (gate !== null) {
+          forced.gate = null;
+          gate.entered();
+          await gate.opened;
+        }
         if (forced.fail) throw new Error("the look failed");
         const set = forced.estimates;
         if (set === null) return real.choiceEstimates(...args);
@@ -83,9 +103,19 @@ async function finish(t: ExportRig): Promise<void> {
   if (current === t) current = null;
 }
 
+/** Holds the next look at the estimates: `entered` once a call has reached it, `open` lets it answer. */
+function holdTheLook(): { entered: Promise<void>; open: () => void } {
+  let enter!: () => void;
+  let open!: () => void;
+  const entered = new Promise<void>((resolve) => (enter = resolve));
+  forced.gate = { entered: enter, opened: new Promise<void>((resolve) => (open = resolve)) };
+  return { entered, open };
+}
+
 beforeEach(() => {
   forced.estimates = null;
   forced.fail = false;
+  forced.gate = null;
   __resetPlainCallAsks();
   __resetExportFlags();
   __setHeldOffByBuild(false);
@@ -110,25 +140,36 @@ async function world(canvas: { w: number; h: number } | null, rig?: ExportRig) {
   const t = rig ?? (await setupExport());
   current = t;
   const base: ClientToolContext = { store: t.store, runner: t.nextPage().runner };
-  if (canvas !== null) {
-    const set = await setCanvasTool({ width: canvas.w, height: canvas.h, fps: 30 }, base);
+  const setCanvas = async (size: { w: number; h: number }) => {
+    const set = await setCanvasTool({ width: size.w, height: size.h, fps: 30 }, base);
     if (set.ok === false) throw new Error(`the canvas was not set: ${JSON.stringify(set)}`);
-  }
+  };
+  if (canvas !== null) await setCanvas(canvas);
   const call = async (
     args: Record<string, unknown>,
     extra: Partial<ClientToolContext> = {},
+    signal: AbortSignal = new AbortController().signal,
   ): Promise<Any> =>
-    (await exportToolCall(
-      args,
-      agentToolContext({ ...base, ...extra }, new AbortController().signal),
-    )) as Any;
+    (await exportToolCall(args, agentToolContext({ ...base, ...extra }, signal))) as Any;
   /** Nothing was handed to the app process and nothing is on the list. */
   const nothingStarted = async () => {
     await flush(20);
     expect(t.jobs.submitted).toEqual([]);
     expect(listExportRecords()).toEqual([]);
   };
-  return { ...t, call, nothingStarted };
+  return { ...t, base, setCanvas, call, nothingStarted };
+}
+
+/** The calibration the app records for the export it just made, which is then cancelled: earlier exports are copies of it. */
+async function measuredExport(t: Awaited<ReturnType<typeof world>>): Promise<ExportCalibration> {
+  expect(await t.call({ mode: "quality", output_path: "D:/Videos/seed.mp4" })).toMatchObject({
+    ok: true,
+  });
+  await flush();
+  const [spec] = t.jobs.submitted;
+  cancelExport(spec.id);
+  await whenExportsSettle();
+  return (spec.meta.telemetry as { calibration: ExportCalibration }).calibration;
 }
 
 const HD = { w: 1920, h: 1080 };
@@ -282,5 +323,175 @@ describe("a plain call starts where the Export window opens", () => {
     const quick = await measuredAt(100, 120, 1200);
     expect(await quick.call({})).toMatchObject({ ok: true, mode: "quality" });
     expect(listExportRecords()[0].expected?.seconds).toBe(120);
+  });
+});
+
+describe("the choice is made for the picture the export renders, and a call that stops leaves no trace", () => {
+  const SURFACES = ["app", "mcp"] as const;
+
+  it.each(SURFACES)(
+    "takes one picture for the choice and the render: a 4K canvas made 1080p while the estimates are read never ends in a 720p file (%s)",
+    async (surface) => {
+      forced.estimates = { quality: 2 * 60, fast: 40 };
+      const t = await world(UHD);
+      const look = holdTheLook();
+      const request = t.call({}, { surface });
+      await look.entered;
+      await t.setCanvas(HD);
+      look.open();
+      expect(await request).toMatchObject({ ok: true, mode: "fast", size: "1920x1080" });
+      await flush();
+      expect(t.jobs.submitted[0]?.meta.plan).toMatchObject({
+        output: { width: 1920, height: 1080 },
+      });
+    },
+  );
+
+  it.each(SURFACES)(
+    "asks nothing on behalf of a call stopped while the estimates are read: the next plain call asks (%s)",
+    async (surface) => {
+      forced.estimates = { quality: 12 * 60, fast: 6 * 60 };
+      const t = await world(UHD);
+      const stop = new AbortController();
+      const look = holdTheLook();
+      const stopped = t.call({}, { surface }, stop.signal);
+      await look.entered;
+      stop.abort();
+      look.open();
+      expect(await stopped).toMatchObject({ ok: false });
+      await t.nothingStarted();
+      expect(await t.call({}, { surface })).toMatchObject({ status: "choose" });
+    },
+  );
+
+  it.each(SURFACES)(
+    "counts as preparing while the estimates are read, so a quit sees it and stops it (%s)",
+    async (surface) => {
+      forced.estimates = { quality: 12 * 60, fast: 6 * 60 };
+      const t = await world(UHD);
+      const look = holdTheLook();
+      const request = t.call({}, { surface });
+      await look.entered;
+      expect(exportsInFlight()).toBe(true);
+      const quitting = stopExportsForQuit();
+      await flush();
+      look.open();
+      await quitting;
+      expect(await request).toMatchObject({ ok: false });
+      await t.nothingStarted();
+      expect(await t.call({}, { surface })).toMatchObject({ status: "choose" });
+    },
+  );
+
+  it.each(SURFACES)(
+    "asks nothing about a project closed while the estimates are read: the next plain call asks (%s)",
+    async (surface) => {
+      forced.estimates = { quality: 12 * 60, fast: 6 * 60 };
+      const t = await world(UHD);
+      const look = holdTheLook();
+      const request = t.call({}, { surface });
+      await look.entered;
+      endProjectSession(t.store.projectDir);
+      look.open();
+      expect(await request).toMatchObject({ ok: false });
+      await t.nothingStarted();
+      const reopened = t.nextPage().store;
+      expect(await t.call({}, { surface, store: reopened })).toMatchObject({ status: "choose" });
+    },
+  );
+
+  it("keeps the question it asked when a later plain call is stopped: the one after starts, not asked again", async () => {
+    forced.estimates = { quality: 12 * 60, fast: 6 * 60 };
+    const t = await world(HD);
+    expect(await t.call({})).toMatchObject({ status: "choose" });
+    const stop = new AbortController();
+    const look = holdTheLook();
+    const stopped = t.call({}, {}, stop.signal);
+    await look.entered;
+    stop.abort();
+    look.open();
+    expect(await stopped).toMatchObject({ ok: false });
+    await t.nothingStarted();
+    expect(await t.call({})).toMatchObject({ ok: true, mode: "quality" });
+  });
+
+  it("never asks an export the person moved to another folder, and chooses for the picture it renders there", async () => {
+    forced.estimates = { quality: 30, fast: 20 };
+    const t = await world(HD);
+    const seed = await measuredExport(t);
+    // This PC's exports say the file is large, and there is no room for it where it goes; there is in D:/Elsewhere.
+    useExportJob.setState({
+      calibrations: [{ ...seed, elapsedSeconds: 30, finalBytes: 500_000_000, temporaryBytes: 0 }],
+    });
+    const GiB = 1024 ** 3;
+    const room = vi.spyOn(host, "resolveExportResources").mockImplementation(async (folder) => ({
+      total_memory_bytes: 16 * GiB,
+      available_memory_bytes: 12 * GiB,
+      scratch_free_bytes: 500 * GiB,
+      destination_free_bytes: folder.startsWith("D:/Elsewhere") ? 500 * GiB : 1,
+      local_fast_candidate: false,
+      budgets: { memoryBytes: 8 * GiB, temporaryBytes: 18 * GiB, executionSeconds: 28_800 },
+    }));
+    const unmount = mountQuestionHost();
+    try {
+      const request = t.call({ output_dir: "D:/Videos" });
+      await vi.waitFor(() =>
+        expect(useExportQuestions.getState().open?.question.kind).toBe("output_space"),
+      );
+      // While the question waits the project is made 4K, where a plain call would ask; a moved export never does.
+      await t.setCanvas(UHD);
+      forced.estimates = { quality: 12 * 60, fast: 6 * 60 };
+      const { id } = useExportQuestions.getState().open!;
+      expect(chooseQuestionFolder(id, "D:/Elsewhere")).toBe(true);
+      answerQuestion(id, "continue", "dialog");
+      expect(await request).toMatchObject({
+        ok: true,
+        mode: "fast",
+        size: "1920x1080",
+        job_id: expect.any(String),
+      });
+    } finally {
+      unmount();
+      room.mockRestore();
+      __resetExportQuestions();
+    }
+  });
+
+  it("asks on the time the Quality card uses where this processor makes the export in pieces", async () => {
+    Object.defineProperty(navigator, "hardwareConcurrency", { configurable: true, value: 16 });
+    try {
+      __setHeldOffByBuild(true);
+      useExportJob.getState().setEngine("auto");
+      __setExportConfirmationForTests(async () => "continue");
+      const t = await world(null);
+      const clips = Array.from({ length: 40 }, (_, i) => ({
+        media_ref: "a.mp4",
+        timeline_in: 60 + 300 * i,
+        timeline_out: 120 + 300 * i,
+      }));
+      expect(await addClipsTool({ entries: clips }, t.base)).toMatchObject({ ok: true });
+      const seed = await measuredExport(t);
+      expect(seed).toMatchObject({ engine: "segments-v1" });
+      // In pieces this PC takes about 7 minutes; its one-command exports took 2.
+      const measured = (seconds: number[], kind: Partial<ExportCalibration> = {}) =>
+        seconds.map((elapsedSeconds) => ({
+          ...seed,
+          ...kind,
+          elapsedSeconds,
+          finalBytes: 20_000_000,
+          timing: "watched" as const,
+        }));
+      useExportJob.setState({
+        calibrations: [
+          ...measured([360, 420, 445]),
+          ...measured([120, 140, 160], { engine: "file-sequence-v1", encoder: "x264-crf" }),
+        ],
+      });
+      expect(await t.call({ output_path: "D:/Videos/plain.mp4" })).toMatchObject({
+        status: "choose",
+      });
+    } finally {
+      delete (navigator as { hardwareConcurrency?: number }).hardwareConcurrency;
+    }
   });
 });

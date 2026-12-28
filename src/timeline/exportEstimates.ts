@@ -7,7 +7,12 @@
 import type { findChip } from "./chipTest";
 import { decideExportEncoder } from "./exportChoice";
 import { ownLevers, projectFacts, type Levers } from "./exportChoiceView";
-import { estimateForDialog, type DialogEstimate, type ExportCalibration } from "./exportOptions";
+import {
+  estimateForDialog,
+  logicalProcessors,
+  type DialogEstimate,
+  type ExportCalibration,
+} from "./exportOptions";
 import { drawnWorkload, QUICK_BUNDLE, type QuickBundle } from "./exportRoute";
 import type { RenderWorkload } from "./renderPlan";
 
@@ -35,10 +40,13 @@ export async function choiceEstimates(
       options.lookup,
     );
   const [q, f] = await Promise.all([encoder("auto", quality), encoder("quick", fast)]);
+  // The PC's logical processors decide whether its own long export is drawn in segments, whose exports are learned apart.
+  const processors = logicalProcessors();
   return {
     quality: estimateForDialog(workload, { ...quality, mode: q.mode }, history, {
       chip: q.chip ?? null,
       faster: q.faster === true,
+      processors,
     }),
     fast: estimateForDialog(
       drawnWorkload(workload, fast.resolution),
@@ -47,6 +55,7 @@ export async function choiceEstimates(
       {
         chip: f.chip ?? null,
         faster: f.faster === true,
+        processors,
       },
     ),
   };

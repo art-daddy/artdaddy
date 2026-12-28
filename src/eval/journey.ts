@@ -107,7 +107,7 @@ function refusedImport(a: Record<string, unknown>, src: Record<string, unknown>)
 }
 
 /** A plain call where the case gives this PC's estimates, as the app applies its rule (timeline/exportItems.ts
- *  plainCallStart): the 'choose' reply that starts nothing, or the call as it starts, `mode` 'fast' where the Export
+ *  plainStart): the 'choose' reply that starts nothing, or the call as it starts, `mode` 'fast' where the Export
  *  window would open on Fast. A call that names a setting ends the project's asked-once mark. */
 function plainStart(
   call: Record<string, unknown>,
