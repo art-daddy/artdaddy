@@ -495,15 +495,29 @@ async function overIpc(jobs: FakeJobs) {
       case "jobs_stage_render_scratch":
         return delivery.stageScratch(id, args.files, args.fonts);
       case "jobs_prepare_export":
-        return delivery.prepare(id, args.projectDir, args.stagePath, args.destPath, args.source);
+        return delivery.prepare(
+          id,
+          args.projectDir,
+          args.stagePath,
+          args.destPath,
+          args.source,
+          args.replace,
+          args.restartOf,
+        );
       case "jobs_verify_export":
         return delivery.verify(id);
       case "jobs_publish_export":
-        return delivery.publish(id);
+        return delivery.publish(id, args.replace);
       case "jobs_cancel_export":
         return delivery.cancel(id);
       case "jobs_fail_export":
         return delivery.fail(id);
+      case "jobs_claim_export_name":
+        return delivery.claim(args.token, args.destPath);
+      case "jobs_release_export_name":
+        return delivery.release(args.token);
+      case "jobs_export_told":
+        return delivery.told(id);
       case "jobs_complete_export":
         return delivery.complete(id);
       case "jobs_copy_export":
@@ -621,6 +635,28 @@ describe("the app starts an export again by itself when the PC ran short of memo
     expect(await whenExportEnds(first.job_id)).toMatchObject({ state: "cancelled" });
     expect(t.jobs.submitted).toHaveLength(1);
     expect(restartDecisions()).toEqual([]);
+  });
+
+  it("gives the export it starts again no leave to replace a file saved while the first one rendered", async () => {
+    const t = await setup();
+    const reel = "C:/Users/test/Downloads/reel.mp4";
+    const first = (await exportTimelineTool(
+      { output_path: reel },
+      agentToolContext(
+        { store: t.store, runner: t.nextPage().runner },
+        new AbortController().signal,
+      ),
+    )) as Any;
+    expect(first.ok, first.error).toBe(true);
+    await flush();
+    await t.fs.writeTextFile(reel, "another app's film");
+    t.jobs.exit(first.job_id, -1, SHORT);
+    await flush(40);
+    expect(t.jobs.submitted).toHaveLength(2);
+    t.jobs.exit(t.jobs.submitted[1].id, 0);
+    await whenExportsSettle();
+    expect(await t.fs.readTextFile(reel)).toBe("another app's film");
+    expect(await t.fs.readTextFile("C:/Users/test/Downloads/reel 2.mp4")).toBe("a whole video");
   });
 
   it("goes only once: a second failure of the new attempt is final, and the person's Try again is one click from there", async () => {
@@ -4075,6 +4111,39 @@ describe("a long export drawn in segments, when it stops", () => {
       await whenExportsSettle();
       expect(t.fs.files.get(CHOSEN)).toBe("a whole video");
       expect(t.fs.files.has(BESIDE)).toBe(false);
+    });
+
+    // A Try again never replaces the file at the chosen name, so it is admitted beside it. Its restart still looks for the
+    // change where the person chose: at that name, not at the free one beside it.
+    it("a Try again that found its chosen name taken is still started again, and saved beside it", async () => {
+      const t = await longCuts();
+      lookable(t.fs);
+      await t.fs.writeTextFile(CHOSEN, "an older cut");
+      __setExportFlag("segments", false);
+      const first = (await exportTimelineTool(
+        { output_path: CHOSEN },
+        agentToolContext(
+          { store: t.store, runner: t.nextPage().runner },
+          new AbortController().signal,
+        ),
+      )) as Any;
+      await flush();
+      t.jobs.exit(first.job_id, -1, DISK_FULL);
+      await flush(40);
+      __setExportFlag("segments", true);
+      await retryExport(first.job_id);
+      await flush(40);
+      const again = t.jobs.submitted[1];
+      expect((again.meta.plan as Any).stepRoles).toContain("join");
+      inTheJoin(t, again.id);
+      t.jobs.exit(again.id, -1, DISK_FULL);
+      await flush(40);
+      expect(t.jobs.submitted, "started again").toHaveLength(3);
+      t.jobs.exit(t.jobs.submitted[2].id, 0);
+      expect(await whenExportEnds(again.id)).toMatchObject({ state: "done" });
+      await whenExportsSettle();
+      expect(t.fs.files.get(CHOSEN)).toBe("an older cut");
+      expect(t.fs.files.get(BESIDE)).toBe("a whole video");
     });
 
     it.each([

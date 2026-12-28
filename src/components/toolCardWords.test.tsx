@@ -155,13 +155,18 @@ function sourceStrings(except: readonly string[] = []): Map<string, string> {
 const sourceReplies = (): Map<string, string> =>
   new Map([...sourceStrings()].filter(([text]) => spokenToTheModel(text).length));
 
-/** The replies the source does not hold whole: the eval's refusals for credits, one an earlier build saved, and the
+/** The replies the source does not hold whole: the eval's refusals for credits, the ones earlier builds saved, and the
  *  speech model's waits as the study's wording made them. */
 function heldReplies(): Array<readonly [string, string]> {
   const held: Array<readonly [string, string]> = [];
   for (const [name, text] of Object.entries(creditRefusals))
     if (typeof text === "string") held.push([text, `eval/creditRefusals.ts ${name}`]);
   held.push([SAVED_NO_GRANT_REFUSAL, "test/savedRefusals.ts"]);
+  // 0.32.x refused an export whose name a running one held; saved chats keep that reply.
+  held.push([
+    "an export to clip.mp4 is already queued or running; wait for it, or check it with manage_exports.",
+    "an earlier build's export refusal",
+  ]);
   for (const kind of ["words", "download", "too_long"] as const)
     for (const row of golden[kind])
       held.push([String(row[row.length - 1]), `tools/__fixtures__/notReadyWording.json ${kind}`]);

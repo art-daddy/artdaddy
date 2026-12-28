@@ -368,11 +368,17 @@ export function longRunNoteForAssistant(): string {
   return `Waiting for your answer: ${describeLongRunQuestion().toLowerCase()}. ArtDaddy is asking on the export card, in its window, whether to keep going or stop; the export keeps running meanwhile, and the app does not stop it by itself. Pass this on to the person, and do not cancel the export unless their latest message asks you to stop it.`;
 }
 
-/** What the card, the assistant and the library are told when an export finished after the app was started again (a crash
- *  or a quit interrupted it) found a file at its destination. A recovery replaces nothing, whatever the file is: it is left
- *  as it was, and the export is saved beside it under the next free name, as a default destination is numbered. */
+/** What the card, the assistant and the library are told when the app process saved a film beside a file it found at its
+ *  destination, which it was not to replace: that file is left as it was, and the export is saved under the next free name,
+ *  as a default destination is numbered. */
 export function savedBesideNote(asked: string, savedAs: string): string {
-  return `A file was already at “${asked}” when ArtDaddy reopened, so this export was saved beside it as “${savedAs}”. That file was not touched.`;
+  return `A file was already at “${asked}”, so this export was saved beside it as “${savedAs}”. That file was not touched.`;
+}
+
+/** What the card says when a start again (Try again, or the app's own restart of one) finds a file at its destination: it replaces
+ *  nothing, and goes beside it. */
+export function besideRetryNote(asked: string, savedAs: string): string {
+  return `A file was already at “${asked}”, so this export goes beside it, as “${savedAs}”. That file stays as it is.`;
 }
 
 /** The same for an export the app started again by itself (segmentsRestart.ts), which replaces no file either. */
@@ -632,6 +638,14 @@ export function canSaveElsewhere(reason: ExportReasonCode): boolean {
 export const SAVE_ELSEWHERE_LINE =
   "Or save it somewhere else: choose a folder and the export starts again there.";
 
+/** What the card says of a film that was made and is kept, but could not be checked or saved (exportQueue.ts `kept`). */
+export const KEPT_FILM_LINE =
+  "The video is made and kept, but couldn't be checked and saved yet. If a drive was disconnected, connect it, then try again: it is not made again.";
+
+/** The same of a kept copy of a library file. */
+export const KEPT_COPY_LINE =
+  "The file is copied and kept, but couldn't be checked and saved yet. If a drive was disconnected, connect it, then try again: it is not copied again.";
+
 const PLAIN: Record<ExportReasonCode, string> = {
   none: "The export finished.",
   source_unavailable:
@@ -654,10 +668,15 @@ export function plainFailure(code: ExportReasonCode): string {
   return PLAIN[code];
 }
 
+/** Said of an export whose save was refused and of which the app process cannot say either whether its file is in its place: neither
+ *  "saved" nor "not saved" would be true. Its error and its sentence are the same words. */
+export const UNSURE_SAVED =
+  "ArtDaddy couldn't tell whether the video was saved. Look in the folder you chose before you export again.";
+
 /** Why a failed export stopped: the reason its text points at, and the sentence for the person. */
 export function failureOf(error: string | undefined): { code: ExportReasonCode; plain: string } {
   const code = reasonOfError(error ?? "");
-  return { code, plain: plainFailure(code) };
+  return { code, plain: error === UNSURE_SAVED ? UNSURE_SAVED : plainFailure(code) };
 }
 
 /** The one sentence a place with no Try again button says about a failed export (the Export dialog and its queue list): the card's
@@ -681,15 +700,18 @@ export function describeTook(ms: number): string {
   return `${rest} s`;
 }
 
-/** The line a finished export leaves on the card. */
+/** The line a finished export leaves on the card. No time is said of one that ended while the app was closed (`elapsedMs` null). */
 export function describeResult(r: {
   state: "done" | "failed" | "cancelled";
   filename: string;
-  elapsedMs: number;
+  elapsedMs: number | null;
   error?: string;
 }): { title: string; detail: string } {
   if (r.state === "done")
-    return { title: `Exported “${r.filename}”`, detail: `Took ${describeTook(r.elapsedMs)}` };
+    return {
+      title: `Exported “${r.filename}”`,
+      detail: r.elapsedMs === null ? "" : `Took ${describeTook(r.elapsedMs)}`,
+    };
   if (r.state === "cancelled") return { title: "Export cancelled", detail: "" };
   return { title: "Export stopped", detail: failureOf(r.error).plain };
 }

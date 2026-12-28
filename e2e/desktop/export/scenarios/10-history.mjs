@@ -14,17 +14,21 @@ import { outDir, projectWith } from "./01-dialog.mjs";
 
 const SECONDS = 12;
 
-/** Found by this lane on 26 Nov: an export whose file has the same bytes as one the library already holds (the same
- *  edit exported again; exports are byte-for-byte repeatable) is never marked finished in the app's export journal
- *  (src/timeline/exportQueue.ts: the journal entry is completed only once the library registers the file, and
- *  registering bytes it already holds fails), so every later start takes it over again: the queue lists it, the card
- *  announces it, timed from when it began to that start, and that time was learned as what such an export takes. Since
- *  art-daddy/backlog#366 an export no watch of the page saw from its start to its end teaches the estimate nothing, so
- *  that last part is checked as fixed below; the rest is still the bug. */
-const STALE_EXPORT = "An edit exported again comes back after every restart and teaches the time estimate a time it never took";
+// Found by this lane on 26 Nov (art-daddy/backlog#87): exports are byte-for-byte repeatable, so an edit exported again has the
+// bytes of a video the library already holds. Once that video's own file is moved away the library refuses the new one, and the
+// app process's record of that export waited for the library: every later start listed it, announced it on the card and timed it
+// from when it began to that start. Its end was told when it ended, so the next start now only closes its record.
 
 const samplesOf = (d) =>
   d.eval(`JSON.parse(localStorage.getItem('artdaddy-export-calibration-v4') ?? '[]').map((c) => ({ seconds: c.workload?.durationSeconds ?? null, elapsed: c.elapsedSeconds ?? null }))`);
+
+/** The app process's record of the last export to `file`, as the page can list them (src/tools/jobSupervisor.ts `jobs_export_intents`), or null. */
+async function recordOf(d, file) {
+  const records = await d.eval(
+    "window.__TAURI_INTERNALS__.invoke('jobs_export_intents').then((v) => v.map((r) => ({ file: r.dest_path, state: r.state, finished: r.followups_done, at: r.created_at })))",
+  );
+  return records.filter((r) => path.basename(r.file) === path.basename(file)).sort((a, b) => b.at - a.at)[0] ?? null;
+}
 
 /** "about 4 h 45 min", "about 40 s", "under a minute" → seconds. */
 function secondsOf(text) {
@@ -67,8 +71,13 @@ export const scenarios = [
       renameSync(first, moved);
       const two = await exportTo(t, second);
       t.check("the same edit exported again finishes", two.end.status === "Done", two.end.status ?? "");
-      t.note(`the two files are ${(await sha256(moved)) === (await sha256(second)) ? "the same bytes" : "different bytes"}; they took ${one.took.toFixed(1)} s and ${two.took.toFixed(1)} s`);
+      t.note(`the exports took ${one.took.toFixed(1)} s and ${two.took.toFixed(1)} s`);
+      // Both have to hold, or the restart below meets no record that waits, and everything after it passes on a build that has the fault too.
+      const bytes = [await sha256(moved), await sha256(second)];
+      t.check("the two files are the same bytes", bytes[0] === bytes[1], bytes.join(" and "));
       await t.sleep(5000);
+      const waiting = await recordOf(t.d, second);
+      t.check("the library would not take the second file, so its record is still open before the restart", waiting?.state === "published" && waiting.finished === false, JSON.stringify(waiting));
       const learnedBefore = (await samplesOf(t.d)).filter((s) => s.seconds === SECONDS).length;
 
       // Quit (nothing is running, so nothing is asked) and start again.
@@ -82,9 +91,11 @@ export const scenarios = [
       await openExportDialog(t.d);
       const s = await dialogState(t.d);
       await t.d.key("Escape");
-      t.knownBug(STALE_EXPORT, "after the restart, the exports that finished before it are not listed again", !s.queue.some((r) => r.name === "first.mp4" || r.name === "second.mp4"), JSON.stringify(s.queue));
+      t.check("after the restart, the exports that finished before it are not listed again", !s.queue.some((r) => r.name === "first.mp4" || r.name === "second.mp4"), JSON.stringify(s.queue));
       const card = await cardState(t.d);
-      t.knownBug(STALE_EXPORT, "and the card above the chat does not announce them again", !/Exported “(first|second)\.mp4”/.test(card?.text ?? ""), card?.text ?? "no card");
+      t.check("and the card above the chat does not announce them again", !/Exported “(first|second)\.mp4”/.test(card?.text ?? ""), card?.text ?? "no card");
+      const after = await recordOf(t.d, second);
+      t.check("the restart finishes that record", after === null || after.finished === true, JSON.stringify(after));
       // What the app learned at the restart: no new time for this edit, since nothing was exported.
       const learned = (await samplesOf(t.d)).filter((x) => x.seconds === SECONDS);
       const longest = Math.max(one.took, two.took);
