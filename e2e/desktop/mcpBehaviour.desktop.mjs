@@ -234,7 +234,10 @@ try {
   mkdirSync(EXPORT_DIR, { recursive: true });
   run.noteFile(EXPORT_DIR, "the lane's export folder", false);
   const started = Date.now();
-  const settled = await door("export", { output_path: EXPORT_FILE, resolution: "1080p" });
+  const settled = await door("export", {
+    output_path: EXPORT_FILE,
+    advanced: { resolution: "1080p" },
+  });
   const elapsed = Date.now() - started;
   const result = settled?.result;
   const text = String(result?.content?.[0]?.text ?? "");

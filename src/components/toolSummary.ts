@@ -359,6 +359,8 @@ const PHRASES: Record<string, Phrase> = {
     ing: "Exporting",
     // The file does not exist yet — "Exported" would be a lie the user could act on.
     done: (_a, r) => {
+      // Nothing started: the assistant asks the person which of the two to export (timeline/exportStart.ts).
+      if (r.status === "choose") return "Not exported yet: choosing Quality or Fast";
       const files = Array.isArray(r.exports) ? (r.exports as Array<{ saved_to?: unknown }>) : null;
       if (files && files.length > 1)
         return `Exporting ${plural(files.length, "file")} to ${displayFolder(s(r.folder)) || "your Downloads folder"}`;

@@ -842,7 +842,8 @@ function pcCorrectedSeconds(
 
 /** The decision estimate: what the app decides with by itself (the encoder's setting, the questions that hold an export, its execution
  *  limit, the queue's admission, a restart's route). The rule before art-daddy/backlog#366, exactly ({@link slowestEstimate}): the
- *  correction a person reads ({@link shownEstimate}) never changes or holds an export by itself. Which reader gets which of the two is
+ *  correction a person reads ({@link shownEstimate}) never changes or holds an export by itself. The one exception is where the Quality |
+ *  Fast choice starts (exportEstimates.ts, art-daddy/backlog#609), which follows the card's time. Which reader gets which of the two is
  *  listed in estimateReaders.conformance.test.ts. */
 export function estimateExport(
   workload: RenderWorkload,
@@ -855,7 +856,8 @@ export function estimateExport(
   return slowestEstimate(workload, output, quality, engine, history, encoder);
 }
 
-/** The shown estimate: what a person reads (the dialog, the Mode row, the card, the assistant, the help banner). Its sizes and memory as
+/** The shown estimate: what a person reads (the dialog, the Mode row, the card, the assistant, the help banner), and where the Quality |
+ *  Fast choice starts. Its sizes and memory as
  *  {@link estimateExport} reads them, and its time corrected by this PC's own exports ({@link pcCorrectedSeconds}), or, with none, the
  *  guess from its size. Its time is a rough guess unless enough exports of exactly its kind measured it ({@link sureOfKind}). An export
  *  whose sizes give no guess (an empty timeline: nothing to draw) has no time, never zero (review of art-daddy/artdaddy#303, F7). Under the
@@ -1495,6 +1497,9 @@ export interface ExportOptions {
   chip?: ChipMaker;
   /** The processor's faster setting (x264 `veryfast`), chosen for a slow export on a PC with no usable chip. */
   faster?: boolean;
+  /** This export alone is made without the graphics chip: no chip is looked for, offered or used, as if the person's Graphics chip switch were Off (the `export` tool's
+   *  `advanced.graphics_chip` 'off', exportToolArgs.ts). Absent: the app's own rule, which reads that switch itself. */
+  chipOff?: boolean;
   /** How the encoder was chosen (exportChoice.ts): carried onto the plan, and onto every rebuild of it. */
   choice?: ChoiceFacts;
   /** How gentle the export runs (exportPlan.ts): 0, the default, is today's command; 1 and 2 use fewer decoder
@@ -1570,6 +1575,13 @@ export interface ExportOptions {
   /** Long exports in segments (exportSegments.ts, art-daddy/backlog#474 phase 3): false keeps today's streamed plan for an export the rule would
    *  draw in segments (the export's door passes the server's switch here). Absent: segments wherever `segmentRefusal` admits them. */
   segments?: boolean;
+  /** Draw the whole timeline at the delivered size from the start (art-daddy/backlog#609): every frame is drawn on a canvas of
+   *  `outputSize(canvas, resolution)`, as if the project had been made at that size, instead of drawn at the project's size and shrunk at
+   *  the end. Every pixel-valued setting is scaled by the one factor (drawScale.ts holds the rule for each). Set by one place, `prepareRender`
+   *  for a Fast export (the Export window's, or the `export` tool's `mode` 'fast' from the chat or MCP); absent (Quality, a clip on its own, a
+   *  working render) is today's plan, byte for byte. A size that would not shrink, burned-in text, a moving zoom or a hand-written ffmpeg effect
+   *  draws at the project's size as before (render.ts `drawnComposite`). */
+  drawSmall?: boolean;
   /** The logical processors this PC reports ({@link logicalProcessors}), read once by the export's door (render.ts `prepareRender`) for a
    *  deliverable: the processor's x264 draws a long export in segments only on a PC of SEGMENT_X264_MIN_PROCESSORS or more (exportSegments.ts,
    *  art-daddy/backlog#606). Kept on every rebuild of the plan, so a start again is drawn for the PC its export was planned on. Absent (every

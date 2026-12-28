@@ -91,9 +91,18 @@
 // `PC_CORRECTED_ESTIMATE` (estimateRule.ts) keeps the time before for one release: with it off, every key is the mask-fit fixture's but those
 // answers on an odd canvas, and the describes that build the answers and the export calls of the largepass and threads fixtures again do so with
 // it off (`underRuleBefore`) until the switch is removed.
-// `exportFullGuard.pace.sha256.json` was printed from the tree after those two changes, on top of the mask fit, derived from the mask-fit fixture: it
-// is the one the four sections below compare with.
-// Fifteen describes after the guard read the files from disk and check that what differs between neighbours is what that change can reach and
+// `exportFullGuard.pace.sha256.json` was printed from the tree after those two changes, on top of the mask fit, derived from the mask-fit fixture
+// (PACE_COMBINED), also kept untouched.
+// Quick export (21 Dec 2026, art-daddy/backlog#609) was made beside the changes above from the threads on: the export tool's reply names the Export
+// window's choice the export runs as (`mode`) and the size of the file it makes (`size`), so every call of section C moves, by those two words alone.
+// Printed from the largepass fixture without the threads, it is `exportFullGuard.mode.sha256.json` (MODE_COMBINED): with the words taken out, each
+// call (the command handed to the app process, its chip lookups and the rest of the reply) is the largepass fixture's, byte for byte. On 23 Dec 2026
+// the tree with both that and the threads (staging 495cc387 with Quick export merged in) was printed into `exportFullGuard.mode-threads.sha256.json`,
+// derived from the threads fixture (MODE_THREADS_COMBINED): every key of A, B and D the threads fixture's and, the words taken out, every call of C.
+// Last (27 Dec 2026), Quick export with staging 0d1c183e merged in (the mask fit and the time from this PC's own exports) was printed into
+// `exportFullGuard.mode-pace.sha256.json`, derived from the pace fixture: it is the one the four sections below compare with, and a describe checks
+// that it is the pace fixture with the reply's two words added and nothing else.
+// Eighteen describes after the guard read the files from disk and check that what differs between neighbours is what that change can reach and
 // nothing else.
 //
 // THE FRUGAL FIXTURES. `exportFullGuard.frugal.sha256.json` holds every plan of section A built frugal (render.ts `rebuildFrugal`, ExportOptions
@@ -208,9 +217,12 @@ import {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
 
-const FIXTURE = "src/timeline/__fixtures__/exportFullGuard.pace.sha256.json";
+const FIXTURE = "src/timeline/__fixtures__/exportFullGuard.mode-pace.sha256.json";
+const PACE_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.pace.sha256.json";
+const MODE_THREADS_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.mode-threads.sha256.json";
 const MASKFIT_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.maskfit.sha256.json";
 const THREADS_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.threads.sha256.json";
+const MODE_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.mode.sha256.json";
 const LARGEPASS_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.largepass.sha256.json";
 const LARGE_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.large.sha256.json";
 const MARK_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.mark.sha256.json";
@@ -227,18 +239,29 @@ const ALWAYS_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.always.sha256.
 const OLD_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.sha256.json";
 const PRINT_TO = process.env.EXPORT_GUARD_PRINT;
 const NOTES_TO = process.env.EXPORT_GUARD_NOTES;
+/** The combined hash of the fixture printed from Quick export with the time from this PC's own exports merged in: the pace fixture with the export
+ *  tool's reply naming the Export window's choice the export runs as and the size of the file it makes (art-daddy/backlog#609) (set once, when the
+ *  fixture was printed on top of the pace fixture; see the header). */
+const PINNED_COMBINED = "0bdc1e0918fa44d04235a1c815fb252f298ae26b22d0e2c516bc3e5e292a6c67";
 /** The combined hash of the fixture printed after the time a person reads of an export began to be read from this PC's own exports and the
- *  Export dialog began to read the picture the render composites (art-daddy/backlog#366 and #521; set once, when the fixture was printed on top
- *  of the mask-fit fixture; see the header). */
-const PINNED_COMBINED = "69202c0903309bef202301ad8ad83ae7d9e3ca114cf1f668571e74c722844cf5";
+ *  Export dialog began to read the picture the render composites (art-daddy/backlog#366 and #521), without the reply's two words (kept as the
+ *  record; see the header). */
+const PACE_COMBINED = "69202c0903309bef202301ad8ad83ae7d9e3ca114cf1f668571e74c722844cf5";
+/** The combined hash of the fixture printed from the tree with the final x264's four threads and the reply's two words (art-daddy/backlog#596 and
+ *  #609), before the mask fit and the time from this PC's own exports (kept as the record; see the header). */
+const MODE_THREADS_COMBINED = "8520d8e5d4b36640edd71162a742b59c4b4d2b67f00dde16b4bb06b7961480bd";
 /** The combined hash of the fixture printed after a zooming clip's lean mask began to be fitted to the picture's size and merged only at the size it
  *  was drawn for (art-daddy/backlog#965), before the time from this PC's own exports (kept as the record; see the header). */
 const MASKFIT_COMBINED = "21f43fc27585edc9c7d56c30d842ae187ccd3ff63b7905e90166fb80cc5d5531";
 /** The combined hash of the fixture printed after the streamed engine's final x264 began to run four threads up to DCI 4K (art-daddy/backlog#596),
- *  before the mask was fitted to the picture (kept as the record; see the header). */
+ *  before the mask was fitted to the picture and without the reply's two words (kept as the record; see the header). */
 const THREADS_COMBINED = "aa13577fa0a8ed7c9753ad5d748a6e30d3833463d275726c4afa45110020aa41";
+/** The combined hash of the fixture printed after the export tool's reply began to name the Export window's choice the export runs as and the size
+ *  of the file it makes (art-daddy/backlog#609), without the threads (kept as the record; see the header). */
+const MODE_COMBINED = "fecbc9409707ff22cd2a109fde016504a1bd8b9ba397cea2c7f6372105066685";
 /** The combined hash of the fixture printed after a picture above 4096 x 4096 that x264 delivers began to be drawn in one command where the streamed
- *  engine would draw it with one producer (art-daddy/backlog#599, finding 1 of its QA), before the threads (kept as the record; see the header). */
+ *  engine would draw it with one producer (art-daddy/backlog#599, finding 1 of its QA), before the threads and the reply's two words (kept as the
+ *  record; see the header). */
 const LARGEPASS_COMBINED = "1282d0bcd7c902587a5ebee845769b7ef91c6942c60b6495703ccf6a6fc6cbe3";
 /** The combined hash of the fixture printed after a streamed canvas above 4096 x 4096 began to be drawn within the memory a 16 GB PC gives an
  *  export, before such a picture was drawn in one command (art-daddy/backlog#599; kept as the record; see the header). */
@@ -408,7 +431,8 @@ interface Computed {
   tags: Record<string, string[]>;
   /** The text of the first entries of the section, for the notes file only: what a hash is made of. */
   samples: Record<string, string>;
-  /** What a key's entry says besides its hash, for the notes file only (section C: the reply's note, and the hash of everything else). */
+  /** What a key's entry says besides its hash, for the notes file (section C: the reply's note, and the hash of everything else) and, for section
+   *  C's reply words of art-daddy/backlog#609, the describe of what they moved. */
   extras: Record<string, Record<string, unknown>>;
 }
 interface Digest {
@@ -1981,6 +2005,11 @@ async function runC(
     // For the notes file only: the reply's own note, and the hash of the whole record but for that note, so a diff can say that the note's words are all that moved.
     const { note, ...replyBesidesNote } = reply;
     const besides = hashOf({ ...record, reply: scrub({ ...replyBesidesNote }) });
+    // For the describe of the reply's two words (art-daddy/backlog#609), and the notes: the hash of the record as the export tool made it before its reply
+    // named the Export window's choice it runs as and the size of the file it makes, those two words, and the size of the file its command makes.
+    const { mode, size, ...replyBeforeModeAndSize } = reply;
+    const beforeModeAndSize = hashOf({ ...record, reply: scrub({ ...replyBeforeModeAndSize }) });
+    const made = spec ? `${plan.output?.width}x${plan.output?.height}` : null;
     // The rule of the reply, checked for EVERY call of the table and not only against the fixture: an assistant is never told a guess, and is told a time exactly where the
     // admitted export's own expectation is one this PC measured. A refused call has no record and no note.
     expect(note ?? "", `${row.key}: the reply tells a guess`).not.toMatch(
@@ -1992,7 +2021,14 @@ async function runC(
       typeof note === "string" && /Expected:/.test(note),
       `${row.key}: the reply says a time that is not one this PC measured, or leaves out one that is`,
     ).toBe(measured);
-    return digest(record, tags, { note: typeof note === "string" ? note : null, besides });
+    return digest(record, tags, {
+      note: typeof note === "string" ? note : null,
+      besides,
+      beforeModeAndSize,
+      mode: mode ?? null,
+      size: size ?? null,
+      made,
+    });
   } finally {
     // End every job the case started, and leave nothing behind for the next one.
     for (const spec of t.jobs.submitted) cancelExport(spec.id);
@@ -2193,9 +2229,9 @@ describe("the full-quality guard", () => {
     expect(fixture.combined, "the fixture is not the one pinned in this file").toBe(
       PINNED_COMBINED,
     );
-    expect(fixture.derivedFrom, "the fixture is made from the mask-fit fixture").toEqual({
-      file: "exportFullGuard.maskfit.sha256.json",
-      combined: MASKFIT_COMBINED,
+    expect(fixture.derivedFrom, "the fixture is made from the pace fixture").toEqual({
+      file: "exportFullGuard.pace.sha256.json",
+      combined: PACE_COMBINED,
     });
     // The base fixture is the tree with the two changes made side by side from the slices fixture, printed: the two fixtures' hashes, as
     // `currentFixture` puts them together, key for key.
@@ -3426,12 +3462,16 @@ describe("what drawing a large x264 picture in one command moved: the large fixt
     expect(reach.length).toBeGreaterThan(0);
     expect(movedIn(moved, "C")).toEqual(reach);
     // Built again: each reached call hands the app process one command with no producer steps, on the 8K canvas the streamed engine drew
-    // before; the same call with the streamed engine chosen by hand is the large fixture's, byte for byte.
+    // before; the same call with the streamed engine chosen by hand is the large fixture's, byte for byte. The new fixture's replies did not yet
+    // name the window's choice and the file's size (art-daddy/backlog#609): the call is compared with those two words taken out.
     const rows = cRows();
     for (const key of reach) {
       const row = rows.find((one) => one.key === key)!;
       const one = await runC(row);
-      expect(one.hash, `${key}: the new fixture's`).toBe(now.hashes[key]);
+      expect(
+        one.extra?.beforeModeAndSize,
+        `${key}: the new fixture's, the reply's mode and size taken out`,
+      ).toBe(now.hashes[key]);
       expect(one.tags, `${key}: one command`).toContain("backend:file-sequence-v1");
       expect(one.tags, `${key}: no producers`).not.toContain("steps");
       const streamedKey = key.replace("|eng=auto|", "|eng=partition-pipes-v1|");
@@ -3655,10 +3695,156 @@ describe("what the final x264's threads moved: the largepass fixture against the
     expect(movedIn(moved, "C")).toEqual([...command].sort());
     for (const key of measured) {
       expect(now.hashes[key], `${key}: today`).toBe(before.hashes[key]);
+      // Built again: the replies of the largepass fixture did not yet name the window's choice and the file's size (art-daddy/backlog#609), so
+      // the call is compared with those two words taken out.
       expect(
-        (await runC(rows.get(key)!, alsoUnderThreads4)).hash,
-        `${key}: with the old count's runs under the new id as well`,
+        (await runC(rows.get(key)!, alsoUnderThreads4)).extra?.beforeModeAndSize,
+        `${key}: with the old count's runs under the new id as well, the reply's mode and size taken out`,
       ).toBe(before.hashes[key]);
+    }
+  }, 1_500_000);
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// What naming the window's choice and the file's size in the reply moved (art-daddy/backlog#609, Quick export), made beside the threads and without
+// them: the largepass fixture against the one printed after it (both read from disk). The calls are built again in the describe of the tree with both
+// ---------------------------------------------------------------------------------------------------------------------
+
+/** How many keys of each section differ between the two fixtures: every call of section C, each one admitted, whose reply now names the Export
+ *  window's choice it runs as and the size of the file it makes. The plans (A) and the encoder choice (B, D) have no reply. A later change of the
+ *  rule shows up as a change of these numbers. */
+const MOVED_BY_THE_MODE_IN_THE_REPLY: Record<SectionName, number> = { A: 0, B: 0, C: 2100, D: 0 };
+
+/** Section C built now: every call of the table. */
+async function buildSectionC(): Promise<Computed> {
+  const result = emptyComputed();
+  for (const row of cRows()) collect(result, row.key, await runC(row));
+  return result;
+}
+
+/** Section C as this run made it: the guard's own run when it ran first (the whole file, in order), else made here (a run of one describe). */
+const sectionC = async (): Promise<Computed> => computed.C ?? buildSectionC();
+
+/** The keys whose hashes differ between two fixtures. */
+const movedFrom = (from: Fixture, to: Fixture): string[] =>
+  Object.keys(to.hashes)
+    .filter((key) => to.hashes[key] !== from.hashes[key])
+    .sort();
+
+describe("what naming the window's choice and the file's size in the reply moved: the largepass fixture against the one printed after it", () => {
+  const both = (): { before: Fixture; now: Fixture; moved: string[] } => {
+    const before = readFixture(LARGEPASS_FIXTURE);
+    const now = readFixture(MODE_FIXTURE);
+    const moved = Object.keys(now.hashes)
+      .filter((key) => now.hashes[key] !== before.hashes[key])
+      .sort();
+    return { before, now, moved };
+  };
+
+  it("keeps the largepass fixture as the record, and the new one names it as its origin", () => {
+    const { before, now } = both();
+    expect(combinedOf(before.hashes), "the largepass fixture's own lines").toBe(LARGEPASS_COMBINED);
+    expect(before.combined).toBe(LARGEPASS_COMBINED);
+    expect(before.derivedFrom?.file).toBe("exportFullGuard.large.sha256.json");
+    expect(now.derivedFrom).toEqual({
+      file: "exportFullGuard.largepass.sha256.json",
+      combined: LARGEPASS_COMBINED,
+    });
+    expect(now.about, "the new fixture says why it exists").toMatch(
+      /reply began to name the Export window's choice/,
+    );
+  });
+
+  it("has the same keys in both, and only the export tool's calls (C) moved, each listed in the new fixture", () => {
+    const { before, now, moved } = both();
+    expect(Object.keys(now.hashes).sort()).toEqual(Object.keys(before.hashes).sort());
+    for (const name of ["A", "B", "D"] as const) expect(movedIn(moved, name)).toEqual([]);
+    expect(Object.fromEntries(SECTIONS.map((name) => [name, movedIn(moved, name).length]))).toEqual(
+      MOVED_BY_THE_MODE_IN_THE_REPLY,
+    );
+    expect(moved).toEqual([...(now.reachedKeys ?? [])].sort());
+    expect(new Set(now.reachedKeys).size, "a key is listed once").toBe(now.reachedKeys!.length);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The tree with both changes (staging 495cc387 with Quick export merged in, 23 Dec 2026): the threads fixture against the one printed from it, the
+// mode fixture beside them (all read from disk), and every call of section C built again with the time from this PC's own exports switched off,
+// the reply's two words taken out, against the threads fixture
+// ---------------------------------------------------------------------------------------------------------------------
+
+describe("what the reply's two words moved on top of the threads: the threads fixture against the one printed from the tree with both", () => {
+  underRuleBefore();
+  const all = () => ({
+    largepass: readFixture(LARGEPASS_FIXTURE),
+    threads: readFixture(THREADS_FIXTURE),
+    mode: readFixture(MODE_FIXTURE),
+    now: readFixture(MODE_THREADS_FIXTURE),
+  });
+
+  it("keeps the threads and mode fixtures as the record, and the new one names the threads fixture as its origin", () => {
+    const { threads, mode, now } = all();
+    expect(combinedOf(threads.hashes), "the threads fixture's own lines").toBe(THREADS_COMBINED);
+    expect(threads.combined).toBe(THREADS_COMBINED);
+    expect(combinedOf(mode.hashes), "the mode fixture's own lines").toBe(MODE_COMBINED);
+    expect(mode.combined).toBe(MODE_COMBINED);
+    expect(combinedOf(now.hashes), "the mode-threads fixture's own lines").toBe(
+      MODE_THREADS_COMBINED,
+    );
+    expect(now.combined).toBe(MODE_THREADS_COMBINED);
+    expect(now.derivedFrom).toEqual({
+      file: "exportFullGuard.threads.sha256.json",
+      combined: THREADS_COMBINED,
+    });
+    expect(now.about, "the new fixture says why it exists").toMatch(
+      /printed from the tree with both/,
+    );
+  });
+
+  it("has the same keys as both, and only the export tool's calls (C) moved from the threads fixture, each listed in the new fixture", () => {
+    const { threads, mode, now } = all();
+    const moved = movedFrom(threads, now);
+    expect(Object.keys(now.hashes).sort()).toEqual(Object.keys(threads.hashes).sort());
+    expect(Object.keys(now.hashes).sort()).toEqual(Object.keys(mode.hashes).sort());
+    for (const name of ["A", "B", "D"] as const) expect(movedIn(moved, name)).toEqual([]);
+    expect(Object.fromEntries(SECTIONS.map((name) => [name, movedIn(moved, name).length]))).toEqual(
+      MOVED_BY_THE_MODE_IN_THE_REPLY,
+    );
+    expect(moved).toEqual([...(now.reachedKeys ?? [])].sort());
+    expect(new Set(now.reachedKeys).size, "a key is listed once").toBe(now.reachedKeys!.length);
+  });
+
+  it("is the two fixtures side by side wherever one change alone reached a key (the mode fixture's where only the reply's words moved it, else the threads fixture's), and the keys both reached are the calls of section C the threads moved", () => {
+    const { largepass, threads, mode, now } = all();
+    const reachedByBoth: string[] = [];
+    for (const key of Object.keys(now.hashes)) {
+      const byThreads = threads.hashes[key] !== largepass.hashes[key];
+      const byMode = mode.hashes[key] !== largepass.hashes[key];
+      if (byThreads && byMode) reachedByBoth.push(key);
+      else if (byMode) expect(now.hashes[key], `${key}: the mode fixture's`).toBe(mode.hashes[key]);
+      else expect(now.hashes[key], `${key}: the threads fixture's`).toBe(threads.hashes[key]);
+    }
+    expect(reachedByBoth.sort()).toEqual(movedIn(movedFrom(largepass, threads), "C"));
+    expect(reachedByBoth.length).toBe(MOVED_BY_THE_THREADS.C);
+  });
+
+  it("moved every call of section C by the reply's two words alone: with them taken out, each call (the command handed to the app process, its chip lookups and the rest of the reply) is the threads fixture's, byte for byte; each says quality (no call of the table picks the window's Fast) and the size of the file its command makes", async () => {
+    const { threads, now } = all();
+    const calls = Object.keys(now.hashes)
+      .filter((key) => key.startsWith("C|"))
+      .sort();
+    const c = await buildSectionC();
+    expect(Object.keys(c.hashes).sort()).toEqual(calls);
+    for (const key of calls) {
+      const extra = c.extras[key];
+      expect(c.hashes[key], `${key}: the new fixture's`).toBe(now.hashes[key]);
+      expect(
+        extra?.beforeModeAndSize,
+        `${key}: the call with the reply's mode and size taken out`,
+      ).toBe(threads.hashes[key]);
+      expect(extra?.mode, `${key}: the window's choice`).toBe("quality");
+      expect(extra?.made, `${key}: the size of the file its command makes`).toMatch(/^\d+x\d+$/);
+      expect(extra?.size, `${key}: the size the reply names`).toBe(extra?.made);
     }
   }, 1_500_000);
 });
@@ -3812,7 +3998,7 @@ async function withTheTimeOff<T>(work: () => Promise<T>): Promise<T> {
 describe("what the time from this PC's own exports moved: the mask-fit fixture against the one printed after it", () => {
   const both = (): { before: Fixture; now: Fixture; moved: string[] } => {
     const before = readFixture(MASKFIT_FIXTURE);
-    const now = readFixture(FIXTURE);
+    const now = readFixture(PACE_FIXTURE);
     const moved = Object.keys(now.hashes)
       .filter((key) => now.hashes[key] !== before.hashes[key])
       .sort();
@@ -3874,8 +4060,9 @@ describe("what the time from this PC's own exports moved: the mask-fit fixture a
   it("moved the export calls (C) by the times they carry and nothing else: no encoder, reason, setting, chip lookup or submitted command; with the time switched off, every call that moved is the mask-fit fixture's, byte for byte; and a call of a PC with a measurement that did not move is refused", async () => {
     const { before, now, moved } = both();
     const rows = new Map(cRows().map((row) => [row.key, row]));
-    // The calls of a PC with a measurement that kept their hash: each is refused (its question reads the decision estimate, the rule before),
-    // so no admitted call of such a PC records the time before by mistake.
+    // Built again, a call is compared with the reply's mode and size taken out: these fixtures were printed before the reply named them
+    // (art-daddy/backlog#609). The calls of a PC with a measurement that kept their hash: each is refused (its question reads the decision
+    // estimate, the rule before), so no admitted call of such a PC records the time before by mistake.
     const kept = Object.keys(now.hashes).filter(
       (key) =>
         key.startsWith("C|") &&
@@ -3884,14 +4071,14 @@ describe("what the time from this PC's own exports moved: the mask-fit fixture a
     );
     for (const key of kept) {
       const on = await runC(rows.get(key)!);
-      expect(on.hash, `${key}: today`).toBe(now.hashes[key]);
+      expect(on.extra?.beforeModeAndSize, `${key}: today`).toBe(now.hashes[key]);
       expect(on.tags, `${key}: kept its hash, so it is refused`).toContain("refused");
     }
     for (const key of movedIn(moved, "C")) {
       const off = await withTheTimeOff(() => runC(rows.get(key)!));
       const on = await runC(rows.get(key)!);
-      expect(off.hash, `${key}: with the time off`).toBe(before.hashes[key]);
-      expect(on.hash, `${key}: today`).toBe(now.hashes[key]);
+      expect(off.extra?.beforeModeAndSize, `${key}: with the time off`).toBe(before.hashes[key]);
+      expect(on.extra?.beforeModeAndSize, `${key}: today`).toBe(now.hashes[key]);
       // The encoder, its reason and the processor's setting, and everything else its tags say (refused, submitted, the backend).
       expect(settingOf(on.tags), `${key}: what its tags say`).toEqual(settingOf(off.tags));
       const [then, today] = [JSON.parse(off.text), JSON.parse(on.text)] as Any[];
@@ -3920,6 +4107,80 @@ describe("what the time from this PC's own exports moved: the mask-fit fixture a
           besidesTheTime(JSON.parse(off.text)),
         );
       }
+  }, 1_500_000);
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Quick export with the time from this PC's own exports (staging 0d1c183e merged in, 27 Dec 2026): the pace fixture against the one printed from
+// the merged tree, the mode-threads fixture beside them (all read from disk), and every call of section C, the reply's two words taken out, against
+// the pace fixture
+// ---------------------------------------------------------------------------------------------------------------------
+
+describe("what the reply's two words moved on top of the time from this PC's own exports: the pace fixture against the one printed from the merged tree", () => {
+  const all = () => ({
+    threads: readFixture(THREADS_FIXTURE),
+    modeThreads: readFixture(MODE_THREADS_FIXTURE),
+    pace: readFixture(PACE_FIXTURE),
+    now: readFixture(FIXTURE),
+  });
+
+  it("keeps the pace fixture as the record, and the new one names it as its origin", () => {
+    const { pace, now } = all();
+    expect(combinedOf(pace.hashes), "the pace fixture's own lines").toBe(PACE_COMBINED);
+    expect(pace.combined).toBe(PACE_COMBINED);
+    expect(now.derivedFrom).toEqual({
+      file: "exportFullGuard.pace.sha256.json",
+      combined: PACE_COMBINED,
+    });
+    expect(now.about, "the new fixture says why it exists").toMatch(
+      /Quick export .* the time from this PC's own exports/,
+    );
+  });
+
+  it("has the same keys as the pace fixture, and only the export tool's calls (C) moved from it, each listed in the new fixture", () => {
+    const { pace, now } = all();
+    const moved = movedFrom(pace, now);
+    expect(Object.keys(now.hashes).sort()).toEqual(Object.keys(pace.hashes).sort());
+    for (const name of ["A", "B", "D"] as const) expect(movedIn(moved, name)).toEqual([]);
+    expect(Object.fromEntries(SECTIONS.map((name) => [name, movedIn(moved, name).length]))).toEqual(
+      MOVED_BY_THE_MODE_IN_THE_REPLY,
+    );
+    expect(moved).toEqual([...(now.reachedKeys ?? [])].sort());
+    expect(new Set(now.reachedKeys).size, "a key is listed once").toBe(now.reachedKeys!.length);
+  });
+
+  it("is the mode-threads fixture's call of section C wherever the time from this PC's own exports did not move it, and only there", () => {
+    const { threads, modeThreads, pace, now } = all();
+    const byTheTime: string[] = [];
+    for (const key of Object.keys(now.hashes).filter((one) => one.startsWith("C|"))) {
+      if (pace.hashes[key] !== threads.hashes[key]) {
+        byTheTime.push(key);
+        expect(now.hashes[key], `${key}: not the mode-threads fixture's`).not.toBe(
+          modeThreads.hashes[key],
+        );
+      } else expect(now.hashes[key], `${key}: the mode-threads'`).toBe(modeThreads.hashes[key]);
+    }
+    expect(byTheTime.length).toBe(MOVED_BY_THE_PACE.C);
+  });
+
+  it("moved every call of section C by the reply's two words alone: with them taken out, each call is the pace fixture's, byte for byte; each says quality and the size of the file its command makes", async () => {
+    const { pace, now } = all();
+    const calls = Object.keys(now.hashes)
+      .filter((key) => key.startsWith("C|"))
+      .sort();
+    const c = await sectionC();
+    expect(Object.keys(c.hashes).sort()).toEqual(calls);
+    for (const key of calls) {
+      const extra = c.extras[key];
+      expect(c.hashes[key], `${key}: the new fixture's`).toBe(now.hashes[key]);
+      expect(
+        extra?.beforeModeAndSize,
+        `${key}: the call with the reply's mode and size taken out`,
+      ).toBe(pace.hashes[key]);
+      expect(extra?.mode, `${key}: the window's choice`).toBe("quality");
+      expect(extra?.made, `${key}: the size of the file its command makes`).toMatch(/^\d+x\d+$/);
+      expect(extra?.size, `${key}: the size the reply names`).toBe(extra?.made);
+    }
   }, 1_500_000);
 });
 

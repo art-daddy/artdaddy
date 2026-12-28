@@ -17,6 +17,7 @@
 // compositing.
 import type { Animatable, Clip, Timeline } from "./model";
 import { canvasFps, isNum, stepCentiseconds, toSecondsView, wholeCentiseconds } from "./frames";
+import { drawsAtCanvas } from "./drawScale";
 import { clipPlays, outputGate } from "./visibility";
 import { parseTransitionIn, TRANSITION_KINDS, type TransitionKind } from "./transition";
 import { lineWidthPx } from "./fontMetrics";
@@ -1007,6 +1008,9 @@ export interface RenderWorkload {
   readonly audioClips: number;
   readonly peakVisualLayers: number;
   readonly peakMediaLayers: number;
+  /** Set by `summarizeEstimateWorkload` alone: a whole export draws this project at its canvas even when asked to draw small
+   *  (drawScale.ts `drawsAtCanvas`). */
+  readonly drawsAtCanvas?: true;
 }
 
 export function summarizeRenderWorkload(
@@ -1071,6 +1075,14 @@ export function summarizeRenderWorkload(
     peakVisualLayers,
     peakMediaLayers,
   };
+}
+
+/** The summary the Export dialog and a plain `export` call price a project with: `summarizeRenderWorkload`'s, marked where a whole export
+ *  draws it at its canvas (drawScale.ts `drawsAtCanvas`), so Fast is priced there too (exportRoute.ts `drawnWorkload`). A render plan's own
+ *  workload has no mark: it says what it drew (`drawn`). */
+export function summarizeEstimateWorkload(timeline: Timeline): RenderWorkload {
+  const workload = summarizeRenderWorkload(timeline);
+  return drawsAtCanvas(timeline) ? { ...workload, drawsAtCanvas: true } : workload;
 }
 
 export function resolveRenderPlan(timeline: Timeline): SecondsRenderPlan {

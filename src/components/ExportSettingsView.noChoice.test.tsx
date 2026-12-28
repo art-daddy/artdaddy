@@ -103,7 +103,8 @@ const settle = () =>
 const noop = (): void => undefined;
 const region = () => screen.getByTestId("export-advanced");
 const door = () => screen.getByRole("button", { name: "Advanced settings" });
-const change = (name: "resolution" | "frame rate" | "quality", value: string) =>
+/** A pick by value; File size is the view's name for the list the 0.28.0 dialog calls Quality. */
+const change = (name: "resolution" | "frame rate" | "file size" | "quality", value: string) =>
   fireEvent.change(screen.getByRole("combobox", { name, hidden: true }), { target: { value } });
 
 interface Shape {
@@ -222,8 +223,8 @@ describe("without the choice row (fastChoice false): what is not drawn", () => {
     expect(box).toHaveValue("source");
     expect(door()).toHaveAttribute("aria-expanded", "false");
     expect(region()).toHaveAttribute("hidden");
-    // Quality is Medium and the rate is the project's own
-    expect(screen.getByRole("combobox", { name: "quality", hidden: true })).toHaveValue("medium");
+    // File size is Balanced and the rate is the project's own
+    expect(screen.getByRole("combobox", { name: "file size", hidden: true })).toHaveValue("medium");
     expect(screen.getByRole("combobox", { name: "frame rate", hidden: true })).toHaveValue("");
   });
 });
@@ -261,7 +262,7 @@ describe("without the choice row: what Export hands over", () => {
         );
         if (picks.size !== undefined) change("resolution", picks.size);
         if (picks.rate !== undefined) change("frame rate", picks.rate);
-        if (picks.quality !== undefined) change("quality", picks.quality);
+        if (picks.quality !== undefined) change("file size", picks.quality);
         fireEvent.click(screen.getByRole("button", { name: "Export" }));
         expect(onStart).toHaveBeenCalledTimes(1);
         const sent = onStart.mock.calls[0][0];
@@ -272,7 +273,7 @@ describe("without the choice row: what Export hands over", () => {
           "resolution",
         ]);
         expect(sent).not.toHaveProperty("route");
-        // what was picked is what is sent, and what was not is the project's own at Medium
+        // what was picked is what is sent, and what was not is the project's own at Balanced
         expect(sent.resolution).toBe(picks.size ?? "source");
         expect(sent.fps).toBe(
           picks.rate === undefined || picks.rate === "" ? null : Number(picks.rate),
@@ -338,7 +339,8 @@ describe("without the choice row: the same object as the 0.28.0 dialog hands ove
     await settle();
     if (picks.size !== undefined) change("resolution", picks.size);
     if (picks.rate !== undefined) change("frame rate", picks.rate);
-    if (picks.quality !== undefined) change("quality", picks.quality);
+    if (picks.quality !== undefined)
+      change(side === "legacy" ? "quality" : "file size", picks.quality);
     await settle();
     fireEvent.click(screen.getByRole("button", { name: "Export" }));
     expect(onStart).toHaveBeenCalledTimes(1);
