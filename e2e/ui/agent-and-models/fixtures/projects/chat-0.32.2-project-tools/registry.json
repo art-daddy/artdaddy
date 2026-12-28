@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "activeProjectId": "sweep_qa338_old_b9a997",
+  "projects": [
+    {
+      "id": "sweep_qa338_old_b9a997",
+      "name": "sweep_qa338_old_chat",
+      "path": "/qa-home/data/ArtDaddy/projects/sweep_qa338_old_b9a997",
+      "lastOpenedAt": "2026-12-27T03:43:20.194Z"
+    },
+    {
+      "id": "sweep_qa338_old_copy_bd2ec8",
+      "name": "sweep_qa338_old_copy",
+      "path": "/qa-home/data/ArtDaddy/projects/sweep_qa338_old_copy_bd2ec8",
+      "lastOpenedAt": "2026-12-27T03:43:21.756Z"
+    },
+    {
+      "id": "sweep_qa338_old_idea_d3b1f6",
+      "name": "sweep_qa338_old_idea",
+      "path": "/qa-home/data/ArtDaddy/projects/sweep_qa338_old_idea_d3b1f6",
+      "lastOpenedAt": "2026-12-27T03:43:22.109Z"
+    }
+  ]
+}
