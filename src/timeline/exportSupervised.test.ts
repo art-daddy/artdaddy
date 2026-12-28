@@ -583,9 +583,12 @@ describe("Try again, from the card, after an export the PC could not fit", () =>
     const beside = "C:/Users/test/Downloads/reel 2.mp4";
     expect(await t.fs.readTextFile(dest)).toBe("another app's film");
     expect(await t.fs.readTextFile(beside)).toBe("a whole video");
+    // Told once it is saved, not that it "goes" beside (art-daddy/backlog#1192).
+    const why = savedBesideNote("reel.mp4", "reel 2.mp4");
     expect(listExportRecords().find((row) => row.job_id === again.id)).toMatchObject({
       destPath: beside,
-      note: besideRetryNote("reel.mp4", "reel 2.mp4"),
+      note: why,
+      warnings: expect.arrayContaining([why]),
     });
   });
 
@@ -638,6 +641,28 @@ describe("Try again, from the card, after an export the PC could not fit", () =>
       destPath: beside,
       note: savedBesideNote(asked.split("/").at(-1)!, beside.split("/").at(-1)!),
     });
+  });
+
+  it("a Try again that saves nothing no longer says it goes beside the file at the name", async () => {
+    const t = await setup();
+    const first = (await exportTimelineTool(
+      { output_path: REEL },
+      { store: t.store, runner: t.nextPage().runner },
+    )) as Any;
+    await flush();
+    t.jobs.exit(first.job_id, 1, "ffmpeg failed");
+    await whenExportEnds(first.job_id);
+    await whenExportsSettle();
+    await t.fs.writeTextFile(REEL, "there before Try again");
+    await retryExport(first.job_id);
+    await flush();
+    const again = t.jobs.submitted.at(-1)!;
+    const rowNote = () => listExportRecords().find((row) => row.job_id === again.id)?.note;
+    expect(rowNote()).toBe(besideRetryNote("reel.mp4", "reel 2.mp4"));
+    t.jobs.exit(again.id, 1, "ffmpeg failed");
+    expect((await whenExportEnds(again.id))?.state).toBe("failed");
+    await whenExportsSettle();
+    expect(rowNote()).toBeUndefined();
   });
 
   it("an export given a default name replaces nothing saved under it while it renders", async () => {

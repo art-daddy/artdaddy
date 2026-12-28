@@ -687,6 +687,10 @@ export const KEPT_COPY_LINE =
 export const FOLDER_REFUSED_AGAIN_LINE =
   "Couldn't start again: that folder doesn't accept new files. Choose another one.";
 
+/** The same of Save somewhere else on a kept film or copy: nothing starts again, it is only saved there. */
+export const FOLDER_REFUSED_KEPT_LINE =
+  "Couldn't save there: that folder doesn't accept new files. Choose another one.";
+
 /** What Save somewhere else says of a kept film that could not be read to be copied. */
 export const KEPT_UNREADABLE_LINE =
   "Couldn't save it there: the kept video couldn't be read. If another program has the file open, close it. If a drive was disconnected, connect it.";

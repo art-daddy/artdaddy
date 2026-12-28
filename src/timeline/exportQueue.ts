@@ -152,6 +152,7 @@ import {
 } from "./exportTrace";
 import {
   FOLDER_REFUSED_AGAIN_LINE,
+  FOLDER_REFUSED_KEPT_LINE,
   KEPT_UNREADABLE_LINE,
   QUIET_SECONDS,
   canSaveElsewhere,
@@ -697,6 +698,8 @@ export interface ExportRecord {
   restartReason?: string;
   /** What the card says when starting again did not work (the new export was refused). */
   note?: string;
+  /** The name the export was to have, which a file was already at: once it is saved under another, the card says so. */
+  aside?: string;
   startedAt: number;
   /** When the export's turn came (it began running), so "took" does not count the wait in line. */
   ranAt?: number;
@@ -970,15 +973,21 @@ export async function retryExport(
 }
 
 /** What the row says of a Try again, or of Save somewhere else into `saveTo`, that was refused: a failure about the place the
- *  file was going in the card's own words, never the system's. */
-function startAgainNote(error: string | undefined, saveTo: string | undefined): string {
+ *  file was going in the card's own words, never the system's. A `kept` film is only saved there: nothing of it starts again. */
+function startAgainNote(
+  error: string | undefined,
+  saveTo: string | undefined,
+  kept?: true,
+): string {
   const reason = failureOf(error).code;
   const folderRefused = [FOLDER_REFUSAL, "the folder for the finished file could not be used"].some(
     (words) => error?.includes(words),
   );
-  if (saveTo && folderRefused && reason !== "storage_full") return FOLDER_REFUSED_AGAIN_LINE;
-  if (canSaveElsewhere(reason)) return `Couldn't start again: ${plainFailure(reason)}`;
-  return `Could not start again: ${error ?? "unknown error"}`;
+  if (saveTo && folderRefused && reason !== "storage_full")
+    return kept ? FOLDER_REFUSED_KEPT_LINE : FOLDER_REFUSED_AGAIN_LINE;
+  const tried = kept ? "save there" : "start again";
+  if (canSaveElsewhere(reason)) return `Couldn't ${tried}: ${plainFailure(reason)}`;
+  return `Could not ${tried}: ${error ?? "unknown error"}`;
 }
 
 /** Try again on a kept film: the app process's record of it is taken up again, as after a reload, so it is checked and saved. */
@@ -1055,7 +1064,7 @@ async function saveKeptElsewhere(
           ? undefined
           : failureOf(error).code === "source_unavailable"
             ? KEPT_UNREADABLE_LINE
-            : startAgainNote(error, saveTo),
+            : startAgainNote(error, saveTo, true),
     });
   }
 }
@@ -1846,6 +1855,8 @@ export interface ExportSpec {
   replan?: () => Promise<ExportSpec | null>;
   /** What the card says from the start (a start again that goes beside a file at its destination). */
   note?: string;
+  /** The name the export was to have, which a file was already at (see {@link ExportRecord.aside}). */
+  aside?: string;
   /** Runs the encode. Rejects with a message on failure. `jobId` names the job everywhere: the
    *  ledger, this queue and the supervisor. */
   run: (
@@ -3061,6 +3072,7 @@ async function admitExport(
       : {}),
     ...(spec.startAgain ? { canRetry: true as const } : {}),
     ...(spec.note ? { note: spec.note } : {}),
+    ...(spec.aside ? { aside: spec.aside } : {}),
     startedAt: Date.now(),
   });
   // Its way to start again is there from its first moment: an export that fails at once is offered Try again, and the app's own
@@ -3542,12 +3554,21 @@ async function settle(x: Settle): Promise<void> {
     // the export beside a file it finds at the destination (src-tauri jobs.rs `move_into_place`): from here the export is the
     // file it was saved as, and the person, the assistant and the library are told why its name is not the one asked.
     const beside = savedBeside(x.destPath, saved);
-    if (beside) {
-      besideNote = beside.note;
-      x = { ...x, filename: beside.filename, destPath: beside.destPath };
+    if (beside) x = { ...x, filename: beside.filename, destPath: beside.destPath };
+    // ...and so they are when the page took another name before it started, a file being at the one asked (`aside`).
+    const aside = records.find((r) => r.job_id === x.jobId)?.aside;
+    besideNote =
+      beside?.note ??
+      (aside
+        ? (saved.restart_of ? restartSavedBesideNote : savedBesideNote)(aside, x.filename)
+        : undefined);
+    if (besideNote) {
       warnings = [...warnings, besideNote];
       patch(x.jobId, { filename: x.filename, destPath: x.destPath, note: besideNote });
     }
+  } else if (!publicationPending && records.find((r) => r.job_id === x.jobId)?.aside) {
+    // Nothing was saved, so nothing went beside the file at the name.
+    patch(x.jobId, { note: undefined });
   }
   // The file is saved, or the run is over: an export that starts from here does not share the PC with this one. What shared it with
   // this one is read now, for what a person is told of this PC's pace below.
