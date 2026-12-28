@@ -437,6 +437,9 @@ export class QaShell {
         return "qa-shell-launch";
       case "jobs_export_protocol":
         return 1;
+      case "jobs_claim_export_name":
+      case "jobs_release_export_name":
+        return null;
       case "open_community_link":
       case "open_install_link":
       case "open_desktop_auth":

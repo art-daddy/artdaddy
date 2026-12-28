@@ -14,13 +14,14 @@ import fc from "fast-check";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { __resetExportFlags, __setExportFlag } from "../api/exportFlags";
-import { EXPORT_REASON_CODES } from "../api/exportReason";
+import { FAILURE_REASONS } from "../api/exportReason";
 import { __setExportConfirmationForTests } from "../lib/confirm";
 import * as host from "../platform/host";
 import { useAuth } from "../store/auth";
 import { useExportJob } from "../store/exportJob";
 import { __resetJobNotes } from "../store/jobNotes";
 import { FakeJobs } from "../test/fakeJobs";
+import { FAILURE_TEXTS } from "../test/failureTexts";
 import { withoutKeptGraph } from "../test/keptGraph";
 import { findClipById, MemFs, registerTestDocument, resetTestDocuments } from "../test/timelineKit";
 import { agentToolContext } from "../tools/agentStore";
@@ -348,12 +349,18 @@ describe("the queue: Try again is plain exactly when the failed export ran a lea
     expect(afterGraph.call.options.plain).toBe(true);
   });
 
-  // A failure no recipe can cause (the drive is full or cannot be written, a source file is gone) keeps the lean recipe: 0.27.0's would only be slower. Every other failure the
-  // reason list has is plain after a lean export: a recipe could have caused it (a refused graph, a failed check, memory, time, an interruption of unknown cause).
+  // A failure no recipe can cause (the drive is full or cannot be written or read, the finished file is not where it was put, a source file is gone, changed or cannot be read, Windows blocks the app's program) keeps the lean recipe:
+  // 0.27.0's would only be slower. Every other failure the reason list has is plain after a lean export: a recipe could have caused it (a refused graph, a failed check, memory, time, a
+  // command too long for one pass, an interruption of unknown cause).
   const ENVIRONMENT: Array<[string, string]> = [
     ["storage_full", DISK],
     ["storage_unavailable", "EACCES: permission denied, open 'E:/out/final.mp4.part'"],
     ["source_unavailable", "ENOENT: no such file or directory, open 'C:/media/a.mov'"],
+    ["helper_blocked", FAILURE_TEXTS.helper_blocked!],
+    ["picture_unreadable", FAILURE_TEXTS.picture_unreadable!],
+    ["source_changed", FAILURE_TEXTS.source_changed!],
+    ["not_at_destination", FAILURE_TEXTS.not_at_destination!],
+    ["destination_unread", FAILURE_TEXTS.destination_unread!],
   ];
   const RECIPE: Array<[string, string]> = [
     ["render_failed", GRAPH_REFUSED],
@@ -362,6 +369,8 @@ describe("the queue: Try again is plain exactly when the failed export ran a lea
     ["verification_failed", "artifact verification failed: frame count 59 of 60"],
     ["interrupted", "the app was interrupted: restart"],
     ["unknown", "something odd happened"],
+    ["too_many_clips", FAILURE_TEXTS.too_many_clips!],
+    ["size_limit", FAILURE_TEXTS.size_limit!],
   ];
   it.each(ENVIRONMENT)(
     "a lean export that failed for %s is retried as it was: no plain",
@@ -388,7 +397,7 @@ describe("the queue: Try again is plain exactly when the failed export ran a lea
   it("the two lists above are the whole reason list: nothing is classified by accident", () => {
     const listed = new Set([...ENVIRONMENT, ...RECIPE].map(([code]) => code));
     const notAFailure = new Set(["none", "cancelled", "declined"]);
-    for (const code of EXPORT_REASON_CODES)
+    for (const code of FAILURE_REASONS)
       expect(listed.has(code) || notAFailure.has(code), code).toBe(true);
   });
 
@@ -613,6 +622,11 @@ describe("the queue: the app's own restart on the processor asks for what Try ag
     ["storage_full", DISK],
     ["storage_unavailable", "EACCES: permission denied, open 'E:/out/final.mp4.part'"],
     ["source_unavailable", "ENOENT: no such file or directory, open 'C:/media/a.mov'"],
+    ["helper_blocked", FAILURE_TEXTS.helper_blocked!],
+    ["picture_unreadable", FAILURE_TEXTS.picture_unreadable!],
+    ["source_changed", FAILURE_TEXTS.source_changed!],
+    ["not_at_destination", FAILURE_TEXTS.not_at_destination!],
+    ["destination_unread", FAILURE_TEXTS.destination_unread!],
   ])(
     "a lean export on a chip that failed for %s is not started again by the app, and the click is not plain",
     async (code, error) => {

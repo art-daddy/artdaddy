@@ -186,6 +186,18 @@ export async function waitForEnd(d, { ms = 600_000, every = 250, onSample } = {}
   }
 }
 
+/** Wait until the render is under way (or already over). */
+export async function underWay(d, ms = 90_000) {
+  const end = Date.now() + ms;
+  for (;;) {
+    const s = await dialogState(d);
+    if (["Done", "Failed", "Cancelled"].includes(s.status)) return s;
+    if (typeof s.bar === "number" && s.bar >= 3) return s;
+    if (Date.now() > end) return s;
+    await sleep(150);
+  }
+}
+
 /** Run the Save As script against the app's window (nativeDialog.ps1). */
 export function nativeDialog(pid, args) {
   const r = spawnSync(

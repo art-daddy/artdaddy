@@ -368,11 +368,17 @@ export function longRunNoteForAssistant(): string {
   return `Waiting for your answer: ${describeLongRunQuestion().toLowerCase()}. ArtDaddy is asking on the export card, in its window, whether to keep going or stop; the export keeps running meanwhile, and the app does not stop it by itself. Pass this on to the person, and do not cancel the export unless their latest message asks you to stop it.`;
 }
 
-/** What the card, the assistant and the library are told when an export finished after the app was started again (a crash
- *  or a quit interrupted it) found a file at its destination. A recovery replaces nothing, whatever the file is: it is left
- *  as it was, and the export is saved beside it under the next free name, as a default destination is numbered. */
+/** What the card, the assistant and the library are told when the app process saved a film beside a file it found at its
+ *  destination, which it was not to replace: that file is left as it was, and the export is saved under the next free name,
+ *  as a default destination is numbered. */
 export function savedBesideNote(asked: string, savedAs: string): string {
-  return `A file was already at “${asked}” when ArtDaddy reopened, so this export was saved beside it as “${savedAs}”. That file was not touched.`;
+  return `A file was already at “${asked}”, so this export was saved beside it as “${savedAs}”. That file was not touched.`;
+}
+
+/** What the card says when a start again (Try again, or the app's own restart of one) finds a file at its destination: it replaces
+ *  nothing, and goes beside it. */
+export function besideRetryNote(asked: string, savedAs: string): string {
+  return `A file was already at “${asked}”, so this export goes beside it, as “${savedAs}”. That file stays as it is.`;
 }
 
 /** The same for an export the app started again by itself (segmentsRestart.ts), which replaces no file either. */
@@ -621,16 +627,68 @@ export function describeWaiting(position: number): string {
     : "Waiting";
 }
 
-/** After a failure about the place the file was going (a drive that filled up, a folder that would not take it) the
- *  person can choose another folder and the export starts again there (the card's Save somewhere else). A failure
- *  anywhere else is not helped by a different folder, so none is offered. */
+/** Which of the card's two ways on a failure offers, for every reason. Try again: the same export, as it is now, can end another
+ *  way. Save somewhere else (choose another folder and the export starts again there): only after a failure about the place the
+ *  file was going (a drive that filled up, a folder that would not take it or can't be read, a file that is not where it was put),
+ *  because no other failure is helped by a different folder. */
+const OFFERS: Readonly<
+  Record<ExportReasonCode, { readonly again: boolean; readonly elsewhere: boolean }>
+> = {
+  none: { again: false, elsewhere: false },
+  source_unavailable: { again: true, elsewhere: false },
+  storage_unavailable: { again: true, elsewhere: true },
+  storage_full: { again: true, elsewhere: true },
+  memory_limit: { again: true, elsewhere: false },
+  time_limit: { again: true, elsewhere: false },
+  verification_failed: { again: true, elsewhere: false },
+  render_failed: { again: true, elsewhere: false },
+  interrupted: { again: true, elsewhere: false },
+  cancelled: { again: false, elsewhere: false },
+  declined: { again: false, elsewhere: false },
+  unknown: { again: true, elsewhere: false },
+  helper_blocked: { again: false, elsewhere: false },
+  too_many_clips: { again: false, elsewhere: false },
+  picture_unreadable: { again: true, elsewhere: false },
+  source_changed: { again: true, elsewhere: false },
+  size_limit: { again: true, elsewhere: false },
+  not_at_destination: { again: true, elsewhere: true },
+  destination_unread: { again: true, elsewhere: true },
+};
+
+/** Whether the card offers Try again after this failure. */
+export function canTryAgain(reason: ExportReasonCode): boolean {
+  return OFFERS[reason].again;
+}
+
+/** Whether the card offers Save somewhere else after this failure. */
 export function canSaveElsewhere(reason: ExportReasonCode): boolean {
-  return reason === "storage_unavailable" || reason === "storage_full";
+  return OFFERS[reason].elsewhere;
 }
 
 /** What the card says about Save somewhere else, beside Try again. */
 export const SAVE_ELSEWHERE_LINE =
   "Or save it somewhere else: choose a folder and the export starts again there.";
+
+/** The same on a kept film (below): the film itself is saved there. */
+export const SAVE_KEPT_ELSEWHERE_LINE =
+  "Or save it somewhere else: choose a folder and the kept video is saved there.";
+
+/** What the card says of a film that was made and is kept, but could not be checked or saved (exportQueue.ts `kept`): said on
+ *  its card, on its row of the queue and in the Export dialog, whatever stopped the check or the save. */
+export const KEPT_FILM_LINE =
+  "The video is made and kept, but couldn't be checked and saved yet. If another program has the file open, close it. If a drive was disconnected, connect it. Then try again: the video is not made again.";
+
+/** The same of a kept copy of a library file. */
+export const KEPT_COPY_LINE =
+  "The file is copied and kept, but couldn't be checked and saved yet. If another program has the file open, close it. If a drive was disconnected, connect it. Then try again: the file is not copied again.";
+
+/** What a Try again or Save somewhere else says when the folder it was to save in does not take the export's file either. */
+export const FOLDER_REFUSED_AGAIN_LINE =
+  "Couldn't start again: that folder doesn't accept new files. Choose another one.";
+
+/** What Save somewhere else says of a kept film that could not be read to be copied. */
+export const KEPT_UNREADABLE_LINE =
+  "Couldn't save it there: the kept video couldn't be read. If another program has the file open, close it. If a drive was disconnected, connect it.";
 
 const PLAIN: Record<ExportReasonCode, string> = {
   none: "The export finished.",
@@ -648,16 +706,35 @@ const PLAIN: Record<ExportReasonCode, string> = {
   cancelled: "The export was cancelled.",
   declined: "You chose not to continue.",
   unknown: "Something went wrong while exporting. Your project was not changed.",
+  helper_blocked:
+    "Windows blocked ArtDaddy's video helper on this PC, not your file. Nothing can be exported while Windows blocks it, so trying again will not help. On a work or school PC, ask whoever manages it to allow ArtDaddy.",
+  too_many_clips:
+    "This timeline has too many clips to export in one pass on this PC, so trying again will not help. Export a shorter section, or combine some clips first.",
+  picture_unreadable:
+    "A picture in this video couldn't be read. It may be damaged, too large or not fully downloaded. Replace it, then try again.",
+  source_changed:
+    "A file in this video changed while it was being exported, so the video wasn't saved. Try again when nothing is changing it.",
+  size_limit:
+    "This export needs more working space than ArtDaddy allows for one video. Lower the picture size, or export a shorter section.",
+  not_at_destination:
+    "The finished file is not at the place you chose. It may have been moved, renamed or replaced there. Try again to export it once more.",
+  destination_unread:
+    "The folder or drive you chose can't be read right now, so ArtDaddy can't tell whether the video is there. Connect the drive and look in the folder before you try again.",
 };
 
 export function plainFailure(code: ExportReasonCode): string {
   return PLAIN[code];
 }
 
+/** Said of an export whose save was refused and of which the app process cannot say either whether its file is in its place: neither
+ *  "saved" nor "not saved" would be true. Its error and its sentence are the same words. */
+export const UNSURE_SAVED =
+  "ArtDaddy couldn't tell whether the video was saved. Look in the folder you chose before you export again.";
+
 /** Why a failed export stopped: the reason its text points at, and the sentence for the person. */
 export function failureOf(error: string | undefined): { code: ExportReasonCode; plain: string } {
   const code = reasonOfError(error ?? "");
-  return { code, plain: plainFailure(code) };
+  return { code, plain: error === UNSURE_SAVED ? UNSURE_SAVED : plainFailure(code) };
 }
 
 /** The one sentence a place with no Try again button says about a failed export (the Export dialog and its queue list): the card's
@@ -681,15 +758,18 @@ export function describeTook(ms: number): string {
   return `${rest} s`;
 }
 
-/** The line a finished export leaves on the card. */
+/** The line a finished export leaves on the card. No time is said of one that ended while the app was closed (`elapsedMs` null). */
 export function describeResult(r: {
   state: "done" | "failed" | "cancelled";
   filename: string;
-  elapsedMs: number;
+  elapsedMs: number | null;
   error?: string;
 }): { title: string; detail: string } {
   if (r.state === "done")
-    return { title: `Exported “${r.filename}”`, detail: `Took ${describeTook(r.elapsedMs)}` };
+    return {
+      title: `Exported “${r.filename}”`,
+      detail: r.elapsedMs === null ? "" : `Took ${describeTook(r.elapsedMs)}`,
+    };
   if (r.state === "cancelled") return { title: "Export cancelled", detail: "" };
   return { title: "Export stopped", detail: failureOf(r.error).plain };
 }
