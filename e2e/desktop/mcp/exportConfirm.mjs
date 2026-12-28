@@ -9,10 +9,12 @@
 // ends it); Continue renders under the same job id; Cancel or Escape ends it `declined`. Nothing else changes.
 //
 // Since art-daddy/artdaddy#217 (the owner, 16 Dec 2026) the app never asks about, stops or refuses an export for the PC's
-// free memory, and short free memory was this lane's one way to make the check ask: a space question needs a learned
-// temporary-space figure this PC does not have (../export/scenarios/07-prompts.mjs, NO_SPACE_QUESTION). So the lane now
-// checks the other side: `short-memory` (J1 turned around) exports with the PC short of memory, and nothing may ask.
-// Retired (art-daddy/backlog#795, 16 Dec 2026), each because it needs the check to ask and nothing can make it ask now:
+// free memory, and short free memory was this lane's one way to make the check ask: a space question then needed a learned
+// temporary-space figure this PC does not have. So the lane now checks the other side: `short-memory` (J1 turned around)
+// exports with the PC short of memory, and nothing may ask.
+// Retired (art-daddy/backlog#795, 16 Dec 2026), each because it needs the check to ask and nothing could make it ask then
+// (since art-daddy/backlog#86 a space question needs only an earlier export of the same edit and a drive that reads full,
+// as ../export/scenarios/07-prompts.mjs does it, so they could come back that way):
 //   - decline-cancel, decline-escape (J2), manage-cancel (J4), client-gives-up (J3), second-export-while-waiting,
 //     in-app-stop (J6), restart-while-waiting (J7): what becomes of a question that waits (with them went the taskbar
 //     and window helpers, taskbarFlash.ps1 and window.ps1).
@@ -213,10 +215,10 @@ const intentsDir = () =>
   path.join(process.env.LOCALAPPDATA ?? os.homedir(), IDENTIFIER, "exports", "intents-v1");
 
 /** Exports of an earlier run of this lane whose project went before their follow-ups ended (a run that removed its
- *  project while an export was still being delivered, as a RED run did). The app takes such an export over again at
- *  every launch and teaches its estimate the whole time since the export was asked for, so every later export of this
- *  edit reads as slow or long and an assistant's export asks first: a premise the rows here rely on. They are moved
- *  into this run's folder before the app starts, and reported. */
+ *  project while an export was still being delivered, as a RED run did). A build before the fix of
+ *  art-daddy/backlog#365 takes such an export over again at every launch and teaches its estimate the whole time since
+ *  the export was asked for, so every later export of this edit reads as slow or long and an assistant's export asks
+ *  first: a premise the rows here rely on. They are moved into this run's folder before the app starts, and reported. */
 function setAsideLeftoverExports() {
   const dir = intentsDir();
   if (!existsSync(dir)) return [];
@@ -1060,8 +1062,8 @@ async function main() {
         if (await questionOpen(app.d).catch(() => null))
           await answer(app.d, "Cancel").catch(() => {});
         await app.d.key("Escape");
-        // An export still being delivered when its project is removed never ends its follow-ups, and the app takes it
-        // over at every later launch (setAsideLeftoverExports): let every export end first, a minute at most.
+        // On an older build an export still being delivered when its project is removed never ends its follow-ups
+        // (setAsideLeftoverExports): let every export end first, a minute at most.
         for (let i = 0; i < 3; i += 1)
           await app.d
             .eval(

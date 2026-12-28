@@ -120,7 +120,7 @@ function calibration(value: unknown): ExportCalibration | null {
   const rung = raw.rung === 1 || raw.rung === 2 ? raw.rung : null;
   // A summary that is damaged is dropped and the measurement stays: it is worth more without it than not at all.
   const cost = Object.prototype.hasOwnProperty.call(raw, "cost") ? costOf(raw.cost) : null;
-  // What its time is worth (exportOptions.ts): anything but the two words is a measurement saved before them, judged afresh as it is read.
+  // What its time is worth (exportOptions.ts): anything but the two words is a measurement saved before them (savedCalibrations says what that means).
   const timing = raw.timing === "watched" || raw.timing === "disproved" ? raw.timing : null;
   // Its run's longest standstill, kept only as a time: a damaged one is none, and none never makes a time easier to disprove.
   const standstill =
@@ -167,7 +167,15 @@ function savedCalibrations(): ExportCalibration[] {
           raw
             .slice(-CALIBRATIONS_KEPT)
             .map(calibration)
-            .filter((sample): sample is ExportCalibration => sample !== null),
+            .filter((sample): sample is ExportCalibration => sample !== null)
+            // Every export the app watched measured its memory. One saved with neither that nor a watch's word was finished by a later launch of an
+            // older build, which timed it from when it was asked for (art-daddy/backlog#365): its time says nothing. One that did measure its
+            // memory is read as before, until a later export of its kind disproves it (art-daddy/backlog#366).
+            .map((sample) =>
+              sample.timing === undefined && sample.memoryBytes === null && !sample.stopped
+                ? { ...sample, timing: "disproved" as const }
+                : sample,
+            ),
           CALIBRATIONS_KEPT,
         )
       : [];
@@ -298,6 +306,9 @@ interface ExportState extends ExportJob {
   finish: (patch: JobPatch) => void;
   reset: () => void;
   beginLive: (jobId: string) => void;
+  /** A finished file is checked by a page that did not see it rendered (one an earlier launch of the app left, played through before it is saved):
+   *  the export gets a feed that says so. The export that is rendering, and one that has a feed already, stay as they are. */
+  beginChecking: (jobId: string) => void;
   setLiveStage: (jobId: string, stage: LiveStageName) => void;
   /** What the export's processors are doing, as the watch reads it (true busy, false idle, null unknown), and what was
    *  busy (the processor, its file reads, its memory, the file being written) so the words can name it: the card's line
@@ -314,6 +325,23 @@ interface ExportState extends ExportJob {
   setLiveAskingLong: (jobId: string, askingLong: boolean) => void;
   endLive: (jobId: string) => void;
 }
+
+/** A feed before anything was reported to it. Every attempt starts the time-left rule afresh: no latch of an earlier one (finishing, taking longer, the
+ *  best share seen) is carried into it. */
+const freshFeed = (jobId: string, stage: LiveStageName, now: number): ExportLive => ({
+  jobId,
+  stage,
+  startedAt: now,
+  fraction: null,
+  etaSec: null,
+  speed: 0,
+  frame: 0,
+  step: null,
+  steps: null,
+  lastMoveAt: now,
+  timeLeft: NO_TIME_LEFT,
+  pace: startPace(),
+});
 
 export const useExportJob = create<ExportState>((set, get) => ({
   ...IDLE,
@@ -389,21 +417,7 @@ export const useExportJob = create<ExportState>((set, get) => ({
       // earlier attempt latched (finishing, taking longer) is not said of this one while the job is all the dialog has to read.
       timeLeft: NO_TIME_LEFT,
       pace: startPace(),
-      live: {
-        jobId,
-        stage: "preparing",
-        startedAt: now,
-        fraction: null,
-        etaSec: null,
-        speed: 0,
-        frame: 0,
-        step: null,
-        steps: null,
-        lastMoveAt: now,
-        // A new attempt starts the rule afresh: no latch of an earlier attempt (finishing, taking longer, the best share seen) is carried into it.
-        timeLeft: NO_TIME_LEFT,
-        pace: startPace(),
-      },
+      live: freshFeed(jobId, "preparing", now),
       // The one that was rendering is not any more, but it has not settled: it may still be checking the
       // file or saving it, and it keeps saying so. The next turn only comes once its render process is
       // over (even one that failed or was stopped, which never said "checking"), so it is never left
@@ -423,6 +437,12 @@ export const useExportJob = create<ExportState>((set, get) => ({
           : s.finishing,
     }));
   },
+  beginChecking: (jobId) =>
+    set((s) =>
+      s.live?.jobId === jobId || jobId in s.finishing
+        ? s
+        : { finishing: { ...s.finishing, [jobId]: freshFeed(jobId, "checking", Date.now()) } },
+    ),
   // A word about an export is about that export, whether it is the one rendering or one finishing; a word
   // about one that already settled is about nothing.
   setLiveStage: (jobId, stage) =>

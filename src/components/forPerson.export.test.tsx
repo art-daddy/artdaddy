@@ -1,8 +1,8 @@
 // The export screens' sentences for the person are drawn in the reply's normal white letters (backlog#922): the Export
 // dialog's estimate, its status and its failure, the slow banner, the questions asked before and during an export, the
-// graphics chip's lines and the export list's reason for a failure. Each check reads the style the words are drawn in,
-// with the app's real stylesheet (test/renderedStyle.ts); the pace figures and the failure's own text keep their small
-// grey beside them.
+// graphics chip's lines, and why an export failed in the export list and in the chat's card. Each check reads the style the
+// words are drawn in, with the app's real stylesheet (test/renderedStyle.ts); the pace figures and the failure's own text keep
+// their small grey beside them.
 import { act, cleanup, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, it, vi } from "vitest";
 
@@ -17,7 +17,7 @@ import { exportHelp } from "../timeline/exportHelp";
 import { EXPORT_SPEED_REVISION } from "../timeline/exportOptions";
 import { planQuestions } from "../timeline/exportQuestions";
 import type { ExportRecord } from "../timeline/exportQueue";
-import { describeFailureHere } from "../timeline/exportWords";
+import { describeFailureHere, SAVE_ELSEWHERE_LINE } from "../timeline/exportWords";
 import type { ProjectStoreAccess } from "../tools/store";
 import { CHIP_TURNED_OFF_LINE } from "./ChipLine";
 import ChipNotice from "./ChipNotice";
@@ -197,6 +197,48 @@ describe("the export screens: a sentence for the person is drawn like the reply"
     expectNormalWhite(screen.getByText(CHIP_TURNED_OFF_LINE));
     // What the export runs on is a detail of the card, not a sentence to the person: it keeps the card's small grey.
     expectSmallGrey(screen.getByText(/^Using your graphics chip/));
+  });
+
+  it("why an export stopped and what can be done, in the chat's export card, beside how long another took, which stays small and grey", async () => {
+    const row = {
+      destPath: "/out/film.mp4",
+      projectDir: "/proj",
+      state: "failed" as const,
+      startedAt: 1_000_000,
+      canRetry: true as const,
+    };
+    made.rows = [
+      {
+        ...row,
+        job_id: "job-1",
+        filename: "one.mp4",
+        error: "Error while filtering: Cannot allocate memory",
+      },
+      {
+        ...row,
+        job_id: "job-2",
+        filename: "two.mp4",
+        error: "ENOSPC: no space left on device",
+        note: "Could not start again: an export to two.mp4 is already queued or running",
+      },
+      {
+        ...row,
+        job_id: "job-3",
+        filename: "three.mp4",
+        state: "done",
+        startedAt: Date.now() - 252_000,
+        endedAt: Date.now(),
+      },
+    ];
+    useEditor.setState({ store: { projectDir: "/proj" } as unknown as ProjectStoreAccess });
+    render(<ExportCard />);
+    await applyAppStyles();
+    for (const failure of screen.getAllByTestId("export-card-failure")) expectNormalWhite(failure);
+    expectNormalWhite(screen.getByText(/^Try again uses a gentler setting/));
+    expectNormalWhite(screen.getByTestId("export-card-lower"));
+    expectNormalWhite(screen.getByText(SAVE_ELSEWHERE_LINE));
+    expectNormalWhite(screen.getByText(/^Could not start again:/));
+    expectSmallGrey(screen.getByText(/^Took 4 min/));
   });
 
   it("the graphics chip's notice in the Export dialog", async () => {

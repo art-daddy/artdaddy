@@ -15,6 +15,7 @@ import {
   decoderThreads,
   describeExportSize,
   describeExportTime,
+  drivesShort,
   estimateExport,
   estimateExportFromHistory,
   estimateForDialog,
@@ -34,6 +35,7 @@ import {
   promiseLineOf,
   promiseMultipleOf,
   resolutionChoices,
+  roomNeeded,
   runsExtraThreads,
   shownEstimate,
   STREAMED_PART_SECONDS,
@@ -48,6 +50,7 @@ import {
 } from "./exportOptions";
 import { CHIP_CAUTIOUS_GAIN, ENCODER_IDS, FASTER_X264_GAIN, sizeClassOf } from "./exportEncoder";
 import { UNMEASURED_RESERVE_BYTES, planRung } from "./exportPlan";
+import type { ExportResources } from "../platform/host";
 import type { RenderWorkload } from "./renderPlan";
 
 describe("one-pass picture ceiling", () => {
@@ -442,6 +445,146 @@ describe("export preflight assessment", () => {
         },
       ),
       { numRuns: 200 },
+    );
+  });
+
+  describe("an export whose file goes to one drive and whose temporary files stand on another", () => {
+    const [C, D] = ["c".repeat(16), "d".repeat(16)];
+    const GB = 1e9;
+    /** The finding about room for 4 GB of video and 3 GB of temporary files, with 5 GB free on each drive unless said otherwise. */
+    const found = (drives: Partial<ExportResources>) =>
+      assessExport(
+        workload,
+        {
+          ...resources,
+          scratch_free_bytes: 5 * GB,
+          destination_free_bytes: 5 * GB,
+          ...drives,
+        },
+        { ...estimates, finalBytes: 4 * GB, temporaryBytes: 3 * GB },
+        budgets,
+      ).reasons.includes("disk_shortage");
+
+    it("fits when each drive has room for what is put on it", () => {
+      expect(found({ scratch_volume: C, destination_volume: D })).toBe(false);
+      expect(found({ scratch_volume: C, destination_volume: C })).toBe(true);
+    });
+
+    it("does not fit when one of the two is short of its own share", () => {
+      const apart = { scratch_volume: C, destination_volume: D };
+      expect(found({ ...apart, destination_free_bytes: 3.9 * GB })).toBe(true);
+      expect(found({ ...apart, scratch_free_bytes: 2.9 * GB })).toBe(true);
+      expect(found({ ...apart, destination_free_bytes: 4 * GB, scratch_free_bytes: 3 * GB })).toBe(
+        false,
+      );
+    });
+
+    it("is judged as one drive when the PC cannot say which drive one of them is", () => {
+      expect(found({})).toBe(true);
+      expect(found({ scratch_volume: C })).toBe(true);
+      expect(found({ destination_volume: D })).toBe(true);
+    });
+  });
+});
+
+describe("what a request puts on each drive", () => {
+  const drive = fc.constantFrom("a", "b", "c");
+  const bytes = fc.integer({ min: 0, max: 1e10 });
+  /** Up to six exports, each of a size that may not be known. `real` is where their files stand; `told` is that as the PC says it, which may
+   *  leave a drive out. */
+  const requests = fc
+    .record({
+      exports: fc.array(
+        fc.record({
+          finalBytes: fc.option(bytes),
+          temporaryBytes: fc.option(bytes),
+          saving: fc.record({ on: drive, told: fc.boolean() }),
+          working: fc.record({ on: drive, told: fc.boolean() }),
+        }),
+        { minLength: 1, maxLength: 6 },
+      ),
+      free: fc.record({ a: bytes, b: bytes, c: bytes }),
+    })
+    .map(({ exports, free }) => {
+      const as = (all: boolean) =>
+        exports.map(({ finalBytes, temporaryBytes, saving, working }) => ({
+          finalBytes,
+          temporaryBytes,
+          resources: {
+            destination_volume: all || saving.told ? saving.on : undefined,
+            destination_free_bytes: free[saving.on],
+            scratch_volume: all || working.told ? working.on : undefined,
+            scratch_free_bytes: free[working.on],
+          },
+        }));
+      return { real: as(true), told: as(false) };
+    });
+
+  it("loses no byte and counts none twice: the drives together hold the whole request", () => {
+    fc.assert(
+      fc.property(requests, ({ real }) => {
+        const on = new Map<string | undefined, number>();
+        roomNeeded(real).forEach(({ destination, scratch }, index) => {
+          on.set(real[index].resources.destination_volume, destination);
+          on.set(real[index].resources.scratch_volume, scratch);
+        });
+        expect([...on.values()].reduce((a, b) => a + b, 0)).toBe(
+          real.reduce((sum, one) => sum + (one.finalBytes ?? 0) + (one.temporaryBytes ?? 0), 0),
+        );
+      }),
+      { numRuns: 300 },
+    );
+  });
+
+  it("is never less than it turns out to be, whatever the PC could not say about its drives", () => {
+    fc.assert(
+      fc.property(requests, ({ real, told }) => {
+        const truth = roomNeeded(real);
+        roomNeeded(told).forEach((needed, index) => {
+          expect(needed.destination).toBeGreaterThanOrEqual(truth[index].destination);
+          expect(needed.scratch).toBeGreaterThanOrEqual(truth[index].scratch);
+        });
+      }),
+      { numRuns: 300 },
+    );
+  });
+
+  // A copy from the library, whose size the check does not know, beside a clip whose temporary files did not fit: the person was asked about
+  // the drive the videos go to (second review of art-daddy/backlog#86).
+  it("stays the same, and the same drives stay too small, with an export nothing is known of anywhere among them", () => {
+    fc.assert(
+      fc.property(requests, fc.nat(), ({ told }, place) => {
+        const at = place % (told.length + 1);
+        const unknown = { ...told[place % told.length], finalBytes: null, temporaryBytes: null };
+        const mixed = [...told.slice(0, at), unknown, ...told.slice(at)];
+        expect(roomNeeded(mixed).filter((_needed, index) => index !== at)).toEqual(
+          roomNeeded(told),
+        );
+        const { destination, scratch } = drivesShort(told);
+        const moved = (index: number) => (index >= at ? index + 1 : index);
+        expect(drivesShort(mixed)).toEqual({
+          destination: moved(destination),
+          scratch: moved(scratch),
+        });
+      }),
+      { numRuns: 300 },
+    );
+  });
+
+  it("leaves a drive that is too small for one export alone too small for the request", () => {
+    fc.assert(
+      fc.property(requests, ({ told }) => {
+        const together = drivesShort(told);
+        told.forEach((one, index) => {
+          const alone = drivesShort([one]);
+          for (const which of ["destination", "scratch"] as const)
+            if (alone[which] === 0) {
+              expect(together[which]).toBeGreaterThanOrEqual(0);
+              expect(together[which]).toBeLessThanOrEqual(index);
+            }
+        });
+      }),
+      { numRuns: 300 },
     );
   });
 });
