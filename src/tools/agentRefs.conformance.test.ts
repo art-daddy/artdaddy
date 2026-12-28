@@ -231,7 +231,8 @@ type Kind =
   | "destination" // where a deliverable is written; never read
   | "project-file" // contained inside the project folder
   | "library-folder" // a folder in the library panel's own tree, not on disk
-  | "output-name"; // a bare filename the tool writes under its own cache dir
+  | "output-name" // a bare filename the tool writes under its own cache dir
+  | "closed-word"; // one of the contract's own listed values (an enum): its name reads like a file word, but no value names one
 
 /** How to call a tool with `x` in the parameter under test. */
 type Call = (x: string) => [string, Record<string, unknown>];
@@ -352,6 +353,7 @@ const PARAMS: Record<string, { kind: Kind; call?: Call; control?: string }> = {
   "generate_video folder": { kind: "library-folder" },
   "import_media folder": { kind: "library-folder" },
   "library_op folder": { kind: "library-folder" },
+  "export advanced.file_size": { kind: "closed-word" },
 };
 
 /** Every string parameter of every contract tool, as "tool path" (arrays as `[]`). */
@@ -367,6 +369,17 @@ function stringParams(): string[] {
   };
   for (const t of allTools()) walk(t.name, paramSchema(t.name), "");
   return out.sort();
+}
+
+/** The schema of one "tool path" parameter (arrays as `[]`), as `stringParams` names it. */
+function schemaAt(param: string): ParamSchema | undefined {
+  const [tool, path] = param.split(" ");
+  let s = paramSchema(tool);
+  for (const part of path.split(".")) {
+    s = s?.properties?.[part.replace(/\[\]$/, "")];
+    if (part.endsWith("[]")) s = s?.items;
+  }
+  return s;
 }
 
 /** A leaf name that could name a file, folder or URL. */
@@ -400,6 +413,12 @@ describe("agent-typed paths and URLs reach only what the project knows", () => {
     // A class with no tool behind it is a stale entry.
     const all = new Set(stringParams());
     expect(Object.keys(PARAMS).filter((p) => !all.has(p))).toEqual([]);
+    // A closed word holds one of the values the contract lists, and no listed value can name a file, a folder or a URL.
+    for (const p of Object.keys(PARAMS).filter((p) => PARAMS[p].kind === "closed-word")) {
+      const values = schemaAt(p)?.enum ?? [];
+      expect(values.length, `${p} lists its values`).toBeGreaterThan(0);
+      for (const value of values) expect(value, p).toMatch(/^[a-z0-9_]+$/);
+    }
   });
 
   // The owner's one exception to "media by reference" (11 Dec 2026, the context-window spec, decision 7):

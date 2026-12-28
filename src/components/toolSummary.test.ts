@@ -454,6 +454,23 @@ describe("what the line counts", () => {
     expect(q.text).toBe("Queued reel.mp4 for export");
   });
 
+  it("never says a 'choose' reply is exporting: nothing started, the person picks first", () => {
+    const c = call(
+      "export",
+      {},
+      {
+        ok: true,
+        status: "choose",
+        choices: [
+          { mode: "quality", size: "1920x1080", time: "about 6 min", guessed: true },
+          { mode: "fast", size: "1280x720", time: "about 3 min", guessed: true },
+        ],
+      },
+    );
+    expect(c.text).toBe("Not exported yet: choosing Quality or Fast");
+    expect(c.text).not.toMatch(/\bExport(ing|ed)\b|Queued/);
+  });
+
   it("counts separate files and names their folder, not a single video", () => {
     const r = {
       ok: true,

@@ -233,11 +233,15 @@ test.describe("timeline: transitions, keyframes, fades and titles", () => {
     const words = tl.page.getByLabel("text content");
     await words.click();
     await words.press("ControlOrMeta+a");
-    await words.pressSequentially("Hello", { delay: 150 });
-    await tl.saved(
-      (d) => JSON.stringify(clipsOf(d).find((c) => c.id === title.id)).includes('"Hello"'),
-      "the word is saved",
-    );
+    // One letter at a time, each saved before the next: typed faster, letters can be lost (art-daddy/backlog#139).
+    for (const typed of ["H", "He", "Hel", "Hell", "Hello"]) {
+      await words.pressSequentially(typed.slice(-1));
+      await tl.saved(
+        (d) => JSON.stringify(clipsOf(d).find((c) => c.id === title.id)).includes(`"${typed}"`),
+        `"${typed}" is saved`,
+      );
+      await expect(words).toHaveValue(typed);
+    }
     // Leave the text box (the timeline's own Undo, not the box's), then one Undo.
     await tl.clickClip(title.id);
     await tl.press("Mod+z");

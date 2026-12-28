@@ -6,7 +6,7 @@
 //   Fast = the picture one rung below the project's by its SHORT side (2160, 1080, 720, 480; none at 480 or less), at most 30 frames a second
 //   (60 gives 30, 50 gives 25, 48 gives 24; never raised), Medium quality, and the encoder is the graphics chip if it passed the app's own test and
 //   the person's switch is not Off, else the processor's lighter setting (x264 `-preset veryfast`). A lever the person set (`explicit`) is never
-//   overridden. A call without a slot (the chat and MCP doors) is Quality's picture (the project's own size, rate and frames), and its encoder is the app's own rule, the
+//   overridden. A call without a slot (a chat or MCP call that does not pass mode 'fast') is Quality's picture (the project's own size, rate and frames), and its encoder is the app's own rule, the
 //   one the Export dialog as it ships also gets (it sends no Mode pick): the graphics chip if it passed the app's own test, else x264 at its default speed. Only an explicit
 //   Quality pick (the 0.28.0 Mode row, `exportMode: "quality"`) is x264 whatever the chip.
 // No expected number is computed with the code under test: every size, rate, frame count and x264 option below is written out. Each case says which
@@ -42,13 +42,13 @@ import { __resetJobSupervisor, __setJobSupervisor, type JobSpec } from "../tools
 import { joinPath } from "../tools/store";
 import { CHIP_PREF_KEY } from "./chipPref";
 import { findChip, type ChipDeps } from "./chipTest";
-import { ensureTimeline } from "./engine";
+import { ensureTimeline, loadTimeline } from "./engine";
 import { CHIP_MAKERS, type ChipMaker, type SizeClass } from "./exportEncoder";
 import { exportTool } from "./exportItems";
 import { localDeliveryPort, whenExportEnds, whenExportsSettle } from "./exportQueue";
 import { setCanvasTool } from "./ops";
 import { addClipsTool, addTextClipsTool } from "./placement";
-import { setTransitionTool } from "./props";
+import { setKeyframesTool, setTransitionTool } from "./props";
 
 type Rec = Record<string, unknown>;
 
@@ -307,7 +307,7 @@ interface Delivered {
   x264: string | null;
 }
 
-/** How a call reaches the tool: the dialog's pick of Quality or Fast as the host puts it in the context (absent for the chat and MCP doors, and for a Quality
+/** How a call reaches the tool: the dialog's pick of Quality or Fast as the host puts it in the context (absent for a chat or MCP call that does not pass mode 'fast', and for a Quality
  *  pick of the dialog), the door, the dialog's own pick of the encoder (the 0.28.0 Mode row; absent is the app's own rule) and the person's Graphics chip switch. */
 interface Door {
   slot?: unknown;
@@ -446,7 +446,7 @@ async function expectEncoder(made: Delivered, how: { fast: boolean; chipOff?: bo
   );
 }
 
-/** The encoder a file's command must name, and what the file itself shows, for an export that asked for neither a Mode nor Fast (the chat and MCP doors, a Fast slot the server's
+/** The encoder a file's command must name, and what the file itself shows, for an export that asked for neither a Mode nor Fast (a chat or MCP call that does not pass mode 'fast', a Fast slot the server's
  *  switch took away, and the Export dialog as it ships): the app's own rule, the chip if this PC's chip passed the app's own test, else x264 at its default speed (never Fast's
  *  lighter setting). The oracle for this PC is the app's chip lookup, run once; `exportOf` has already read the file's bytes against the command (x264's text only for x264). */
 async function expectAppsOwnEncoder(made: Delivered) {
@@ -536,6 +536,129 @@ const quality60 = once(async () =>
   exportOf(await p720at60(), "quality", QUALITY, { mode: "quality" }),
 );
 const slotOnly60 = once(async () => fastBoth(await p720at60(), "fast-slot-only", QUALITY));
+
+/** A 1920x1080 project at 30 fps: two seconds of a small white square off the centre of a dark picture, zoomed slowly from 1 to 1.06. */
+async function zoomProject(): Promise<Project> {
+  const dir = joinPath(ROOT, `p${++projects}-zoom`);
+  await nodeFs.mkdir(dir);
+  await openE2EDoc(dir);
+  const ctx = mkCtx(dir);
+  await ensureTimeline(ctx.store);
+  const set = (await setCanvasTool({ width: 1920, height: 1080, fps: 30 }, ctx)) as Rec;
+  expect(set.ok, JSON.stringify(set)).toBe(true);
+  const src = joinPath(dir, "square.mp4");
+  await ff([
+    "-y", "-v", "error",
+    "-f", "lavfi", "-i", "color=c=0x202020:s=1920x1080:r=30:d=2,drawbox=x=1500:y=260:w=48:h=48:color=white:t=fill",
+    "-c:v", "libx264", "-preset", "ultrafast", "-crf", "12", "-pix_fmt", "yuv420p",
+    src,
+  ]); // prettier-ignore
+  const ref = await libRef(ctx, src, "video");
+  const placed = (await addClipsTool(
+    { entries: [{ media_ref: ref, timeline_in: 0, timeline_out: 60 }] },
+    ctx,
+  )) as Rec;
+  expect(placed.ok, JSON.stringify(placed)).toBe(true);
+  const clipId = (await loadTimeline(ctx.store)).tracks.flatMap((t) => t.clips ?? [])[0].id;
+  const zoomed = (await setKeyframesTool(
+    {
+      clip_id: clipId,
+      property: "scale",
+      keyframes: [
+        { t: 0, v: 1 },
+        { t: 59, v: 1.06 },
+      ],
+    },
+    ctx,
+  )) as Rec;
+  expect(zoomed.ok, JSON.stringify(zoomed)).toBe(true);
+  return { ctx, names: new Set() };
+}
+
+/** The window of a 1280x720 picture that holds `zoomProject`'s square through its zoom. */
+const MARK = { x: 970, y: 140, w: 120, h: 100 };
+/** The centre of the square in every frame of `file` brought to 1280x720: the square's brightness-weighted centroid, to a fraction of a pixel. */
+function markCentres(file: string): Promise<{ x: number; y: number }[]> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(
+      FF!,
+      [
+        "-v", "error", "-i", file,
+        "-vf", `scale=1280:720:flags=lanczos,format=gray,crop=${MARK.w}:${MARK.h}:${MARK.x}:${MARK.y}`,
+        "-f", "rawvideo", "-",
+      ], // prettier-ignore
+      { windowsHide: true },
+    );
+    const out: Buffer[] = [];
+    let err = "";
+    child.stdout.on("data", (chunk: Buffer) => out.push(chunk));
+    child.stderr.on("data", (chunk) => (err += String(chunk)));
+    child.on("error", reject);
+    child.on("close", (code) => {
+      if (code !== 0) return reject(new Error(`ffmpeg ${code}: ${err.slice(-300)}`));
+      const bytes = Buffer.concat(out);
+      const size = MARK.w * MARK.h;
+      const centres = Array.from({ length: bytes.length / size }, (_, n) => {
+        let sum = 0;
+        let sx = 0;
+        let sy = 0;
+        for (let i = 0; i < size; i++) {
+          const ink = Math.max(0, bytes[n * size + i] - 60);
+          sum += ink;
+          sx += ink * (i % MARK.w);
+          sy += ink * Math.floor(i / MARK.w);
+        }
+        return { x: MARK.x + sx / sum, y: MARK.y + sy / sum };
+      });
+      resolve(centres);
+    });
+  });
+}
+
+/** A 4K project whose one clip is a BT.709-tagged 1080p video. */
+async function bt709Project(): Promise<Project> {
+  const dir = joinPath(ROOT, "bt709-3840x2160-30");
+  await nodeFs.mkdir(dir);
+  await openE2EDoc(dir);
+  const ctx = mkCtx(dir);
+  await ensureTimeline(ctx.store);
+  const set = (await setCanvasTool({ width: 3840, height: 2160, fps: 30 }, ctx)) as Rec;
+  expect(set.ok, JSON.stringify(set)).toBe(true);
+  const src = joinPath(dir, "bt709.mp4");
+  await ff([
+    "-y", "-v", "error",
+    "-f", "lavfi", "-i", `testsrc2=s=1920x1080:r=30:d=${SECONDS}`,
+    "-f", "lavfi", "-i", `sine=frequency=440:sample_rate=48000:duration=${SECONDS}`,
+    "-vf", "setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709",
+    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest",
+    src,
+  ]); // prettier-ignore
+  expect((await colourTags(src)).space, "the source is tagged").toBe("bt709");
+  const ref = await libRef(ctx, src, "video");
+  const placed = (await addClipsTool(
+    { entries: [{ media_ref: ref, timeline_in: 0, timeline_out: 30 * SECONDS }] },
+    ctx,
+  )) as Rec;
+  expect(placed.ok, JSON.stringify(placed)).toBe(true);
+  return { ctx, names: new Set() };
+}
+
+/** The colour matrix, primaries and transfer a file's video stream is tagged with ("unknown": untagged). */
+async function colourTags(
+  file: string,
+): Promise<{ space: string; primaries: string; trc: string }> {
+  const r = await nodeRunner.run("ffprobe", [
+    "-v", "error", "-select_streams", "v:0", "-show_entries",
+    "stream=color_space,color_primaries,color_transfer", "-of", "json", file,
+  ]); // prettier-ignore
+  expect(r.code, r.stderr.slice(-400)).toBe(0);
+  const v = ((JSON.parse(r.stdout || "{}") as { streams?: Rec[] }).streams ?? [])[0] ?? {};
+  return {
+    space: String(v.color_space ?? "unknown"),
+    primaries: String(v.color_primaries ?? "unknown"),
+    trc: String(v.color_transfer ?? "unknown"),
+  };
+}
 
 describe.skipIf(!FF || !FP)("Fast and Quality, on the files the real export tool delivers", () => {
   it("A. 1280x720 at 30 fps with sound: Fast is 854x480 at 30, as long as Quality's, with the same streams and picture", async () => {
@@ -659,7 +782,7 @@ describe.skipIf(!FF || !FP)("Fast and Quality, on the files the real export tool
     for (const made of [high, untouched]) await expectEncoder(made, { fast: true, chipOff: true });
   });
 
-  it("E. the chat and MCP doors never take Fast: with no slot, and with a Fast slot while the server's switch is off, the file is Quality's picture, made by the app's own encoder rule", async () => {
+  it("E. a call with no Fast slot never takes Fast (a chat or MCP call that does not pass mode 'fast'): with no slot, and with a Fast slot while the server's switch is off, the file is Quality's picture, made by the app's own encoder rule", async () => {
     // The artifacts: Quality's delivered file (the explicit Quality pick, x264 at its default speed: the baseline for the picture), the files the same call gets with no slot (the MCP door)
     // and with a Fast slot while the server's switch is off, and Fast's file for the same call; the sizes, the rates and the frames decoded from each, the commands the tool handed the
     // process, and the encoder each file says it was made by. A call that sends no Mode pick (these two, and the Export dialog as it ships) is the app's own request: the encoder is the
@@ -763,6 +886,29 @@ describe.skipIf(!FF || !FP)("Fast and Quality, on the files the real export tool
     expect(fast.facts.streams).toEqual({ video: 1, audio: 1 });
     await expectEncoder(fast, { fast: true });
   });
+
+  it("I. a slow zoom: Fast moves as Quality does in every frame, with no steps (art-daddy/backlog#609)", async () => {
+    // The two artifacts: Quality's delivered file and Fast's, both at Fast's 1280x720, and in each frame the centre of a small white square the zoom moves. Drawn at
+    // 720p, the zoom's size and place round to 720p's even pixels: the square stands still, then jumps, up to about a pixel off Quality's.
+    const p = await zoomProject();
+    const quality = await exportOf(p, "quality", QUALITY, { mode: "quality" });
+    const fast = await exportOf(p, "fast", QUALITY, { slot: FAST });
+    expect(picture(fast)).toEqual({ width: 1280, height: 720, rate: 30 });
+    const [q, f] = await Promise.all([markCentres(quality.file), markCentres(fast.file)]);
+    expect([q.length, f.length]).toEqual([60, 60]);
+    expect(q[59].x - q[0].x, "the zoom moves the square").toBeGreaterThan(15);
+    const off = f.map((c, i) => ({ x: c.x - q[i].x, y: c.y - q[i].y }));
+    const far = Math.max(...off.map((o) => Math.hypot(o.x, o.y)));
+    const jump = Math.max(
+      ...off.slice(1).map((o, i) => Math.hypot(o.x - off[i].x, o.y - off[i].y)),
+    );
+    log(
+      `zoom: Fast's square is at most ${far.toFixed(2)} px from Quality's, and that gap changes at most ${jump.toFixed(2)} px a frame`,
+    );
+    expect(far, "px from Quality's place").toBeLessThan(0.25);
+    expect(jump, "px of step a frame").toBeLessThan(0.25);
+    await expectEncoder(fast, { fast: true });
+  });
 });
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -857,6 +1003,40 @@ interface Streamed extends Delivered {
   /** The text files staged for the job: the graph of each part and of the final encode, the caption file, the list of parts. */
   staged: Map<string, string>;
   bytes: number;
+}
+
+/** The app process of the desktop app, played by `jobs` for the exports of `p`'s store: the page's side (delivery of the staged folder and of the
+ *  file) is its own local port on the real file system, and each job handed over runs on the app crate's native test program with what the page
+ *  told the process it depends on (the media files of the plan), as the supervisor would hold it. */
+function playTheAppProcess(
+  jobs: FakeJobs,
+  p: Project,
+  staged: Map<string, Map<string, string>>,
+): void {
+  jobs.delivery = localDeliveryPort(p.ctx.store);
+  jobs.onStart = async (spec) => {
+    try {
+      const intent = (await jobs.delivery!.list()).find((entry) => entry.id === spec.id);
+      const dependencies = intent?.source?.kind === "render" ? intent.source.paths : [];
+      staged.set(spec.id, await stagedFiles(spec.cwd));
+      const result = await runNativeRenderSequence({
+        ...spec,
+        meta: { ...spec.meta, dependencies },
+      });
+      if (result.code !== 0) {
+        // The queue shows only the ends of this text; the part that says why the native program stopped is kept here.
+        const at = result.stderr.indexOf("real render ended");
+        log(
+          `${String(spec.meta.filename)}: the native program ended with code ${result.code}; commands ${JSON.stringify([spec.args, ...(spec.steps ?? [])])}; ` +
+            `${at >= 0 ? result.stderr.slice(Math.max(0, at - 300), at + 3000) : result.stderr.slice(-3000)}`,
+        );
+      }
+      jobs.exit(spec.id, result.code, result.stderr);
+    } catch (error) {
+      jobs.exit(spec.id, -1, String(error));
+    }
+  };
+  __setJobSupervisor(jobs);
 }
 
 /** The streamed engine, with the page's job supervisor played by `jobs` (which runs each job it is handed on the app crate's native test program and the real ffmpeg). */
@@ -1023,33 +1203,7 @@ describe.skipIf(!FF || !FP || !STREAMED_FAST)(
     );
 
     beforeAll(async () => {
-      const p = await streamedProjectOnce();
-      // The page's side of the app process: delivery of the staged folder and of the file is the page's own (the local port, on the real file system); the process is played by FakeJobs,
-      // which hands each job to the native test program with what the page told the process it depends on (the media files of the plan), as the supervisor would hold it.
-      jobs.delivery = localDeliveryPort(p.ctx.store);
-      jobs.onStart = async (spec) => {
-        try {
-          const intent = (await jobs.delivery!.list()).find((entry) => entry.id === spec.id);
-          const dependencies = intent?.source?.kind === "render" ? intent.source.paths : [];
-          staged.set(spec.id, await stagedFiles(spec.cwd));
-          const result = await runNativeRenderSequence({
-            ...spec,
-            meta: { ...spec.meta, dependencies },
-          });
-          if (result.code !== 0) {
-            // The queue shows only the ends of this text; the part that says why the native program stopped is kept here.
-            const at = result.stderr.indexOf("real render ended");
-            log(
-              `${String(spec.meta.filename)}: the native program ended with code ${result.code}; commands ${JSON.stringify([spec.args, ...(spec.steps ?? [])])}; ` +
-                `${at >= 0 ? result.stderr.slice(Math.max(0, at - 300), at + 3000) : result.stderr.slice(-3000)}`,
-            );
-          }
-          jobs.exit(spec.id, result.code, result.stderr);
-        } catch (error) {
-          jobs.exit(spec.id, -1, String(error));
-        }
-      };
-      __setJobSupervisor(jobs);
+      playTheAppProcess(jobs, await streamedProjectOnce(), staged);
       engineBefore = useExportJob.getState().engine;
       useExportJob.getState().setEngine("partition-pipes-v1");
       // OFF unless ARTDADDY_SMOKE_STREAMED_FAST=1. The third render here (x264 veryfast on the processor, 60 to 30 fps) stalls now and then in its final encode, and on a PC whose chip did not pass
@@ -1181,5 +1335,34 @@ describe.skipIf(!FF || !FP || !STREAMED_FAST)(
         ).toBeGreaterThan(-40);
       }
     }, 600_000); // the same three renders when it runs on its own
+  },
+);
+
+describe.skipIf(!FF || !FP)(
+  "Fast and Quality where Quality is streamed and Fast is one command, run as the app runs them",
+  () => {
+    const jobs = new FakeJobs();
+    const staged = new Map<string, Map<string, string>>();
+    const exportOnTheApp = streamedExporter(jobs, staged);
+    const taggedProject = once(bt709Project);
+    beforeAll(async () => {
+      playTheAppProcess(jobs, await taggedProject(), staged);
+    }, 120_000);
+    afterAll(async () => {
+      await whenExportsSettle();
+      __resetJobSupervisor();
+    });
+
+    it("J. a BT.709 clip on a 4K canvas: Fast's file is tagged with the same colours as Quality's (art-daddy/backlog#609)", async () => {
+      // The two artifacts: Quality's delivered file and Fast's (drawn at 1080p). Quality's streamed 4K draw keeps none of the clip's colour tags;
+      // a small draw that kept them had its watermark and end card converted differently from Quality's (a darker picture).
+      const p = await taggedProject();
+      const quality = await exportOnTheApp(p, "quality-4k", QUALITY, { mode: "quality" });
+      const fast = await exportOnTheApp(p, "fast-1080p", QUALITY, { slot: FAST });
+      expect(quality.job.meta.renderTransport, "Quality is streamed").toBe("partition-pipes-v1");
+      expect(fast.job.meta.renderTransport, "Fast is one command").toBeUndefined();
+      expect(picture(fast)).toEqual({ width: 1920, height: 1080, rate: 30 });
+      expect(await colourTags(fast.file)).toEqual(await colourTags(quality.file));
+    }, 240_000);
   },
 );

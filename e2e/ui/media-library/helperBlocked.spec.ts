@@ -75,6 +75,19 @@ test.describe("Windows blocks ArtDaddy's own video helper", () => {
     expect(qa.shell.sidecarRuns.some((r) => r.program.endsWith("ffprobe"))).toBe(true);
 
     // Dismissed, then a second file: told again (it is still blocked), reported no second time.
+    // The first import's reads go on after the notice (one can start seconds later), and each refused one raises it
+    // again: dismiss once no helper has started for a while.
+    let runs = -1;
+    await expect
+      .poll(
+        () => {
+          const quiet = qa.shell.sidecarRuns.length === runs;
+          runs = qa.shell.sidecarRuns.length;
+          return quiet;
+        },
+        { intervals: [3_000], timeout: 60_000 },
+      )
+      .toBe(true);
     await notice(qa.page).getByRole("button", { name: "Dismiss" }).click();
     await expect(notice(qa.page)).toHaveCount(0);
     await importWithPlus(qa, [second]);

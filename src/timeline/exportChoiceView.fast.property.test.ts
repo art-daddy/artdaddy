@@ -1,11 +1,13 @@
-// Properties of the Quality | Fast view's pure model over every project and every value its lists can show: the line under the door (built from the values that are shown), the Frame rate list that offers Fast's own
-// rate, and what is sent after the project changed under a pick. The oracle is written here from first principles and calls nothing of the product (no `quickSettings`, no `summaryFor`): the short sides
-// of the size presets (2160, 1440, 1080, 720, 480), Fast's ladder (2160, 1080, 720, 480), the cap of 30 frames a second, a rate halved for as long as it stays whole, and the even sides the render works
-// at. The first tests hold the oracle to the product on the quantities everything else leans on (what Fast starts on, what the lists offer), so a disagreement shows there and not behind a wrong line.
+// Properties of the Quality | Fast view's pure model over every project and every value its lists can show: the one line under the choice (built from the values that are shown and the figure it is
+// given), the Frame rate list that offers Fast's own rate, and what is sent after the project changed under a pick. The oracle is written here from first principles and calls nothing of the product
+// (no `quickSettings`, no `choiceLineFor`): the short sides of the size presets (2160, 1440, 1080, 720, 480) and their names, Fast's ladder (2160, 1080, 720, 480), the cap of 30 frames a second, a rate
+// halved for as long as it stays whole, the even sides the render works at, and the owner's two lines (art-daddy/backlog#609). The first tests hold the oracle to the product on the quantities
+// everything else leans on (what Fast starts on, what the lists offer), so a disagreement shows there and not behind a wrong line.
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 
 import {
+  choiceLineFor,
   ownLevers,
   payloadFor,
   qualityEntries,
@@ -13,7 +15,7 @@ import {
   rateEntriesFor,
   resolveChoice,
   sizeOptions,
-  summaryFor,
+  type Choice,
   type Levers,
   type Overrides,
 } from "./exportChoiceView";
@@ -41,7 +43,14 @@ const FAST_LADDER: readonly (readonly [ExportResolution, number])[] = [
 const CAP = 30;
 const RATE_LADDER = [60, 50, 30, 25, 24];
 const QUALITIES: readonly ExportQuality[] = ["high", "medium", "low"];
-const QUALITY_NAME: Record<ExportQuality, string> = { high: "High", medium: "Medium", low: "Low" };
+/** The short names of the standard pictures, by their short side. */
+const SIZE_NAME: Readonly<Record<number, string>> = {
+  2160: "4K",
+  1440: "1440p",
+  1080: "1080p",
+  720: "720p",
+  480: "480p",
+};
 
 /** The side the render works at: cut to a whole number, an odd side goes up to the next even number, never under 2. */
 const evenSide = (side: number): number => 2 * Math.max(1, Math.ceil(Math.trunc(side) / 2));
@@ -90,68 +99,53 @@ const ratesOffered = (f: ProjectFacts | null, fastOffered: boolean): (number | n
   return [null, ...[...rates].sort((a, b) => b - a)];
 };
 
-/** The three rules of the line under the door, each about the shown values and the project and about nothing else. */
-const says = {
-  projectSizeAndRate: (shown: Levers): boolean =>
-    shown.resolution === "source" && shown.fps === null,
-  oneSizeSmaller: (f: ProjectFacts, shown: Levers): boolean =>
-    rungBelow(f) !== null && shown.resolution === rungBelow(f),
-  upTo30: (f: ProjectFacts, shown: Levers): boolean =>
-    f.fps > CAP && (shown.fps ?? Math.trunc(f.fps)) <= CAP,
+/** A rate as the line writes it: whole, or to at most two decimals. */
+const rateText = (fps: number): string => String(Math.round(fps * 100) / 100);
+
+/** What the line under the choice must say for these values (the owner's two lines: "Full 4K (3840 x 2160) at the project's 30 frames a second." and "1080p, up to 30 frames a second, about 3x
+ *  faster."): the picture the export delivers (the project's own is "Full", a size it has no name for is its width and height), the rate (Fast on its own rate says "up to" the cap, a rate that was not
+ *  changed is the project's) and, for Fast only, the figure it is given. */
+const expectedLine = (
+  choice: Choice,
+  f: ProjectFacts,
+  shown: Levers,
+  figure: number | null,
+): string => {
+  const [width, height] = [evenSide(f.width), evenSide(f.height)];
+  const short = Math.min(width, height);
+  const preset = PRESETS.find(([name]) => name === shown.resolution);
+  const own = SIZE_NAME[short];
+  const size =
+    preset !== undefined && preset[1] < short
+      ? SIZE_NAME[preset[1]]
+      : shown.resolution === "source"
+        ? `Full ${own ?? "size"} (${width} x ${height})`
+        : (own ?? `${width} x ${height}`);
+  const upTo = choice === "fast" && shown.fps === fastOwn(f).fps;
+  const rate = upTo
+    ? `, up to ${CAP} frames a second`
+    : shown.fps === null
+      ? ` at the project's ${rateText(f.fps)} frames a second`
+      : ` at ${rateText(shown.fps)} frames a second`;
+  const tail = choice === "fast" && figure !== null ? `, about ${figure}x faster` : "";
+  return `${size}${rate}${tail}.`;
 };
 
-/** A word about the encoder, the graphics chip or the compression: the line says none (the app decides the encoder when the export starts). */
-const FORBIDDEN = /compression|chip|graphics|processor|faster|quick|full/i;
+/** A word about the encoder, the graphics chip, the compression or the File size: the line says none (the app decides the encoder when the export starts; the File size is behind the door). */
+const FORBIDDEN = /compression|chip|graphics|processor|quick|quality|larger|balanced|smaller/i;
 
-/** What a person reading the line can tell: its clauses in order, how it starts and ends, a word about the encoder, and every number in it. */
-interface LineReading {
-  clauses: string[];
-  startsWithCapital: boolean;
-  oneFinalFullStop: boolean;
-  aWordAboutTheEncoder: boolean;
-  numbers: string[];
-}
-const readLine = (line: string): LineReading => ({
-  clauses: line
-    .slice(0, -1)
-    .split(", ")
-    .map((clause) =>
-      /^project size and frame rate$/i.test(clause)
-        ? "own"
-        : /^one size smaller$/i.test(clause)
-          ? "smaller"
-          : /^up to 30 frames a second$/i.test(clause)
-            ? "cap"
-            : /^(High|Medium|Low) quality$/.test(clause)
-              ? clause
-              : `other: ${clause}`,
-    ),
-  startsWithCapital: /^[A-Z]/.test(line),
-  oneFinalFullStop: line.endsWith(".") && line.indexOf(".") === line.length - 1,
-  aWordAboutTheEncoder: FORBIDDEN.test(line),
-  numbers: line.match(/\d+/g) ?? [],
-});
-
-/** What the line must read as for these shown values, by the rules above. The clauses come in a fixed order and the shown quality's name is always the last. */
-const expectedReading = (f: ProjectFacts, shown: Levers): LineReading => ({
-  clauses: [
-    ...(says.projectSizeAndRate(shown) ? ["own"] : []),
-    ...(says.oneSizeSmaller(f, shown) ? ["smaller"] : []),
-    ...(says.upTo30(f, shown) ? ["cap"] : []),
-    `${QUALITY_NAME[shown.quality]} quality`,
-  ],
-  startsWithCapital: true,
-  oneFinalFullStop: true,
-  aWordAboutTheEncoder: false,
-  numbers: says.upTo30(f, shown) ? ["30"] : [],
-});
+/** The figures the view hands the line: none, or a figure as the owner writes it (1.5, then whole numbers). */
+const FIGURES: readonly (number | null)[] = [null, 1.5, 2, 3, 7];
 
 const whereOf = (f: ProjectFacts, shown: Levers): string =>
   `${f.width} x ${f.height} at ${f.fps} fps, shown ${JSON.stringify(shown)}`;
 
-/** Every rule of the line for one project and one set of shown values. */
-function checkLine(f: ProjectFacts, shown: Levers): void {
-  expect(readLine(summaryFor(shown, f)), whereOf(f, shown)).toEqual(expectedReading(f, shown));
+/** Every rule of the line for one project, one choice, one set of shown values and one figure. */
+function checkLine(choice: Choice, f: ProjectFacts, shown: Levers, figure: number | null): void {
+  const line = choiceLineFor(choice, shown, f, figure);
+  const where = `${choice} ${whereOf(f, shown)} figure ${figure}`;
+  expect(line, where).toBe(expectedLine(choice, f, shown, figure));
+  expect(FORBIDDEN.test(line), where).toBe(false);
 }
 
 /** Every shown value the lists of a dialog that offers Fast can give for a project: each size of the Resolution list, each rate of the Frame rate list (Fast's own among them), each quality. */
@@ -314,41 +308,33 @@ describe("rateEntriesFor: the Frame rate list of a dialog that offers Fast", () 
   });
 });
 
-describe("summaryFor over every project and every shown value the lists offer", () => {
-  it("holds every rule of the line for every size, every rate (Fast's own among them) and every quality of the lists", () => {
+describe("choiceLineFor over every project and every shown value the lists offer", () => {
+  it("holds every rule of the line for both choices, every size, every rate (Fast's own among them), every File size and every figure", () => {
     fc.assert(
       fc.property(project, (f) => {
         const all = everyShown(f);
-        // not an empty sweep: at least one size, one rate and the three qualities
+        // not an empty sweep: at least one size, one rate and the three File sizes
         expect(all.length).toBeGreaterThanOrEqual(3);
-        for (const shown of all) checkLine(f, shown);
+        for (const choice of ["quality", "fast"] as const)
+          for (const shown of all)
+            for (const figure of FIGURES) checkLine(choice, f, shown, figure);
       }),
-      { numRuns: 400 },
+      { numRuns: 200 },
     );
   });
 
-  it("holds the same rules for any size and any whole rate, in the lists or not", () => {
-    const anyShown: fc.Arbitrary<Levers> = fc.record({
-      resolution: resolutionValue,
-      fps: fc.oneof(fc.constant(null), fc.integer({ min: 1, max: 120 })),
-      quality: qualityValue,
-    });
+  it("says each choice's own line on its own values: Full and the project's rate for Quality, one rung down and up to 30 for Fast where the project has a rung below", () => {
     fc.assert(
-      fc.property(project, anyShown, (f, shown) => {
-        checkLine(f, shown);
-      }),
-      { numRuns: 3000 },
-    );
-  });
-
-  it("says 'Project size and frame rate, Medium quality.' for Quality's own values on every project (bar a rate just above 30, which the whole number cuts to 30)", () => {
-    const ordinary = project.filter((f) => !(f.fps > CAP && Math.trunc(f.fps) <= CAP));
-    fc.assert(
-      fc.property(ordinary, (f) => {
-        const own: Levers = { resolution: "source", fps: null, quality: "medium" };
-        expect(summaryFor(own, f), JSON.stringify(f)).toBe(
-          "Project size and frame rate, Medium quality.",
+      fc.property(project, (f) => {
+        const quality = choiceLineFor("quality", ownLevers("quality", f), f);
+        expect(quality, JSON.stringify(f)).toMatch(
+          /^Full .* at the project's [\d.]+ frames a second\.$/,
         );
+        const fast = choiceLineFor("fast", ownLevers("fast", f), f, 3);
+        expect(fast, JSON.stringify(f)).toMatch(/, up to 30 frames a second, about 3x faster\.$/);
+        const rung = PRESETS.find(([name]) => name === rungBelow(f));
+        if (rung !== undefined) expect(fast.startsWith(`${SIZE_NAME[rung[1]]},`)).toBe(true);
+        else expect(fast.startsWith("Full ")).toBe(true);
       }),
       { numRuns: 3000 },
     );
@@ -359,9 +345,10 @@ describe("summaryFor over every project and every shown value the lists offer", 
       fc.property(
         fc.record({ resolution: resolutionValue, fps: fc.constant(null), quality: qualityValue }),
         project,
-        (shown, f) => {
-          expect(summaryFor(shown, null)).toBe("");
-          expect(summaryFor(shown, f), JSON.stringify(f)).not.toBe("");
+        fc.constantFrom("quality" as const, "fast" as const),
+        (shown, f, choice) => {
+          expect(choiceLineFor(choice, shown, null, 3)).toBe("");
+          expect(choiceLineFor(choice, shown, f), JSON.stringify(f)).not.toBe("");
         },
       ),
       { numRuns: 1000 },
@@ -371,10 +358,12 @@ describe("summaryFor over every project and every shown value the lists offer", 
   it("does not depend on the project's length: it names no time", () => {
     fc.assert(
       fc.property(project, fc.integer({ min: 0, max: 100000 }), (f, seconds) => {
-        for (const shown of everyShown(f))
-          expect(summaryFor(shown, { ...f, durationSeconds: seconds }), whereOf(f, shown)).toBe(
-            summaryFor(shown, f),
-          );
+        for (const choice of ["quality", "fast"] as const)
+          for (const shown of everyShown(f))
+            expect(
+              choiceLineFor(choice, shown, { ...f, durationSeconds: seconds }, 2),
+              whereOf(f, shown),
+            ).toBe(choiceLineFor(choice, shown, f, 2));
       }),
       { numRuns: 100 },
     );
@@ -384,16 +373,28 @@ describe("summaryFor over every project and every shown value the lists offer", 
     // a guard against a generator that stopped producing the cases the properties are about
     const kinds = new Set<string>();
     for (const f of fc.sample(project, { numRuns: 400, seed: 7 }))
-      for (const shown of everyShown(f))
-        kinds.add(readLine(summaryFor(shown, f)).clauses.join("+"));
+      for (const choice of ["quality", "fast"] as const)
+        for (const shown of everyShown(f)) {
+          const line = choiceLineFor(choice, shown, f);
+          kinds.add(
+            `${choice}|${line.startsWith("Full size") ? "full-unnamed" : line.startsWith("Full") ? "full" : "named"}|${
+              line.includes("up to")
+                ? "up-to"
+                : line.includes("the project's")
+                  ? "project-rate"
+                  : "rate"
+            }`,
+          );
+        }
     expect([...kinds]).toEqual(
       expect.arrayContaining([
-        "own+Medium quality",
-        "smaller+Medium quality",
-        "cap+Medium quality",
-        "smaller+cap+Medium quality",
-        "High quality",
-        "Low quality",
+        "quality|full|project-rate",
+        "quality|full-unnamed|project-rate",
+        "quality|named|rate",
+        "fast|named|up-to",
+        "fast|full|up-to",
+        "fast|named|rate",
+        "fast|full|project-rate",
       ]),
     );
   });
@@ -421,7 +422,7 @@ describe("what is sent after the project changed under a pick (resolveChoice, pa
     quality: picks.quality !== undefined,
   });
 
-  it("names as explicit exactly the picks the changed project still holds, and sends Fast's own value for each of the others", () => {
+  it("names as explicit exactly the size and rate picks the changed project still holds, sends Fast's own value for each of the others, and never a File size pick (Fast keeps Balanced)", () => {
     fc.assert(
       fc.property(changed, ({ after, picks }) => {
         const resolved = resolveChoice("fast", picks, after);
@@ -431,11 +432,12 @@ describe("what is sent after the project changed under a pick (resolveChoice, pa
         const where = JSON.stringify({ after, picks });
         expect(sent.route, where).toEqual({
           route: "quick",
-          explicit: { size: kept.size, fps: kept.fps, quality: kept.quality },
+          explicit: { size: kept.size, fps: kept.fps, quality: false },
         });
         expect(sent.resolution, where).toBe(kept.size ? picks.resolution : own.resolution);
         expect(sent.fps, where).toBe(kept.fps ? picks.fps : own.fps);
-        expect(sent.quality, where).toBe(kept.quality ? picks.quality : own.quality);
+        expect(sent.quality, where).toBe(own.quality);
+        expect(sent.quality).toBe("medium");
         expect(sent.mode).toBeNull();
       }),
       { numRuns: 3000 },

@@ -9,13 +9,15 @@
 // file settles. A rendered clip that fails is started again on its own, as the whole timeline's
 // export is: by the card's Try again, and by the app itself, on the processor, when the graphics
 // chip failed it; the call's one wake waits for the attempt that ends it.
-import type { ClientToolContext } from "../tools/context";
+import { exportFlag } from "../api/exportFlags";
+import { useExportJob } from "../store/exportJob";
+import type { ClientToolContext, PlainStart } from "../tools/context";
 import { anySignal } from "../tools/command";
 import { importingRefError, unresolvedRefError } from "../tools/refState";
 import { importingMatch } from "../tools/importing";
 import type { LibraryClip } from "../tools/store";
 import { loadTimeline } from "./engine";
-import { checkForExport } from "./exportReads";
+import { checkForExport, ExportCancelled } from "./exportReads";
 import {
   endExportLane,
   ExportMoveRequest,
@@ -36,15 +38,20 @@ import type { Work } from "../api/sessionGate";
 import type { ExportStory } from "./exportTrace";
 import type { RestartLink } from "./exportAttempts";
 import { awaitingReply, type Lane } from "./exportAwaiting";
+import { projectFacts } from "./exportChoiceView";
+import { choiceEstimates } from "./exportEstimates";
 import { holdExportPreparation } from "./exportPreparation";
+import { AskedOnce, chooseReply, isPlainCall, plainCallDecision, startFor } from "./exportStart";
 import { limitThatFired } from "./nativeDiagnostics";
 import { totalExpectation, type Expectation, type ExportOptions } from "./exportOptions";
+import { CHIP_OFF_ARG, readExportCall, withRoute } from "./exportToolArgs";
 import { describeExpectedForAssistant } from "./exportWords";
 import type { Rung } from "./exportPlan";
 import { canvasFps } from "./frames";
 import { readLeanFlags } from "./leanOptions";
 import type { Timeline } from "./model";
 import { missingClip } from "./operations";
+import { summarizeEstimateWorkload } from "./renderPlan";
 import {
   buildRenderCommand,
   encoderOptions,
@@ -110,16 +117,23 @@ export async function runWithMoves(
  *  admitted under; the question stays until the person answers it, whatever becomes of the call; the assistant follows
  *  the export with manage_exports (exportAwaiting.ts). A request that asks nothing is answered as it always was, and so
  *  is every call made inside the app, whose person is at the window. The card's Try again and the app's own restart call
- *  {@link exportTool} itself: nobody is waiting on a reply to them. */
-export async function exportToolCall(args: Args, ctx: ClientToolContext | null): Promise<Result> {
+ *  {@link exportTool} itself: nobody is waiting on a reply to them. The call names the Export window's settings (`mode`, `advanced`), read here once into the exporter's own
+ *  arguments and the window's Quality or Fast slot (exportToolArgs.ts); a call they refuse exports nothing. A call that names none of them starts where the window would open
+ *  ({@link plainStart}). */
+export async function exportToolCall(call: Args, given: ClientToolContext | null): Promise<Result> {
+  const started = withPlainStart(call, given);
+  const read = readExportCall(call, given?.exportRoute, exportFlag("quick_route") === true);
+  if (!read.ok) return { ok: false, error: read.error };
+  const args = read.args;
+  const ctx = withRoute(started, read.route);
   if (!ctx || ctx.surface !== "mcp" || !ctx.signal) return exportTool(args, ctx);
   // The request prepares from the call on (exportPreparation.ts), and a quit stops it: through the lane's signal while the lane
   // follows the call, and through the queue's Cancel of its files once it waits on the person (exportQueue.ts `stopExportsForQuit`).
   // The lane's own signal goes in unchanged: the queue knows a request's lane by it.
   const quit = new AbortController();
-  const call = anySignal([ctx.signal, quit.signal]);
+  const preparing = anySignal([ctx.signal, quit.signal]);
   const release = holdExportPreparation(() => quit.abort());
-  const lane = openExportLane(call.signal);
+  const lane = openExportLane(preparing.signal);
   const base = ctx.detach?.() ?? ctx;
   const work = runExport(args, {
     ...ctx,
@@ -134,7 +148,7 @@ export async function exportToolCall(args: Args, ctx: ClientToolContext | null):
     },
   });
   const prepared = (): void => {
-    call.off();
+    preparing.off();
     release();
   };
   void work.then(prepared, prepared);
@@ -165,6 +179,57 @@ export async function exportToolCall(args: Args, ctx: ClientToolContext | null):
     files[0]?.question ?? "",
     args.media_refs !== undefined || args.clip_ids !== undefined,
   );
+}
+
+/** The projects a 'choose' reply asked about (exportStart.ts `AskedOnce`): a plain call for one of them soon after is not asked again. */
+let askedOnce = new AskedOnce();
+
+/** Tests: forget every 'choose' reply, as a fresh start of the app does. */
+export function __resetPlainCallAsks(): void {
+  askedOnce = new AskedOnce();
+}
+
+/** A plain call (no `mode`, no `advanced`, the whole timeline: exportStart.ts `isPlainCall`) from an assistant gets {@link plainStart} to start it with, only with the choice on
+ *  (`quick_route`) and never for the Export window's own call (it carries the window's slot and its settings). Any call for the project that names a setting ends its mark. */
+function withPlainStart(call: Args, ctx: ClientToolContext | null): ClientToolContext | null {
+  if (!ctx || ctx.exportRoute !== undefined || exportFlag("quick_route") !== true) return ctx;
+  if (!isPlainCall(call)) {
+    askedOnce.clear(ctx.store.projectDir);
+    return ctx;
+  }
+  return { ...ctx, plainStart: plainStart(call) };
+}
+
+/** A plain call starts where the Export window would open on this PC (exportStart.ts, the one rule for both): Fast for a project bigger than 1080p whose Quality export would take over
+ *  a minute, and once, where Quality would take 5 minutes or more, nothing at all: the reply 'choose' gives both times and sizes for the assistant to ask the person. The render asks it
+ *  (render.ts `prepareRender`), so the choice is read from the snapshot it renders, while the export is preparing: a call stopped, quit or closed meanwhile asks nothing and leaves the
+ *  mark as it was. An export moved to another folder is not asked again. A look at the estimates that fails leaves the size alone to decide, as in the window (useExportEstimates). */
+function plainStart(call: Args): PlainStart {
+  let looked = false;
+  return async (ctx, snapshot) => {
+    const workload = summarizeEstimateWorkload(snapshot);
+    const facts = projectFacts(workload, workload.durationSeconds);
+    const estimates = await checkForExport(ctx.signal, () =>
+      choiceEstimates(workload, useExportJob.getState().calibrations).catch(() => null),
+    );
+    if (!ctx.store.sessionLive()) throw new ExportCancelled();
+    const project = ctx.store.projectDir;
+    const rule = startFor(facts, estimates);
+    const now = Date.now();
+    const decision = plainCallDecision(rule, looked || askedOnce.recent(project, now));
+    looked = true;
+    if (decision.kind === "choose") {
+      const reply = chooseReply(facts, estimates);
+      if (reply !== null) {
+        askedOnce.mark(project, now);
+        return { reply: { ...reply } };
+      }
+    }
+    const choice = decision.kind === "start" ? decision.choice : (rule.start ?? "quality");
+    const fast =
+      choice === "fast" ? readExportCall({ ...call, mode: "fast" }, undefined, true) : null;
+    return { route: fast?.ok ? fast.route : { kind: "keep" } };
+  };
 }
 
 /** How a request ended whose caller was answered while it waited on the person. Its files that were not admitted end in
@@ -273,6 +338,9 @@ async function runExport(
     result = { ...result, ...(status === "declined" ? { declined: true } : {}) };
     Object.defineProperty(result, "export_refusal", { value: facts });
   }
+  // A plain call that starts ends its mark; one stopped or refused leaves it.
+  if (ctx?.plainStart && !retrying && typeof result.job_id === "string")
+    askedOnce.clear(ctx.store.projectDir);
   return result;
 }
 
@@ -342,6 +410,7 @@ async function planClip(
     resolution: args.resolution as ExportOptions["resolution"],
     quality: args.quality as ExportOptions["quality"],
     fps: typeof args.fps === "number" ? args.fps : undefined,
+    ...(args[CHIP_OFF_ARG] === "off" ? { chipOff: true } : {}),
     branding,
     range,
     // Each picture is decoded once and fitted once here too (art-daddy/backlog#315), under the same switch as the whole timeline's.

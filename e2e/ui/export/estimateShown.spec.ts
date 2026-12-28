@@ -156,17 +156,28 @@ for (const [name, history, seconds, words] of [
 ] as const)
   test(`long-export question: ${name}`, async ({ qa }) => {
     const { jobs } = await start(qa, [...history], seconds);
+    let asked: Round["toolResults"] = [];
     let told: Round["toolResults"] = [];
-    qa.server.script(callTools([{ name: "export", arguments: {} }]), (round: Round) => {
-      told = round.toolResults;
-      return plainText("Not exporting it then.");
-    });
+    // From 5 minutes on, a plain call starts nothing and asks Quality or Fast (the owner's rule, art-daddy/backlog#609); the long-export
+    // question comes when the assistant calls again with the pick.
+    qa.server.script(
+      callTools([{ name: "export", arguments: {} }]),
+      (round: Round) => {
+        asked = round.toolResults;
+        return callTools([{ name: "export", arguments: { mode: "quality" } }]);
+      },
+      (round: Round) => {
+        told = round.toolResults;
+        return plainText("Not exporting it then.");
+      },
+    );
     await qa.send("Export the video");
     const question = qa.page.getByRole("dialog", { name: "This export will take a long time" });
     await expect(question).toContainText("Estimated time", { timeout: 30_000 });
     await expect(question).toContainText(words);
     await question.getByRole("button", { name: "Cancel", exact: true }).click();
     await expect(qa.reply("Not exporting it then.")).toBeVisible();
+    expect(asked[0]?.result.status).toBe("choose");
     expect(told[0]?.result.ok).toBe(false);
     expect(jobs.jobs.size, "nothing was exported").toBe(0);
   });

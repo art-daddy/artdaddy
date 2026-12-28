@@ -364,7 +364,10 @@ try {
 
   // ---- deliverables + misc ----
   // The file goes into the lane's own folder, and the lane judges the file, not the reply.
-  const exported = await step("export", { output_path: EXPORTED, resolution: "720p" });
+  const exported = await step("export", {
+    output_path: EXPORTED,
+    advanced: { resolution: "720p" },
+  });
   const jobs = await step("manage_exports", { action: "list", wait_seconds: 60 });
   const delivered = existsSync(EXPORTED) ? statSync(EXPORTED).size : 0;
   record(

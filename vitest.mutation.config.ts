@@ -35,6 +35,24 @@ export const EXCLUDED_FILES: Record<string, string> = {
 
 /** Single tests the mutation run skips: file, then "describe > ... > test", then why. */
 export const SKIPPED_TESTS: Record<string, Record<string, string>> = {
+  "src/agent/autoRetry.test.ts": {
+    "every code of the app's own errors is decided (conformance) > reads the app's error classes, not nothing":
+      "parses the error classes out of the text of src, which the run rewrites (a shard holds src/api and src/tools), so codes are missing",
+    "every code of the app's own errors is decided (conformance) > lists only codes the app's error classes write, and none it never tries again":
+      "compares its list with the codes parsed out of the rewritten text of src, where it cannot find them",
+    "every code of the app's own errors is decided (conformance) > knows every error class whose code is set when it is made":
+      "lists the error classes of the text of src that set their code from a value, and Stryker's rewrite turns written codes into values",
+  },
+  "src/api/sendBoundary.test.ts": {
+    "the way out for a request of an account > is asked for as whoever is signed in now only where listed, and every later send names whose work it is":
+      "parses the calls in the text of src, where Stryker's rewrite wraps their arguments, so a call that names its work reads as one that does not",
+  },
+  "src/components/toolCardWords.test.tsx": {
+    "a failed tool's card > says nothing the reply tells the model, for every reply the app can write":
+      "reads every string in the text of src, where Stryker's rewrite holds each mutant's own copy, so it finds replies the app cannot write",
+    "the directions a card stops at (lib/forTheModel.ts) > are each words the app writes, and more than a word or two of them":
+      "looks for each direction among the strings in the text of src, which the run rewrites, and does not find them there",
+  },
   "src/eval/scenarios.gap_languages.test.ts": {
     "the app's words for a generation that landed, sent as a follow-up > are the words the app sends when it wakes the chat":
       "looks for the voiceover and music bed labels in the text of src/tools/audio.ts, which the tools shard rewrites, and does not find them there; its other check, the wake words, runs no code the run mutates (src/store/chat.ts, src/eval)",
@@ -46,6 +64,10 @@ export const SKIPPED_TESTS: Record<string, Record<string, string>> = {
   "src/timeline/exportChoiceWords.guard.test.ts": {
     "T16 (1) every D2 text is written once, in the words file > leaves no text in the words file that this guard has not been told about":
       "lists the string literals in the text of src/timeline/exportChoiceWords.ts, where the timeline shard's rewrite adds strings of its own",
+  },
+  "src/timeline/exportFailure.conformance.test.tsx": {
+    "every text the app itself ends an export with > has the reason its words name, and no other":
+      "reads every text in src/timeline/render.ts, exportQueue.ts and exportItems.ts, where the timeline shard's rewrite adds strings of its own",
   },
   "src/timeline/leanWindows.test.ts": {
     "opacityWindow > gives null rather than a window of 400 characters or more":

@@ -466,6 +466,9 @@ describe("the switch for the help (S2)", () => {
         "stage",
         "state",
         "time_left_s",
+        // Not the help's: a render's choice and size, the `export` reply's own two words (art-daddy/backlog#609).
+        "mode",
+        "size",
       ].sort(),
     );
     expect(factsOf3c(run.id)?.help_shown).toBeUndefined();
