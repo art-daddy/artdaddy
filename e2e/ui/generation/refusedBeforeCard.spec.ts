@@ -15,7 +15,7 @@ const CASES: Array<[string, string, Record<string, unknown>, RegExp]> = [
     "a quality it does not have",
     "generate_image",
     { prompt: "a kite", model: "nano-banana-2", quality: "max" },
-    /nano-banana-2 has no choice of quality: leave quality out \(models with max: gpt-image-2\.5-sunburst/,
+    /nano-banana-2 has no choice of quality: leave quality out \(models with max: gpt-image-2\.6-sunburst/,
   ],
   [
     "a size it does not make (video)",
@@ -33,7 +33,7 @@ const CASES: Array<[string, string, Record<string, unknown>, RegExp]> = [
     "a seed on the default image model",
     "generate_image",
     { prompt: "a kite", seed: 7 },
-    /gpt-image-2\.5-sunburst takes no seed: leave seed out, or use a model that takes one: nano-banana, nano-banana-pro,/,
+    /gpt-image-2\.6-sunburst takes no seed: leave seed out, or use a model that takes one: nano-banana, nano-banana-pro,/,
   ],
   [
     "a seed on a music model without one",

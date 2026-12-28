@@ -111,10 +111,10 @@ test.describe("#338: the card names what will be made, and that is what is sent"
         {
           say: "a picture of a red kite",
           proxy: "generate_image",
-          line: `GPT Image 2.5 Sunburst · ${aspect} · 1K · high · 1 picture`,
+          line: `GPT Image 2.6 Sunburst · ${aspect} · 1K · high · 1 picture`,
           price: "About 6 credits · you have 488 left",
           sent: {
-            backend_id: "gpt-image-2.5-sunburst",
+            backend_id: "gpt-image-2.6-sunburst",
             aspect_ratio: aspect,
             quality: "high",
             count: 1,
