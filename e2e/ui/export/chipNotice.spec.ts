@@ -334,7 +334,8 @@ test.describe("the graphics-chip line under the closed Advanced settings door (#
     const size = dialog.getByRole("combobox", { name: "resolution", exact: true });
     await expect(notice(dialog)).toHaveText(OFF_LINE_SHOWN);
     await setDoor(dialog, true);
-    await expect(size).toHaveValue("source");
+    // Above 1080p the window opens on Fast (the owner's rule, same card; this empty project has no estimate, so the size decides): 8K is made as 4K.
+    await expect(size).toHaveValue("2160p");
     await expect(rowNote(dialog)).toHaveText(OFF_NOTE);
     await expect(slowerMark(dialog)).toHaveCount(0);
 
