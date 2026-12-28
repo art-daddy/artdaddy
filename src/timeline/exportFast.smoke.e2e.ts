@@ -615,6 +615,51 @@ function markCentres(file: string): Promise<{ x: number; y: number }[]> {
   });
 }
 
+/** A 4K project whose one clip is a BT.709-tagged 1080p video. */
+async function bt709Project(): Promise<Project> {
+  const dir = joinPath(ROOT, "bt709-3840x2160-30");
+  await nodeFs.mkdir(dir);
+  await openE2EDoc(dir);
+  const ctx = mkCtx(dir);
+  await ensureTimeline(ctx.store);
+  const set = (await setCanvasTool({ width: 3840, height: 2160, fps: 30 }, ctx)) as Rec;
+  expect(set.ok, JSON.stringify(set)).toBe(true);
+  const src = joinPath(dir, "bt709.mp4");
+  await ff([
+    "-y", "-v", "error",
+    "-f", "lavfi", "-i", `testsrc2=s=1920x1080:r=30:d=${SECONDS}`,
+    "-f", "lavfi", "-i", `sine=frequency=440:sample_rate=48000:duration=${SECONDS}`,
+    "-vf", "setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709",
+    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest",
+    src,
+  ]); // prettier-ignore
+  expect((await colourTags(src)).space, "the source is tagged").toBe("bt709");
+  const ref = await libRef(ctx, src, "video");
+  const placed = (await addClipsTool(
+    { entries: [{ media_ref: ref, timeline_in: 0, timeline_out: 30 * SECONDS }] },
+    ctx,
+  )) as Rec;
+  expect(placed.ok, JSON.stringify(placed)).toBe(true);
+  return { ctx, names: new Set() };
+}
+
+/** The colour matrix, primaries and transfer a file's video stream is tagged with ("unknown": untagged). */
+async function colourTags(
+  file: string,
+): Promise<{ space: string; primaries: string; trc: string }> {
+  const r = await nodeRunner.run("ffprobe", [
+    "-v", "error", "-select_streams", "v:0", "-show_entries",
+    "stream=color_space,color_primaries,color_transfer", "-of", "json", file,
+  ]); // prettier-ignore
+  expect(r.code, r.stderr.slice(-400)).toBe(0);
+  const v = ((JSON.parse(r.stdout || "{}") as { streams?: Rec[] }).streams ?? [])[0] ?? {};
+  return {
+    space: String(v.color_space ?? "unknown"),
+    primaries: String(v.color_primaries ?? "unknown"),
+    trc: String(v.color_transfer ?? "unknown"),
+  };
+}
+
 describe.skipIf(!FF || !FP)("Fast and Quality, on the files the real export tool delivers", () => {
   it("A. 1280x720 at 30 fps with sound: Fast is 854x480 at 30, as long as Quality's, with the same streams and picture", async () => {
     // The two artifacts: Quality's delivered file and Fast's, each read back with ffprobe, against the owner's table; and Fast's picture against Quality's.
@@ -960,6 +1005,40 @@ interface Streamed extends Delivered {
   bytes: number;
 }
 
+/** The app process of the desktop app, played by `jobs` for the exports of `p`'s store: the page's side (delivery of the staged folder and of the
+ *  file) is its own local port on the real file system, and each job handed over runs on the app crate's native test program with what the page
+ *  told the process it depends on (the media files of the plan), as the supervisor would hold it. */
+function playTheAppProcess(
+  jobs: FakeJobs,
+  p: Project,
+  staged: Map<string, Map<string, string>>,
+): void {
+  jobs.delivery = localDeliveryPort(p.ctx.store);
+  jobs.onStart = async (spec) => {
+    try {
+      const intent = (await jobs.delivery!.list()).find((entry) => entry.id === spec.id);
+      const dependencies = intent?.source?.kind === "render" ? intent.source.paths : [];
+      staged.set(spec.id, await stagedFiles(spec.cwd));
+      const result = await runNativeRenderSequence({
+        ...spec,
+        meta: { ...spec.meta, dependencies },
+      });
+      if (result.code !== 0) {
+        // The queue shows only the ends of this text; the part that says why the native program stopped is kept here.
+        const at = result.stderr.indexOf("real render ended");
+        log(
+          `${String(spec.meta.filename)}: the native program ended with code ${result.code}; commands ${JSON.stringify([spec.args, ...(spec.steps ?? [])])}; ` +
+            `${at >= 0 ? result.stderr.slice(Math.max(0, at - 300), at + 3000) : result.stderr.slice(-3000)}`,
+        );
+      }
+      jobs.exit(spec.id, result.code, result.stderr);
+    } catch (error) {
+      jobs.exit(spec.id, -1, String(error));
+    }
+  };
+  __setJobSupervisor(jobs);
+}
+
 /** The streamed engine, with the page's job supervisor played by `jobs` (which runs each job it is handed on the app crate's native test program and the real ffmpeg). */
 function streamedExporter(jobs: FakeJobs, staged: Map<string, Map<string, string>>) {
   return async function streamedExport(
@@ -1124,33 +1203,7 @@ describe.skipIf(!FF || !FP || !STREAMED_FAST)(
     );
 
     beforeAll(async () => {
-      const p = await streamedProjectOnce();
-      // The page's side of the app process: delivery of the staged folder and of the file is the page's own (the local port, on the real file system); the process is played by FakeJobs,
-      // which hands each job to the native test program with what the page told the process it depends on (the media files of the plan), as the supervisor would hold it.
-      jobs.delivery = localDeliveryPort(p.ctx.store);
-      jobs.onStart = async (spec) => {
-        try {
-          const intent = (await jobs.delivery!.list()).find((entry) => entry.id === spec.id);
-          const dependencies = intent?.source?.kind === "render" ? intent.source.paths : [];
-          staged.set(spec.id, await stagedFiles(spec.cwd));
-          const result = await runNativeRenderSequence({
-            ...spec,
-            meta: { ...spec.meta, dependencies },
-          });
-          if (result.code !== 0) {
-            // The queue shows only the ends of this text; the part that says why the native program stopped is kept here.
-            const at = result.stderr.indexOf("real render ended");
-            log(
-              `${String(spec.meta.filename)}: the native program ended with code ${result.code}; commands ${JSON.stringify([spec.args, ...(spec.steps ?? [])])}; ` +
-                `${at >= 0 ? result.stderr.slice(Math.max(0, at - 300), at + 3000) : result.stderr.slice(-3000)}`,
-            );
-          }
-          jobs.exit(spec.id, result.code, result.stderr);
-        } catch (error) {
-          jobs.exit(spec.id, -1, String(error));
-        }
-      };
-      __setJobSupervisor(jobs);
+      playTheAppProcess(jobs, await streamedProjectOnce(), staged);
       engineBefore = useExportJob.getState().engine;
       useExportJob.getState().setEngine("partition-pipes-v1");
       // OFF unless ARTDADDY_SMOKE_STREAMED_FAST=1. The third render here (x264 veryfast on the processor, 60 to 30 fps) stalls now and then in its final encode, and on a PC whose chip did not pass
@@ -1282,5 +1335,34 @@ describe.skipIf(!FF || !FP || !STREAMED_FAST)(
         ).toBeGreaterThan(-40);
       }
     }, 600_000); // the same three renders when it runs on its own
+  },
+);
+
+describe.skipIf(!FF || !FP)(
+  "Fast and Quality where Quality is streamed and Fast is one command, run as the app runs them",
+  () => {
+    const jobs = new FakeJobs();
+    const staged = new Map<string, Map<string, string>>();
+    const exportOnTheApp = streamedExporter(jobs, staged);
+    const taggedProject = once(bt709Project);
+    beforeAll(async () => {
+      playTheAppProcess(jobs, await taggedProject(), staged);
+    }, 120_000);
+    afterAll(async () => {
+      await whenExportsSettle();
+      __resetJobSupervisor();
+    });
+
+    it("J. a BT.709 clip on a 4K canvas: Fast's file is tagged with the same colours as Quality's (art-daddy/backlog#609)", async () => {
+      // The two artifacts: Quality's delivered file and Fast's (drawn at 1080p). Quality's streamed 4K draw keeps none of the clip's colour tags;
+      // a small draw that kept them had its watermark and end card converted differently from Quality's (a darker picture).
+      const p = await taggedProject();
+      const quality = await exportOnTheApp(p, "quality-4k", QUALITY, { mode: "quality" });
+      const fast = await exportOnTheApp(p, "fast-1080p", QUALITY, { slot: FAST });
+      expect(quality.job.meta.renderTransport, "Quality is streamed").toBe("partition-pipes-v1");
+      expect(fast.job.meta.renderTransport, "Fast is one command").toBeUndefined();
+      expect(picture(fast)).toEqual({ width: 1920, height: 1080, rate: 30 });
+      expect(await colourTags(fast.file)).toEqual(await colourTags(quality.file));
+    }, 240_000);
   },
 );
