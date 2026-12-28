@@ -116,6 +116,18 @@ describe("beforeSend", () => {
     );
   });
 
+  // art-daddy/backlog#1186: the fuzz test once drew `~\` as its metadata, which the scrubber reads as a path under the
+  // home folder and rightly replaces.
+  it("replaces a bare home-folder path in metadata", async () => {
+    vi.stubEnv("VITE_SENTRY_DSN", "https://k@example.com/1");
+    const sentry = await fresh();
+    sentry.initSentry();
+    sentry.identifyUser("account_a");
+    const beforeSend = (mockInit.mock.calls[0][0] as Any).beforeSend;
+    const output = beforeSend({ message: "scrubbing witness", extra: { model_id: "~\\" } });
+    expect(output.extra.model_id).toBe("[path]");
+  });
+
   it("keeps a known user's error when the SDK already attached the same identity", async () => {
     vi.stubEnv("VITE_SENTRY_DSN", "https://k@example.com/1");
     const sentry = await fresh();
