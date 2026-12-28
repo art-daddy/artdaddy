@@ -1212,6 +1212,30 @@ describe("ExportCard", () => {
       expect(screen.getByText(KEPT_FILM_LINE)).toBeVisible();
     });
 
+    // art-daddy/backlog#1192: nothing starts again for a kept film, it is only saved there.
+    it.each([
+      [
+        "the folder for the finished file could not be used [windows 5]: Access is denied. (os error 5)",
+        "Couldn't save there: that folder doesn't accept new files. Choose another one.",
+      ],
+      [
+        "the folder for the finished file could not be used [windows 112]: There is not enough space on the disk. (os error 112)",
+        `Couldn't save there: ${plainFailure("storage_full")}`,
+      ],
+      [
+        "an export to one.mp4 is already queued or running",
+        "Could not save there: an export to one.mp4 is already queued or running",
+      ],
+    ])("says a kept film's copy couldn't be saved there (%s)", async (error, said) => {
+      const { port, id } = await keptFilm(HELD);
+      offerExportRetry(id, async () => ({ ok: true }));
+      vi.spyOn(port, "prepare").mockRejectedValue(error);
+      picker.pickFolder.mockResolvedValueOnce("E:\\Elsewhere");
+      render(<ExportCard />);
+      fireEvent.click(screen.getByRole("button", SAVE));
+      expect(await screen.findByText(said)).toBeVisible();
+    });
+
     it("puts a kept film away while it is copied to another folder, and gives it up only once that copy is saved", async () => {
       const { port, id } = await keptFilm(HELD);
       offerExportRetry(id, async () => ({ ok: true }));

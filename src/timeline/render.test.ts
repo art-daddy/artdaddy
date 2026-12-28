@@ -61,6 +61,7 @@ import {
   finalEncoderPolicy,
 } from "./exportOptions";
 import { __setExportFlag } from "../api/exportFlags";
+import { savedBesideNote } from "./exportWords";
 import { estimate } from "./estimator";
 import { summarizeRenderWorkload } from "./renderPlan";
 import * as host from "../platform/host";
@@ -6044,6 +6045,10 @@ describe("exportTimelineTool", () => {
       expect(r.saved_to).toBe("reel v1.2 2.mp4");
       expect(await fs.readTextFile("E:/Elsewhere/reel v1.2.mp4")).toBe("OLD");
       expect(await fs.readTextFile("E:/Elsewhere/reel v1.2 2.mp4")).toBe("video");
+      const why = savedBesideNote("reel v1.2.mp4", "reel v1.2 2.mp4");
+      expect(listExportRecords()).toMatchObject([
+        { state: "done", note: why, warnings: expect.arrayContaining([why]) },
+      ]);
     });
 
     it("keeps the folder AND the exact name through every Try again after a move", async () => {

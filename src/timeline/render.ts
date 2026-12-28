@@ -6904,6 +6904,8 @@ async function exportTimeline(
   // A named folder holds the one file under the default name, numbered past any already there.
   const dirArg = typeof args.output_dir === "string" ? args.output_dir.trim() : "";
   let folder: { dir: string; label: string } | null = null;
+  // The name the export was to have, when a file is at it and another was taken: the card says so once it is saved.
+  let aside: string | undefined;
   if (dirArg) {
     if (typeof args.output_path === "string" && args.output_path.trim())
       return {
@@ -6923,6 +6925,18 @@ async function exportTimeline(
       );
     const free = await freeName(ctx.store, f.dir, stem, ".mp4", new Set(), ctx.signal);
     Object.assign(dest, { path: free.path, filename: free.filename, defaulted: false });
+    // Moved here (Save somewhere else, or the room question's Save to), where a file has its name: the card says why it has another.
+    const own = `${stem}.mp4`;
+    if (
+      moved &&
+      free.filename !== own &&
+      (await checkForExport(ctx.signal, () =>
+        ctx.store.exists(joinPath(f.dir, own)).catch(() => false),
+      ))
+    ) {
+      rememberPrivateNames([own]);
+      aside = own;
+    }
   }
   if (folder ? kept !== null : !dest.defaulted) {
     const claim = claimExportName(dest.path);
@@ -6970,6 +6984,7 @@ async function exportTimeline(
     const free = await freeName(sure, at, stem, ".mp4", taken, ctx.signal);
     Object.assign(dest, free);
     beside = besideRetryNote(asked, free.filename);
+    aside = asked;
   }
   if (isDestinationReserved(dest.path))
     return {
@@ -7094,6 +7109,7 @@ async function exportTimeline(
         { standing, brand: prepared.branding ?? null },
       ),
       ...(beside ? { note: beside } : {}),
+      ...(aside ? { aside } : {}),
     },
   );
 
@@ -7324,6 +7340,8 @@ export interface Carried {
   startAgain?: ExportRetry & { readonly kept?: KeptRequest };
   /** What the card says from the start (a start again that goes beside a file at its destination). */
   note?: string;
+  /** See {@link ExportSpec.aside}. */
+  aside?: string;
 }
 
 /** The population this PC's measurements of a plan's export are kept under and read from (exportOptions.ts `CalibrationEngine`): its
@@ -7781,6 +7799,7 @@ export async function prepareRenderSubmission(
     ...(carry?.route ? { route: carry.route } : {}),
     ...(carry?.startAgain ? { startAgain: carry.startAgain } : {}),
     ...(carry?.note ? { note: carry.note } : {}),
+    ...(carry?.aside ? { aside: carry.aside } : {}),
     ...(extraMemory ? { extraMemory: true as const } : {}),
     // The switches that shaped this export (`handOverGate`: segments, the four threads and the restart they need) are read at the queue's door
     // (exportQueue.ts `confirmExportRequest`): once one no longer allows the plan as it was built, the same export is built again from the same

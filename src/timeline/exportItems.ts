@@ -13,7 +13,8 @@ import type { ClientToolContext } from "../tools/context";
 import { anySignal } from "../tools/command";
 import { importingRefError, unresolvedRefError } from "../tools/refState";
 import { importingMatch } from "../tools/importing";
-import type { LibraryClip } from "../tools/store";
+import { joinPath, type LibraryClip } from "../tools/store";
+import { rememberPrivateNames } from "../api/privateText";
 import { loadTimeline } from "./engine";
 import { checkForExport } from "./exportReads";
 import {
@@ -402,6 +403,18 @@ async function exportClipAgain(
     ctx.signal,
   );
   const stage = stagingPathFor(path);
+  // Saved somewhere else, where a file has its name: the card says why it has another.
+  let aside: string | undefined;
+  if (
+    moved &&
+    filename !== again.clip.filename &&
+    (await checkForExport(ctx.signal, () =>
+      ctx.store.exists(joinPath(dir, again.clip.filename)).catch(() => false),
+    ))
+  ) {
+    rememberPrivateNames([again.clip.filename]);
+    aside = again.clip.filename;
+  }
   const plan = await planClip(
     ctx,
     loaded,
@@ -429,6 +442,7 @@ async function exportClipAgain(
     {
       ...(again.restart ? { restart: again.restart } : {}),
       ...(moved ? { moved: true as const } : {}),
+      ...(aside ? { aside } : {}),
       // Its own way to start again, to the file it is now: a Try again of this attempt starts the same clip again.
       startAgain: retryOf(args, ctx, undefined, again.plain, undefined, {
         clipId: again.clip.clipId,
