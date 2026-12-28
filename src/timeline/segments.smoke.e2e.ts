@@ -28,6 +28,7 @@
 // joins, question s2 of art-daddy/artdaddy#170): x264 encodes a segment's last frames without the ones after them, so its frames differ from
 // today's before the first join too.
 //   npx vitest run --config vitest.smoke.config.ts src/timeline/segments.smoke.e2e.ts
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, promises as fsp } from "node:fs";
 import os from "node:os";
@@ -36,6 +37,7 @@ import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { useExportJob } from "../store/exportJob";
+import { kindOf } from "../media/formats";
 import { FakeJobs } from "../test/fakeJobs";
 import { EXPORT_TOLERANCE, difference, pool, within } from "../test/frameParity";
 import { PICTURE_RULE } from "../test/pictureRule";
@@ -54,18 +56,22 @@ import {
   resetE2EDocuments,
   runNativeRenderSequence,
 } from "../tools/__e2e";
+import { shippedSidecarPath } from "../test/sidecars";
 import { ensureTimeline, replaceTimeline } from "./engine";
 import { chipVideoArgs, type ChipMaker } from "./exportEncoder";
 import { exportTool } from "./exportItems";
 import {
+  cancelExport,
+  failedAgainWords,
   localDeliveryPort,
   restartDecisions,
+  retryExport,
   whenExportEnds,
   whenExportsSettle,
 } from "./exportQueue";
 import { NATIVE_SCRATCH_PAYLOAD_BYTES, SEGMENTS_AT_ONCE } from "./exportSegments";
 import type { Timeline } from "./model";
-import { outputCapReached } from "./nativeDiagnostics";
+import { limitThatFired, outputCapReached } from "./nativeDiagnostics";
 import { setCanvasTool } from "./ops";
 import { addClipsTool, addTextClipsTool } from "./placement";
 import { setTransitionTool } from "./props";
@@ -1602,9 +1608,21 @@ interface RoomRun {
 /** The project open in `ctx` exported through the door on Automatic as `name`, every run of it given `room` bytes for its files (the app's
  *  own allowance, or less): each job the queue starts runs in the native program, every command as the app runs it, and ends on the page
  *  as the app process tells it. */
-async function exportInRoom(ctx: ClientToolContext, name: string, args: Rec, room: number) {
+async function exportInRoom(
+  ctx: ClientToolContext,
+  name: string,
+  args: Rec,
+  room: number | (() => number),
+  more: {
+    jobs?: FakeJobs;
+    /** More of the native program's environment for one run. */
+    env?: (spec: JobSpec, runs: RoomRun[]) => Record<string, string>;
+    /** Called when a run's program has ended, before its job ends on the page. */
+    meanwhile?: (runs: RoomRun[]) => Promise<void>;
+  } = {},
+) {
   const runs: RoomRun[] = [];
-  const jobs = new FakeJobs();
+  const jobs = more.jobs ?? new FakeJobs();
   jobs.delivery = localDeliveryPort(ctx.store);
   jobs.onStart = async (spec) => {
     const run: RoomRun = { spec: structuredClone(spec), code: -1, text: "" };
@@ -1615,12 +1633,14 @@ async function exportInRoom(ctx: ClientToolContext, name: string, args: Rec, roo
       const made = await runNativeRenderSequence(
         REAL ? spec : lossless(spec, { maker: "amd", mode: "fast" }, stage),
         {
-          ARTDADDY_QA_RENDER_WORKSPACE_BYTES: String(room),
+          ARTDADDY_QA_RENDER_WORKSPACE_BYTES: String(typeof room === "function" ? room() : room),
           // A busy PC can take longer than the program's own two minutes over a minute of video.
           ARTDADDY_QA_RENDER_WAIT_MS: "600000",
+          ...more.env?.(spec, runs),
         },
       );
       Object.assign(run, jobEnd(made));
+      await more.meanwhile?.(runs);
     } catch (error) {
       run.text = String(error);
     }
@@ -1653,12 +1673,14 @@ interface Measured {
   bytes: number;
 }
 
-let measuring: Promise<Measured> | undefined;
+const measuring = new Map<string, Promise<Measured>>();
 
 /** The export drawn in segments, built once in a folder of its own and exported with the app's own room for its files: what they held at
  *  most and the file it delivered. */
 function measured(project: Project): Promise<Measured> {
-  measuring ??= (async () => {
+  const known = measuring.get(project.name);
+  if (known) return known;
+  const made = (async () => {
     const dir = joinPath(ROOT, `${project.name}-room`);
     await nodeFs.mkdir(dir);
     await openE2EDoc(dir);
@@ -1695,7 +1717,8 @@ function measured(project: Project): Promise<Measured> {
       bytes: (await fsp.stat(own.delivered)).size,
     };
   })();
-  return measuring;
+  measuring.set(project.name, made);
+  return made;
 }
 
 /** The export started again once by itself, in one piece (today's streamed command), and ended done on its second attempt. */
@@ -1800,6 +1823,279 @@ describe("a long export whose files outgrow the room counted for them starts aga
       };
       manifest.push(entry);
       console.log(`[segments door, room] ${JSON.stringify(entry)}`);
+    },
+    1_800_000,
+  );
+});
+
+// ---- QA: what a person gets when it starts again (art-daddy/artdaddy#356) -----------------------------------------------------------------
+
+/** The app process's jobs run by the native program: a Cancel reaches the program through the file it watches, and the job ends on the
+ *  page, as killed, only when the program has ended, as the app process's job ends when its processes have. */
+class NativeCancelJobs extends FakeJobs {
+  readonly cancelFiles = new Map<string, string>();
+  private readonly cancelling = new Set<string>();
+  override async kill(id: string): Promise<boolean> {
+    const file = this.cancelFiles.get(id);
+    if (!file) return super.kill(id);
+    this.cancelling.add(id);
+    await fsp.writeFile(file, "cancel");
+    return true;
+  }
+  override exit(id: string, code: number | null, stderr = "", failedStep?: string | null): void {
+    if (this.cancelling.delete(id)) void super.kill(id);
+    else super.exit(id, code, stderr, failedStep);
+  }
+}
+
+/** The ffmpeg processes on this PC (the sidecar is named `artdaddy-ffmpeg-...`), one "pid program command line" each. Reads the
+ *  process list only. */
+function ffmpegProcesses(): string[] {
+  const r = spawnSync(
+    "powershell",
+    ["-NoProfile", "-Command", "Get-CimInstance Win32_Process -Filter 'Name LIKE ''%ffmpeg%''' | ForEach-Object { '{0} {1} {2}' -f $_.ProcessId, $_.ExecutablePath, $_.CommandLine }"],
+    { encoding: "utf8", windowsHide: true },
+  ); // prettier-ignore
+  expect(r.status, r.stderr).toBe(0);
+  return r.stdout.split(/\r?\n/).filter(Boolean);
+}
+
+/** Those of this run of the test: the program is this checkout's sidecar, or the command line names the test's folder. */
+const ffmpegHere = (all = ffmpegProcesses()): string[] => {
+  const mine = [shippedSidecarPath("ffmpeg"), path.basename(ROOT)].map((s) => s.toLowerCase());
+  return all.filter((line) => mine.some((s) => line.toLowerCase().includes(s)));
+};
+
+const NOT_EVEN_IN_ONE_PIECE =
+  "This export did not fit the space set aside for exports, even in one piece. Export a shorter part or choose a lower quality.";
+
+describe("QA: a long export that starts again in one piece by itself, as a person meets it", () => {
+  const project = SEGMENTED[0];
+  // Less than its segments need and more than its file needs (the builder's second case above).
+  const roomOf = (m: Measured) => Math.floor((m.scratch + m.bytes) / 2);
+  const runsOf = (got: Awaited<ReturnType<typeof exportInRoom>>) =>
+    JSON.stringify(got.runs.map((run) => ({ code: run.code, text: run.text.slice(-1500) })));
+  const report = (entry: Rec) => {
+    manifest.push(entry);
+    console.log(`[segments door, qa] ${JSON.stringify(entry)}`);
+  };
+
+  it.skipIf(!REAL)(
+    "it is the file a one-piece export of the project makes: its commands, pictures, times, sound, length and brand",
+    async () => {
+      const m = await measured(project);
+      let from = Date.now();
+      const got = await exportInRoom(m.ctx, "qa-restart", m.args, roomOf(m));
+      const restartSeconds = (Date.now() - from) / 1000;
+      restartedInOnePiece(got, runsOf(got));
+      // The same project exported in one piece from the start: the rule switched off.
+      from = Date.now();
+      const one = await exportAs(project, m.ctx, m.args, true);
+      const oneSeconds = (Date.now() - from) / 1000;
+      const again = { ...one, label: "qa-restart", spec: got.runs[1].spec, staged: {} };
+      expect(shape(again).commands, "the restart's commands are a one-piece export's").toEqual(
+        shape({ ...one, staged: {} }).commands,
+      );
+      for (const brand of ["watermark-16x9.png", "endcard-16x9.mp4"])
+        expect(JSON.stringify(commands(got.runs[1].spec)), brand).toContain(brand);
+      await wholeVideo(got.delivered, one.delivered);
+      const pictures = await checksums(got.delivered, "v");
+      expect(pictures, "every picture, the watermark and the end card in them").toEqual(
+        await checksums(one.delivered, "v"),
+      );
+      report({
+        qa: "restart = one piece",
+        frames: pictures.length,
+        length: [await length(got.delivered), await length(one.delivered)],
+        bytes: [(await fsp.stat(got.delivered)).size, (await fsp.stat(one.delivered)).size],
+        note: got.ended?.note,
+        // Wall time of each door export, the test program's start included: the failed attempt and its restart, then one piece.
+        seconds: { restart: restartSeconds, onePiece: oneSeconds },
+        delivered: [got.delivered, one.delivered],
+      });
+    },
+    1_800_000,
+  );
+
+  it.skipIf(!REAL)(
+    "too big in one piece too, it is not started a second time: the card says why, and Try again then finishes it",
+    async () => {
+      const m = await measured(project);
+      let room = Math.floor(m.bytes / 4);
+      const got = await exportInRoom(m.ctx, "qa-twice", m.args, () => room);
+      expect(got.runs, runsOf(got)).toHaveLength(2);
+      expect(got.runs[1].spec.meta.renderTransport, "again: in one piece").toBe(
+        "partition-pipes-v1",
+      );
+      expect(got.runs[1].code, runsOf(got)).not.toBe(0);
+      expect(got.ended, runsOf(got)).toMatchObject({
+        state: "failed",
+        attempt: 2,
+        restartReason: "segments_scratch",
+        canRetry: true,
+      });
+      const failed = got.ended!;
+      expect(
+        failedAgainWords(failed.restartReason, failed.error, failed.stderrTail),
+        runsOf(got),
+      ).toBe(NOT_EVEN_IN_ONE_PIECE);
+      expect(existsSync(got.delivered), "no file").toBe(false);
+      // The room is there again (the person made space), and they press Try again.
+      room = NATIVE_SCRATCH_PAYLOAD_BYTES;
+      await retryExport(failed.job_id);
+      await whenExportsSettle();
+      expect(got.runs, runsOf(got)).toHaveLength(3);
+      expect(await whenExportEnds(got.runs[2].spec.id)).toMatchObject({ state: "done" });
+      await wholeVideo(got.delivered, m.delivered);
+      report({
+        qa: "second failure",
+        room: Math.floor(m.bytes / 4),
+        attempts: got.runs.map((run) => run.code),
+        error: failed.error,
+      });
+    },
+    1_800_000,
+  );
+
+  it.skipIf(!REAL)(
+    "saved as over a file that is there: that file is kept, and the export lands beside it, saying so",
+    async () => {
+      const m = await measured(project);
+      const folder = joinPath(ROOT, "qa-save-as");
+      await fsp.mkdir(folder, { recursive: true });
+      const chosen = joinPath(folder, "cut.mp4");
+      await fsp.copyFile(m.delivered, chosen);
+      const before = await sha256(chosen);
+      const got = await exportInRoom(m.ctx, "cut", { ...m.args, output_path: chosen }, roomOf(m));
+      expect(got.runs, runsOf(got)).toHaveLength(2);
+      const beside = joinPath(folder, "cut 2.mp4");
+      expect(got.ended, runsOf(got)).toMatchObject({
+        state: "done",
+        restarted: "in_one_piece",
+        filename: "cut 2.mp4",
+        destPath: beside,
+        note: expect.stringContaining("replaces no file"),
+      });
+      expect(await sha256(chosen), "the file that was there").toBe(before);
+      await wholeVideo(beside, m.delivered);
+      report({ qa: "save as over a file", kept: chosen, saved: beside, note: got.ended?.note });
+    },
+    1_800_000,
+  );
+
+  it.skipIf(!REAL || process.platform !== "win32")(
+    "cancelled while it is drawn in one piece again: it ends cancelled, its parts and scratch go, and no ffmpeg is left",
+    async () => {
+      // At 1080p, so it is still drawing while the process list is read (at 360p the one piece takes about a second).
+      const m = await measured({
+        ...project,
+        name: "cuts-30fps-1833-frames-1080p",
+        canvas: { ...project.canvas, width: 1920, height: 1080 },
+      });
+      const jobs = new NativeCancelJobs();
+      const cancelFile = joinPath(ROOT, "qa-cancel");
+      let cancelled: Promise<{ here: string[]; all: number }> | undefined;
+      /** Waits until the restarted export writes its file, looks at the ffmpeg drawing it, then presses Cancel on the card. */
+      const cancelWhileDrawing = async (run: RoomRun, exportId: string) => {
+        const stage = commands(run.spec).at(-1)!.at(-1)!;
+        // Or until the program ended (-1 before it does): a Cancel then is too late, and the checks below say so.
+        for (let waited = 0; waited < 600_000 && run.code === -1; waited += 100) {
+          if (existsSync(stage) && (await fsp.stat(stage)).size > 0) break;
+          await new Promise((r) => setTimeout(r, 100));
+        }
+        const all = ffmpegProcesses();
+        cancelExport(exportId, "person_card");
+        return { here: ffmpegHere(all), all: all.length };
+      };
+      const got = await exportInRoom(m.ctx, "qa-cancel", m.args, roomOf(m), {
+        jobs,
+        env: (spec, runs): Record<string, string> => {
+          if (runs.length !== 2) return {};
+          jobs.cancelFiles.set(spec.id, cancelFile);
+          cancelled = cancelWhileDrawing(runs[1], runs[0].spec.id);
+          return { ARTDADDY_QA_RENDER_CANCEL_FILE: cancelFile };
+        },
+      });
+      expect(got.runs, runsOf(got)).toHaveLength(2);
+      const running = await cancelled!;
+      expect(
+        running.here.length,
+        `of ${running.all} ffmpeg on the PC, ${runsOf(got)}`,
+      ).toBeGreaterThan(0);
+      expect(got.ended, runsOf(got)).toMatchObject({ state: "cancelled" });
+      const said = /native render qa cancelled: (\{.*\})/.exec(got.runs[1].text);
+      expect(said, runsOf(got)).not.toBeNull();
+      // What the app process did with the cancelled job, then what its follow-ups left (jobs.rs).
+      const app = JSON.parse(said![1]) as { left_in_scratch: [string, number][] } & Rec;
+      expect(app).toMatchObject({
+        killed: true,
+        scratch_after: false,
+        staged_after: false,
+        delivered: false,
+      });
+      expect(
+        app.left_in_scratch.filter(([name]) => {
+          const kind = kindOf(name);
+          // Plus ffmpeg's intermediate formats, which the app never imports.
+          return kind === "video" || kind === "audio" || /\.(nut|ts|pcm|raw)$/i.test(name);
+        }),
+      ).toEqual([]);
+      for (const run of got.runs) {
+        if (run.spec.cwd) expect(existsSync(run.spec.cwd), "the page's scratch").toBe(false);
+        expect(existsSync(commands(run.spec).at(-1)!.at(-1)!), "the staged file").toBe(false);
+      }
+      expect(existsSync(got.delivered), "no file").toBe(false);
+      let left = ffmpegHere();
+      for (let i = 0; left.length && i < 20; i++) {
+        await new Promise((r) => setTimeout(r, 500));
+        left = ffmpegHere();
+      }
+      expect(left, "no ffmpeg of this test still runs").toEqual([]);
+      report({ qa: "cancel during the restart", ffmpegAtCancel: running.here.length, app });
+    },
+    1_800_000,
+  );
+
+  it.skipIf(!REAL).each(["changed", "removed"])(
+    "footage %s while the first attempt drew it: not started again, and the first failure shows",
+    async (what) => {
+      const m = await measured(project);
+      const footage = Object.entries(sources).filter(([key]) =>
+        key.startsWith(`pattern-${project.canvas.fps}-`),
+      );
+      expect(footage).toHaveLength(1);
+      const [, source] = footage[0];
+      const kept = `${source}.kept`;
+      await fsp.copyFile(source, kept);
+      try {
+        const got = await exportInRoom(m.ctx, `qa-${what}`, m.args, roomOf(m), {
+          meanwhile: async () => {
+            if (what === "changed") await fsp.appendFile(source, "another video");
+            else await fsp.rm(source);
+          },
+        });
+        expect(got.runs, runsOf(got)).toHaveLength(1);
+        expect(got.ended, runsOf(got)).toMatchObject({ state: "failed", canRetry: true });
+        const failed = got.ended!;
+        const shown = limitThatFired(`${failed.error}\n${failed.stderrTail ?? ""}`, {});
+        expect(shown, `the first failure: ${failed.error}`).toBe("scratch");
+        expect(existsSync(got.delivered), "no file").toBe(false);
+        // What the app decided, last: what the person sees above holds where no restart exists too.
+        expect(
+          got.decisions.map((decision) => decision.record),
+          runsOf(got),
+        ).toEqual(["eligible", "refused_at_door"]);
+        expect(failedAgainWords(failed.restartReason, failed.error, failed.stderrTail)).toBeNull();
+        report({
+          qa: `footage ${what}`,
+          attempts: got.runs.map((run) => run.code),
+          error: failed.error,
+          attempt: failed.attempt,
+        });
+      } finally {
+        await fsp.copyFile(kept, source);
+        await fsp.rm(kept);
+      }
     },
     1_800_000,
   );

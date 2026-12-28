@@ -3812,6 +3812,7 @@ describe("a long export drawn in segments, when it stops", () => {
     ],
     ["its joined file outgrew the room its segments left it", JOIN_FULL, inTheJoin],
     ["its joined file was removed at the room its segments left it", JOIN_REMOVED, inTheJoin],
+    ["it found the disk full", `native render failed: ${FAILURE_TEXTS.storage_full}\n`, early],
   ])(
     "stopped because %s, it starts again once by itself in one piece, the person's Try again byte for byte, and ends done with the whole video",
     async (_how, stderr, upTo) => {

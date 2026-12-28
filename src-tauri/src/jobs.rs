@@ -9510,7 +9510,31 @@ mod tests {
     let wait_ms = std::env::var("ARTDADDY_QA_RENDER_WAIT_MS").ok()
       .map(|value| value.parse::<u64>().expect("private fixture wait must be milliseconds")).unwrap_or(120_000);
     assert!((1_000..=900_000).contains(&wait_ms));
+    let scratch = spec.cwd.clone();
     supervisor.submit(spec).unwrap();
+    // QA of a Cancel: it reaches the export when the case writes the file named, and the case reads what the job and its
+    // follow-ups left.
+    if let Ok(cancel) = std::env::var("ARTDADDY_QA_RENDER_CANCEL_FILE") {
+      let deadline = std::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
+      while !Path::new(&cancel).exists() {
+        assert!(receiver.try_recv().is_err(), "the export ended before its cancel");
+        assert!(std::time::Instant::now() < deadline, "no cancel came");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+      }
+      assert!(supervisor.kill(&id), "a running export takes the cancel");
+      let cancelled = receiver.recv_timeout(std::time::Duration::from_secs(30)).expect("the cancelled export ends");
+      let left: Vec<(String, u64)> = scratch.as_ref().and_then(|folder| std::fs::read_dir(folder).ok()).into_iter().flatten()
+        .filter_map(Result::ok)
+        .map(|entry| (entry.file_name().to_string_lossy().into_owned(), entry.metadata().map_or(0, |found| found.len())))
+        .collect();
+      supervisor.complete_delivery(&id).expect("the cancelled export's follow-ups");
+      println!("native render qa cancelled: {}", serde_json::json!({
+        "killed": cancelled.killed, "code": cancelled.code, "left_in_scratch": left,
+        "scratch_after": scratch.as_ref().is_some_and(|folder| Path::new(folder).exists()),
+        "staged_after": stage.exists(), "delivered": destination.exists(),
+      }));
+      return;
+    }
     let result = match receiver.recv_timeout(std::time::Duration::from_millis(wait_ms)) {
       Ok(result) => result,
       Err(error) => {
