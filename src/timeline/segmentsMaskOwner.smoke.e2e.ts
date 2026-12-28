@@ -3,7 +3,7 @@
 // as that producer decides it. #739 lets a glowing zoom take the mask, but only the room the zooms without a glow leave of the export's one
 // mask budget, and only where one owner holds that budget over every command that spends it (leanZoom.ts `ownMaskBudget`): the streamed
 // export's producers are built under one (render.ts `segmentedRenderPlan`), and the segments over #831's part ranges under one too
-// (`segmentedChipPlan` around `segmentedChipPlanOnce`). Built segment by segment instead, each segment owning the budget for itself alone,
+// (`segmentedPlan` around `segmentedPlanOnce`). Built segment by segment instead, each segment owning the budget for itself alone,
 // the first segment's glowing zooms take room that a grain-only zoom of the second had in the streamed export, and that zoom keeps its
 // per-pixel geq there, which over grain gives other pictures (noise grains the alpha plane, which the mask replaces).
 // The shape: 80 s at 30 fps, over one of today's parts, so the streamed engine halves it at frame 1,200, a frame of the chip's key frame grid
