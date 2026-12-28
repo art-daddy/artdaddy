@@ -1,6 +1,6 @@
 ARTDADDY PRIVACY POLICY
 
-Last reviewed 24 December 2026. The current version is always at https://artdaddy.app/privacy
+Last reviewed 28 December 2026. The current version is always at https://artdaddy.app/privacy
 
 ArtDaddy is a desktop application. Your footage, your projects and your edits stay on your computer. The only things that leave are the requests its AI features make when you use them, plus the data described in full below.
 
@@ -101,6 +101,8 @@ Browsing artdaddy.app sets no cookies. Cloudflare, which serves the website, see
 We also use Cloudflare Web Analytics, which counts visits to the website and measures how quickly its pages load. A script on the website's pages reports the address of the page you are on and of the page that linked you to it, when the page loaded and how it performed (such as how quickly it appeared, how much its content moved about and how quickly it responded to you), and an ID made in your browser for that one page view. Cloudflare also records the country you visited from and your browser, operating system and type of device. The script sets no cookies and stores nothing in your browser. Web Analytics does not record the part of an address after a question mark, and it does not keep your IP address: it receives it with each report, as with any request, and discards it at the Cloudflare data centre nearest to you. Cloudflare does not follow you from one website to another. It keeps every report for 7 days and about a tenth of them after that, and we can look at them for six months.
 
 Signing in does use cookies. A page on artdaddy.app where you sign in, such as the one the app opens in your browser, sets them as soon as it opens, even if you do not go on to sign in. Some are set by Clerk, our sign-in provider: they keep that browser signed in and let Clerk check that the sign-in is still valid; the longest of them are set to last ten years, though your browser may end them sooner. The others are set by Cloudflare, which Clerk uses to protect its sign-in service from automated traffic and from too many requests; they end after 30 minutes without use, or when you close the browser. These cookies are needed to sign you in and to keep signing in secure, and none of them is used for analytics or advertising.
+
+The sign-in page the app opens also keeps a few notes in your browser's own storage, not in cookies, to hand the sign-in back to the app: in that tab, until you close it, the random code of that sign-in, a random word for its form and whether the form was used; and, in that browser, when it last tried to reach the app on your computer, so that it does not try again and again. They hold no account, email address or password.
 
 
 WHO ELSE PROCESSES YOUR DATA
