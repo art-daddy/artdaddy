@@ -3,6 +3,7 @@
 // number never reaches a sentence.
 import { reasonOfError, type ExportReasonCode } from "../api/exportReason";
 import { CHIP_ROW_NOTES } from "./chipRow";
+import { D2_WORDS } from "./exportChoiceWords";
 import { CHIP_MAKERS, type ModeReason } from "./exportEncoder";
 import {
   describeExportSize,
@@ -408,7 +409,7 @@ function roughGuessFrom(basis: DialogEstimate["basis"]): string {
   if (basis === "few-of-kind")
     return "A rough guess: only one or two exports like this have run on this PC.";
   if (basis === "pc-scaled") return "A rough guess from this PC's other exports.";
-  return "A rough guess: nothing like this has been exported on this PC yet.";
+  return D2_WORDS.timesGuessed;
 }
 
 /** What an assistant may be told about how long an export is expected to take: what the chat card shows, which is a time worked out from this PC's own earlier

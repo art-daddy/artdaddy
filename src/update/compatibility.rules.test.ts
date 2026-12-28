@@ -338,6 +338,89 @@ describe("storage the gate cannot trust", () => {
   });
 });
 
+describe("a saved value that is no verdict", () => {
+  /** A verified build whose saved permission then reads `damage(it)`. */
+  async function damagedReceipt(damage: (receipt: string) => string): Promise<string> {
+    serve(() => verdict(true));
+    await check();
+    const [{ key }] = savedVerdicts();
+    localStorage.setItem(key, damage(localStorage.getItem(key)!));
+    return key;
+  }
+
+  it.each<[string, (receipt: string) => string]>([
+    ["cut off halfway", (receipt) => receipt.slice(0, receipt.length / 2)],
+    ["empty", () => ""],
+    ["null", () => "null"],
+    ["a bare true", () => "true"],
+    ["a yes that names no build", () => '{"supported":true}'],
+    ["a yes that is a word", (receipt) => receipt.replace("true", '"true"')],
+  ])(
+    "%s: it is removed, the service is asked as on a first start, and offline stays locked",
+    async (_case, damage) => {
+      const key = await damagedReceipt(damage);
+      const offline = goOffline();
+      const app = await restart();
+      await app.useCompatibility.getState().check();
+      expect(offline).toHaveBeenCalledTimes(1);
+      expect(app.useCompatibility.getState()).toMatchObject({
+        status: "unverified",
+        error: "Failed to fetch",
+      });
+      expect(app.compatibilityAllowsWork()).toBe(false);
+      expect(localStorage.getItem(key)).toBeNull();
+
+      serve(() => verdict(true));
+      await app.useCompatibility.getState().check();
+      expect(app.useCompatibility.getState().status).toBe("allowed");
+      goOffline();
+      const next = await restart();
+      await next.useCompatibility.getState().check();
+      expect(next.useCompatibility.getState().status).toBe("allowed");
+    },
+  );
+
+  it("a damaged refusal is never a permission: the service's no locks the build again", async () => {
+    serve(() => verdict(false));
+    await check();
+    const [{ key }] = savedVerdicts();
+    localStorage.setItem(key, "{");
+    goOffline();
+    const app = await restart();
+    await app.useCompatibility.getState().check();
+    expect(app.useCompatibility.getState().status).toBe("unverified");
+    expect(app.compatibilityAllowsWork()).toBe(false);
+
+    serve(() => verdict(false));
+    await app.useCompatibility.getState().check();
+    expect(app.useCompatibility.getState().status).toBe("required");
+    localStorage.setItem(key, "{");
+    goOffline();
+    await app.useCompatibility.getState().check();
+    expect(app.useCompatibility.getState().status).toBe("required");
+  });
+
+  it("does not lock a running app: a paid request is sent and the permission is saved again", async () => {
+    await damagedReceipt(() => "{");
+    const transport = serve(() => new Response("{}"));
+    await fetchCompatibleClient(`${service}/ai/generate_image`, { method: "POST" });
+    expect(transport).toHaveBeenCalledTimes(1);
+    expect(gate().status).toBe("allowed");
+    expect(savedVerdicts().map((saved) => saved.value.supported)).toEqual([true]);
+  });
+
+  it("storage that will not forget it stops the check, as for an old permission", async () => {
+    await damagedReceipt(() => "{");
+    storageWith({ removeItem: () => undefined });
+    const transport = serve(() => verdict(true));
+    const app = await restart();
+    await app.useCompatibility.getState().check();
+    expect(transport).not.toHaveBeenCalled();
+    expect(app.useCompatibility.getState().status).toBe("unverified");
+    expect(app.useCompatibility.getState().error).toMatch(/clear offline permission safely/);
+  });
+});
+
 describe("what the gate shows", () => {
   it("a check in progress holds work, clears the last failure, and is not mistaken for a refusal", async () => {
     goOffline();

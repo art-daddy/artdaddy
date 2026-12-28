@@ -146,9 +146,10 @@ describe("a canvas that is present but not readable, with a good snapshot of the
       // the snapshot is not a stand-in for a canvas that is there but cannot be read
       expect(resolutionBox()).toBeNull();
       await user.click(door());
+      expect(resolutionBox()).toBeNull();
       expect(rateBox()).toBeNull();
-      // the door is not empty: Quality is still offered, on Medium, and it is the only select on the page
-      expect(screen.getByRole("combobox", { name: "quality" })).toHaveValue("medium");
+      // the door is not empty: File size is still offered, on Balanced, and it is the only select on the page
+      expect(screen.getByRole("combobox", { name: "file size" })).toHaveValue("medium");
       expect(screen.getAllByRole("combobox")).toHaveLength(1);
 
       await user.click(screen.getByRole("button", { name: "Export" }));
@@ -187,8 +188,8 @@ describe("the snapshot is read where the project has no canvas to read (the othe
   it("with no project open: the rows come from the snapshot", async () => {
     const { user } = mount();
     await settle();
-    expect(optionNames(resolutionBox()!)).toEqual(SNAPSHOT_SIZES);
     await user.click(door());
+    expect(optionNames(resolutionBox()!)).toEqual(SNAPSHOT_SIZES);
     expect(optionNames(rateBox()!)).toEqual(SNAPSHOT_RATES);
   });
 
@@ -196,8 +197,8 @@ describe("the snapshot is read where the project has no canvas to read (the othe
     setCanvas({ width: 1280, height: 720 });
     const { user } = mount();
     await settle();
-    expect(optionNames(resolutionBox()!)).toEqual(SNAPSHOT_SIZES);
     await user.click(door());
+    expect(optionNames(resolutionBox()!)).toEqual(SNAPSHOT_SIZES);
     expect(optionNames(rateBox()!)).toEqual(SNAPSHOT_RATES);
   });
 });

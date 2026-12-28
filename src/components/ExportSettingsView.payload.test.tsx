@@ -1,6 +1,7 @@
 // What the Quality / Fast view's settings view hands to onStart when Export is pressed, and what it does at the click: the object (exactly four keys, never a route), the values the person picked on the
 // selects they see, the clamps when the project shrinks under the open view, and the moves made at the click (the speed check told, the old Mode row said to be off screen). The expected objects are written out
-// here (an oracle), never computed by the model. The only boundaries mocked are the ones the dialog tests mock: the app's look at the encoder and the PC the Graphics chip row asks.
+// here (an oracle), never computed by the model. The only boundaries mocked are the ones the dialog tests mock: the app's look at the encoder and the PC the Graphics chip row asks; and this PC's two
+// estimates, a PC that exports in under a minute, so the window opens on Quality.
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
@@ -30,6 +31,8 @@ vi.mock("../platform/host", async (importOriginal) => ({
   processorName: vi.fn(),
 }));
 vi.mock("../tools/dataRoot", () => ({ appCacheRoot: async () => "C:/cache" }));
+// Where the window starts is timeline/exportStart.ts's rule: here a PC that exports everything in well under a minute, so it opens on Quality (the rest: ExportSettingsView.start.test.tsx).
+vi.mock("./useExportEstimates", () => import("../test/quickEstimates"));
 vi.mock("../tools/tauri", () => ({
   TauriFs: class {
     async mkdir(): Promise<void> {}
@@ -141,15 +144,15 @@ function mount(workload: RenderWorkload | null = null) {
 type Mounted = ReturnType<typeof mount>;
 
 const exportButton = () => screen.getByRole("button", { name: "Export" });
-type Box = "resolution" | "frame rate" | "quality";
+type Box = "resolution" | "frame rate" | "file size";
 const box = (name: Box) => screen.getByRole("combobox", { name });
 const openDoor = async (user: Mounted["user"]) => {
   const door = screen.getByRole("button", { name: "Advanced settings" });
   if (door.getAttribute("aria-expanded") !== "true") await user.click(door);
 };
-/** A pick made the way a person makes it: on the select they see, by the words of its entry (Frame rate and Quality are behind the door). */
+/** A pick made the way a person makes it: on the select they see, by the words of its entry (all three are behind the door while the window offers the choice). */
 async function choose(view: Mounted, name: Box, entry: string) {
-  if (name !== "resolution") await openDoor(view.user);
+  await openDoor(view.user);
   await view.user.selectOptions(box(name), entry);
 }
 /** One object the view handed over (checked: exactly four keys, never a route). */
@@ -183,7 +186,7 @@ const PROJECTS: Project[] = [
 
 describe("what Export hands over when nothing was changed", () => {
   it.each(PROJECTS)(
-    "$name: the project as it is, at Medium, and the app decides how",
+    "$name: the project as it is, at Balanced, and the app decides how",
     async (p) => {
       // the open project's canvas, and no workload: nothing was asked of the app, and the export decides for itself (art-daddy/backlog#750)
       setCanvas(p.width, p.height, p.fps);
@@ -264,24 +267,24 @@ describe("what Export hands over once the person has picked", () => {
       sent: { resolution: "source", quality: "medium", fps: 25 },
     },
     {
-      name: "High",
+      name: "Larger",
       project: [1080, 1920, 30],
-      steps: [["quality", "High"]],
+      steps: [["file size", "Larger"]],
       sent: { resolution: "source", quality: "high", fps: null },
     },
     {
-      name: "Low",
+      name: "Smaller",
       project: [1080, 1920, 30],
-      steps: [["quality", "Low"]],
+      steps: [["file size", "Smaller"]],
       sent: { resolution: "source", quality: "low", fps: null },
     },
     {
-      name: "a size, a rate and a quality together",
+      name: "a size, a rate and a File size together",
       project: [1080, 1920, 30],
       steps: [
         ["resolution", "720p"],
         ["frame rate", "24 fps"],
-        ["quality", "High"],
+        ["file size", "Larger"],
       ],
       sent: { resolution: "720p", quality: "high", fps: 24 },
     },
@@ -295,11 +298,11 @@ describe("what Export hands over once the person has picked", () => {
       sent: { resolution: "1440p", quality: "medium", fps: 50 },
     },
     {
-      name: "4K at 60: a rate and Low",
+      name: "4K at 60: a rate and Smaller",
       project: [3840, 2160, 60],
       steps: [
         ["frame rate", "25 fps"],
-        ["quality", "Low"],
+        ["file size", "Smaller"],
       ],
       sent: { resolution: "source", quality: "low", fps: 25 },
     },
@@ -340,11 +343,11 @@ describe("what Export hands over once the person has picked", () => {
       sent: { resolution: "source", quality: "medium", fps: null },
     },
     {
-      name: "High, then Medium again",
+      name: "Larger, then Balanced again",
       project: [1080, 1920, 30],
       steps: [
-        ["quality", "High"],
-        ["quality", "Medium"],
+        ["file size", "Larger"],
+        ["file size", "Balanced"],
       ],
       sent: { resolution: "source", quality: "medium", fps: null },
     },
@@ -371,10 +374,10 @@ describe("what Export hands over once the person has picked", () => {
     const view = mount(null);
     await choose(view, "resolution", "1080p");
     await choose(view, "frame rate", "30 fps");
-    await choose(view, "quality", "Low");
+    await choose(view, "file size", "Smaller");
     expect(box("resolution")).toHaveValue("1080p");
     expect(box("frame rate")).toHaveValue("30");
-    expect(box("quality")).toHaveValue("low");
+    expect(box("file size")).toHaveValue("low");
     await view.user.click(exportButton());
     expect(sentBy(view.onStart)).toStrictEqual({
       resolution: "1080p",
@@ -392,7 +395,7 @@ describe("what Export does at the click", () => {
     const view = mount(null);
     await settle();
     await choose(view, "resolution", "720p");
-    await choose(view, "quality", "High");
+    await choose(view, "file size", "Larger");
     // picking is not asking
     expect(hold).not.toHaveBeenCalled();
     expect(exportAsk.exportAskedNow()).toBe(false);
@@ -409,7 +412,7 @@ describe("what Export does at the click", () => {
     setCanvas(1080, 1920, 30);
     const view = mount(workloadOf(1080, 1920, 30));
     await settle();
-    await choose(view, "quality", "Low");
+    await choose(view, "file size", "Smaller");
     expect(useExportJob.getState().modeRowOnScreen).toBeNull();
     await view.user.click(exportButton());
     expect(useExportJob.getState().modeRowOnScreen).toBe(false);
@@ -470,7 +473,7 @@ describe("what Export hands over as `mode`: always the app's (null), however ear
     const view = mount(PROJECT);
     await settle();
     expect((await click(view)).mode).toBeNull();
-    await choose(view, "quality", "High");
+    await choose(view, "file size", "Larger");
     await settle();
     expect((await click(view)).mode).toBeNull();
   });
@@ -479,16 +482,19 @@ describe("what Export hands over as `mode`: always the app's (null), however ear
     setCanvas(1080, 1920, 30);
     const view = mount(PROJECT);
     await settle();
-    expect(vi.mocked(decideExportEncoder).mock.calls.at(-1)?.[0].settings).toEqual({
+    // the window's own look; the speed figure's two looks at the choices' own settings never run anything and are not it
+    const looks = () =>
+      vi.mocked(decideExportEncoder).mock.calls.filter((call) => call[0].allowRun !== false);
+    expect(looks().at(-1)?.[0].settings).toEqual({
       resolution: "source",
       quality: "medium",
       fps: null,
     });
     await choose(view, "resolution", "720p");
     await choose(view, "frame rate", "24 fps");
-    await choose(view, "quality", "Low");
+    await choose(view, "file size", "Smaller");
     await settle();
-    const asked = vi.mocked(decideExportEncoder).mock.calls.at(-1)?.[0];
+    const asked = looks().at(-1)?.[0];
     expect(asked?.settings).toEqual({ resolution: "720p", quality: "low", fps: 24 });
     expect(asked?.workload).toEqual(PROJECT);
     expect(asked?.request).toBe("auto");
@@ -703,7 +709,7 @@ describe("a project that shrinks while the view is open", () => {
     const view = mount(null);
     await choose(view, "resolution", "1080p");
     await choose(view, "frame rate", "30 fps");
-    await choose(view, "quality", "High");
+    await choose(view, "file size", "Larger");
     act(() => setCanvas(2560, 1440, 50));
     act(() => setCanvas(3840, 2160, 60));
     expect(box("resolution")).toHaveValue("1080p");
@@ -723,10 +729,10 @@ describe("a project that shrinks while the view is open", () => {
     await settle();
     await choose(view, "resolution", "720p");
     await choose(view, "frame rate", "24 fps");
-    await choose(view, "quality", "Low");
+    await choose(view, "file size", "Smaller");
     act(() => useEditor.setState({ timeline: null }));
     await view.user.click(exportButton());
-    // no project to hold a size or a rate against: the quality is the person's own and nothing else is claimed
+    // no project to hold a size or a rate against: the File size is the person's own and nothing else is claimed
     expect(sentBy(view.onStart)).toStrictEqual({
       resolution: "source",
       quality: "low",

@@ -83,17 +83,28 @@ function look(id: string): { row: Any; card: string; left: number | undefined } 
 }
 
 /** The key set of a running export's row while it renders, as the frozen key sets of exportQueue.keys.golden.test.ts have it (that file pins them to the tree before the live time-left
- *  rule), without `time_left_s`: the rule may only add that one field. */
+ *  rule, with `mode` and `size` added on purpose for art-daddy/backlog#609 on 20 Dec 2026), without `time_left_s`: the rule may only add that one field. */
 const RENDERING_KEYS = [
   "elapsed_s",
   "expected_s",
   "filename",
   "job_id",
+  "mode",
   "progress_percent",
+  "size",
   "stage",
   "state",
 ];
-const PREPARING_KEYS = ["elapsed_s", "expected_s", "filename", "job_id", "stage", "state"];
+const PREPARING_KEYS = [
+  "elapsed_s",
+  "expected_s",
+  "filename",
+  "job_id",
+  "mode",
+  "size",
+  "stage",
+  "state",
+];
 const CHECKING_KEYS = PREPARING_KEYS;
 
 /** The rule, for a render that reports at second 1, 2, 3 ...: the card may say a time left once 5 s of pictures are behind it (the first report, at second 1, is the first

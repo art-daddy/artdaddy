@@ -265,11 +265,18 @@ test("B9: the ring moves between the steps of one turn", async ({ qa, cw }) => {
 });
 
 test("B10: a reopened project shows the chat's saved figure, not 0%", async ({ qa, cw }) => {
-  await qa.openProject(PROJECT);
+  const id = await qa.openProject(PROJECT);
   qa.server.script(sayAt("Saved.", { input: MOCKUP_INPUT, credits: 1 }));
   await qa.send("one");
   await expect(cw.ring).toContainText("38%");
   await qa.idle();
+  // The chat file is written after the turn, through a queue the reload does not wait for.
+  await expect
+    .poll(async () => {
+      const saved = (await qa.savedTranscript(id)) as { session?: { context_tokens?: number } };
+      return saved?.session?.context_tokens ?? 0;
+    })
+    .toBeGreaterThan(0);
   await qa.reopen(PROJECT);
   await expect(cw.ring).toContainText("38%");
 });

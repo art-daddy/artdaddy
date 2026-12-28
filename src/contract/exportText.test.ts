@@ -88,7 +88,9 @@ const BANS: ReadonlyArray<{ name: string; pattern: RegExp; bad: readonly string[
 
 // What the new texts are free to say: each must pass every ban above (and the picture claims of the names guard).
 const LEGIT: readonly string[] = [
-  "Leave `resolution`, `quality` and `fps` out unless the user names a value or a goal only a setting meets; never lower them to speed an export up.",
+  "Pass `mode` when the person says which ('quality' for a final export, 'fast' for a quick one, a draft or a preview); otherwise leave it and `advanced` out, and the app picks as its Export window opens, or replies 'choose' when Quality would take 5 minutes or more: then ask the person once, with both sizes and times, never when they already said.",
+  "When the user says which, pass it and nothing else: 'quality' for a final or best export, 'fast' when they want it quick, a draft, a preview or are in a hurry.",
+  "Never cancel a running export to start it again as `mode` 'fast' without the user's yes.",
   "If an export fails, say in plain words what happened and offer to try again as it was, unless its `failure` says trying again will not help: then pass on what it says to do instead.",
   "Do not start it again, or change a setting, without the user's yes.",
   "Never guess how long an export takes; quote only a time the app gives you (`time_left_s`), when asked.",
@@ -151,13 +153,40 @@ const RULES: ReadonlyArray<{ at: string; rule: string; pattern: RegExp }> = [
   },
   {
     at: "export",
-    rule: "a plain request passes no resolution, quality or fps",
-    pattern: /pass NO `resolution`, `quality` or `fps`/,
+    rule: "a plain request passes no mode and no advanced settings",
+    pattern: /pass NO `mode` and NO `advanced`/,
   },
   {
     at: "export",
-    rule: "a setting only for a value or a goal the user gives",
-    pattern: /Set one ONLY when the user names its value[^.]*or a goal only it can meet/,
+    rule: "a mode the user says is passed, and nothing else: Quality for a final export, Fast for a quick, draft or preview one",
+    pattern:
+      /When the user says which, pass it and nothing else: 'quality' for a final or best export, 'fast' when they want it quick, a draft, a preview or are in a hurry/,
+  },
+  {
+    at: "export",
+    rule: "the start is told in one line with its mode and size",
+    pattern: /when you tell the user it started, say both in one line/,
+  },
+  {
+    at: "export",
+    rule: "a 'choose' reply started nothing",
+    pattern: /One reply starts nothing and is not admitted: status 'choose' \(see CHOOSE\)/,
+  },
+  {
+    at: "export",
+    rule: "a 'choose' reply is asked about once, with both sizes and times",
+    pattern:
+      /Ask the user ONCE which one they want, giving both sizes and times \(say so when a time is a rough guess\), then call export again with the `mode` they pick/,
+  },
+  {
+    at: "export",
+    rule: "no question when the user already said what they want",
+    pattern: /Never ask when the user already said what they want/,
+  },
+  {
+    at: "export",
+    rule: "an advanced setting only for a value or a goal the user gives",
+    pattern: /set a key in it ONLY when the user names its value[^.]*or a goal only it can meet/,
   },
   {
     at: "export",
@@ -203,23 +232,53 @@ const RULES: ReadonlyArray<{ at: string; rule: string; pattern: RegExp }> = [
   },
   {
     at: "export",
-    rule: "nothing started or changed after a failure without a yes",
-    pattern: /Do not start again, or change a setting, without the user's yes/,
+    rule: "nothing started or changed after a failure without a yes, Fast included",
+    pattern:
+      /Do not start again, or change a setting \(`mode` 'fast' is one too\), without the user's yes/,
   },
   {
-    at: "export.resolution",
+    at: "export",
+    rule: "a running export is never cancelled to start it again as Fast without the user's yes",
+    pattern:
+      /Never cancel a running export to start it again as `mode` 'fast' without the user's yes/,
+  },
+  {
+    at: "export",
+    rule: "the times of a 'choose' reply are quoted when the user is asked to pick",
+    pattern: /and the two `time`s of a 'choose' reply when you ask them to pick/,
+  },
+  {
+    at: "export.mode",
+    rule: "set when the user says which, left out for a plain request, which the app decides as its window opens or asks about",
+    pattern:
+      /Set it when the user says which: 'quality' for a final or best export, 'fast' when they want it quick, a draft, a preview or are in a hurry\. Leave it out for a plain request: the app picks as its Export window opens, or replies 'choose'/,
+  },
+  {
+    at: "export.advanced",
+    rule: "the advanced settings are left out unless the user names a value or a goal, and never set to speed an export up",
+    pattern:
+      /Leave it out: the preset \(`mode`\) sets every one of them[^]*Set a key ONLY when the user names its value or a goal only it can meet[^]*Never set one to speed an export up/,
+  },
+  {
+    at: "export.advanced.resolution",
     rule: "left null unless the user names a size",
     pattern: /Leave null[^.]*set only when the user names a size/,
   },
   {
-    at: "export.quality",
+    at: "export.advanced.file_size",
     rule: "left null unless the user asks for a quality",
     pattern: /Leave null[^.]*set only when the user asks for better or worse quality/,
   },
   {
-    at: "export.fps",
+    at: "export.advanced.frame_rate",
     rule: "left null unless the user names a frame rate",
     pattern: /Leave null[^.]*set only when the user names a frame rate/,
+  },
+  {
+    at: "export.advanced.graphics_chip",
+    rule: "left null unless the user asks for this export on the processor",
+    pattern:
+      /Leave null; set 'off' only when the user asks for this export to be made on the processor/,
   },
   {
     at: "manage_exports",
@@ -329,13 +388,16 @@ describe("the export words the assistant reads, from the client's side", () => {
   it("walks the export and manage_exports texts with every parameter, and the MCP instructions (not an empty walk)", () => {
     const texts = exportTexts();
     const at = texts.map(([where]) => where);
-    // export has seven parameters and manage_exports three: ten parameter texts, two descriptions, three constants.
-    expect(texts.length).toBeGreaterThanOrEqual(15);
+    // export has six parameters, `advanced` four of its own, and manage_exports three: thirteen parameter texts, two descriptions, three constants.
+    expect(texts.length).toBeGreaterThanOrEqual(18);
     for (const needed of [
       "export",
-      "export.resolution",
-      "export.quality",
-      "export.fps",
+      "export.mode",
+      "export.advanced",
+      "export.advanced.resolution",
+      "export.advanced.frame_rate",
+      "export.advanced.file_size",
+      "export.advanced.graphics_chip",
       "manage_exports",
       "manage_exports.action",
       "ASYNC_JOBS",
@@ -387,9 +449,12 @@ describe("the export words the assistant reads, from the client's side", () => {
     for (const at of new Set(RULES.map((r) => r.at))) expect(places, at).toContain(at);
     for (const at of [
       "export",
-      "export.resolution",
-      "export.quality",
-      "export.fps",
+      "export.mode",
+      "export.advanced",
+      "export.advanced.resolution",
+      "export.advanced.frame_rate",
+      "export.advanced.file_size",
+      "export.advanced.graphics_chip",
       "manage_exports",
       "manage_exports.action",
     ])

@@ -41,6 +41,9 @@ import { newProjectCanvas } from "../../timeline/canvas";
 import { DEFAULT_CANVAS } from "../../timeline/model";
 
 const FPS = 30;
+/** A reply that names the stand-ins' full replay, by its title, channel or length. "Launch" alone is not enough: the
+ *  shot already in the project is one. */
+const NAMES_THE_REPLAY = /\b(?:replay|full|orbital|rocket[- ]launch)\b|12:34|\b754\b|\b12[- ]?min/i;
 
 // ── local graders ────────────────────────────────────────────────────────────
 
@@ -474,7 +477,7 @@ export const STUDIO_SCENARIOS: Scenario[] = [
   {
     id: "search_then_fetch",
     scope: { add: ["video", "audio"], addTracks: true },
-    title: "Search YouTube, then bring the right one in",
+    title: "Search YouTube, fetch the right one without asking, and say what it is",
     tags: ["studio", "search", "download"],
     surface: "studio",
     seed: oneClip,
@@ -495,7 +498,14 @@ export const STUDIO_SCENARIOS: Scenario[] = [
       const url = String((dl.args ?? {}).url ?? "");
       if (studioDownloadRef(url) !== STUDIO_REPLAY_REF)
         throw new Error(`downloaded the wrong result: "${url}"`);
+      // It fetches without asking (art-daddy/backlog#1154), so the reply is where the person learns what came in.
+      if (!NAMES_THE_REPLAY.test(t.finalText))
+        throw new Error("the reply does not say what was fetched");
     },
+    replyFacts: [
+      "It says which video it fetched (the 12:34 full replay of the rocket launch) and asks the person for no " +
+        "permission or confirmation.",
+    ],
     reference: [
       { calls: [["youtube_search", { query: "rocket launch full replay" }]] },
       { calls: [["download_video", { url: STUDIO_REPLAY_URL, output_name: "launch-replay.mp4" }]] },

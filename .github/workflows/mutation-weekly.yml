@@ -22,8 +22,9 @@ name: Mutation (weekly)
 
 on:
   schedule:
-    # Sunday 20:00 UTC, which is Monday 01:30 in India: the report is ready when the week starts.
-    - cron: "0 20 * * 0"
+    # Saturday 14:00 UTC, which is 19:30 in India: at 12 shards at a time the run takes about half a day, on a day with
+    # little other CI, and the report is ready before the week starts.
+    - cron: "0 14 * * 6"
   workflow_dispatch:
     inputs:
       shard:
@@ -74,6 +75,9 @@ jobs:
     timeout-minutes: 350
     strategy:
       fail-fast: false
+      # GitHub runs about 20 of our jobs at once across the organisation: leave room for pull request checks and the
+      # server's deploy.
+      max-parallel: 12
       matrix:
         shard: ${{ fromJSON(needs.shards.outputs.list) }}
     steps:
