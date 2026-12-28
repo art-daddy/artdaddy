@@ -12,7 +12,7 @@
 
 use super::{activity, earliest, encoder_diagnostics, encoder_end, execution_deadline, first_cause, join, temporary_diagnostics,
   Control, EncoderWorker, Failure, JobSpec, Observer, ProcEvent, Registry, StartGuard, StopCause, Weight, WorkerRole, RENDER_FAILED};
-use super::super::{ScratchOutput, ScratchTally, Supervisor, Workspace};
+use super::super::{system_error, ScratchOutput, ScratchTally, Supervisor, Workspace};
 use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
@@ -100,7 +100,7 @@ impl Group {
           Some(writer) => (|| -> Result<(), Failure> {
             let mut buffer = [0u8; 65536];
             loop {
-              let count = output.read(&mut buffer).map_err(|error| reading.failure(Weight::Symptom, error.to_string()))?;
+              let count = output.read(&mut buffer).map_err(|error| reading.failure(Weight::Symptom, system_error(&error)))?;
               if count == 0 { return Ok(()); }
               writer.write(&buffer[..count]).map_err(|error| reading.failure(Weight::Cause, error))?;
             }
@@ -171,7 +171,7 @@ fn forward(input: impl Read + Send + 'static, observer: Observer, control: Arc<C
       let (count, failure) = match input.read(&mut buffer) {
         Ok(count) => (count, None),
         Err(error) => {
-          let failure = control.failure(Weight::Symptom, error.to_string());
+          let failure = control.failure(Weight::Symptom, system_error(&error));
           stop();
           (0, Some(failure))
         }

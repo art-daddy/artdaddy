@@ -9,10 +9,12 @@
 // ends it); Continue renders under the same job id; Cancel or Escape ends it `declined`. Nothing else changes.
 //
 // Since art-daddy/artdaddy#217 (the owner, 16 Dec 2026) the app never asks about, stops or refuses an export for the PC's
-// free memory, and short free memory was this lane's one way to make the check ask: a space question needs a learned
-// temporary-space figure this PC does not have (../export/scenarios/07-prompts.mjs, NO_SPACE_QUESTION). So the lane now
-// checks the other side: `short-memory` (J1 turned around) exports with the PC short of memory, and nothing may ask.
-// Retired (art-daddy/backlog#795, 16 Dec 2026), each because it needs the check to ask and nothing can make it ask now:
+// free memory, and short free memory was this lane's one way to make the check ask: a space question then needed a learned
+// temporary-space figure this PC does not have. So the lane now checks the other side: `short-memory` (J1 turned around)
+// exports with the PC short of memory, and nothing may ask.
+// Retired (art-daddy/backlog#795, 16 Dec 2026), each because it needs the check to ask and nothing could make it ask then
+// (since art-daddy/backlog#86 a space question needs only an earlier export of the same edit and a drive that reads full,
+// as ../export/scenarios/07-prompts.mjs does it, so they could come back that way):
 //   - decline-cancel, decline-escape (J2), manage-cancel (J4), client-gives-up (J3), second-export-while-waiting,
 //     in-app-stop (J6), restart-while-waiting (J7): what becomes of a question that waits (with them went the taskbar
 //     and window helpers, taskbarFlash.ps1 and window.ps1).

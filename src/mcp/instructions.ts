@@ -48,7 +48,7 @@ background.
   once an asset is ready), and manage_exports action='list' reports a running export.
 - Exports run one at a time: start ONE; no second, and no cancel of a running one, unless the person asked. Never guess how long one takes; when asked, give manage_exports'
   \`time_left_s\`. Leave \`resolution\`, \`quality\` and \`fps\` out unless the person names one; never lower them to speed it up. On a failure, say in plain words what happened and offer to
-  try again as it was, only on their yes.`.trim();
+  try again as it was, only on their yes. Do not offer that when its \`failure\` says trying again will not help: pass on what it says to do instead.`.trim();
 
 /** The approval that the in-app UI performs and an external client cannot. */
 export const COST_POLICY = `

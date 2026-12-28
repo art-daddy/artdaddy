@@ -14,6 +14,7 @@ import {
   type CommandStep,
 } from "../tools/command";
 import { causeAt } from "../api/exportReason";
+import { withoutNames } from "../api/failureNames";
 import { rememberPrivateNames } from "../api/privateText";
 import {
   INTERNAL_DIR,
@@ -5119,7 +5120,7 @@ export async function explainRenderExit(
   overArgBudget: boolean,
 ): Promise<CommandResult> {
   if (res.code === 0) return res;
-  if (/ENAMETOOLONG|os error 206|too long/i.test(res.stderr) && overArgBudget)
+  if (/ENAMETOOLONG|os error 206|too long/i.test(withoutNames(res.stderr)) && overArgBudget)
     return {
       ...res,
       stderr:
@@ -7232,7 +7233,10 @@ export function retryOf(
       },
       folder ? { dir: folder } : undefined,
     );
-    if (result.ok !== false) return { ok: true };
+    if (result.ok !== false) {
+      const id = (result as { job_id?: unknown }).job_id;
+      return { ok: true, ...(typeof id === "string" ? { job_id: id } : {}) };
+    }
     const facts = (result as { export_refusal?: ExportRefusalFacts }).export_refusal;
     // A refusal is reported as any other is, so a Try again that came to nothing is not invisible. One the app started
     // by itself is not: nobody asked for it, and it would count as an export blocked at the door.

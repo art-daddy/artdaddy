@@ -14,17 +14,19 @@ import { useExportJob } from "../store/exportJob";
 import { EXPORT_SPEED_REVISION } from "../timeline/exportOptions";
 import {
   __resetExportQueue,
+  localDeliveryPort,
   submitExport,
   whenExportsSettle,
   type ExportSubmission,
 } from "../timeline/exportQueue";
-import { describeChipFailure, plainFailure } from "../timeline/exportWords";
+import { describeChipFailure, KEPT_FILM_LINE, plainFailure } from "../timeline/exportWords";
 import {
   ENCODER_FAILURE_LOG,
   ENCODER_FAILURE_PIECES,
   FAILURE_TEXT_ROWS,
 } from "../test/failureTexts";
 import { ExportMemFs } from "../test/timelineKit";
+import { FakeJobs } from "../test/fakeJobs";
 import { ProjectStoreAccess } from "../tools/store";
 
 vi.mock("../tools/genJobs", () => ({
@@ -422,6 +424,37 @@ describe("a failed export, in the Export dialog and in its queue row", () => {
       expect(face()).not.toContain(text);
     },
   );
+
+  it("says the kept sentence for a film made and kept, whatever stopped its check, and nothing to lower", async () => {
+    const jobs = new FakeJobs();
+    const port = (jobs.delivery = localDeliveryPort(store));
+    const list = port.list.bind(port);
+    vi.spyOn(port, "list").mockImplementation(async () =>
+      (await list()).map((record) => ({ ...record, producer_complete: true })),
+    );
+    vi.spyOn(port, "verify").mockRejectedValue(MEMORY);
+    vi.spyOn(port, "fail").mockResolvedValue(false);
+    useExportJob.getState().begin(null);
+    const sub = await submitExport({
+      store,
+      supervisor: jobs,
+      dependencies: [],
+      destPath: "/out/film.mp4",
+      stagePath: "/out/film.mp4.partial",
+      filename: "film.mp4",
+      run: async () => {
+        await fs.writeTextFile("/out/film.mp4.partial", "encoded film.mp4");
+        return {};
+      },
+    });
+    act(() => useExportJob.getState().attach(sub.job_id));
+    open();
+    await whenExportsSettle();
+    act(() => useExportJob.getState().finish({ phase: "failed", error: MEMORY }));
+    expect(screen.getByTestId("export-error").textContent).toBe(KEPT_FILM_LINE);
+    expect(within(row()).getByText(KEPT_FILM_LINE)).toBeVisible();
+    expect(screen.queryByTestId("export-lower")).toBeNull();
+  });
 
   it("says the card's sentence for a place with no Try again where the graphics chip stopped it, in the dialog and in the queue row", async () => {
     __setExportFlag("chip_restart", false); // nothing starts it again, so the person is told what to do

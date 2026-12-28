@@ -7,6 +7,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import ExportCard from "./ExportCard";
+import ExportQueuePane from "./ExportQueuePane";
 import {
   __resetExportQuestions,
   answerQuestion,
@@ -21,12 +22,14 @@ import { useExportJob } from "../store/exportJob";
 import { __resetExportFlags, __setExportFlag } from "../api/exportFlags";
 import {
   __resetExportQueue,
+  clearFinishedExports,
   adoptExports,
   listExportRecords,
   localDeliveryPort,
   offerExportRetry,
   submitExport,
   whenExportsSettle,
+  type ExportRetry,
 } from "../timeline/exportQueue";
 import { answerButtons, planQuestions } from "../timeline/exportQuestions";
 import { describeEstimateLine } from "../timeline/estimateWords";
@@ -34,6 +37,8 @@ import {
   describeExpected,
   describeExpectedForAssistant,
   KEPT_FILM_LINE,
+  SAVE_KEPT_ELSEWHERE_LINE,
+  plainFailure,
 } from "../timeline/exportWords";
 import { EXPORT_SPEED_REVISION, estimateForDialog } from "../timeline/exportOptions";
 import { __setExportConfirmationForTests } from "../lib/confirm";
@@ -881,7 +886,12 @@ describe("ExportCard", () => {
       beforeEach(() => picker.pickFolder.mockReset());
 
       it("is offered after a failure about the place the file was going, with a line that says what it does", async () => {
-        for (const error of ["ENOSPC: no space left on device", "Permission denied"]) {
+        for (const error of [
+          "ENOSPC: no space left on device",
+          "Permission denied",
+          // the old one is open in a player on a German PC (art-daddy/backlog#85): what the app process says of it
+          "the finished file could not be saved [windows 32]: Der Prozess kann nicht auf die Datei zugreifen, da sie von einem anderen Prozess verwendet wird. (os error 32)",
+        ]) {
           __resetExportQueue();
           const sub = await failing(error);
           offerExportRetry(sub.job_id, async () => ({ ok: true }));
@@ -949,19 +959,33 @@ describe("ExportCard", () => {
         expect(screen.getByRole("button", SAVE)).toBeEnabled();
       });
 
-      it("shows why it did not work when the new export was refused, and can be pressed again", async () => {
-        picker.pickFolder.mockResolvedValue("E:\\Elsewhere");
-        const sub = await failing("Permission denied");
-        offerExportRetry(sub.job_id, async () => ({
-          ok: false,
-          error: "could not make the folder E:/Elsewhere",
-        }));
-        await whenExportsSettle();
-        render(<ExportCard />);
-        fireEvent.click(screen.getByRole("button", SAVE));
-        await screen.findByText(/Could not start again: could not make the folder/);
-        expect(screen.getByRole("button", SAVE)).toBeEnabled();
-      });
+      it.each([
+        [
+          "could not make the folder E:/Elsewhere: Access is denied. (os error 5)",
+          "Couldn't start again: that folder doesn't accept new files. Choose another one.",
+        ],
+        [
+          "initial export entry creation failed without adopting the occupied path: the folder for the finished file could not be used [windows 5]: Access is denied. (os error 5)",
+          "Couldn't start again: that folder doesn't accept new files. Choose another one.",
+        ],
+        [
+          "the folder for the finished file could not be used [windows 112]: There is not enough space on the disk. (os error 112)",
+          `Couldn't start again: ${plainFailure("storage_full")}`,
+        ],
+      ])(
+        "says in plain words why the new export was refused (%s), and can be pressed again",
+        async (error, said) => {
+          picker.pickFolder.mockResolvedValue("E:\\Elsewhere");
+          const sub = await failing("Permission denied");
+          offerExportRetry(sub.job_id, async () => ({ ok: false, error }));
+          await whenExportsSettle();
+          render(<ExportCard />);
+          fireEvent.click(screen.getByRole("button", SAVE));
+          expect(await screen.findByText(said)).toBeVisible();
+          expect(screen.queryByText(/os error|adopting/)).toBeNull();
+          expect(screen.getByRole("button", SAVE)).toBeEnabled();
+        },
+      );
     });
 
     describe("after the graphics chip stopped the export", () => {
@@ -1036,6 +1060,27 @@ describe("ExportCard", () => {
       expect(screen.queryByText(/Try again uses/)).toBeNull();
     });
 
+    // art-daddy/backlog#792: while Windows will not let the app's own ffmpeg run, every export on that PC ends the same way.
+    it("is not offered after Windows blocked the app's own video helper, though that export could be started again: the card says why instead", async () => {
+      const sub = await failing(
+        "ffmpeg render failed (code=-1): could not start ffmpeg: Eine Anwendungssteuerungsrichtlinie hat diese Datei blockiert. (os error 4551)",
+      );
+      offerExportRetry(sub.job_id, async () => ({ ok: true }));
+      await whenExportsSettle();
+      expect(listExportRecords()[0].canRetry, "something could start it again").toBe(true);
+      render(<ExportCard />);
+      const said = screen.getByTestId("export-card-failure");
+      expect(said).toBeVisible();
+      expect(said).toHaveTextContent(/^Windows blocked ArtDaddy's video helper on this PC/);
+      expect(said).toHaveTextContent(/trying again will not help/);
+      expect(screen.queryByRole("button", { name: "try again one.mp4" })).toBeNull();
+      expect(screen.queryByText(/^Try again/)).toBeNull();
+      expect(screen.queryByRole("button", { name: "save one.mp4 somewhere else" })).toBeNull();
+      // it stays until the person has read it
+      fireEvent.click(screen.getByRole("button", { name: "dismiss one.mp4" }));
+      expect(screen.queryByText("Export stopped")).toBeNull();
+    });
+
     it("says it is starting and cannot be pressed twice while the new export is being started", async () => {
       const sub = await failing(MEMORY);
       let release!: () => void;
@@ -1072,6 +1117,139 @@ describe("ExportCard", () => {
       ).toBeVisible();
       expect(screen.getByRole("button", { name: "try again one.mp4" })).toBeEnabled();
       expect(screen.getByText("Export stopped")).toBeVisible();
+    });
+  });
+
+  // #312: a video another program holds with no sharing cannot even be opened, and the app process says so where it happens.
+  describe("a video another program holds open", () => {
+    const HELD =
+      "the destination file could not be opened [windows 32]: The process cannot access the file because it is being used by another process. (os error 32)";
+    const TRY = { name: "try again one.mp4" };
+    const SAVE = { name: "save one.mp4 somewhere else" };
+    beforeEach(() => picker.pickFolder.mockReset());
+
+    const delivery = () => {
+      const jobs = new FakeJobs();
+      return { jobs, port: (jobs.delivery = localDeliveryPort(store)) };
+    };
+    const exportOne = (
+      jobs: FakeJobs,
+      over: { startAgain?: ExportRetry; retry?: { from: number; to: number } } = {},
+    ) =>
+      submitExport({
+        store,
+        supervisor: jobs,
+        dependencies: [],
+        origin: AGENT,
+        destPath: "/out/one.mp4",
+        stagePath: "/out/one.mp4.partial",
+        filename: "one.mp4",
+        run: async () => {
+          await fs.writeTextFile("/out/one.mp4.partial", "encoded one.mp4");
+          return {};
+        },
+        ...over,
+      });
+    /** A film that is made, checked and kept: saving it is refused and the app process does not give it up. */
+    async function keptFilm(refusal: string) {
+      const { jobs, port } = delivery();
+      const list = port.list.bind(port);
+      vi.spyOn(port, "list").mockImplementation(async () =>
+        (await list()).map((record) => ({ ...record, producer_complete: true })),
+      );
+      vi.spyOn(port, "publish").mockRejectedValueOnce(refusal);
+      vi.spyOn(port, "fail").mockResolvedValueOnce(false);
+      const sub = await exportOne(jobs);
+      await whenExportsSettle();
+      return { port, id: sub.job_id };
+    }
+
+    it("says why, with Try again and Save somewhere else, when it is refused before anything renders", async () => {
+      const { jobs, port } = delivery();
+      vi.spyOn(port, "prepare").mockRejectedValue(HELD);
+      const savedTo: Array<string | undefined> = [];
+      const startAgain: ExportRetry = async (_rung, _failed, options) => {
+        savedTo.push(options.saveTo);
+        return { ok: true };
+      };
+      await expect(exportOne(jobs, { startAgain })).rejects.toThrow("os error 32");
+      render(<ExportCard />);
+      expect(screen.getByTestId("export-card-failure")).toHaveTextContent(
+        plainFailure("storage_unavailable"),
+      );
+      expect(screen.getByRole("button", TRY)).toBeVisible();
+      picker.pickFolder.mockResolvedValueOnce("E:\\Elsewhere");
+      fireEvent.click(screen.getByRole("button", SAVE));
+      await waitFor(() => expect(screen.queryByText("Export stopped")).toBeNull());
+      expect(savedTo).toEqual(["E:\\Elsewhere"]);
+    });
+
+    it("adds no row for a refusal another folder would not help, nor for one a Try again met", async () => {
+      const { jobs, port } = delivery();
+      const startAgain: ExportRetry = async () => ({ ok: true });
+      vi.spyOn(port, "prepare")
+        .mockRejectedValueOnce("Cannot allocate memory")
+        .mockRejectedValueOnce(HELD);
+      await expect(exportOne(jobs, { startAgain })).rejects.toThrow("memory");
+      await expect(exportOne(jobs, { startAgain, retry: { from: 0, to: 0 } })).rejects.toThrow(
+        "os error 32",
+      );
+      expect(listExportRecords()).toEqual([]);
+    });
+
+    it("says on a kept film's card and queue row that it is kept and may be open, and offers another folder", async () => {
+      const { id } = await keptFilm(HELD);
+      offerExportRetry(id, async () => ({ ok: true }));
+      const card = render(<ExportCard />);
+      expect(screen.getByTestId("export-card-failure")).toHaveTextContent(
+        /kept.*another program has the file open, close it/,
+      );
+      expect(screen.getByRole("button", TRY)).toBeVisible();
+      expect(screen.getByRole("button", SAVE)).toBeVisible();
+      expect(screen.getByText(SAVE_KEPT_ELSEWHERE_LINE)).toBeVisible();
+      card.unmount();
+      render(<ExportQueuePane />);
+      expect(screen.getByText(KEPT_FILM_LINE)).toBeVisible();
+    });
+
+    it("puts a kept film away while it is copied to another folder, and gives it up only once that copy is saved", async () => {
+      const { port, id } = await keptFilm(HELD);
+      offerExportRetry(id, async () => ({ ok: true }));
+      const runs: Array<{ fails: boolean; finish: () => void }> = [];
+      vi.spyOn(port, "copy").mockImplementation(async (next) => {
+        const gate = gated();
+        const run = { fails: false, finish: gate.open };
+        runs.push(run);
+        await gate.wait();
+        if (run.fails) throw new Error("Cannot allocate memory");
+        // This test filesystem has no copy of its own.
+        const { stage_path, source } = (await port.list()).find((i) => i.id === next)!;
+        await fs.writeTextFile(
+          stage_path,
+          await fs.readTextFile((source as { path: string }).path),
+        );
+      });
+      picker.pickFolder.mockResolvedValue("/elsewhere");
+      render(<ExportCard />);
+      fireEvent.click(screen.getByRole("button", SAVE));
+      await waitFor(() => expect(screen.queryByText(KEPT_FILM_LINE)).toBeNull());
+      await waitFor(() => expect(runs).toHaveLength(1));
+      // "Clear finished" does not drop the row out of sight: it comes back when the copy fails.
+      act(() => clearFinishedExports());
+      runs[0].fails = true;
+      runs[0].finish();
+      expect(await screen.findByText(KEPT_FILM_LINE)).toBeVisible();
+
+      fireEvent.click(screen.getByRole("button", SAVE));
+      await waitFor(() => expect(screen.queryByText(KEPT_FILM_LINE)).toBeNull());
+      await waitFor(() => expect(runs).toHaveLength(2));
+      expect((await port.list()).find((intent) => intent.id === id)?.state).toBe("verified");
+      runs[1].finish();
+      await waitFor(() => expect(listExportRecords().map((r) => r.job_id)).not.toContain(id));
+      expect((await port.list()).find((intent) => intent.id === id)?.state).toBe("cancelled");
+      expect(await fs.readTextFile("/elsewhere/one.mp4")).toBe("encoded one.mp4");
+      expect(await fs.exists("/out/one.mp4.partial")).toBe(false);
+      await expect(start("one.mp4", async () => {})).resolves.toBeTruthy();
     });
   });
 

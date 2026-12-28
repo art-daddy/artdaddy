@@ -13,7 +13,7 @@ import ts from "typescript";
 import fc from "fast-check";
 import { describe, expect, it, vi } from "vitest";
 
-import { EXPORT_REASON_CODES } from "../api/exportReason";
+import { FAILURE_REASONS } from "../api/exportReason";
 import { EXPORT_ENCODERS, EXPORT_MODE_REASONS } from "../api/exportVocabulary";
 import {
   LOOSE_CLAIMS,
@@ -1425,7 +1425,7 @@ describe("the words of the reachable surfaces carry none of the old names", () =
   });
 
   it("says nothing of Quick export in what to lower after a failure, for every reason a failure can have", () => {
-    for (const code of EXPORT_REASON_CODES)
+    for (const code of FAILURE_REASONS)
       for (const chipFailed of [false, true]) {
         const line = describeLower({ code, chipFailed, quick: quickAvailable() });
         expect({ code, chipFailed, old: retiredIn(line) }).toEqual({ code, chipFailed, old: [] });

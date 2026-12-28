@@ -31,8 +31,8 @@
 //
 // Retired (art-daddy/backlog#795, 16 Dec 2026): R5a R5b, an outside agent's export over MCP stopping at the export check's
 // question (the PC's free memory made to read short) while this one's question is up. Since art-daddy/artdaddy#217 no
-// export asks about memory, and a space question cannot be brought on by hand (../export/scenarios/07-prompts.mjs,
-// NO_SPACE_QUESTION).
+// export asks about memory, and a space question could not be brought on by hand until art-daddy/backlog#86
+// (../export/scenarios/07-prompts.mjs does it now).
 //
 // What a person does is simulated as qa.mjs does it: nothing is pressed over CDP while the app is behind (CDP input gives the
 // page the focus); a question answered "elsewhere" is answered by the page's own code (element.click()) or over MCP, the
