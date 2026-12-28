@@ -68,6 +68,24 @@ describe("allowFromReceipt", () => {
     expect(elsewhere.compatibilityAllowsWork()).toBe(false);
   });
 
+  it("does not on a damaged receipt, which it removes: the check asks as on a first start", async () => {
+    await startChecked(server, true);
+    const key = `artdaddy.compatibility:${server}:${catalogIdentity()}:${__ARTDADDY_RELEASE__}`;
+    expect(localStorage.getItem(key)).not.toBeNull();
+    localStorage.setItem(key, "{");
+    const app = await start(server);
+    expect(app.allowFromReceipt()).toBe(false);
+    expect(app.compatibilityAllowsWork()).toBe(false);
+    expect(localStorage.getItem(key)).toBeNull();
+
+    const transport = vi.fn(async () => answer(true));
+    vi.stubGlobal("fetch", transport);
+    await app.useCompatibility.getState().check();
+    expect(transport).toHaveBeenCalledTimes(1);
+    expect(app.useCompatibility.getState().status).toBe("allowed");
+    expect((await start(server)).allowFromReceipt()).toBe(true);
+  });
+
   it("keeps the editor open while the first check runs, until its answer moves it", async () => {
     await startChecked(server, true);
     const app = await start(server);

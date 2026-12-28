@@ -309,6 +309,8 @@ Offline permission is scoped to service, catalog ID and app build. A known requi
 becomes an offline allowance. Permission is cleared before a request can revoke it, and is restored
 only when all concurrent checks finish without a refusal. A crash with a check/request still in
 flight or unavailable writable app storage can require an online recheck; this fails closed.
+A saved value that cannot be read as a verdict grants nothing and is removed, so the next check asks
+the service, as on a first start.
 Checks have a 15-second deadline, and stale/superseded service replies cannot unlock a new owner.
 
 After a sign-in the question leaves while the session is still being checked, so a person does not
