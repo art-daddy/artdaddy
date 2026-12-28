@@ -45,6 +45,7 @@ import { describeEstimateLine } from "../timeline/estimateWords";
 import { lowerAdvice3c } from "../timeline/exportHelpWatch";
 import {
   canSaveElsewhere,
+  canTryAgain,
   describeChipFailure,
   describeEncoder,
   describeExpected,
@@ -59,6 +60,7 @@ import {
   KEPT_FILM_LINE,
   nextWordsChangeAt,
   SAVE_ELSEWHERE_LINE,
+  SAVE_KEPT_ELSEWHERE_LINE,
   STATUS_REFRESH_MS,
 } from "../timeline/exportWords";
 import ExportProgressBar from "./ExportProgressBar";
@@ -109,7 +111,7 @@ export default function ExportCard({
   // still waiting, in any project, that has not been cancelled.
   const line = rows.filter((r) => r.state === "queued" && !r.cancelling);
   const failed = mine
-    .filter((r) => r.state === "failed")
+    .filter((r) => r.state === "failed" && !r.replacedBy)
     .slice(-3)
     .reverse();
   const goodNews = [...mine]
@@ -303,7 +305,7 @@ export default function ExportCard({
           elapsedMs: r.timeUnknown ? null : (r.endedAt ?? now) - (r.ranAt ?? r.startedAt),
           error: r.error,
         });
-        // A film that was made and is kept: nothing is to be made again, lighter or elsewhere.
+        // A film that was made and is kept: nothing makes it anew. Try again looks for it, and Save somewhere else copies it.
         const kept = r.state === "failed" && r.kept === true;
         // A restart the app made that failed the same way says so in the reason's own words; the reason's row says which failure
         // is the same (exportRestart.ts `failedAgainOn`), and any other is said in its own plain words (review of #257 round 1, F4).
@@ -316,9 +318,15 @@ export default function ExportCard({
             ? KEPT_COPY_LINE
             : KEPT_FILM_LINE
           : (failedAgain ?? result.detail);
+        // Try again is there only after a failure the same export can end better from (exportWords.ts `canTryAgain`), and for a
+        // kept film, which it looks for again.
+        const retriable =
+          r.state === "failed" &&
+          r.canRetry === true &&
+          (kept || canTryAgain(failureOf(r.error).code));
         const tryAgain = kept
           ? ""
-          : r.state === "failed" && r.canRetry
+          : retriable
             ? r.chipFailed
               ? describeChipFailure("card")
               : describeTryAgain(
@@ -331,10 +339,7 @@ export default function ExportCard({
               ? describeChipFailure("again")
               : "";
         const elsewhere =
-          !kept &&
-          r.state === "failed" &&
-          r.canRetry === true &&
-          canSaveElsewhere(failureOf(r.error).code);
+          retriable && canSaveElsewhere(failureOf(r.error).code) && (!kept || r.canMove === true);
         // What to lower, after the plain sentence and Try again's line, where there is something true to say.
         const lower =
           !kept && r.state === "failed"
@@ -354,18 +359,33 @@ export default function ExportCard({
               {r.state !== "done" && (
                 <div className="truncate text-[11px] text-neutral-500">{r.filename}</div>
               )}
-              {detail && <div className="text-[11px] text-neutral-400">{detail}</div>}
-              {tryAgain && <div className="text-[11px] text-neutral-400">{tryAgain}</div>}
+              {detail && (
+                <div
+                  data-testid={r.state === "failed" ? "export-card-failure" : undefined}
+                  className={
+                    r.state === "failed"
+                      ? "for-person mt-0.5 border-l-2 border-red-400 pl-2"
+                      : "text-[11px] text-neutral-400"
+                  }
+                >
+                  {detail}
+                </div>
+              )}
+              {tryAgain && <div className="for-person mt-1">{tryAgain}</div>}
               {lower && (
-                <div data-testid="export-card-lower" className="text-[11px] text-neutral-400">
+                <div data-testid="export-card-lower" className="for-person mt-1">
                   {lower}
                 </div>
               )}
               {elsewhere && (
-                <div className="text-[11px] text-neutral-400">{SAVE_ELSEWHERE_LINE}</div>
+                <div className="for-person mt-1">
+                  {kept ? SAVE_KEPT_ELSEWHERE_LINE : SAVE_ELSEWHERE_LINE}
+                </div>
               )}
-              {r.note && <div className="text-[11px] text-amber-300">{r.note}</div>}
-              {r.state === "failed" && r.canRetry && (
+              {r.note && (
+                <div className="for-person mt-1 border-l-2 border-amber-400 pl-2">{r.note}</div>
+              )}
+              {retriable && (
                 <div className="mt-1.5 flex flex-wrap items-center gap-2">
                   <button
                     type="button"

@@ -126,7 +126,7 @@ pub trait Spawner: Send + Sync {
   /// None hashes it at every check, as a spawner without a file of its own must.
   fn worker_file(&self, _program: &str) -> Option<PathBuf> { None }
   fn dependency_identity(&self, path: &Path, check: &dyn Fn() -> Result<(), String>) -> Result<ArtifactIdentity, String> {
-    artifact_identity_checked(path, check)
+    identity_during(Some(SOURCE_UNREADABLE), path, check)
   }
   /// Start the job's process and return its pid. Output and the exit arrive through `on_event`,
   /// from any thread, possibly before this returns.
@@ -204,6 +204,7 @@ struct Told {
 
 impl Told {
   fn push(&mut self, chunk: &str) { push_kept(&mut self.head, &mut self.elided, &mut self.tail, chunk); }
+  fn tell(&mut self, words: &str) { push_own(&mut self.head, &mut self.elided, &mut self.tail, words); }
   fn text(&self) -> String { kept_text(&self.head, self.elided, &self.tail) }
 }
 
@@ -280,6 +281,14 @@ fn push_kept(head: &mut String, elided: &mut u64, tail: &mut String, chunk: &str
   }
 }
 
+/// Keep the supervisor's own `words`, on a line of their own: a worker's last words can end in the middle of one, and a file's name can
+/// hold the same words, so the page takes them for the supervisor's only where a line starts (src/api/exportReason.ts `causeAt`).
+fn push_own(head: &mut String, elided: &mut u64, tail: &mut String, words: &str) {
+  let last = if tail.is_empty() { &*head } else { &*tail };
+  if !last.is_empty() && !last.ends_with('\n') && !words.starts_with('\n') { push_kept(head, elided, tail, "\n"); }
+  push_kept(head, elided, tail, words);
+}
+
 /// An error output kept so (`push_kept`), as a page reads it (src/tools/jobSupervisor.ts `jobStderr`): its head, then its tail,
 /// with what was dropped between them noted.
 fn kept_text(head: &str, elided: u64, tail: &str) -> String {
@@ -292,30 +301,39 @@ fn push_stderr(job: &mut Job, chunk: &str) {
   push_kept(&mut job.stderr_head, &mut job.stderr_elided, &mut job.stderr, chunk);
 }
 
+/// Keep the supervisor's own `words` in the job's error output (`push_own`).
+fn tell_job(job: &mut Job, words: &str) {
+  push_own(&mut job.stderr_head, &mut job.stderr_elided, &mut job.stderr, words);
+}
+
 /// Keep what step `step` of a job printed on its error stream: in the job's output, and as that step's own (`Told`), with, when
 /// it is the supervisor's own account of how the step's worker ended or of why the step failed (each printed as a chunk of its
 /// own), that account.
 fn push_step_stderr(job: &mut Job, step: usize, chunk: &str) {
-  push_stderr(job, chunk);
-  let told = job.told.entry(step).or_default();
-  told.push(chunk);
-  if chunk.starts_with(stream::ENCODER_ACCOUNT) {
-    told.account = Some(chunk.to_string());
-  } else if [stream::RENDER_FAILED, stream::STREAMING_RENDER_FAILED].iter().any(|marker| chunk.starts_with(marker)) {
-    told.cause = Some(chunk.to_string());
+  let account = chunk.starts_with(stream::ENCODER_ACCOUNT);
+  let cause = [stream::RENDER_FAILED, stream::STREAMING_RENDER_FAILED].iter().any(|marker| chunk.starts_with(marker));
+  if !account && !cause {
+    push_stderr(job, chunk);
+    job.told.entry(step).or_default().push(chunk);
+    return;
   }
+  tell_step(job, step, chunk);
+  let told = job.told.entry(step).or_default();
+  if account { told.account = Some(chunk.to_string()); } else { told.cause = Some(chunk.to_string()); }
 }
 
 /// Tell the supervisor's own word on how step `step` of a job ended: in the job's output, and in the step's own.
-fn tell_step(job: &mut Job, step: usize, chunk: &str) {
-  push_stderr(job, chunk);
-  job.told.entry(step).or_default().push(chunk);
+fn tell_step(job: &mut Job, step: usize, words: &str) {
+  tell_job(job, words);
+  job.told.entry(step).or_default().tell(words);
 }
 
-/// What a page reads as a failure's cause in `text`: from the last of the supervisor's accounts of why a render failed on, as
-/// src/api/exportReason.ts `causeOf` reads it, or None when the text has none.
+/// What a page reads as a failure's cause in `text`: from the last of the supervisor's accounts of why a render failed on, each of
+/// which starts a line (`push_own`), as src/api/exportReason.ts `causeAt` finds it, or None when the text has none.
 fn cause_in(text: &str) -> Option<&str> {
-  [stream::RENDER_FAILED, stream::STREAMING_RENDER_FAILED].iter().filter_map(|marker| text.rfind(marker)).max().map(|at| &text[at..])
+  let starts_a_line = |at: &usize| *at == 0 || text[..*at].ends_with('\n');
+  [stream::RENDER_FAILED, stream::STREAMING_RENDER_FAILED].iter()
+    .filter_map(|marker| text.rmatch_indices(*marker).map(|(at, _)| at).find(starts_a_line)).max().map(|at| &text[at..])
 }
 
 /// What a page reads as the account of how the worker of the step a run failed on ended: what follows the marker in the last
@@ -342,9 +360,9 @@ fn end_with_own_words(job: &mut Job, step: usize, error: Option<&str>) {
       let account_is_last = account_in(&kept) == account_in(account);
       let cause_is_last = cause.as_deref().is_none_or(|cause| cause_in(&kept) == cause_in(cause));
       if !(account_is_last && cause_is_last) {
-        push_stderr(job, account);
+        tell_job(job, account);
         if let Some(cause) = &cause {
-          push_stderr(job, cause);
+          tell_job(job, cause);
           cause_stands = true;
         }
       }
@@ -635,7 +653,7 @@ impl ExportInfrastructure {
 
   fn authorize_path(&self, path: &Path, operation: PathLeaseOperation<'_>) -> Result<PathBuf, String> {
     match operation {
-      PathLeaseOperation::Mutation => self.public_path(path),
+      PathLeaseOperation::Mutation | PathLeaseOperation::ExportAdmission => self.public_path(path),
       PathLeaseOperation::ExportDestination(owner) => {
         self.validate_delivery(owner)?;
         let canonical = self.public_path(path)?;
@@ -755,7 +773,7 @@ impl ExportJournal<'_> {
       let created = match builder.create(directory) {
         Ok(()) => { charge.retain(); Ok(()) }
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => { drop(charge); Ok(()) }
-        Err(error) => { drop(charge); Err(format!("could not create admitted export infrastructure directory: {error}")) }
+        Err(error) => { drop(charge); Err(own_files_unwritten(error)) }
       };
       self.observe_result(created)?;
       self.workspace.require_metadata_fit()?;
@@ -778,6 +796,12 @@ pub struct ExportResources {
   pub available_memory_bytes: Option<u64>,
   pub scratch_free_bytes: Option<u64>,
   pub destination_free_bytes: Option<u64>,
+  /// The drive each of those two is measured on, as a number that says only whether they are the same one (no letter, no name): the
+  /// finished file and the temporary files need their room together only where they share a drive.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub scratch_volume: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub destination_volume: Option<String>,
   pub budgets: ExportResourceBudgets,
   pub temporary_space: ExportTemporarySpace,
   /// The graphics chips of the makers the exporter has an encoder for (Windows, and an Apple silicon Mac's own encoder;
@@ -818,22 +842,27 @@ fn existing_resource_directory(path: &Path) -> Option<PathBuf> {
   }
 }
 
-fn resource_free_bytes(path: &Path, disks: &sysinfo::Disks) -> Option<u64> {
+/// The free bytes of the drive `path` is on, and that drive's own number (`ExportResources::scratch_volume`).
+fn resource_volume(path: &Path, disks: &sysinfo::Disks) -> Option<(u64, String)> {
   let directory = existing_resource_directory(path)?;
   disks.iter().filter_map(|disk| disk.mount_point().canonicalize().ok().map(|mount| (disk, mount)))
     .filter(|(_, mount)| directory.starts_with(mount))
     .max_by_key(|(_, mount)| mount.components().count())
-    .map(|(disk, _)| disk.available_space())
+    .map(|(disk, mount)| (disk.available_space(), format!("{:x}", Sha256::digest(export_path_key(&mount).as_bytes()))[..16].to_string()))
 }
+
+/// The folder a finished file is put in. A file there is replaced, never followed: the export is written beside it and moved over it
+/// (`prepare_delivery`), so a link to a file on another drive says nothing of the room the export needs.
+fn delivery_folder(destination: &Path) -> &Path { destination.parent().unwrap_or(destination) }
 
 fn export_resources(destination: &Path, scratch: Option<&Path>, workspace: &Workspace) -> ExportResources {
   let (total_memory_bytes, available_memory_bytes) = resources::memory_figures();
   let memory_cgroup = resources::memory_cgroup();
   let memory_budget = resources::usable_memory(available_memory_bytes, memory_cgroup.as_ref().and_then(|group| group.memory_max()));
   let disks = sysinfo::Disks::new_with_refreshed_list();
-  ExportResources { total_memory_bytes, available_memory_bytes,
-    scratch_free_bytes: scratch.and_then(|path| resource_free_bytes(path, &disks)),
-    destination_free_bytes: resource_free_bytes(destination, &disks),
+  let (scratch_free_bytes, scratch_volume) = scratch.and_then(|path| resource_volume(path, &disks)).unzip();
+  let (destination_free_bytes, destination_volume) = resource_volume(delivery_folder(destination), &disks).unzip();
+  ExportResources { total_memory_bytes, available_memory_bytes, scratch_free_bytes, destination_free_bytes, scratch_volume, destination_volume,
     budgets: ExportResourceBudgets { memory_bytes: memory_budget,
       temporary_bytes: workspace.available_bytes(), execution_seconds: EXPORT_EXECUTION_LIMIT_MS / 1000 },
     temporary_space: workspace.temporary_space(),
@@ -877,6 +906,8 @@ enum InitialEntryKind {
 #[derive(Clone, Copy)]
 enum PathLeaseOperation<'a> {
   Mutation,
+  /// The destination of an export being admitted: checked as a mutation, and told with the export's step when it cannot be opened.
+  ExportAdmission,
   ExportDestination(&'a ExportDelivery),
   RenderScratch(&'a ExportDelivery),
 }
@@ -956,7 +987,7 @@ fn beside_destination(dest: &Path, taken: &[String]) -> Result<String, String> {
     if taken.contains(&export_path_key(&candidate)) { continue; }
     match std::fs::symlink_metadata(&candidate) {
       Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(candidate.to_string_lossy().into_owned()),
-      Err(error) => return Err(error.to_string()),
+      Err(error) => return Err(step_failed(FOLDER_UNUSABLE, &error)),
       Ok(_) => {}
     }
   }
@@ -1159,14 +1190,20 @@ fn artifact_identity(path: &Path) -> Result<ArtifactIdentity, String> {
 }
 
 fn artifact_identity_checked(path: &Path, check: &dyn Fn() -> Result<(), String>) -> Result<ArtifactIdentity, String> {
-  finished_identity(None, path, false, check)
+  identity_during(None, path, check)
 }
 
 /// What the app was doing with a file when it failed, in the words that open such a failure. The page reads the reason it shows a person
-/// from them (src/api/exportReason.ts): the system's own words are in the PC's language, and do not say which file they are about.
+/// from them (src/api/exportReason.ts `FAILED_STEPS`): the system's own words are in the PC's language, and do not say which file they
+/// are about.
+const FOLDER_UNUSABLE: &str = "the folder for the finished file could not be used";
 const SAVE_FAILED: &str = "the finished file could not be saved";
+const SOURCE_UNREADABLE: &str = "a source file could not be read";
 const STAGED_UNREADABLE: &str = "the finished file could not be checked";
+const OWN_FILES_UNWRITTEN: &str = "the export's own files could not be written";
 const DESTINATION_UNREAD: &str = "the destination could not be read";
+/// A file at the destination cannot even be opened, as one another program holds with no sharing: nothing of the export is replaced.
+const DESTINATION_UNOPENED: &str = "the destination file could not be opened";
 /// The partial is gone and the checked film is not at its destination either.
 const NOT_AT_DESTINATION: &str = "the finished file is not at its destination";
 /// Publishing refused for the export's state: these looked at no film, so they say nothing of the last check.
@@ -1205,6 +1242,31 @@ fn step_failed(step: &str, error: &std::io::Error) -> String {
     Some(number) => format!("{step} [{} {number}]: {error}", std::env::consts::OS),
     None => format!("{step}: {error}"),
   }
+}
+
+/// The system's own words where no step opens them, with the system and its error number in front for the same reason. Every start of a
+/// program that is refused, and every write that fails, is told through this or `step_failed`. What only looks at a file or clears up
+/// may hand on the system's words alone: the page then guesses nothing from the number in them.
+pub(crate) fn system_error(error: &std::io::Error) -> String {
+  match error.raw_os_error() {
+    Some(number) => format!("[{} {number}] {error}", std::env::consts::OS),
+    None => error.to_string(),
+  }
+}
+
+/// The words of a start the shell plugin refused, told the same way: the plugin's error holds the system's.
+pub(crate) fn shell_error(error: &tauri_plugin_shell::Error) -> String {
+  match error {
+    tauri_plugin_shell::Error::Io(error) => system_error(error),
+    other => other.to_string(),
+  }
+}
+
+fn own_files_unwritten(error: std::io::Error) -> String { step_failed(OWN_FILES_UNWRITTEN, &error) }
+
+/// The identity of the file at `path`, read during `step` (`finished_identity`), for a file that is not held against its own list.
+fn identity_during(step: Option<&str>, path: &Path, check: &dyn Fn() -> Result<(), String>) -> Result<ArtifactIdentity, String> {
+  finished_identity(step, path, false, check)
 }
 
 /// The identity of a finished export, read during `step`, which opens every failure of the file itself (what `check` refuses, a stop or a
@@ -1454,18 +1516,18 @@ fn persist_delivery_after_sync(journal: ExportJournal<'_>, delivery: &ExportDeli
     });
   let mut file = match created {
     Ok(file) => file,
-    Err(error) => return Err(journal.observe_result(Err(error.to_string())).unwrap_err()),
+    Err(error) => return Err(journal.observe_result(Err(own_files_unwritten(error))).unwrap_err()),
   };
   let temporary_key = export_path_key(file.path());
   let written = (|| -> Result<(), String> {
     journal.inventory()?;
     journal.workspace.require_metadata_fit()?;
     serde_json::to_writer(ReceiptWriter { output: file.as_file_mut(), remaining: expected_bytes }, delivery)
-      .map_err(|error| error.to_string())?;
-    if file.as_file().metadata().map_err(|error| error.to_string())?.len() != expected_bytes {
+      .map_err(|error| own_files_unwritten(error.into()))?;
+    if file.as_file().metadata().map_err(own_files_unwritten)?.len() != expected_bytes {
       return Err("export receipt size changed after admission".into());
     }
-    file.as_file().sync_all().map_err(|error| error.to_string())?;
+    file.as_file().sync_all().map_err(own_files_unwritten)?;
     after_sync(file.path())?;
     journal.inventory()?;
     journal.workspace.require_metadata_fit()?;
@@ -1481,7 +1543,7 @@ fn persist_delivery_after_sync(journal: ExportJournal<'_>, delivery: &ExportDeli
       journal.inventory().and_then(|()| journal.workspace.require_metadata_fit())
         .map_err(|error| format!("export receipt was installed but allocation observation failed: {error}"))
     }
-    Err(error) => Err(discard_receipt(journal, error.file, error.error.to_string())),
+    Err(error) => Err(discard_receipt(journal, error.file, step_failed(OWN_FILES_UNWRITTEN, &error.error))),
   }
 }
 
@@ -1642,6 +1704,8 @@ struct ScratchOutput {
   used: u64,
   limit: u64,
   failed: bool,
+  /// What a failure to write it is (`step_failed`): a copied library file's temporary stands in the person's folder, any other in the export's own.
+  step: &'static str,
   previous_bytes: u64,
   previous_exists: bool,
   workspace: Arc<Workspace>,
@@ -1682,24 +1746,25 @@ impl ScratchOutput {
   fn open(path: &Path, used: u64, limit: u64, workspace: Arc<Workspace>, key: &str,
     temporary: Option<&Path>) -> Result<Self, String> {
     if used > limit { return Err("export scratch budget already exceeded".into()); }
+    let step = if temporary.is_some() { SAVE_FAILED } else { OWN_FILES_UNWRITTEN };
     let previous = match std::fs::symlink_metadata(path) {
       Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => Some(metadata.len()),
       Ok(_) => return Err("scratch output must be an owned regular file".into()),
       Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-      Err(error) => return Err(error.to_string()),
+      Err(error) => return Err(step_failed(step, &error)),
     };
     let previous_exists = previous.is_some();
     let previous = previous.unwrap_or(0);
     let used = used.checked_add(previous).ok_or("scratch size overflow")?;
     if used > limit { return Err("export scratch budget already exceeded".into()); }
     let parent = path.parent().ok_or("scratch output has no parent")?;
-    let volume = allocation::AllocationUnit::for_directory(parent)?;
+    let volume = allocation::AllocationUnit::for_directory(parent).map_err(|error| format!("{step}: {error}"))?;
     let charge = workspace.reserve_in(key, 0, 1, volume)?;
     let file = if let Some(temporary) = temporary {
       if !temporary.is_absolute() || temporary.parent() != Some(parent) || temporary == path {
         return Err("temporary output is outside its admitted parent".into());
       }
-      let mut temporary = tempfile::TempPath::try_from_path(temporary).map_err(|error| error.to_string())?;
+      let mut temporary = tempfile::TempPath::try_from_path(temporary).map_err(|error| step_failed(step, &error))?;
       temporary.disable_cleanup(true);
       let mut options = std::fs::OpenOptions::new();
       options.read(true).write(true).create_new(true);
@@ -1708,14 +1773,14 @@ impl ScratchOutput {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
       }
-      let file = options.open(&temporary).map_err(|error| error.to_string())?;
+      let file = options.open(&temporary).map_err(|error| step_failed(step, &error))?;
       temporary.disable_cleanup(false);
       tempfile::NamedTempFile::from_parts(file, temporary)
     } else {
-      tempfile::Builder::new().prefix(".tmp").tempfile_in(parent).map_err(|error| error.to_string())?
+      tempfile::Builder::new().prefix(".tmp").tempfile_in(parent).map_err(|error| step_failed(step, &error))?
     };
     let transient = TransientEntry::own(file.path());
-    Ok(Self { owned: Some((file, charge)), target: path.to_path_buf(), used, limit, failed: false,
+    Ok(Self { owned: Some((file, charge)), target: path.to_path_buf(), used, limit, failed: false, step,
       previous_bytes: previous, previous_exists, workspace, workspace_key: key.to_string(), tally: None, _transient: transient })
   }
 
@@ -1777,7 +1842,7 @@ impl ScratchOutput {
     }
     let (file, charge) = self.owned.as_mut().expect("temporary output is owned until settlement");
     if let Err(error) = charge.grow(bytes.len() as u64) { self.failed = true; return Err(error); }
-    if let Err(error) = file.write_all(bytes) { self.failed = true; return Err(error.to_string()); }
+    if let Err(error) = file.write_all(bytes) { self.failed = true; return Err(step_failed(self.step, &error)); }
     self.used = next;
     Ok(())
   }
@@ -1785,7 +1850,7 @@ impl ScratchOutput {
   fn finish(mut self, exit_code: Option<i32>) -> Result<(), String> {
     if self.failed { return Err(self.abort("failed temporary output cannot be installed".into())); }
     if exit_code != Some(0) { return Err(self.abort("unsuccessful worker cannot install temporary output".into())); }
-    if let Err(error) = self.file().as_file().sync_all() { return Err(self.abort(error.to_string())); }
+    if let Err(error) = self.file().as_file().sync_all() { let failed = step_failed(self.step, &error); return Err(self.abort(failed)); }
     let (file, charge) = self.owned.take().expect("temporary output is owned until settlement");
     match file.persist(&self.target) {
       Ok(_) => {
@@ -1794,7 +1859,7 @@ impl ScratchOutput {
         Ok(())
       }
       Err(error) => {
-        let primary = error.error.to_string();
+        let primary = step_failed(self.step, &error.error);
         self.owned = Some((error.file, charge));
         Err(self.abort(primary))
       }
@@ -2393,13 +2458,14 @@ impl Supervisor {
     self.account_workspace(entries)?;
     let parent = path.parent().ok_or("initial export entry has no parent")?;
     if kind == InitialEntryKind::RenderScratch {
-      let arena = self.infrastructure.scratch_arena()?.canonicalize().map_err(|error| error.to_string())?;
-      if parent.canonicalize().map_err(|error| error.to_string())? != arena {
+      let arena = self.infrastructure.scratch_arena()?.canonicalize().map_err(own_files_unwritten)?;
+      if parent.canonicalize().map_err(own_files_unwritten)? != arena {
         return Err("initial render directory is outside its admitted arena".into());
       }
     }
-    let volume = allocation::AllocationUnit::for_directory(parent)?;
-    let admitted_path = parent.canonicalize().map_err(|error| error.to_string())?
+    let step = if kind == InitialEntryKind::Stage { FOLDER_UNUSABLE } else { OWN_FILES_UNWRITTEN };
+    let volume = allocation::AllocationUnit::for_directory(parent).map_err(|error| format!("{step}: {error}"))?;
+    let admitted_path = parent.canonicalize().map_err(|error| step_failed(step, &error))?
       .join(path.file_name().ok_or("initial export entry has no filename")?);
     let charge = self.workspace.reserve_in(&Self::workspace_key(&admitted_path), bytes, count, volume)?;
     let root = self.journal()?;
@@ -2435,6 +2501,7 @@ impl Supervisor {
     let file = match created {
       Ok(file) => file,
       Err(error) => {
+        let error = step_failed(step, &error);
         let rollback = match &previous {
           Some(previous) => persist_delivery(root, previous),
           None => remove_delivery_receipt(root, &planned.id),
@@ -2448,7 +2515,7 @@ impl Supervisor {
         return Err(format!("initial export entry creation failed without adopting the occupied path: {error}"));
       }
     };
-    if let Some(file) = file { file.sync_all().map_err(|error| error.to_string())?; }
+    if let Some(file) = file { file.sync_all().map_err(|error| step_failed(step, &error))?; }
     #[cfg(test)]
     if let Some(hook) = &self.initial_entry_hook { hook(kind, InitialEntryPoint::Created, &path)?; }
     let mut confirmed = planned;
@@ -2530,38 +2597,38 @@ impl Supervisor {
     let mut written_bytes = 0u64;
     for file in files {
       current.check_execution_clock(now_ms())?;
-      let mut output = std::fs::OpenOptions::new().write(true).create_new(true).open(owned.join(file.name)).map_err(|error| error.to_string())?;
-      output.write_all(file.content.as_bytes()).map_err(|error| error.to_string())?;
+      let mut output = std::fs::OpenOptions::new().write(true).create_new(true).open(owned.join(file.name)).map_err(own_files_unwritten)?;
+      output.write_all(file.content.as_bytes()).map_err(own_files_unwritten)?;
       written_bytes = written_bytes.checked_add(file.content.len() as u64).ok_or("render staging write size overflow")?;
-      output.sync_all().map_err(|error| error.to_string())?;
+      output.sync_all().map_err(own_files_unwritten)?;
     }
     if !fonts.is_empty() {
       let font_root = self.export_font_root.as_ref().ok_or("bundled render font root is unavailable")?;
-      std::fs::create_dir(owned.join("fonts")).map_err(|error| error.to_string())?;
+      std::fs::create_dir(owned.join("fonts")).map_err(own_files_unwritten)?;
       for font in fonts {
         current.check_execution_clock(now_ms())?;
         let source = font_root.join(&font);
-        let metadata = std::fs::symlink_metadata(&source).map_err(|error| error.to_string())?;
+        let metadata = std::fs::symlink_metadata(&source).map_err(own_files_unwritten)?;
         if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() > 32 * 1024 * 1024 {
           return Err("bundled render font is not a bounded regular file".into());
         }
-        let mut input = std::fs::File::open(source).map_err(|error| error.to_string())?;
-        let expected = input.metadata().map_err(|error| error.to_string())?.len();
+        let mut input = std::fs::File::open(source).map_err(own_files_unwritten)?;
+        let expected = input.metadata().map_err(own_files_unwritten)?.len();
         if expected > reserved_bytes.saturating_sub(written_bytes) { return Err("bundled font grew beyond its admitted workspace charge".into()); }
-        let mut output = std::fs::OpenOptions::new().write(true).create_new(true).open(owned.join("fonts").join(font)).map_err(|error| error.to_string())?;
+        let mut output = std::fs::OpenOptions::new().write(true).create_new(true).open(owned.join("fonts").join(font)).map_err(own_files_unwritten)?;
         let mut remaining = expected;
         let mut buffer = vec![0u8; 1024 * 1024];
         while remaining > 0 {
           current.check_execution_clock(now_ms())?;
           let take = remaining.min(buffer.len() as u64) as usize;
-          let count = input.read(&mut buffer[..take]).map_err(|error| error.to_string())?;
+          let count = input.read(&mut buffer[..take]).map_err(own_files_unwritten)?;
           if count == 0 { return Err("bundled font changed while staging".into()); }
-          output.write_all(&buffer[..count]).map_err(|error| error.to_string())?;
+          output.write_all(&buffer[..count]).map_err(own_files_unwritten)?;
           remaining -= count as u64;
         }
-        if input.read(&mut buffer[..1]).map_err(|error| error.to_string())? != 0 { return Err("bundled font grew while staging".into()); }
+        if input.read(&mut buffer[..1]).map_err(own_files_unwritten)? != 0 { return Err("bundled font grew while staging".into()); }
         written_bytes = written_bytes.checked_add(expected).ok_or("render font write size overflow")?;
-        output.sync_all().map_err(|error| error.to_string())?;
+        output.sync_all().map_err(own_files_unwritten)?;
       }
     }
     let mut ready = current.clone();
@@ -2569,7 +2636,7 @@ impl Supervisor {
     collect_render_dependencies(&owned, &mut staged)?;
     let identities = staged.into_iter().map(|path| {
       let relative = Path::new(&path).strip_prefix(&owned).map_err(|error| error.to_string())?.to_string_lossy().into_owned();
-      artifact_identity(Path::new(&path)).map(|identity| (relative, identity))
+      identity_during(Some(OWN_FILES_UNWRITTEN), Path::new(&path), &|| Ok(())).map(|identity| (relative, identity))
     }).collect::<Result<Vec<_>, _>>()?;
     ready.render_scratch.as_mut().ok_or("render scratch reservation disappeared")?.files = identities;
     ready.render_scratch.as_mut().ok_or("render scratch reservation disappeared")?.ready = true;
@@ -2586,12 +2653,12 @@ impl Supervisor {
     };
     let scratch = delivery.render_scratch.as_ref().ok_or("render command has no admitted scratch reservation")?;
     if !scratch.ready { return Err("render scratch staging has not completed".into()); }
-    let arena = self.infrastructure.scratch_arena()?.canonicalize().map_err(|error| error.to_string())?;
+    let arena = self.infrastructure.scratch_arena()?.canonicalize().map_err(own_files_unwritten)?;
     let directory = Path::new(&scratch.path);
-    let metadata = std::fs::symlink_metadata(directory).map_err(|error| error.to_string())?;
+    let metadata = std::fs::symlink_metadata(directory).map_err(own_files_unwritten)?;
     if !metadata.is_dir() || metadata.file_type().is_symlink() { return Err("admitted render scratch is not an owned regular directory".into()); }
-    let actual = directory.canonicalize().map_err(|error| error.to_string())?;
-    if actual.parent() != Some(arena.as_path()) || Path::new(cwd).canonicalize().map_err(|error| error.to_string())? != actual {
+    let actual = directory.canonicalize().map_err(own_files_unwritten)?;
+    if actual.parent() != Some(arena.as_path()) || Path::new(cwd).canonicalize().map_err(own_files_unwritten)? != actual {
       return Err("render command scratch differs from its native reservation".into());
     }
     for (relative, expected) in &scratch.files {
@@ -2600,10 +2667,10 @@ impl Supervisor {
         return Err("retained render staging manifest has an invalid relative path".into());
       }
       let path = actual.join(path);
-      if std::fs::metadata(&path).map_err(|error| error.to_string())?.len() != expected.size {
+      if std::fs::metadata(&path).map_err(own_files_unwritten)?.len() != expected.size {
         return Err("render staged input changed before worker admission".into());
       }
-      let identity = artifact_identity_checked(&path, &|| delivery.check_execution_clock(now_ms()))?;
+      let identity = identity_during(Some(OWN_FILES_UNWRITTEN), &path, &|| delivery.check_execution_clock(now_ms()))?;
       if identity.sha256 != expected.sha256 || identity.size != expected.size { return Err("render staged input changed before worker admission".into()); }
     }
     Ok(())
@@ -2636,8 +2703,8 @@ impl Supervisor {
     if !stage.is_absolute() || !dest.is_absolute() || stage == dest {
       return Err("export needs a distinct destination-volume staging sibling".into());
     }
-    let parent = dest.parent().ok_or("export destination has no parent")?.canonicalize().map_err(|error| error.to_string())?;
-    let stage_parent = stage.parent().ok_or("export stage has no parent")?.canonicalize().map_err(|error| error.to_string())?;
+    let parent = dest.parent().ok_or("export destination has no parent")?.canonicalize().map_err(|error| step_failed(FOLDER_UNUSABLE, &error))?;
+    let stage_parent = stage.parent().ok_or("export stage has no parent")?.canonicalize().map_err(|error| step_failed(FOLDER_UNUSABLE, &error))?;
     if stage_parent != parent { return Err("export needs a distinct destination-volume staging sibling".into()); }
     let stage_path = parent.join(stage.file_name().ok_or("export stage has no filename")?).to_string_lossy().into_owned();
     let dest_path = parent.join(dest.file_name().ok_or("export destination has no filename")?).to_string_lossy().into_owned();
@@ -2674,7 +2741,7 @@ impl Supervisor {
       }
       DeliverySource::Copy { path, media_ref } => {
         if media_ref.is_empty() || !Path::new(path).is_absolute() { return Err("copy export needs an imported source identity".into()); }
-        vec![(path.clone(), artifact_identity(Path::new(path))?)]
+        vec![(path.clone(), identity_during(Some(SOURCE_UNREADABLE), Path::new(path), &|| Ok(()))?)]
       }
     };
     let execution_queued_at_ms = Some(now_ms());
@@ -2683,7 +2750,8 @@ impl Supervisor {
       command_sha256: None, worker_identity: None, producer_complete: false, execution_queued_at_ms, execution_queued_ms: 0,
       render_scratch: None, copy_scratch: None, stage_ownership: Some(InitialEntryOwnership::Planned),
       admitted_launch: Some(self.launch_id.to_string()), replace, restart_of, restart_sources, supersedes, set_aside: None, decoded: None };
-    self.require_unleased_path(Path::new(&delivery.dest_path), deliveries.values().chain(std::iter::once(&delivery)), PathLeaseOperation::Mutation)?;
+    self.require_unleased_path(Path::new(&delivery.dest_path), deliveries.values().chain(std::iter::once(&delivery)),
+      PathLeaseOperation::ExportAdmission)?;
     let delivery = self.create_initial_entry(&mut deliveries, delivery, InitialEntryKind::Stage)?;
     let queued = if matches!(delivery.source, DeliverySource::Copy { .. }) { Some(self.retain_copy_job(&delivery, JobState::Queued)?) } else { None };
     drop(deliveries);
@@ -3043,7 +3111,7 @@ impl Supervisor {
     let canonical = self.infrastructure.authorize_path(path, operation)?;
     let target = key(&canonical);
     let destination_owner = match operation {
-      PathLeaseOperation::Mutation | PathLeaseOperation::RenderScratch(_) => None,
+      PathLeaseOperation::Mutation | PathLeaseOperation::ExportAdmission | PathLeaseOperation::RenderScratch(_) => None,
       PathLeaseOperation::ExportDestination(owner) => {
         if key(&dependency_path(Path::new(&owner.dest_path))?) != target {
           return Err("export destination operation does not match its admitted owner".into());
@@ -3058,7 +3126,10 @@ impl Supervisor {
     let superseded: &[String] = match operation { PathLeaseOperation::ExportDestination(owner) => &owner.supersedes, _ => &[] };
     let prefix = format!("{}/", target.trim_end_matches('/'));
     let target_file = if canonical.is_file() {
-      Some(same_file::Handle::from_path(&canonical).map_err(|error| error.to_string())?)
+      Some(same_file::Handle::from_path(&canonical).map_err(|error| match operation {
+        PathLeaseOperation::ExportAdmission | PathLeaseOperation::ExportDestination(_) => step_failed(DESTINATION_UNOPENED, &error),
+        _ => error.to_string(),
+      })?)
     } else { None };
     // An export set aside keeps its file's place. By name only: this runs at every file the app changes, and a network drive that is
     // gone answers only after seconds.
@@ -3287,7 +3358,7 @@ impl Supervisor {
           let expected = delivery.sources.first().ok_or("copy export has no source fingerprint")?;
           // The one hash of recovery that no other claim covers (a normal launch has nothing to recover and takes no claim at all).
           let _busy = self.busy();
-          let actual = artifact_identity(Path::new(path))?;
+          let actual = identity_during(Some(SOURCE_UNREADABLE), Path::new(path), &|| Ok(()))?;
           if actual.sha256 != expected.1.sha256 || actual.size != expected.1.size { return Err("copy source changed; recovery refused".into()); }
           let root = self.journal()?;
           {
@@ -3568,16 +3639,16 @@ impl Supervisor {
       let previous = match std::fs::metadata(path) {
         Ok(metadata) => Some(metadata.len()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error.to_string()),
+        Err(error) => return Err(step_failed(SAVE_FAILED, &error)),
       };
       if let Some(previous) = previous {
-        std::fs::remove_file(path).map_err(|error| error.to_string())?;
+        std::fs::remove_file(path).map_err(|error| step_failed(SAVE_FAILED, &error))?;
         self.workspace.release(&key, previous, 1);
       }
     }
     let previous = std::fs::metadata(&current.stage_path).map(|metadata| metadata.len()).unwrap_or(0);
     if previous > 0 {
-      std::fs::remove_file(&current.stage_path).map_err(|error| error.to_string())?;
+      std::fs::remove_file(&current.stage_path).map_err(|error| step_failed(SAVE_FAILED, &error))?;
       self.workspace.release(&key, previous, 1);
     }
     let mut prepared = current.clone();
@@ -3585,7 +3656,7 @@ impl Supervisor {
     match std::fs::symlink_metadata(&temporary) {
       Ok(_) => return Err("copy temporary namespace is already occupied".into()),
       Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-      Err(error) => return Err(error.to_string()),
+      Err(error) => return Err(step_failed(SAVE_FAILED, &error)),
     }
     prepared.copy_scratch = Some(temporary.to_string_lossy().into_owned());
     persist_delivery(root, &prepared)?;
@@ -3599,9 +3670,9 @@ impl Supervisor {
     let DeliverySource::Copy { path, .. } = &delivery.source else { return Err("copy source unavailable".into()) };
     let expected = delivery.sources.first().ok_or("copy source has no identity")?;
     let check = || delivery.check_execution_clock(now_ms());
-    let actual = artifact_identity_checked(Path::new(path), &check)?;
+    let actual = identity_during(Some(SOURCE_UNREADABLE), Path::new(path), &check)?;
     if actual.sha256 != expected.1.sha256 || actual.size != expected.1.size { return Err("copy source changed before execution".into()); }
-    let mut source = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut source = std::fs::File::open(path).map_err(|error| step_failed(SOURCE_UNREADABLE, &error))?;
     let mut destination = self.begin_copy_output(delivery, expected.1.size)?;
     let mut buffer = vec![0u8; 1024 * 1024];
     let copied = (|| -> Result<(), String> {
@@ -3610,7 +3681,7 @@ impl Supervisor {
         if self.deliveries.lock().map_err(|error| error.to_string())?.get(id).is_none_or(|entry| entry.state != "prepared") {
           return Err("copy export cancelled".into());
         }
-        let count = source.read(&mut buffer).map_err(|error| error.to_string())?;
+        let count = source.read(&mut buffer).map_err(|error| step_failed(SOURCE_UNREADABLE, &error))?;
         if count == 0 { return Ok(()) }
         destination.write(&buffer[..count])?;
       }
@@ -4142,7 +4213,7 @@ impl<R: Runtime> Spawner for ShellSpawner<R> {
     if let Some(cwd) = spec.cwd.as_deref().filter(|c| !c.is_empty()) {
       cmd = cmd.current_dir(cwd);
     }
-    let (mut rx, child) = cmd.spawn().map_err(|e| e.to_string())?;
+    let (mut rx, child) = cmd.spawn().map_err(|e| shell_error(&e))?;
     let pid = child.pid();
     crate::background::lower_if(background, pid, &spec.program);
     let child_key = (spec.id.clone(), pid);
@@ -9390,6 +9461,111 @@ mod export_delivery_tests {
     assert!(!Path::new(&delivery.dest_path).exists());
     assert_eq!(std::fs::read(&delivery.stage_path).unwrap(), b"tampered rendered bytes");
   }
+
+  // The system's words come in the PC's language and do not say which file they are about, so the page reads the person's reason from
+  // what stands in front of them: the step that failed, and the system with its own number (src/api/exportReason.ts `FAILED_STEPS`,
+  // held to the words here by src/api/exportReason.test.ts).
+  #[test]
+  fn a_refusal_of_the_system_opens_with_the_step_it_ended_and_the_systems_own_number() {
+    let system = std::env::consts::OS;
+    let full = std::io::Error::from_raw_os_error(if cfg!(windows) { 112 } else { 28 });
+    assert_eq!(step_failed(SAVE_FAILED, &full),
+      format!("the finished file could not be saved [{system} {}]: {full}", full.raw_os_error().unwrap()));
+    let early = std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "an early end");
+    assert_eq!(step_failed(SOURCE_UNREADABLE, &early), "a source file could not be read: an early end");
+
+    // A program's start that is refused has no step of its own in front, whoever starts it: the app or its shell plugin.
+    let blocked = || std::io::Error::from_raw_os_error(if cfg!(windows) { 4551 } else { 13 });
+    let said = format!("[{system} {}] {}", blocked().raw_os_error().unwrap(), blocked());
+    assert_eq!(system_error(&blocked()), said);
+    assert_eq!(shell_error(&tauri_plugin_shell::Error::Io(blocked())), said);
+    assert_eq!(system_error(&early), "an early end");
+    let unknown = tauri_plugin_shell::Error::UnknownProgramName("ffmpeg".into());
+    assert_eq!(shell_error(&unknown), unknown.to_string());
+  }
+
+  #[test]
+  fn every_file_an_export_needs_is_named_as_itself_when_the_system_refuses_it() {
+    fn refused_at<T: std::fmt::Debug>(step: &str, outcome: Result<T, String>) {
+      let refused = outcome.unwrap_err();
+      assert!(refused.starts_with(&format!("{step} [{} ", std::env::consts::OS)), "{refused}");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let jobs = owner(&dir.path().join("journal"));
+    let prepare = |id: &str, folder: &Path, source: DeliverySource| jobs.prepare_delivery(id.into(), "original-project".into(),
+      folder.join(format!("{id}.partial")).to_string_lossy().into(), folder.join(format!("{id}.mp4")).to_string_lossy().into(), source);
+    let song = dir.path().join("song.wav");
+    let copy = || DeliverySource::Copy { path: song.to_string_lossy().into(), media_ref: "media_song".into() };
+
+    refused_at(FOLDER_UNUSABLE, prepare("nowhere", &dir.path().join("no such folder"), DeliverySource::Render { paths: Vec::new() }));
+    refused_at(SOURCE_UNREADABLE, prepare("never-there", dir.path(), copy()));
+    std::fs::write(&song, b"a song").unwrap();
+    let admitted = prepare("gone-since", dir.path(), copy()).unwrap();
+    std::fs::remove_file(&song).unwrap();
+    refused_at(SOURCE_UNREADABLE, jobs.copy_delivery(&admitted.id));
+
+    let film = intent(&jobs, dir.path(), "vanished");
+    render_bytes(&jobs, &film, b"a film nobody finds again");
+    std::fs::remove_file(&film.stage_path).unwrap();
+    refused_at(STAGED_UNREADABLE, jobs.verify_delivery(&film.id));
+  }
+
+  // art-daddy/backlog#85: the film an export replaces is open in a player.
+  #[test]
+  fn a_film_open_in_another_program_stays_whole_and_the_export_can_still_take_its_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let jobs = owner(&dir.path().join("journal"));
+    // A file is replaced only where the person chose its name with Save As.
+    let delivery = jobs.prepare_delivery_replacing("played".into(), "original-project".into(),
+      dir.path().join("played.partial").to_string_lossy().into(), dir.path().join("played.mp4").to_string_lossy().into(),
+      DeliverySource::Render { paths: Vec::new() }, true).unwrap();
+    render_bytes(&jobs, &delivery, b"the new film");
+    jobs.verify_delivery(&delivery.id).unwrap();
+    std::fs::write(&delivery.dest_path, b"the old film").unwrap();
+    let player = CleanupBlocker::open(Path::new(&delivery.dest_path));
+    let refused = jobs.publish_delivery_replacing(&delivery.id, true).unwrap_err();
+    drop(player);
+    assert!(refused.starts_with(&format!("{SAVE_FAILED} [{} ", std::env::consts::OS)), "{refused}");
+    assert_eq!(std::fs::read(&delivery.dest_path).unwrap(), b"the old film");
+    jobs.publish_delivery_replacing(&delivery.id, true).unwrap();
+    assert_eq!(std::fs::read(&delivery.dest_path).unwrap(), b"the new film");
+  }
+
+  // art-daddy/artdaddy#312: a film held with no sharing cannot even be opened, before its render or at its save.
+  #[cfg(windows)]
+  #[test]
+  fn a_held_destination_is_named_as_the_step_that_failed_and_blocks_no_other_export() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let jobs = owner(&dir.path().join("journal"));
+    let hold = |path: &Path| std::fs::OpenOptions::new().read(true).share_mode(0).open(path).unwrap();
+    let prepare = |id: &str| jobs.prepare_delivery_replacing(id.into(), "original-project".into(),
+      dir.path().join(format!("{id}.partial")).to_string_lossy().into(), dir.path().join(format!("{id}.mp4")).to_string_lossy().into(),
+      DeliverySource::Render { paths: Vec::new() }, true);
+    let unopened = |refused: String| assert!(refused.starts_with(&format!("{DESTINATION_UNOPENED} [windows 32]: ")), "{refused}");
+
+    let old = dir.path().join("before.mp4");
+    std::fs::write(&old, b"the old film").unwrap();
+    let player = hold(&old);
+    unopened(prepare("before").unwrap_err());
+    drop(player);
+
+    let delivery = prepare("during").unwrap();
+    render_bytes(&jobs, &delivery, b"the new film");
+    jobs.verify_delivery(&delivery.id).unwrap();
+    std::fs::write(&delivery.dest_path, b"the old film").unwrap();
+    let player = hold(Path::new(&delivery.dest_path));
+    unopened(jobs.publish_delivery_replacing(&delivery.id, true).unwrap_err());
+    assert!(!jobs.fail_delivery(&delivery.id).unwrap(), "a film that could not be saved is kept");
+    // The held file is another export's: it says nothing about a film saved over another file.
+    std::fs::write(dir.path().join("other.mp4"), b"another old film").unwrap();
+    prepare("other").unwrap();
+    drop(player);
+    let saved = jobs.publish_delivery_replacing(&delivery.id, true).unwrap();
+    assert_eq!(std::fs::read(&saved.dest_path).unwrap(), b"the new film");
+    assert_eq!(std::fs::read(&delivery.dest_path).unwrap(), b"the old film");
+  }
+
   #[test]
   fn copied_library_bytes_recover_under_the_same_identity_boundary() {
     let dir = tempfile::tempdir().unwrap();
@@ -9902,13 +10078,38 @@ mod tests {
     assert!(measured.available_memory_bytes.unwrap() <= measured.total_memory_bytes.unwrap());
     assert!(measured.destination_free_bytes.is_some_and(|bytes| bytes > 0), "{measured:?}");
     assert_eq!(measured.scratch_free_bytes, measured.destination_free_bytes);
+    // Two folders of one drive say so, whether or not the folder is there yet.
+    assert!(measured.scratch_volume.is_some());
+    assert_eq!(measured.scratch_volume, measured.destination_volume);
     assert!(!destination.exists());
     assert!(!destination.parent().unwrap().exists());
     assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
     let unknown = export_resources(Path::new("relative-output.mp4"), None, &workspace);
     assert!(unknown.destination_free_bytes.is_none());
     assert!(unknown.scratch_free_bytes.is_none());
+    assert!(unknown.destination_volume.is_none());
     println!("native resource snapshot: {}", serde_json::to_string(&measured).unwrap());
+  }
+
+  // The finished file is written in the folder a person chose and moved over what stands there, so a file there that is a link to
+  // one on another drive does not take the export's room to that drive.
+  #[test]
+  fn the_room_for_the_finished_file_is_the_chosen_folders_also_when_the_file_there_is_a_link() {
+    let root = tempfile::tempdir().unwrap();
+    let (chosen, elsewhere) = (root.path().join("chosen"), root.path().join("elsewhere"));
+    for folder in [&chosen, &elsewhere] { std::fs::create_dir(folder).unwrap(); }
+    let (film, link) = (elsewhere.join("film.mp4"), chosen.join("film.mp4"));
+    std::fs::write(&film, b"an older film").unwrap();
+    assert_eq!(existing_resource_directory(delivery_folder(&link)), Some(chosen.canonicalize().unwrap()), "with no file there");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&film, &link).unwrap();
+    #[cfg(windows)]
+    if let Err(error) = std::os::windows::fs::symlink_file(&film, &link) {
+      assert_eq!(error.raw_os_error(), Some(1314), "only an account that may not make links goes without this: {error}");
+      return;
+    }
+    assert_eq!(existing_resource_directory(&link), Some(elsewhere.canonicalize().unwrap()), "the link leads to the other folder");
+    assert_eq!(existing_resource_directory(delivery_folder(&link)), Some(chosen.canonicalize().unwrap()));
   }
 
   #[test]
@@ -10225,6 +10426,39 @@ mod tests {
     assert!(a.stderr_tail.ends_with("the last line"));
     let total = 36 + 10 * 20_000 + 13;
     assert_eq!(a.stderr_head.len() + a.stderr_elided as usize + a.stderr_tail.len(), total);
+  }
+
+  // The page takes the supervisor's account of a failure for its own only where a line starts (src/api/exportReason.ts `causeAt`),
+  // because a file's name can hold the same words. A worker's last words can end in the middle of a line, also where the kept head
+  // is just full.
+  #[test]
+  fn the_supervisors_own_account_starts_a_line_whatever_the_worker_said_last() {
+    let account = "native render failed: exit 1; stderr: Invalid data found when processing input\n";
+    let (s, fake) = sup();
+    for (at, said) in ["", "a whole line\n", "an unfinished line", &"x".repeat(HEAD_BYTES - 1), &"x".repeat(HEAD_BYTES),
+      &"x".repeat(HEAD_BYTES + 1)].into_iter().enumerate() {
+      let id = format!("job{at}");
+      s.submit(JobSpec { lane: id.clone(), ..spec(&id) }).unwrap();
+      fake.emit(&id, ProcEvent::Stderr(said.into()));
+      fake.emit(&id, ProcEvent::Stderr(account.into()));
+      let ended = state(&s, &id);
+      let text = kept_text(&ended.stderr_head, ended.stderr_elided, &ended.stderr_tail);
+      let line_end = if said.is_empty() || said.ends_with('\n') { "" } else { "\n" };
+      assert!(text == format!("{said}{line_end}{account}"), "after {} bytes: {:?}", said.len(), text.get(said.len()..));
+      assert_eq!(cause_in(&text), Some(account), "after {} bytes", said.len());
+    }
+  }
+
+  #[test]
+  fn a_file_named_like_the_supervisors_account_is_no_account_of_a_failure() {
+    let named = "[in#0 @ 0x14f] Error opening input: No such file or directory\n\
+      Error opening input file /Users/mia/native render failed: no space left on device.mp4.\n";
+    assert_eq!(cause_in(named), None);
+    for account in ["native render failed: exit 1\n", "native streaming render failed: exit 1\n"] {
+      let failed = format!("{account}{named}");
+      assert_eq!(cause_in(&failed), Some(failed.as_str()));
+      assert_eq!(cause_in(&format!("{named}{account}")), Some(account));
+    }
   }
 
   #[test]
@@ -10798,8 +11032,9 @@ mod tests {
         let folder = jobs.stage_render_scratch(id, vec![RenderScratchFile { name: "filter.ffgraph".into(), content: "null".into() }], vec![]).unwrap();
         // Not staged, but there at admission, which fingerprints it like the rest: the export's last check reads it again.
         std::fs::write(Path::new(&folder).join("beside.txt"), "beside").unwrap();
-        let mut commands = vec![vec!["-f".to_string(), "mp4".into(), delivery.stage_path]];
-        if part { commands.insert(0, vec!["-f".into(), "nut".into(), "part-0.nut".into()]); }
+        // No "-f mp4" here: FILM is not an MP4, and a finished MP4 is checked before it is saved (finished.rs).
+        let mut commands = vec![vec![delivery.stage_path]];
+        if part { commands.insert(0, vec!["-f".to_string(), "nut".into(), "part-0.nut".into()]); }
         JobSpec { id: id.into(), lane: EXPORT_LANE.into(), program: "ffmpeg".into(), args: commands.remove(0), steps: commands,
           cwd: Some(folder), meta: serde_json::json!({ "kind": "export" }) }
       });

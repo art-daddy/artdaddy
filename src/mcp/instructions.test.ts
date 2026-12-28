@@ -76,6 +76,7 @@ describe("the export rules an MCP agent is handed", () => {
     /Pass `mode` when the person says which \('quality' for a final export, 'fast' for a quick one, a draft or a preview\); otherwise leave it and `advanced` out, and the app picks as its Export window opens, or replies 'choose' when Quality would take 5 minutes or more: then ask the person once, with both sizes and times, never when they already said/,
     /Set `advanced` only when the person names a value, and never set either to speed an export up; when an export starts, say in one line which mode it uses and its size/,
     /On a failure, say in plain words what happened and offer to try again as it was, only on their yes/,
+    /Do not offer that when its `failure` says trying again will not help: pass on what it says to do instead/,
   ];
 
   it("reach the agent with the shared prompt and without it", async () => {
