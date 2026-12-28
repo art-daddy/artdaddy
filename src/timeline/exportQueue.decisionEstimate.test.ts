@@ -5,9 +5,8 @@
 // 1080p project on the chip. The rule before guesses it from its size, under the twenty minutes; this PC's pace says more. Played through the
 // app's own queue on a fake clock (src/test/exportRunKit.ts). Only the Export menu, whose dialog has just shown the time, is not asked about a
 // long export (exportQuestions.ts `planQuestions`): an MCP export is asked what this chat one is, and its caller is told that it waits on the
-// person. A long-export question also needs the time shown to say so, and says that time (art-daddy/artdaddy#255, F1; exportQueue.ts
-// `measurePreflight`), called sure by the one rule the dialog, the card and the assistant follow (exportOptions.ts `sureOfKind`; #303 round 2
-// of the review, S2).
+// person. Where the rule before does raise a question, the time the question says is the one it was raised on, the decision estimate, and it
+// is called sure by the one rule the dialog, the card and the assistant follow (exportOptions.ts `sureOfKind`; round 2 of the review, S2).
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { __setHeldOffByBuild } from "../api/exportFlags";
@@ -124,8 +123,8 @@ const ofItsKind = (seconds: number): ExportCalibration => ({
 
 describe("the time the question before an export says (review of art-daddy/artdaddy#303, round 2, S2)", () => {
   it.each<[string, number[], number, number, string]>([
-    // One export of its kind took 50 minutes: the rule before says that, past the twenty minutes. The time a person reads is a rough guess
-    // held within three times the guess from the size, 1,341 s, past them too, so the export is asked about.
+    // One export of its kind took 50 minutes: the rule before says that, past the twenty minutes, so the export is asked about. The time a
+    // person reads elsewhere is a rough guess held within three times the guess from the size: 1,341 s.
     [
       "one export of its kind",
       [3000],
@@ -133,7 +132,7 @@ describe("the time the question before an export says (review of art-daddy/artda
       FEW_EXPORTS_REACH * DECISION,
       "a rough guess from earlier exports on this PC: too few like it to be sure",
     ],
-    // Three of its kind: the rule before says the slowest of them; the time a person reads is their upper middle, and sure.
+    // Three of its kind: the rule before says the slowest of them; the time a person reads elsewhere is their upper middle, and sure.
     [
       "three exports of its kind",
       [1800, 1900, 4000],
@@ -142,7 +141,7 @@ describe("the time the question before an export says (review of art-daddy/artda
       "from earlier exports on this PC",
     ],
   ])(
-    "says the time a person reads elsewhere, and calls it sure only from three exports of its kind: %s",
+    "says the time it was raised on, the rule before's, and calls it sure only from three exports of its kind: %s",
     async (label, taken, decision, shown, said) => {
       // Also what makes the test above worth its silence: this export, asked for in the chat, is asked about a long time.
       expect(decision).toBeGreaterThanOrEqual(LONG_EXPORT_SECONDS);
@@ -160,8 +159,10 @@ describe("the time the question before an export says (review of art-daddy/artda
         meta: { duration_s: 600, calibration: ON_CHIP },
       });
       expect(asked, label).toHaveLength(1);
-      expect(asked[0], label).toContain(`Estimated time: ${describeExportTime(shown)} (${said})`);
-      expect(asked[0], label).not.toContain(describeExportTime(decision));
+      expect(asked[0], label).toContain(
+        `Estimated time: ${describeExportTime(decision)} (${said})`,
+      );
+      expect(asked[0], label).not.toContain(describeExportTime(shown));
       expect(
         listExportRecords().find((record) => record.job_id === run.id),
         label,

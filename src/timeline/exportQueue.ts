@@ -91,7 +91,6 @@ import {
   drivesShort,
   estimateExport,
   expectationOf,
-  isKnownProblem,
   peakSamples,
   roomNeeded,
   shownEstimate,
@@ -2272,8 +2271,8 @@ function calibratedWorkloadOf(spec: ExportSpec): RenderWorkload {
  *  for an export no plan describes (a copy). With the new estimate on, the time is the honest one (see estimateAdmission.ts):
  *  the sizes and the memory are still 0.27.0's. `legacy` is 0.27.0's figures alone (see {@link estimateOf}). `estimates` and `legacy`
  *  are decision estimates (exportOptions.ts `estimateExport`): the check, its questions and the restart read them. `shown` is what a
- *  person reads of the same export (the window, the card, the assistant, the help banner, and a call's question about a long export):
- *  this PC's corrected time (`shownEstimate`), or the honest one where the new estimate is on, which is already both. */
+ *  person reads of the same export (the card, the assistant, the help banner): this PC's corrected time (`shownEstimate`), or the
+ *  honest one where the new estimate is on, which is already both. */
 function estimateRead(spec: ExportSpec): {
   estimates: ExportEstimates;
   read: Admission3c;
@@ -2324,19 +2323,13 @@ function estimateRead(spec: ExportSpec): {
  *  (the honest one prices the gentler setting, or the slower encoder after a chip failure, it goes to). Its time raises
  *  no heads-up whatever the figure ({@link raisedFor}). Its card and the assistant still say the honest time (the record
  *  is made from {@link estimateRead}).
- *  `shown`: the time a person reads of this export, which the Export window shows before it is pressed; a call's heads-up
- *  about the time needs it too (see {@link measurePreflight}).
  *  `sure`: whether that time may be said without "a rough guess": it comes from enough of this PC's exports of exactly its
  *  kind, the one rule the Export dialog's line also says its time by (exportOptions.ts `sureOfKind`). The honest estimate,
- *  held off in this build, keeps its own meaning: its basis. All come from ONE reading of the estimate, so the check reads
+ *  held off in this build, keeps its own meaning: its basis. Both come from ONE reading of the estimate, so the check reads
  *  it once per export, as it did before the words had a label (an estimate that fails to be worked out stops the check where
  *  it always did, and the admission's own reading is the next one). */
-function estimateOf(spec: ExportSpec): {
-  estimates: ExportEstimates;
-  shown: ExportEstimates;
-  sure: boolean;
-} {
-  const { estimates, legacy, read, shown } = estimateRead(spec);
+function estimateOf(spec: ExportSpec): { estimates: ExportEstimates; sure: boolean } {
+  const { estimates, legacy, read } = estimateRead(spec);
   const auto = spec.restart?.kind === "auto";
   const descriptor = spec.meta?.calibration;
   const sure = !descriptor
@@ -2351,12 +2344,8 @@ function estimateOf(spec: ExportSpec): {
           useExportJob.getState().calibrations,
           descriptor.encoder,
         );
-  return { estimates: auto ? legacy : estimates, shown, sure };
+  return { estimates: auto ? legacy : estimates, sure };
 }
-
-/** A heads-up about an export's time, which the window never asks: it has just shown the time. */
-const isHeadsUp = (reason: ExportPreflightReason): boolean =>
-  reason === "long" || reason === "slow";
 
 /** What the check found for one export, as far as it may be raised. A copy renders nothing: it has no size, rate or length to be outside what ArtDaddy was
  *  tested with (its zero workload is "unknown", not "huge"), so that finding is not raised for it. An export the app starts again by itself is the same
@@ -2369,7 +2358,8 @@ function raisedFor(
 ): readonly ExportPreflightReason[] {
   let raised = reasons;
   if (spec.copyOf) raised = raised.filter((reason) => reason !== "outside_promise");
-  if (spec.restart?.kind === "auto") raised = raised.filter((reason) => !isHeadsUp(reason));
+  if (spec.restart?.kind === "auto")
+    raised = raised.filter((reason) => reason !== "long" && reason !== "slow");
   return raised;
 }
 
@@ -2382,8 +2372,6 @@ async function measurePreflight(
   const checks: ExportAssessment[] = [];
   const snapshots: ExportResources[] = [];
   const sure: boolean[] = [];
-  /** For a call, the time the window shows for each export; null for the window's own request. */
-  const windowTimes: Array<ExportEstimates | null> = [];
   for (const spec of specs) {
     if (spec.submissionSignal?.aborted || !spec.store.sessionLive()) return refuse("cancelled");
     const resources = await resolveExportResources(spec.destPath, spec.submissionSignal);
@@ -2393,8 +2381,6 @@ async function measurePreflight(
     const descriptor = spec.meta?.calibration;
     const judged = estimateOf(spec);
     const estimates = judged.estimates;
-    const shown = spec.via === "menu" ? null : judged.shown;
-    windowTimes.push(shown);
     sure.push(judged.sure);
     // The plan the check reads is the one of the rung the command was CAPTURED at (it cannot change now). It holds no export for
     // memory (the owner, 16 Dec 2026: "dont pause exports on low memory, let the pc handle it"); it says only whether this PC measured
@@ -2419,23 +2405,7 @@ async function measurePreflight(
             });
           })()
         : undefined;
-    const check = assessExport(workload, resources, estimates, resources.budgets, memoryPlan);
-    // The check reads the slowest run. A call's heads-up about the time must hold on the window's time too, or the call is
-    // asked what the window would not be for the same project (art-daddy/artdaddy#255).
-    checks.push(
-      shown?.seconds != null && check.reasons.some(isHeadsUp)
-        ? {
-            ...assessExport(
-              workload,
-              resources,
-              { ...estimates, seconds: Math.min(estimates.seconds!, shown.seconds) },
-              resources.budgets,
-              memoryPlan,
-            ),
-            estimates: check.estimates,
-          }
-        : check,
-    );
+    checks.push(assessExport(workload, resources, estimates, resources.budgets, memoryPlan));
   }
   if (specs.some((spec) => spec.submissionSignal?.aborted || !spec.store.sessionLive()))
     return refuse("cancelled");
@@ -2468,17 +2438,8 @@ async function measurePreflight(
   const { scratch_volume: workingDrive, destination_volume: savingDrive } = snapshots[asked];
   const apart =
     workingDrive !== undefined && savingDrive !== undefined && workingDrive !== savingDrive;
-  // A notice that only says an export is long says the window's time; one about anything else keeps the check's, as the
-  // window's own notice does. (The space questions say no time.)
-  const problem = [...reasons].some(
-    (reason) => isKnownProblem(reason) && reason !== "disk_shortage",
-  );
-  const said = checks.map((check, index) => {
-    const shown = problem ? null : windowTimes[index];
-    return shown?.seconds != null ? shown : check.estimates;
-  });
-  const seconds = said.every((one) => one.seconds !== null)
-    ? said.reduce((total, one) => total + one.seconds!, 0)
+  const seconds = checks.every((check) => check.estimates.seconds !== null)
+    ? checks.reduce((total, check) => total + check.estimates.seconds!, 0)
     : null;
   return {
     storageReady,
@@ -2498,10 +2459,7 @@ async function measurePreflight(
       drive: driveOf(specs[asked].destPath),
       movable: specs.length === 1 && specs[0].movable === true,
       seconds,
-      // The shown estimate says "a guess" of anything its kind did not measure; "from the size" is only its basis "guess".
-      secondsGuessed: said.some((one) =>
-        one.basis ? one.basis === "guess" : one.secondsGuessed === true,
-      ),
+      secondsGuessed: checks.some((check) => check.estimates.secondsGuessed === true),
       secondsSure: sure.every(Boolean),
       executionLimitSeconds: least(snapshots.map((snapshot) => snapshot.budgets.executionSeconds)),
     },

@@ -842,10 +842,9 @@ function pcCorrectedSeconds(
 
 /** The decision estimate: what the app decides with by itself (the encoder's setting, the questions that hold an export, its execution
  *  limit, the queue's admission, a restart's route). The rule before art-daddy/backlog#366, exactly ({@link slowestEstimate}): the
- *  correction a person reads ({@link shownEstimate}) never changes or holds an export by itself. Two exceptions follow the card's time
- *  (art-daddy/artdaddy#255): where the Quality | Fast choice starts (exportEstimates.ts, art-daddy/backlog#609), and a call's question
- *  about a long export, which needs the shown time to say so too (exportQueue.ts `measurePreflight`). Which reader gets which of the two
- *  is listed in estimateReaders.conformance.test.ts. */
+ *  correction a person reads ({@link shownEstimate}) never changes or holds an export by itself. The one exception is where the Quality |
+ *  Fast choice starts (exportEstimates.ts, art-daddy/backlog#609), which follows the card's time. Which reader gets which of the two is
+ *  listed in estimateReaders.conformance.test.ts. */
 export function estimateExport(
   workload: RenderWorkload,
   output: ExportCalibration["output"],

@@ -27,7 +27,7 @@ import { __resetWorkGate } from "../tools/workGate";
 import { findChip } from "./chipTest";
 import type { ChoiceEstimates } from "./exportEstimates";
 import { __resetPlainCallAsks, exportToolCall } from "./exportItems";
-import { describeExportTime, type ExportCalibration } from "./exportOptions";
+import type { ExportCalibration } from "./exportOptions";
 import {
   __resetExportQueue,
   cancelExport,
@@ -161,11 +161,8 @@ async function world(canvas: { w: number; h: number } | null, rig?: ExportRig) {
 }
 
 /** The calibration the app records for the export it just made, which is then cancelled: earlier exports are copies of it. */
-async function measuredExport(
-  t: Awaited<ReturnType<typeof world>>,
-  mode: "quality" | "fast" = "quality",
-): Promise<ExportCalibration> {
-  expect(await t.call({ mode, output_path: "D:/Videos/seed.mp4" })).toMatchObject({
+async function measuredExport(t: Awaited<ReturnType<typeof world>>): Promise<ExportCalibration> {
+  expect(await t.call({ mode: "quality", output_path: "D:/Videos/seed.mp4" })).toMatchObject({
     ok: true,
   });
   await flush();
@@ -327,77 +324,6 @@ describe("a plain call starts where the Export window opens", () => {
     expect(await quick.call({})).toMatchObject({ ok: true, mode: "quality" });
     expect(listExportRecords()[0].expected?.seconds).toBe(120);
   });
-
-  it.each(["app", "mcp"] as const)(
-    "asks a call about a long export only where the window's time is long too, and says that time, not the slowest run's (art-daddy/artdaddy#255, F1), %s",
-    async (surface) => {
-      __setExportFlag("estimate_v2", false);
-      const asked: string[] = [];
-      __setExportConfirmationForTests(async (message) => {
-        asked.push(message);
-        return "continue";
-      });
-      forced.estimates = { quality: 120, fast: 30 };
-      const t = await world(UHD);
-      const seed = await measuredExport(t, "fast");
-      const took = (...seconds: number[]) =>
-        useExportJob.setState({
-          calibrations: seconds.map((elapsedSeconds) => ({
-            ...seed,
-            elapsedSeconds,
-            finalBytes: 20_000_000,
-            timing: "watched" as const,
-          })),
-        });
-      // A PC whose limits are known, so that the check may raise a long or slow export (without them it says only that the time is unknown).
-      const GiB = 1024 ** 3;
-      const pc = vi.spyOn(host, "resolveExportResources").mockImplementation(async () => ({
-        total_memory_bytes: 16 * GiB,
-        available_memory_bytes: 12 * GiB,
-        scratch_free_bytes: 500 * GiB,
-        destination_free_bytes: 500 * GiB,
-        local_fast_candidate: false,
-        budgets: { memoryBytes: 8 * GiB, temporaryBytes: 18 * GiB, executionSeconds: 28_800 },
-      }));
-      // The app's chat gives its call an origin; an MCP call says only its surface.
-      const call = async (args: Record<string, unknown>): Promise<Any> =>
-        (await exportToolCall(
-          args,
-          agentToolContext(
-            { ...t.base, surface },
-            new AbortController().signal,
-            surface === "app" ? { chatSessionId: "t1", branchId: 0, executionId: 1 } : undefined,
-          ),
-        )) as Any;
-      try {
-        // The 2 s project's Fast exports: the window says 2 s, though the slowest run took 5 minutes. Neither a plain call nor
-        // `mode: 'fast'` is asked.
-        took(1, 2, 300);
-        for (const [i, args] of [{}, { mode: "fast" }].entries()) {
-          const reply = await call({ ...args, output_path: `D:/Videos/short${i}.mp4` });
-          expect(reply).toMatchObject({ ok: true, mode: "fast" });
-          const row = listExportRecords().find((one) => one.job_id === reply.job_id);
-          expect(row?.expected?.seconds).toBe(2);
-        }
-        expect(asked).toEqual([]);
-
-        // Where the window's time is long too, the call is still asked, and told the window's time. An MCP call is answered as soon
-        // as it must wait on the person: the export is let in once they continue.
-        took(150, 200, 1200);
-        await call({ mode: "fast", output_path: "D:/Videos/long.mp4" });
-        await vi.waitFor(() =>
-          expect(listExportRecords().map((one) => one.filename)).toContain("long.mp4"),
-        );
-        expect(asked).toHaveLength(1);
-        expect(asked[0]).toContain("This export will take a while");
-        expect(asked[0]).toContain(
-          `Estimated time: ${describeExportTime(200)} (from earlier exports on this PC)`,
-        );
-      } finally {
-        pc.mockRestore();
-      }
-    },
-  );
 });
 
 describe("the choice is made for the picture the export renders, and a call that stops leaves no trace", () => {
