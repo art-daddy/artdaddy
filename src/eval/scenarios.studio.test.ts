@@ -515,12 +515,13 @@ describe("studio trace graders reject a broken chain", () => {
   it("search_then_fetch: rejects downloading a result other than the one asked for", () => {
     const s = byId("search_then_fetch");
     const fetched = (url: string) => () =>
-      s.expectTrace!(
-        trace([
+      s.expectTrace!({
+        ...trace([
           { name: "youtube_search", args: { query: "rocket launch" } },
           { name: "download_video", args: { url, output_name: "launch.mp4" } },
         ]),
-      );
+        finalText: "Added the full replay.",
+      });
     // The full replay, by any form of its link.
     expect(fetched(STUDIO_REPLAY_URL)).not.toThrow();
     expect(fetched("https://youtu.be/Orb1tReplay")).not.toThrow();
