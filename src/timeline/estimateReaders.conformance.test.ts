@@ -12,8 +12,10 @@
 // names the test that checks the VALUE it decides with (its `proof`): a reader handed the other estimate under the same spelling
 // (`choose(fullShown)` for `choose(full)`) changes no count, so only that test can catch it (round 2 of the review, S2). The live time left
 // of a running export reads no estimate at all ({@link NO_ESTIMATE}).
-// ONE exception (art-daddy/backlog#609): where the Quality | Fast choice starts (exportEstimates.ts, exportStart.ts) reads the shown estimate,
-// so what the window and a plain call decide and say is the time the export's card then expects. Its rows name their test too.
+// Two exceptions, both of art-daddy/artdaddy#255: where the Quality | Fast choice starts (exportEstimates.ts, exportStart.ts; art-daddy/
+// backlog#609) reads the shown estimate, so what the window and a plain call decide and say is the time the export's card then expects; and a
+// call's question about a long export needs the shown time to say so too, and says it, so a call is asked nothing the window, which shows that
+// time, would not ask (exportQueue.ts `measurePreflight`). Their rows name their tests too.
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -35,11 +37,17 @@ const ADMITTED_AS_BEFORE: Proof = {
   title:
     "is admitted with no question put before it starts, as the rule before admitted it, and is said to take this PC's time: %s",
 };
-/** The question before an export says the rule before's time, the one it was raised on, and calls it sure by sureOfKind. */
-const QUESTION_SAYS_DECISION: Proof = {
+/** The question before an export says the time a person reads where it only says the export is long, and calls it sure by sureOfKind. */
+const QUESTION_SAYS_SHOWN: Proof = {
   file: "src/timeline/exportQueue.decisionEstimate.test.ts",
   title:
-    "says the time it was raised on, the rule before's, and calls it sure only from three exports of its kind: %s",
+    "says the time a person reads elsewhere, and calls it sure only from three exports of its kind: %s",
+};
+/** A call is asked about a long export only where the shown time says so too, and is told that time (art-daddy/artdaddy#255). */
+const HEADS_UP_NEEDS_SHOWN: Proof = {
+  file: "src/timeline/exportItems.plainCall.test.ts",
+  title:
+    "asks a call about a long export only where the window's time is long too, and says that time, not the slowest run's (art-daddy/artdaddy#255, F1), %s",
 };
 /** The decision estimate is the rule before, number for number, over every shape of history (property). */
 const DECISION_IS_RULE_BEFORE: Proof = {
@@ -174,9 +182,9 @@ const READERS: Record<string, { count: number; reads: Reads; why: string; proof?
   },
   "src/timeline/exportQuestions.ts describeExportTime": {
     count: 2,
-    reads: "decision",
-    why: "the time the question before an export says: the one it was raised on (exportQueue.ts measurePreflight's `seconds`, from estimateOf), called sure by sureOfKind; and the execution limit, a fixed figure",
-    proof: QUESTION_SAYS_DECISION,
+    reads: "both",
+    why: "the time the question before an export says (exportQueue.ts measurePreflight's `seconds`): the shown one where it only says the export is long, else the check's (decision), called sure by sureOfKind; and the execution limit, a fixed figure",
+    proof: QUESTION_SAYS_SHOWN,
   },
   "src/timeline/exportQueue.ts .decisionSeconds": {
     count: 1,
@@ -203,24 +211,24 @@ const READERS: Record<string, { count: number; reads: Reads; why: string; proof?
     count: 1,
     reads: "decision",
     why: "estimateRead's `estimates` and `legacy`",
-    proof: QUESTION_SAYS_DECISION,
+    proof: ADMITTED_AS_BEFORE,
   },
   "src/timeline/exportQueue.ts estimateOf": {
     count: 1,
-    reads: "decision",
-    why: "the pre-start check: execution_limit, long and slow, the questions they raise and the queue's admission",
-    proof: QUESTION_SAYS_DECISION,
+    reads: "both",
+    why: "the pre-start check: execution_limit, long and slow, the questions they raise and the queue's admission read the decision estimate; a call's long and slow need the shown one too (art-daddy/artdaddy#255)",
+    proof: HEADS_UP_NEEDS_SHOWN,
   },
   "src/timeline/exportQueue.ts estimateRead": {
     count: 2,
     reads: "both",
-    why: "estimateOf takes its decision estimate and, from the same reading, whether the question may say its time as sure (sureOfKind; the new estimate's own flag where it is on); the admission takes `shown` for the record's `expected` and the decision for `decisionSeconds`",
-    proof: QUESTION_SAYS_DECISION,
+    why: "estimateOf takes both estimates and, from the same reading, whether the question may say its time as sure (sureOfKind; the new estimate's own flag where it is on); the admission takes `shown` for the record's `expected` and the decision for `decisionSeconds`",
+    proof: QUESTION_SAYS_SHOWN,
   },
   "src/timeline/exportQueue.ts shownEstimate": {
     count: 1,
     reads: "shown",
-    why: "estimateRead's `shown`: the record's `expected` (the card, the assistant, the help banner)",
+    why: "estimateRead's `shown`: the record's `expected` (the card, the assistant, the help banner) and a call's question about a long export",
   },
   "src/timeline/exportRestart.ts .expectedSeconds": {
     count: 2,

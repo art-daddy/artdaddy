@@ -396,24 +396,25 @@ describe("required export preflight", () => {
 
     it("lets a measurement beat the guess, in both directions", async () => {
       // A small output, so storage is not what is being asked about.
-      // 10 s of video took 10 s, on three exports like it: an hour of it is an hour, so it asks, as a measurement.
+      // 10 s of video took 10 s, on three exports like it: an hour of it is long, so it asks, as a measurement. It says the time
+      // the Export window says for it (this PC's pace over the export's size), not the slowest run's hour (art-daddy/artdaddy#255).
       const slow = await submitAsked({
         duration: 3600,
         history: { elapsedSeconds: 10, finalBytes: 1 },
         times: FEW_EXPORTS,
       });
       expect(slow.shown?.warning).toBe(false);
-      expect(slow.shown?.message).toContain("Estimated time: about 1 h (from earlier exports");
+      expect(slow.shown?.message).toContain("Estimated time: about 38 min (from earlier exports");
       expect(slow.shown?.message).not.toContain("rough guess");
-      // On one export like it the app decides the same (it asks, about the same hour), and says the hour is a rough guess: one is too few
-      // to be sure (art-daddy/backlog#366).
+      // On one export like it the app decides the same (it asks, about the same time), and says the time is a rough guess: one is too
+      // few to be sure (art-daddy/backlog#366).
       const once = await submitAsked({
         duration: 3600,
         history: { elapsedSeconds: 10, finalBytes: 1 },
       });
       expect(once.shown?.warning).toBe(false);
       expect(once.shown?.message).toContain(
-        "Estimated time: about 1 h (a rough guess from earlier exports on this PC: too few like it to be sure)",
+        "Estimated time: about 38 min (a rough guess from earlier exports on this PC: too few like it to be sure)",
       );
       // 10 s of video took 1 s: the same hour is six minutes, and the guess no longer asks.
       const quick = await submitAsked({
