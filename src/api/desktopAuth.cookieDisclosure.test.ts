@@ -42,13 +42,14 @@ const analytics = (website: "the website" | "this website"): string =>
   ].join(" ");
 /** The paragraph on signing in that follows that one, every word of it. */
 const SIGNING_IN = [
-  "Signing in does use cookies. A page on artdaddy.app where you sign in, such as the one the app opens in your",
-  "browser, sets them as soon as it opens, even if you do not go on to sign in. Some are set by Clerk, our sign-in",
-  "provider: they keep that browser signed in and let Clerk check that the sign-in is still valid; the longest of",
-  "them are set to last ten years, though your browser may end them sooner. The others are set by Cloudflare, which",
-  "Clerk uses to protect its sign-in service from automated traffic and from too many requests; they end after 30",
-  "minutes without use, or when you close the browser. These cookies are needed to sign you in and to keep signing",
-  "in secure, and none of them is used for analytics or advertising.",
+  "Signing in does use cookies. The sign-in page the app opens in your browser, and your account page, set them as",
+  "soon as they open, even if you do not go on to sign in; the pricing page sets them only once it loads Clerk, as",
+  "described below. Some are set by Clerk, our sign-in provider: they keep that browser signed in and let Clerk",
+  "check that the sign-in is still valid; the longest of them are set to last ten years, though your browser may end",
+  "them sooner. The others are set by Cloudflare, which Clerk uses to protect its sign-in service from automated",
+  "traffic and from too many requests; they end after 30 minutes without use, or when you close the browser. These",
+  "cookies are needed to sign you in and to keep signing in secure, and none of them is used for analytics or",
+  "advertising.",
 ].join(" ");
 /** What the table of who processes your data says Clerk handles, and what it adds for Cloudflare. */
 const CLERK_HANDLES = [
