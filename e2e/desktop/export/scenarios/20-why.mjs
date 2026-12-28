@@ -125,6 +125,103 @@ async function clearCard(d) {
 const short = (list) => JSON.stringify(list);
 const mp4s = (dir) => (existsSync(dir) ? readdirSync(dir).filter((n) => /\.mp4$/i.test(n)) : []);
 
+/** What the face of a failure must never show: an encoder's log, an OS error, a path, an error code, internal words. */
+const isRaw = (text) =>
+  /os error|windows \d+|access is denied|occupied path|adopting|ffmpeg|stderr|exit code|errno/i.test(
+    text,
+  ) || /\\\\\?\\|[A-Z]:\\|\bE[A-Z]{3,}\b|\bat [\w.]+ \(|Error:/.test(text);
+
+const libraryText = (project) => {
+  try {
+    return readFileSync(path.join(project.dir, "internals", "library.json"), "utf8");
+  } catch {
+    return "";
+  }
+};
+
+/** A path for comparing: forward slashes, no `\\?\` prefix (a later look files the canonical form), any case. */
+const samePath = (p) =>
+  String(p)
+    .replaceAll("\\", "/")
+    .replace(/^\/\/\?\//, "")
+    .toLowerCase();
+
+/** The library's entries naming `file` (by its full path). */
+function libraryEntries(project, file) {
+  const want = samePath(file);
+  let clips = [];
+  try {
+    clips = JSON.parse(libraryText(project)).clips ?? [];
+  } catch {
+    return [];
+  }
+  const names = (v) =>
+    typeof v === "string"
+      ? samePath(v) === want
+      : !!v && typeof v === "object" && Object.values(v).some(names);
+  return clips.filter(names);
+}
+
+/** The app process's export records for the file at `file`. */
+async function recordsOf(d, file) {
+  const all = await d.eval(
+    `window.__TAURI_INTERNALS__.invoke('jobs_export_intents').then((l) => l.map((x) => ({ id: x.id, state: x.state, told: x.told, done: x.followups_done, kind: x.source?.kind, dest: x.dest_path })))`,
+  );
+  return all.filter((r) => samePath(r.dest) === samePath(file));
+}
+
+/** The saved film at `file` is on the card as done, filed in the library under its own id, and on a library tile. */
+async function savedAndFiled(t, project, file, label, cardRows) {
+  const name = path.basename(file);
+  t.check(
+    `${label}: the card says it is saved, with nothing left failed`,
+    cardRows.some((r) => r.text.includes(`Exported “${name}”`)) &&
+      !cardRows.some((r) => r.tryAgain || r.elsewhere),
+    short(cardRows),
+  );
+  let entries = [];
+  for (let i = 0; i < 40 && !entries.length; i++) {
+    entries = libraryEntries(project, file);
+    if (!entries.length) await sleep(250);
+  }
+  t.check(
+    `${label}: the library has the saved video, under an id of its own`,
+    entries.length === 1 &&
+      !/^kept:/.test(entries[0].id) &&
+      !libraryText(project).includes("kept:"),
+    short(entries.map((c) => ({ id: c.id, filename: c.filename, source: c.source?.kind }))),
+  );
+  const tile = await t.d.eval(
+    `[...document.querySelectorAll('[title]')].some((e) => (e.getAttribute('title') ?? '').split('\\n')[0] === ${JSON.stringify(name)})`,
+  );
+  t.check(`${label}: and shows its tile`, tile, `${name}: ${tile ? "tile shown" : "no tile"}`);
+}
+
+/** Holds the page's first POST of the app process command `cmd` while `during` runs, then lets it go on. */
+async function atIpc(d, cmd, during) {
+  let ran = null;
+  d.onEvent = async (m) => {
+    if (m.method !== "Fetch.requestPaused") return;
+    const { requestId, request } = m.params;
+    if (request.method === "POST" && !ran) {
+      ran = during();
+      await ran.catch(() => {});
+    }
+    await d.cdp.send("Fetch.continueRequest", { requestId }).catch(() => {});
+  };
+  await d.cdp.send("Fetch.enable", {
+    patterns: [{ urlPattern: `*ipc.localhost/${cmd}*`, requestStage: "Request" }],
+  });
+  return {
+    ran: () => ran !== null,
+    result: () => ran,
+    stop: async () => {
+      await d.cdp.send("Fetch.disable").catch(() => {});
+      d.onEvent = null;
+    },
+  };
+}
+
 /** Is `file` the whole video: the clips' `seconds` plus the end card, decoding without an error. */
 function whole(file, seconds) {
   try {
@@ -286,7 +383,7 @@ function cannotSave({ name, base, existing, cause, elsewhereRefusesToo = false, 
     named: true,
     async run(t) {
       await rememberAccount(t.d);
-      await projectWith(t, name, [{ file: t.fixtures.busy(30), at: 0 }]);
+      const { p } = await projectWith(t, name, [{ file: t.fixtures.busy(30), at: 0 }]);
       const dir = outDir(t, "Client Acme folder");
       const file = path.join(dir, base);
       let oldHash = null;
@@ -322,6 +419,11 @@ function cannotSave({ name, base, existing, cause, elsewhereRefusesToo = false, 
             short(first.end.queue),
           );
         }
+        t.check(
+          "no raw error text on the card face or in the dialog",
+          !!row && !isRaw(row.text) && !isRaw(first.end.error ?? ""),
+          `${row?.text ?? "no row"} | ${first.end.error ?? ""}`,
+        );
         t.check("the card offers Try again", !!row?.tryAgain, row?.text ?? "no row");
         t.check("the card offers Save somewhere else", !!row?.elsewhere, row?.text ?? "no row");
         t.note(`beside the file: ${readdirSync(dir).join(", ")}`);
@@ -344,6 +446,11 @@ function cannotSave({ name, base, existing, cause, elsewhereRefusesToo = false, 
                 row?.text ?? short(r.card),
               );
               t.check(
+                "no raw error text on the card face after the second refusal",
+                !!row && !isRaw(row.text),
+                row?.text ?? short(r.card),
+              );
+              t.check(
                 "nothing was written there",
                 readdirSync(also).length === 0,
                 readdirSync(also).join(", "),
@@ -361,6 +468,8 @@ function cannotSave({ name, base, existing, cause, elsewhereRefusesToo = false, 
               got.ok,
               `${got.detail}; ${short(r.card)}`,
             );
+            if (got.ok)
+              await savedAndFiled(t, p, path.join(other, base), "saved somewhere else", r.card);
           }
           // A second failure of the same kind, for Try again with the cause still on.
           await undo();
@@ -486,6 +595,272 @@ export const scenarios = [
           (await sha256(file)) === old,
         );
       }
+    },
+  },
+  {
+    name: "why-held-both",
+    group: "why",
+    named: true,
+    // The old video is opened with no sharing before Export, or right after Save As (before the app looks at it): the card
+    // says why, and each of its buttons works.
+    async run(t) {
+      await rememberAccount(t.d);
+      const out = outDir(t, "Client Acme folder");
+      for (const [when, button, base] of [
+        ["before Export", "elsewhere", "Harbour promo.mp4"],
+        ["before Export", "try again", "Grandma Ruth 80th.mp4"],
+        ["right after Save As", "try again", "Lakshmi wedding film.mp4"],
+        ["right after Save As", "elsewhere", "Zebra quarterly plan.mp4"],
+      ]) {
+        const label = `held ${when}, ${button}`;
+        const tag = `${when.split(" ")[0]}-${button.replace(" ", "-")}`;
+        // A project per case: the library names identical renders once, by their content.
+        const { p } = await projectWith(t, `why held ${tag}`, [
+          { file: t.fixtures.busy(12), at: 0 },
+        ]);
+        const file = path.join(out, base);
+        copyFileSync(t.fixtures.red(), file);
+        const old = await sha256(file);
+        let release = async () => {};
+        let hold = null;
+        if (when === "before Export") release = await holdFile(file, "None");
+        else hold = await atIpc(t.d, "jobs_prepare_export", () => holdFile(file, "None"));
+        const letGo = async () => {
+          if (hold) {
+            await hold.stop();
+            if (hold.ran()) release = await hold.result();
+            hold = null;
+          }
+          const r = release;
+          release = async () => {};
+          await r();
+        };
+        try {
+          const a = await attempt(t, file, { overwrite: true, shot: `${tag}-failed` });
+          await t.shot(`${tag}-card`);
+          if (hold) {
+            t.check(
+              `${label}: the program took the file then`,
+              hold.ran(),
+              hold.ran() ? "taken at jobs_prepare_export" : "no prepare request",
+            );
+            await hold.stop();
+          }
+          const row = a.card.find((r) => r.name === base);
+          t.check(
+            `${label}: the dialog says Failed`,
+            a.end.status === "Failed" && !a.end.saved,
+            a.end.status,
+          );
+          t.check(
+            `${label}: the card says why`,
+            !!row?.text.includes(SAYS.storage),
+            row?.text ?? "",
+          );
+          t.check(
+            `${label}: and so do the dialog and its queue row`,
+            a.end.error === SAYS.storage &&
+              a.end.queue.some((r) => r.name === base && r.text.includes(SAYS.storage)),
+            `${a.end.error} | ${short(a.end.queue)}`,
+          );
+          t.check(
+            `${label}: no raw error text on the card face or in the dialog`,
+            !!row && !isRaw(row.text) && !isRaw(a.end.error ?? ""),
+            row?.text ?? "",
+          );
+          t.check(
+            `${label}: Try again and Save somewhere else`,
+            !!row?.tryAgain && !!row?.elsewhere,
+            row?.text ?? "no card",
+          );
+          if (button === "try again" && row?.tryAgain) {
+            const before = mp4s(out);
+            const r = await pressTryAgain(t, base);
+            let added = mp4s(out).filter((n) => !before.includes(n));
+            if (!added.length) {
+              const still = r.card.find((x) => x.name === base);
+              await t.shot(`${tag}-try-again-held`);
+              t.check(
+                `${label}: Try again with the file still held says why again, in plain words`,
+                !!still?.text.includes(SAYS.storage) && !isRaw(still.text) && still.tryAgain,
+                still?.text ?? short(r.card),
+              );
+              await letGo();
+              await pressTryAgain(t, base);
+              added = mp4s(out).filter((n) => !before.includes(n));
+            } else t.note(`${label}: Try again with the file held saved ${added.join(", ")}`);
+            const got = added.length
+              ? whole(path.join(out, added[0]), 12)
+              : { ok: false, detail: "nothing delivered" };
+            const card = await rows(t.d);
+            await t.shot(`${tag}-try-again-done`);
+            t.check(
+              `${label}: Try again delivers the whole video`,
+              added.length === 1 && got.ok,
+              `${got.detail}; ${short(card)}`,
+            );
+            if (got.ok) await savedAndFiled(t, p, path.join(out, added[0]), `${label} done`, card);
+          }
+          if (button === "elsewhere" && row?.elsewhere) {
+            const other = outDir(t, `elsewhere ${tag}`);
+            const r = await pressElsewhere(t, base, other, `${tag}-elsewhere`);
+            const got = whole(path.join(other, base), 12);
+            t.check(
+              `${label}: Save somewhere else delivers the whole video there`,
+              got.ok,
+              got.detail,
+            );
+            if (got.ok) await savedAndFiled(t, p, path.join(other, base), `${label} done`, r.card);
+          }
+        } catch (e) {
+          await t.shot(`${tag}-stuck`);
+          t.check(`${label}: ran to its end`, false, e.message.slice(0, 600));
+          await pressInDialog(t.d, "Close").catch(() => {});
+        } finally {
+          await letGo();
+        }
+        t.check(`${label}: the old file is untouched`, (await sha256(file)) === old);
+        await clearCard(t.d);
+      }
+    },
+  },
+  {
+    name: "why-held-later-look",
+    group: "why",
+    named: true,
+    // A kept film is saved somewhere else while the library can't be written, so only a later look (the page loaded again)
+    // files it: it must file the saved video, never the kept one's `kept:` id (a822aec3).
+    async run(t) {
+      await rememberAccount(t.d);
+      const { p } = await projectWith(t, "why later look", [{ file: t.fixtures.busy(30), at: 0 }]);
+      const dir = outDir(t, "Client Acme folder");
+      const base = "Birthday film.mp4";
+      const file = path.join(dir, base);
+      copyFileSync(t.fixtures.red(), file);
+      const library = path.join(p.dir, "internals", "library.json");
+      let undoFile = async () => {};
+      let hold = null;
+      let releaseLibrary = async () => {};
+      try {
+        const a = await attempt(t, file, {
+          overwrite: true,
+          during: async () => (undoFile = await holdFile(file, "None")),
+        });
+        const row = a.card.find((r) => r.name === base);
+        t.check(
+          "the film is kept",
+          !!row?.text.includes(SAYS.kept) && row.elsewhere,
+          row?.text ?? "",
+        );
+        if (!row?.elsewhere) return;
+        hold = await atIpc(t.d, "jobs_publish_export", () => holdFile(library, "None"));
+        const other = outDir(t, "elsewhere");
+        const r = await pressElsewhere(t, base, other, "saved-while-library-held");
+        await hold.stop();
+        if (hold.ran()) releaseLibrary = await hold.result();
+        const saved = path.join(other, base);
+        const got = whole(saved, 30);
+        t.check(
+          "the copy is saved where picked, and the card says so",
+          got.ok && r.card.some((x) => x.text.includes(`Exported “${base}”`)),
+          `${got.detail}; ${short(r.card)}`,
+        );
+        await releaseLibrary();
+        releaseLibrary = async () => {};
+        await sleep(1000);
+        const then = await recordsOf(t.d, saved);
+        t.check(
+          "set up: the library could not file it then, and the app process's record is not finished",
+          hold.ran() && libraryEntries(p, saved).length === 0 && then.length === 1 && !then[0].done,
+          short(then),
+        );
+        await pressInDialog(t.d, "Close").catch(() => {});
+        const at = await t.d.eval("location.pathname");
+        await t.d.eval("setTimeout(() => location.reload(), 100), 'reloading'").catch(() => {});
+        await sleep(3000);
+        const d = await t.app.alive();
+        await d.waitFor(
+          `[...document.querySelectorAll('button')].some((b) => (b.innerText ?? '').trim() === 'File')`,
+          180_000,
+        );
+        t.note(`loaded again at ${at} -> ${await d.eval("location.pathname")}`);
+        for (let i = 0; i < 80 && !libraryEntries(p, saved).length; i++) await sleep(250);
+        await sleep(2000);
+        const after = await recordsOf(d, saved);
+        const card = await rows(t.d);
+        await t.shot("after-later-look");
+        const entries = libraryEntries(p, saved);
+        t.check(
+          "the later look files the saved video in the library, under an id of its own",
+          entries.length === 1 &&
+            !/^kept:/.test(entries[0].id) &&
+            !libraryText(p).includes("kept:"),
+          short(entries.map((c) => ({ id: c.id, filename: c.filename, source: c.source?.kind }))),
+        );
+        const tile = await t.d.eval(
+          `[...document.querySelectorAll('[title]')].some((e) => (e.getAttribute('title') ?? '').split('\\n')[0] === ${JSON.stringify(base)})`,
+        );
+        t.check("and shows its tile", tile, tile ? "tile shown" : "no tile");
+        t.check(
+          "the app process's record is finished",
+          after.every((r) => r.done),
+          short(after),
+        );
+        t.note(`card after the later look: ${short(card)}`);
+        if (entries.length !== 1) return;
+        // The person uses the film the later look filed: it goes on the timeline and exports.
+        t.note(`library path: ${entries[0].path}`);
+        await place(d, p, entries[0], "v1", 900);
+        await t.shot("used-on-timeline");
+        const used = path.join(outDir(t), "Birthday film used.mp4");
+        const u = await attempt(t, used, { shot: "used-exported" });
+        const made = u.end.status === "Done" ? whole(used, 30 + probe(saved).duration) : null;
+        t.check(
+          "the filed film exports again from the timeline, whole",
+          !!made?.ok,
+          made?.detail ?? `${u.end.status}: ${u.end.error}; ${(u.end.details ?? "").slice(0, 600)}`,
+        );
+      } finally {
+        await hold?.stop();
+        await releaseLibrary();
+        await undoFile();
+      }
+    },
+  },
+  {
+    name: "why-healthy-1080p",
+    group: "why",
+    named: true,
+    // Everything a healthy 1080p export says, noted to be compared with the released build's.
+    async run(t) {
+      await rememberAccount(t.d);
+      await projectWith(t, "why healthy 1080p", [{ file: t.fixtures.busy(12), at: 0 }]);
+      const file = path.join(outDir(t), "Healthy 1080p.mp4");
+      await clearCard(t.d);
+      await notices(t.d);
+      await openExportDialog(t.d);
+      t.note(`dialog before: ${(await dialogState(t.d)).all.replace(/\s+/g, " ")}`);
+      const t0 = performance.now();
+      await startExport(t.d, t.pid, file);
+      const q = await waitForQuestion(t.d, null, 3000);
+      t.check("nothing is asked", !q, q?.title ?? "");
+      const end = await waitForEnd(t.d, { ms: 300_000 });
+      t.time("export.healthy.to-done", performance.now() - t0, { timelineSeconds: 12 });
+      await t.shot("done-dialog");
+      t.note(`dialog after: ${end.all.replace(/\s+/g, " ")}`);
+      await pressInDialog(t.d, "Close");
+      const card = await settle(t.d);
+      await t.shot("done-card");
+      t.note(`card: ${short(card)}; notices: ${short(await notices(t.d))}`);
+      const got = whole(file, 12);
+      t.check("exported whole", end.status === "Done" && !end.error && got.ok, got.detail);
+      t.check(
+        "the card says it is saved and nothing else went wrong",
+        card.length === 1 &&
+          card[0].text.includes("Exported “Healthy 1080p.mp4”") &&
+          !card[0].tryAgain,
+        short(card),
+      );
     },
   },
   cannotSave({
