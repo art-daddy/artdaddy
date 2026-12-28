@@ -50,6 +50,13 @@ vi.mock("../tools/transcribe", () => ({
     for (const path of paths) h.words.set(path, ["local words"]);
     return paths.map(() => ({ ok: true as const, existed: false }));
   },
+  // A long file is one run here: how it is heard in parts is indexCoordinatorParts.test.ts's.
+  hearNextPart: async (_ctx: unknown, path: string) => {
+    h.beforeRun?.([path]);
+    h.runs.push([path]);
+    h.words.set(path, ["local words"]);
+    return null;
+  },
   isSpeechEngineUnavailable: (e: unknown) => String(e).includes(h.engineDown),
   runWhisper: vi.fn(),
 }));

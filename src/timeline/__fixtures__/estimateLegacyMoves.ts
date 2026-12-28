@@ -110,7 +110,9 @@ export function segmentsOnChip(
   const frames = Math.round(workload.durationSeconds * fps);
   const sound = workload.audioClips > 0;
   const scratch = segmentScratchBytes({
+    encoder: "chip",
     maker: "amd",
+    encoderId: "chip-amd",
     quality: entry.settings.quality,
     frames,
     fps,

@@ -109,10 +109,11 @@
 //               (speechVoiceFilter.ts) (off: as in 0.29.1: every transcription runs without the voice filter, and
 //               transcripts made with it are no longer read)
 //   segments
-//               a long export that the graphics chip encodes is drawn and encoded in segments, each into a file of
-//               its own, and the segments are joined into the file without encoding again, a key frame at each join
-//               (exportSegments.ts decides which exports: this switch only takes it away) (off: as in 0.31.0: a long
-//               export is drawn in parts and encoded once, into one file)
+//               a long export that the graphics chip encodes, or that the processor's x264 encodes on its four threads
+//               on a PC of 16 logical processors or more up to 1080p's pixels, is drawn and encoded in segments, each
+//               into a file of its own, and the segments are joined into the file without encoding again, a key frame
+//               at each join (exportSegments.ts decides which exports: this switch only takes it away) (off: as in
+//               0.31.0: a long export is drawn in parts and encoded once, into one file)
 //   chip_apple
 //               a Mac's own graphics chip (Apple's VideoToolbox encoder) may be tested, offered and chosen (off: never;
 //               the processor encodes, as before)
@@ -129,6 +130,11 @@
 //   segments_apple
 //               the same for Apple's chip, once its encoder is measured, as for NVIDIA (off: as `segments_amd` off,
 //               for Apple)
+//   speech_in_parts
+//               the words of a long file are heard in parts, the stretch that is needed first, and what was heard of
+//               a file is used again for every other stretch of it (speechParts.ts); it needs `speech_voice_filter`
+//               too, whose record of the pauses says where a file may be cut (off: as in 0.32.2: every request is
+//               heard in one piece, whatever is kept of the same file, and a whole file is one run)
 //
 // `quick_export` and `quick_route` are independent. In this build `quick_export` only decides whether the Graphics chip row is drawn (ChipRow.tsx, chipRow.ts) and whether the chat card's chip line says that the person switched
 // the chip off in the dialog (ChipLine.tsx; the card has no switch of its own); nothing reads it for a Fast export, which is `quick_route`. A name that has shipped is never renamed or dropped, so its entry above is kept as it was.
@@ -198,6 +204,7 @@ export const EXPORT_FLAG_NAMES = [
   "segments_nvidia",
   "segments_intel",
   "segments_apple",
+  "speech_in_parts",
 ] as const;
 export type ExportFlagName = (typeof EXPORT_FLAG_NAMES)[number];
 
@@ -243,6 +250,7 @@ export const COMPILED_FLAG_DEFAULTS: Readonly<Record<ExportFlagName, boolean>> =
   segments_nvidia: true,
   segments_intel: true,
   segments_apple: true,
+  speech_in_parts: true,
 };
 
 /** Behaviours that are in this build and NOT shipped: they stay off whatever the server says, whatever the compiled default says and whatever a stored answer holds, because the proof they were

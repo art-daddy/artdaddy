@@ -31,7 +31,12 @@ import { resumedWork, workNow, type Work } from "../api/sessionGate";
 import { isSignedOutGate, signedInAccount, whenAccountKnown } from "../store/auth";
 import { compileAnim, sampleAnim } from "./anim";
 import { brandRatio, endcardFile, watermarkFile, type Branding } from "./branding";
-import { brandingChoice, MARK_CORNER, markPlacement } from "./brandingChoice";
+import {
+  brandingChoice,
+  MARK_CORNER,
+  markPlacement,
+  type BrandingSwitches,
+} from "./brandingChoice";
 import { brandingSwitchesFor } from "../store/brandingSwitches";
 import { recoverBrandAsset } from "./brandRecovery";
 import { loadTimeline } from "./engine";
@@ -57,6 +62,7 @@ import {
   extraThreadsSwitchedOn,
   finalEncoderKind,
   finalEncoderPolicy,
+  logicalProcessors,
   outputFps,
   outputSize,
   renderedFps,
@@ -80,6 +86,7 @@ import {
   predictPeak,
   rungOf,
   type Ladder,
+  type PeakSample,
   type Rung,
 } from "./exportPlan";
 import {
@@ -95,6 +102,7 @@ import {
   noteDecodedFrames,
   readFramesNow,
 } from "./decodedFrames";
+import { PICTURE_CHANGE_FIELD, notePictureChanges, pictureChangeOf } from "./pictureChanges";
 import { resolveExportResources, type ExportResources } from "../platform/host";
 import { chipVideoArgs, sizeClassOf, type ChipMaker, type ModeRequest } from "./exportEncoder";
 import { decideExportEncoder, type ChoiceFacts } from "./exportChoice";
@@ -107,11 +115,13 @@ import { refusalReport, type ExportRefusalFacts } from "../api/agentEvents";
 import { decideRung, type RungDecision } from "./exportRung";
 import { decodePlan, sampleSpots } from "./finishedFileSample";
 import {
+  SEGMENT_X264_ENCODER,
   SEGMENTS_AT_ONCE,
   segmentFile,
   segmentPrefix,
   segmentRefusal,
   segmentsConcat,
+  segmentWriterOf,
   type SegmentFacts,
 } from "./exportSegments";
 import { keyframeInterval, segmentKeyframeArgs } from "./keyframeGrid";
@@ -168,7 +178,7 @@ import {
   type ReadStop,
 } from "./exportReads";
 import { leanDecoderCap } from "./leanDecoders";
-import { leanGradeOnce } from "./leanGrade";
+import { gradeStackIsFrameIndependent, leanGradeOnce } from "./leanGrade";
 import { heldPictureLoop, leanPictureLoop } from "./leanStills";
 import {
   framesOf,
@@ -198,6 +208,8 @@ import {
   type MovedTo,
 } from "./exportQueue";
 import { restartSwitchedOn } from "./exportRestart";
+import { RESTART_SOURCES_CHANGED, SEGMENTS_RESTART_REASON } from "./segmentsRestart";
+import { canonical } from "./handRevert";
 import type { ClipAgain } from "./exportItems";
 import { attempts, type RestartLink } from "./exportAttempts";
 import type { ExportStory } from "./exportTrace";
@@ -238,6 +250,22 @@ function evenPx(n: number): number {
 function peak(size: Animatable | undefined, fallback: number): number {
   if (size === undefined) return fallback;
   return isNum(size) ? size : Math.max(...size.map((k) => k.v));
+}
+
+/** The smallest one. */
+function trough(size: Animatable | undefined, fallback: number): number {
+  if (size === undefined) return fallback;
+  return isNum(size) ? size : Math.min(...size.map((k) => k.v));
+}
+
+/** Whether an animated box keeps its shape all the way: its width and its height move by the same keyframes, in proportion (to the 2 pixels their even
+ *  sizes round by). */
+function keepsShape(w: Animatable | undefined, h: Animatable | undefined): boolean {
+  if (!Array.isArray(w) || !Array.isArray(h) || w.length !== h.length) return false;
+  const ratio = peak(h, 0) / peak(w, 0);
+  return w.every(
+    ({ t, v, ease }, k) => h[k].t === t && h[k].ease === ease && Math.abs(v * ratio - h[k].v) <= 2,
+  );
 }
 
 /** Stills ffmpeg opens with a demuxer of their own (not image2), so they loop by replaying. */
@@ -671,6 +699,9 @@ function reachOf(filter: string): number {
  *  1023 (measured). */
 const BAND_FORMATS = "yuva444p|gbrap|yuva444p16le|gbrap16le|gbrap10le|gbrap12le";
 
+/** How far round a pixel, in pixels of the box, a zoom that shrinks a box with its bars reads it. */
+const ZOOM_REACH = 8;
+
 /** art-daddy/backlog#771, reviewed four times: the bars padded before a `custom` effect when a built-in effect after it
  *  reads around each pixel (a blur, sharpening, clarity, denoise; `reach`, how far they read in all, reachOf). Black bars
  *  there took a blur of the picture's edges to their black (135 where the picture is 235). Only the bars' rectangles are
@@ -705,14 +736,19 @@ function barsFill(w: number, h: number, reach: number, clip: number): string {
   );
 }
 
-/** art-daddy/backlog#771: a contained clip's grade and effects from its first `custom` effect on (`customs`: the index in
+/** art-daddy/backlog#771: a contained clip's grade and effects from its first `custom` effect, `from`, on (`customs`: the index in
  *  `preAlpha` of each custom's text), which run on the box with its bars. A custom is raw ffmpeg text and runs as it is.
  *  Each run of built-in effects between them keeps the bars' alpha: it works on the colour alone, and the alpha that
  *  leaves (a chroma key's, else opaque) is multiplied by the box's (blend's `c3_mode=multiply`; the colour is the effects').
  *  Run on the box itself, a chroma key wrote the bars' alpha over, and denoise, vignette, a blur or grain, with no alpha
  *  format, painted them (measured on the bundled ffmpeg). The format before the split: split takes one format for all its
  *  outputs, so the colour branch's could otherwise take the alpha off both. `clip` keeps the labels apart. */
-function onTheBox(preAlpha: readonly string[], customs: readonly number[], clip: number): string[] {
+function onTheBox(
+  preAlpha: readonly string[],
+  customs: readonly number[],
+  clip: number,
+  from: number,
+): string[] {
   const out: string[] = [];
   let run: string[] = [];
   const keepBars = (): void => {
@@ -725,13 +761,24 @@ function onTheBox(preAlpha: readonly string[], customs: readonly number[], clip:
     );
     run = [];
   };
-  for (let k = customs[0]; k < preAlpha.length; k++)
+  for (let k = from; k < preAlpha.length; k++)
     if (customs.includes(k)) {
       keepBars();
       out.push(preAlpha[k]);
     } else run.push(preAlpha[k]);
   keepBars();
   return out;
+}
+
+/** How many of a clip's grade and effects, from the first on, work on one picture alone: the rest starts at the first that remembers pictures or
+ *  counts them (denoise, motion blur, grain), or at a `custom` effect, whose text can do either. */
+function worksOnOnePicture(preAlpha: readonly string[], customs: readonly number[]): number {
+  const rest = preAlpha.findIndex(
+    (filter, k) =>
+      customs.includes(k) ||
+      !(gradeStackIsFrameIndependent([filter]) || /^(vignette|chromakey)=/.test(filter)),
+  );
+  return rest < 0 ? preAlpha.length : rest;
 }
 
 /** Ordered per-clip AUDIO effects -> ffmpeg afilters, applied in a canonical
@@ -972,6 +1019,8 @@ export async function exportBranding(
   cancel: AbortSignal | undefined,
   work?: Work,
   onSignInWait?: (waiting: boolean) => void,
+  /** The switches to use in place of the person's current ones; the account's policy still says whether they apply. */
+  kept?: BrandingSwitches,
 ): Promise<{ branding: Branding | null; warning?: string }> {
   // An editor that opened before its saved session was confirmed does not know whose export this is until the check
   // answers: the account's choice of branding waits for that, so that a check still out never counts as the free plan.
@@ -993,7 +1042,7 @@ export async function exportBranding(
   const current = policy !== null && signedInAccount() === account && !isSignedOutGate();
   const choice = brandingChoice(
     current ? policy : null,
-    current && account ? brandingSwitchesFor(account) : null,
+    current && account ? (kept ?? brandingSwitchesFor(account)) : null,
   );
   if (!choice.watermark && !choice.endCard) return { branding: null };
   const dir = await bundledBrandDir();
@@ -1240,6 +1289,17 @@ interface Input {
   frameBytes?: number;
   /** A video whose fresh read showed no display matrix, rotation or crop: ffmpeg adds no filter of its own, sized at the first frame. */
   asStored?: true;
+  /** A video whose file changes its picture where the clip reads it (pictureChanges.ts). `ends`: the second of the clip's source span its file has
+   *  pictures up to, when the span goes on past it, else null. `resizes`: the clip plays across a change of the picture's size. `sameShape`: every
+   *  size of the file's picture there has one shape. */
+  change?: { ends: number | null; resizes: boolean; sameShape: boolean };
+}
+/** What the load noted of a change in the clip's file (pictureChanges.ts), as its input carries it. */
+function changeIn(clip: Clip, si: number, so: number): Pick<Input, "change"> {
+  const noted = pictureChangeOf(clip[PICTURE_CHANGE_FIELD]);
+  if (!noted || so <= si) return {};
+  const ends = noted.ends !== null && noted.ends < so ? noted.ends - si : null;
+  return { change: { ends, resizes: noted.resizes, sameShape: noted.sameShape } };
 }
 /** How far a frame window moves one clip's stream: K of its output frames are never produced. */
 interface Shift {
@@ -1869,13 +1929,24 @@ function planRenderCommandOnce(
     const streamOptions: ExportOptions = { ...options, engine: "partition-pipes-v1" };
     const beforeParts = budget ? { ...budget } : null;
     const streamed = segmentedRenderPlan(raw, outPath, streamOptions, plan);
-    // A long export the graphics chip encodes is drawn in parts and each part is encoded into a segment of its own, its key frames forced onto
-    // the streamed final's grid, joined by copying (exportSegments.ts): cut on that grid where every clip it draws is read alike during this
-    // export's preparation, else at today's parts (`segmentedOnTheSameBudget`); only where the rule admits it, and only where every segment's
-    // command can be built. Everywhere else the plan is today's streamed one, byte for byte.
+    // A long export the graphics chip encodes, or the processor's x264 on a PC with 16 logical processors (art-daddy/backlog#606), is drawn
+    // in parts and each part is encoded into a segment of its own by the final's own encoder, joined by copying (exportSegments.ts): where the
+    // chip encodes, its key frames forced onto the streamed final's grid and cut on that grid where every clip it draws is read alike during
+    // this export's preparation, else at today's parts; where x264 encodes, at today's parts, its key frames x264's own
+    // (`segmentedOnTheSameBudget`); only where the rule admits it, and only where every segment's command can be built. Everywhere else the
+    // plan is today's streamed one, byte for byte.
+    const facts = segmentFacts(raw, streamOptions, policy, streamed, encoder);
     const segmented =
-      segmentRefusal(segmentFacts(raw, streamOptions, policy, streamed)) === null
-        ? segmentedOnTheSameBudget(raw, outPath, streamOptions, plan, streamed, beforeParts)
+      segmentRefusal(facts) === null
+        ? segmentedOnTheSameBudget(
+            raw,
+            outPath,
+            streamOptions,
+            plan,
+            streamed,
+            beforeParts,
+            segmentWriterOf(facts) === SEGMENT_X264_ENCODER ? "own" : "grid",
+          )
         : null;
     if (segmented)
       return {
@@ -1904,14 +1975,16 @@ function planRenderCommandOnce(
   };
 }
 
-/** What the rule of exportSegments.ts reads about an export the planner streams, from its streamed plan. The project's own rate is read as it
- *  states it (`canvasFps`, never cut): the render's clock (`streamedWindow`) and the delivered rate are counted at its whole part, where a
- *  rate that is not whole reads as one that is (29.97 as 29, review of #170, S1). */
+/** What the rule of exportSegments.ts reads about an export the planner streams, from its streamed plan and the encoder id the plan is given
+ *  (`finalEncoderPolicy`, read once by the door). The project's own rate is read as it states it (`canvasFps`, never cut): the render's clock
+ *  (`streamedWindow`) and the delivered rate are counted at its whole part, where a rate that is not whole reads as one that is (29.97 as 29,
+ *  review of #170, S1). */
 function segmentFacts(
   raw: Timeline,
   options: ExportOptions,
   policy: string,
   streamed: CompiledRenderPlan,
+  encoderId: ExportEncoder,
 ): SegmentFacts {
   const timeline = toSecondsView(raw);
   const { fps, frames } = streamedWindow(timeline, options);
@@ -1928,6 +2001,8 @@ function segmentFacts(
       segmentMakerSwitchedOff(encodingMaker(streamed.output, options)),
     encoder: finalEncoderKind(streamed.output, options.mode, { chip: options.chip }),
     maker: options.chip ?? null,
+    encoderId,
+    processors: options.processors ?? 0,
     fps,
     canvasFps: canvasFps(timeline),
     outFps: streamed.output.fps,
@@ -1935,7 +2010,7 @@ function segmentFacts(
     width: streamed.output.width,
     height: streamed.output.height,
     sound: streamed.audio !== undefined,
-    // The quality the chip's arguments are built at (`chipVideoArgs`).
+    // The quality the final's encoder is told (the chip's `chipVideoArgs`, x264's rate factor).
     quality: options.quality ?? "medium",
   };
 }
@@ -2058,17 +2133,24 @@ function joinsMayMove(
   return false;
 }
 
-/** The segmented plan (`segmentedChipPlan`) and where its parts are cut. Where every clip the export draws is read alike during this export's
- *  preparation (`joinsMayMove`), on the streamed final's key frame grid (`keyframeInterval`): the streamed engine's parts, a part that is cut
- *  again cut at the frame of the grid nearest its middle (`segmentedRenderPlan` with the grid), so every segment starts on a key frame of the
- *  one-piece file and its pictures are the one-piece file's from its first frame on (art-daddy/backlog#831; the decision of 18 Dec 2026 on door
- *  bar 8 of art-daddy/artdaddy#174). Everywhere else, or where that cut fails, at today's parts, the streamed plan's own (the old cut): each
- *  segment draws exactly the clips its producer draws, so ffmpeg settles every command as today, and only the frames at the joins may differ
- *  from the one-piece file's. Either way the segments' key frames are forced onto the grid. Its segments spend the lean mask budget from where
- *  the streamed plan's producers started (`before`), as producers over the same parts do, and leave it where those leave it: a segment is drawn
- *  by the builder its producer is drawn by, so it must decide every mask as that producer decides it. Null, with the budget where the streamed
- *  plan's producers left it, when the grid is not known, a segment cannot be built, or the segments of the old cut did not spend exactly what
- *  the streamed plan's producers spent: the export then keeps its streamed plan. */
+/** Where a segment's key frames fall: on the streamed final's grid (keyframeGrid.ts), where the graphics chip encodes, or where its encoder
+ *  puts them, where x264 does (art-daddy/backlog#606). */
+type SegmentKeyframes = "grid" | "own";
+
+/** The segmented plan (`segmentedPlan`) and where its parts are cut. Where the graphics chip encodes (`keyframes` "grid") and every clip the
+ *  export draws is read alike during this export's preparation (`joinsMayMove`), on the streamed final's key frame grid (`keyframeInterval`):
+ *  the streamed engine's parts, a part that is cut again cut at the frame of the grid nearest its middle (`segmentedRenderPlan` with the grid),
+ *  so every segment starts on a key frame of the one-piece file and its pictures are the one-piece file's from its first frame on
+ *  (art-daddy/backlog#831; the decision of 18 Dec 2026 on door bar 8 of art-daddy/artdaddy#174). Everywhere else, or where that cut fails, at
+ *  today's parts, the streamed plan's own (the old cut): each segment draws exactly the clips its producer draws, so ffmpeg settles every
+ *  command as today, and only the frames at the joins may differ from the one-piece file's. Either way the chip's segments' key frames are
+ *  forced onto the grid. Where x264 encodes (`keyframes` "own", art-daddy/backlog#606), at today's parts, each segment's key frames x264's
+ *  own: x264 has no grid a segment could share (keyframeGrid.ts), so its segments are x264's own encodes of today's parts (exportSegments.ts
+ *  says how close to the one-piece file they were measured). Its segments spend the lean mask budget from where the streamed plan's producers
+ *  started (`before`), as producers over the same parts do, and leave it where those leave it: a segment is drawn by the builder its producer
+ *  is drawn by, so it must decide every mask as that producer decides it. Null, with the budget where the streamed plan's producers left it,
+ *  when the chip's grid is not known, a segment cannot be built, or the segments of the old cut did not spend exactly what the streamed plan's
+ *  producers spent: the export then keeps its streamed plan. */
 function segmentedOnTheSameBudget(
   raw: Timeline,
   outPath: string,
@@ -2076,6 +2158,7 @@ function segmentedOnTheSameBudget(
   original: CompiledRenderPlan,
   streamed: CompiledRenderPlan,
   before: LeanMaskBudget | null,
+  keyframes: SegmentKeyframes,
 ): CompiledRenderPlan | null {
   const budget = options.lean?.budget;
   const after = budget ? { ...budget } : null;
@@ -2093,7 +2176,7 @@ function segmentedOnTheSameBudget(
     if (!ranges) return null;
     try {
       restart();
-      const segmented = segmentedChipPlan(raw, outPath, options, streamed, ranges);
+      const segmented = segmentedPlan(raw, outPath, options, streamed, ranges, keyframes);
       if (segmented && (!budget || JSON.stringify(budget) === JSON.stringify(spent)))
         return segmented;
     } catch {
@@ -2102,6 +2185,7 @@ function segmentedOnTheSameBudget(
     putBack();
     return null;
   };
+  if (keyframes === "own") return over(streamedParts.get(streamed), after);
   const grid = keyframeInterval(streamed.args);
   if (grid === null) return null;
   if (joinsMayMove(raw, options)) {
@@ -2449,6 +2533,7 @@ function buildSingleRenderCommandOnce(
         : {
             frameBytes: decodedFrameBytes(frameFactsOf(clip[DECODED_FRAME_FIELD])),
             ...(clip[AS_STORED_FIELD] === true ? { asStored: true as const } : {}),
+            ...changeIn(clip, si, so),
           }),
     };
     const span = onCanvasSec(pc);
@@ -2606,11 +2691,17 @@ function buildSingleRenderCommandOnce(
   const videoInputIndices = new Set(
     vrecs.filter((rec) => !inputs[rec.inputIdx].isImage).map((rec) => rec.inputIdx),
   );
-  // The videos whose picture size may change partway without ffmpeg rebuilding the graph (`takesNewSizes`).
+  // The videos whose picture size may change partway without ffmpeg rebuilding the graph (`takesNewSizes`). One that reads in a graph of its
+  // own (`own` below) is left to rebuild that one, which follows a new pixel format or colour too.
   const keepsGraph = new Set(
     pass === "audio"
       ? []
-      : vrecs.filter((r) => inputs[r.inputIdx].asStored && takesNewSizes(r)).map((r) => r.inputIdx),
+      : vrecs
+          .filter((r) => {
+            const inp = inputs[r.inputIdx];
+            return inp.asStored && takesNewSizes(r) && !(win === null && inp.change);
+          })
+          .map((r) => r.inputIdx),
   );
   // Today's count (exportOptions.ts `decoderThreads`), raised to what a share of the ceiling holds for these inputs' decoded frames
   // (decoderBudget.ts), then capped by the rung.
@@ -2787,6 +2878,8 @@ function buildSingleRenderCommandOnce(
       out: string;
     }
   > = [];
+  // The graphs of the clips that have one of their own (`own` below), after the command's main one.
+  const ownGraphs: string[] = [];
   vrecs.forEach((r, i) => {
     if (!joined) emitBandsBelow(r.ord); // captions strictly BELOW this video's z paint first
     const { w, h, fit } = r.box;
@@ -2817,10 +2910,30 @@ function buildSingleRenderCommandOnce(
       lean !== null && inp.leanStill === true
         ? leanGradeOnce({ lean, tally: leanTally, preAlpha: r.preAlpha, heldOnce: true })
         : false;
-    // The source's decoded pictures, as the decoder gives them; a layer asked for its first picture also feeds one branch that takes it.
-    const decoded = askFirst?.[i]
-      ? `[${r.inputIdx}:v]split=2[jin${i}][jpf${i}];[jin${i}]`
+    // A file whose picture changes partway (pictureChanges.ts): ffmpeg builds the graph that reads it again at the change, and an export whose graph
+    // also read a clip that had ended by then waited for that clip for ever; where it went on, the frames inside the old graph were lost
+    // (art-daddy/backlog#1100). So the clip's work up to its box is a graph of its own, the only one that is built again: ffmpeg never does that to a
+    // graph another one feeds. A graph that ends before the one it feeds leaves that one waiting too, so it repeats its last picture and the main graph
+    // takes the clip's length, or its pictures up to the file's last. The first graph of the command stays the main one. A look (one frame) keeps its
+    // one graph.
+    const own = win === null ? (inp.change ?? null) : null;
+    // Its own graph does the work only where the clip plays across a change of size. A change of format or colour alone, or a new size just outside the
+    // clip, that graph passes on as it is, and the clip's chain stays as in one graph: moved work would change its pictures for nothing.
+    const sized = own?.resizes ? own : null;
+    // That graph also runs the grade and the effects that work on one picture alone, `ownStack` of them, then the glow when none is left after them,
+    // each where it runs today, before the bars. What remembers or counts pictures would start again with it, so it runs in the main one, on the box.
+    const ownStack = sized ? worksOnOnePicture(r.preAlpha, r.customs) : 0;
+    const ownAll = sized !== null && ownStack === r.preAlpha.length;
+    // The source's decoded pictures, as the decoder gives them (or as its own graph does); a layer asked for its first picture also feeds one branch
+    // that takes it. `scale` first, where the pictures of a clip's own graph come in: it converts their colour to the main graph's, as each clip's
+    // own scale does in one graph. Without it ffmpeg converted every other clip to an untagged file's colour, so all of them came out shifted.
+    // `eval=frame`: it follows their size where that changes (into a zoom), instead of holding the first one. They are cut at the clip's end, or at the
+    // file's last picture, after which the graph only repeats it.
+    const source = own
+      ? `[own${i}]scale=eval=frame,trim=duration=${fmtUs(usOf(inp.so) - usOf(inp.si))},` +
+        `trim=end=${fmtUs(usOf(own.ends ?? inp.so - inp.si))},`
       : `[${r.inputIdx}:v]`;
+    const decoded = askFirst?.[i] ? `${source}split=2[jin${i}][jpf${i}];[jin${i}]` : source;
     // Screen recorders (especially macOS) may advertise 120 fps while emitting no samples for
     // hundreds of milliseconds when the screen is static. CFR-normalize each occupied clip here,
     // in the renderer, so ffmpeg repeats the previous picture through source PTS gaps instead of
@@ -2836,8 +2949,10 @@ function buildSingleRenderCommandOnce(
     // to the window, was scaled to its box (the canvas, for a full-screen layer), graded and blurred, then thrown away.
     // An export, and a still, keep their order.
     const windowVideo = win !== null && !inp.isImage;
+    // The fps filter comes first in a look's window, and where the work on the pixels is in the clip's own graph.
+    const fpsFirst = windowVideo || sized !== null;
     const parts = [
-      windowVideo
+      fpsFirst
         ? `${decoded}${margin > 0 ? `setpts=PTS-${margin}/TB,` : ""}setsar=1,${fpsFilter}`
         : `${decoded}setsar=1`,
     ];
@@ -2852,7 +2967,7 @@ function buildSingleRenderCommandOnce(
         `trim=duration=${inp.lengthArg ?? Math.max(0, inp.so - inp.si).toFixed(6)}`,
       );
     if (!inp.loop?.graphAfterFit) parts.push(...loopParts);
-    // The work on each frame's pixels up to its box: where it runs depends on `windowVideo` (above).
+    // The work on each frame's pixels up to its box: where it runs depends on `windowVideo` and `sized` (above).
     const pixels: string[] = [];
     if (r.cropExpr) pixels.push(r.cropExpr);
     if (r.flipH) pixels.push("hflip");
@@ -2874,22 +2989,61 @@ function buildSingleRenderCommandOnce(
     let barsAfterGlow: readonly string[] = [];
     // Set when a contained clip's bars go in before its glow (a custom effect's box): its bloom leaves them out (below).
     let glowOnBars = false;
+    // What brings the pictures of a clip's own graph to one size, after all that runs on them there (`sized`).
+    let toOneSize: readonly string[] = [];
+    // The clear box they are laid on after their zoom instead, when it has to be there (below), else null.
+    let clearBox: { w: number; h: number } | null = null;
     // The clip's glow (bloom), or null.
     const glow = parseGlow(r.glow);
+    // How far round a pixel the built-in effects read that run on the box, from the `from`th on.
+    const reachFrom = (from: number): number =>
+      r.preAlpha.reduce(
+        (sum, filter, k) => (k >= from && !r.customs.includes(k) ? sum + reachOf(filter) : sum),
+        0,
+      );
+    const opaAnim = r.opacity !== undefined && !isNum(r.opacity) ? r.opacity : null;
+    const dimConst = isNum(r.opacity) && r.opacity < 1;
+    const rotAnim = r.rotate !== undefined && !isNum(r.rotate) ? r.rotate : null;
+    const hasRotate = isNum(r.rotate) || rotAnim !== null;
+    // Fade in/out ramps the clip's ALPHA (visual fade) — the video twin of `afade`,
+    // the same `fade` field for both media; mirrors the preview's fadeMul.
+    const fadeExpr = fadeAlphaExpr(r.tin, r.tout, r.fadeIn, r.fadeOut);
+    // Whether the layers below can show through the clip, or beside it once turned: what the alpha stage (below) is for.
+    const seeThrough =
+      hasRotate || dimConst || opaAnim !== null || cross !== null || fadeExpr !== null;
     if (wAnimated || hAnimated) {
       // Animated size (Ken Burns zoom): scale to the per-frame box PRESERVING
       // the source aspect — cover fills the box (crop overflow), contain fits
       // inside it — then the overlay re-centers the result. Mirrors the preview
       // (scene.ts fitRects). Everything before it runs at the box's LARGEST size,
       // so the zoom only ever shrinks what was rendered and keeps the detail.
-      const foar = fitAspect(fit);
       preScale = preScaleText(r.sizeW, r.sizeH, w, h, fit);
+      const widest = evenPx(peak(r.sizeW, w));
+      const tallest = evenPx(peak(r.sizeH, h));
       pixels.push(preScale);
+      // The pictures of a clip's own graph (`sized`) go to the zoom at the size each was scaled to: it takes any. Whatever else runs on them in the
+      // main graph is made for one size, the first it sees. Pictures of one shape have one here as they are; those of different shapes get the box:
+      // before the zoom, which takes it along (their overflow cut or their bars added), or, where the box changes its shape as it zooms, a clear one
+      // of the largest size after it.
+      if (
+        sized &&
+        !sized.sameShape &&
+        fit !== "stretch" &&
+        (fit === "cover" || !ownAll || seeThrough)
+      ) {
+        if (!keepsShape(r.sizeW, r.sizeH)) clearBox = { w: widest, h: tallest };
+        else if (fit === "cover") toOneSize = [`crop=${widest}:${tallest}`];
+        else {
+          const reach = Math.max(ZOOM_REACH, reachFrom(ownStack));
+          toOneSize = [BARS_BEFORE_CUSTOM, "copy", barsFill(widest, tallest, reach, i)];
+        }
+      }
+      const aspect = toOneSize.length > 0 ? "disable" : fitAspect(fit);
       sizeAnim = {
         wBox: r.sizeW !== undefined ? compileAnim(r.sizeW, "t", r.tin) : String(w),
         hBox: r.sizeH !== undefined ? compileAnim(r.sizeH, "t", r.tin) : String(h),
       };
-      zoom = `scale=w='max(2,round((${sizeAnim.wBox})/2)*2)':h='max(2,round((${sizeAnim.hBox})/2)*2)':force_original_aspect_ratio=${foar}:force_divisible_by=2:eval=frame`;
+      zoom = `scale=w='max(2,round((${sizeAnim.wBox})/2)*2)':h='max(2,round((${sizeAnim.hBox})/2)*2)':force_original_aspect_ratio=${aspect}:force_divisible_by=2:eval=frame`;
     } else {
       // Drawn smaller than the canvas (`composite`), a box is its canvas box rounded to even pixels, so its shape is the canvas box's
       // only to the pixel, and the fit rounds to even as well: a picture that fills its box at the canvas fills it drawn small (a
@@ -2924,25 +3078,28 @@ function buildSingleRenderCommandOnce(
           // blacks (colorlevels in a format with alpha), given a frame it may not change in place (fps keeps each frame it
           // passes), wrote that wider frame wrongly: a third of the picture's alpha came out 0 and the frames changed from run
           // to run (measured on the bundled ffmpeg; CI run 50341033359). With `copy` the grade writes a frame of its own, and
-          // copy copies it whole into the pad's.
+          // copy copies it whole into the pad's. A clip that changes its size (`sized`) gets its bars in its own graph, and what is left to run on its
+          // picture runs on the box, as from a custom effect on.
           const pad = `pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2:color=black@0${keepsGraph.has(r.inputIdx) ? ":eval=frame" : ""}`;
-          const customFrom = r.customs.length > 0 ? r.customs[0] : null;
-          if (customFrom === null) {
+          const boxFrom = r.customs.length > 0 ? r.customs[0] : null;
+          if (sized) {
+            const reach = reachFrom(ownStack);
+            if (!ownAll)
+              toOneSize = [BARS_BEFORE_CUSTOM, "copy", reach > 0 ? barsFill(w, h, reach, i) : pad];
+            else if (glow !== null || r.preAlpha.length > 0) toOneSize = [BARS_FORMAT, "copy", pad];
+            else toOneSize = [pad];
+          } else if (boxFrom === null) {
             if (glow !== null) barsAfterGlow = [BARS_FORMAT, "copy", pad];
             else if (r.preAlpha.length > 0) graded = [...r.preAlpha, BARS_FORMAT, "copy", pad];
             else pixels.push(pad);
           } else {
             glowOnBars = true;
-            const onBox = onTheBox(r.preAlpha, r.customs, i);
-            const reach = r.preAlpha.reduce(
-              (sum, filter, k) =>
-                k > customFrom && !r.customs.includes(k) ? sum + reachOf(filter) : sum,
-              0,
-            );
+            const onBox = onTheBox(r.preAlpha, r.customs, i, boxFrom);
+            const reach = reachFrom(boxFrom);
             const bars = reach > 0 ? barsFill(w, h, reach, i) : pad;
-            if (customFrom > 0)
+            if (boxFrom > 0)
               graded = [
-                ...r.preAlpha.slice(0, customFrom),
+                ...r.preAlpha.slice(0, boxFrom),
                 BARS_BEFORE_CUSTOM,
                 "copy",
                 bars,
@@ -2959,13 +3116,87 @@ function buildSingleRenderCommandOnce(
           assertNever(fit);
       }
     }
-    if (!windowVideo) parts.push(...pixels);
+    // Glow (soft bloom) is spliced between the texture stage and the alpha stage:
+    // brighten highlights, blur, screen-blend back, then a contained clip's bars (art-daddy/backlog#771, above), then apply rotate/opacity.
+    // It blooms in YUV (glowFormat).
+    // When the bars went in before it (`glowOnBars`), the blur is weighted by the alpha (premultiplied, blurred, divided again), so
+    // the bloom is the picture's alone and does not fade at its edges; the screen keeps the clip's alpha, so the bars stay clear.
+    // premultiply works only in 4:4:4 with alpha, and lutyuv's 200 and 16 are 8-bit values, so the bloom runs in yuva444p, and a
+    // `scale` at each end keeps its format from the clip's chain (filters a split feeds take one format with it).
+    /** The lines that bloom `from`, a chain, into [g<i>o]. */
+    const bloom = (from: string, { sig, op }: { sig: number; op: number }): string[] => {
+      const highlights = `lutyuv=y='if(gt(val,200),val,16)':u=128:v=128`;
+      const blur = `gblur=sigma=${(sig * pxScale).toFixed(4)}`;
+      return [
+        `${from}[g${i}]`,
+        `[g${i}]${glowFormat(r.preAlpha)}split=2[g${i}a][g${i}b]`,
+        glowOnBars
+          ? `[g${i}b]scale,format=pix_fmts=yuva444p,${highlights},premultiply=inplace=1,${blur},unpremultiply=inplace=1,scale[g${i}bl]`
+          : `[g${i}b]${highlights},${blur}[g${i}bl]`,
+        `[g${i}a][g${i}bl]blend=c0_mode=screen:c0_opacity=${op.toFixed(4)}[g${i}o]`,
+      ];
+    };
+    // Where the box changes its shape as it zooms and something left to run on the pictures remembers or counts them, that runs before the zoom, as in
+    // one graph: on each picture stretched to one size, never smaller than one of them, so nothing is lost, then back at its own.
+    const restore = clearBox !== null && !ownAll;
+    // A picture inside its box fits the largest box. One that fills it is first cut, in the clip's own graph, to what a box of any of its shapes shows
+    // of it and round that what runs on it reads; what is left fits the widest and the tallest of those shapes. Past four times as wide as tall, or as
+    // tall as wide, it is squeezed.
+    let stretched: { w: number; h: number } | null = restore ? clearBox : null;
+    let bounds: readonly string[] = [];
+    if (stretched && fit === "cover") {
+      const { w: widest, h: tallest } = stretched;
+      const narrowest = evenPx(trough(r.sizeW, w));
+      const shortest = evenPx(trough(r.sizeH, h));
+      const reach =
+        Math.ceil(reachFrom(ownStack) + (glow ? 3 * glow.sig * pxScale : 0)) + ZOOM_REACH;
+      const cut = (side: string, most: string): string =>
+        `'${side}-floor(max(${side}-(${most}),0)/4)*4'`;
+      bounds = [
+        `crop=w=${cut("iw", `ceil(ih*${(widest / shortest).toFixed(6)})+${2 * reach}`)}` +
+          `:h=${cut("ih", `ceil(iw*${(tallest / narrowest).toFixed(6)})+${2 * reach}`)}`,
+      ];
+      const fits = (side: number, other: number, ratio: number): number =>
+        2 *
+        Math.ceil(
+          Math.max(side + 2, Math.min(4 * other, Math.ceil((other + 2) * ratio) + 2 * reach + 4)) /
+            2,
+        );
+      stretched = {
+        w: fits(widest, tallest, widest / shortest),
+        h: fits(tallest, widest, tallest / narrowest),
+      };
+    }
+    if (sized) {
+      const stack = r.preAlpha.slice(0, ownStack);
+      const chain = [`[${r.inputIdx}:v]setsar=1`, ...pixels, ...stack].join(",");
+      // The format, where nothing is left to run on the picture, is the one the overlay takes: the pad would otherwise paint its bars opaque. Not on
+      // pictures that go to their zoom as they are: it changes the format, as in one graph. ffmpeg passes pictures between two graphs in a clock of
+      // whole frames where it knows their rate, so times are rounded and the last picture was lost: `strip_fps` keeps the file's own clock.
+      const end = [
+        ...bounds,
+        ...toOneSize,
+        ...(ownAll && (zoom === null || toOneSize.length > 0) ? ["format=yuva420p"] : []),
+        `tpad=stop_mode=clone:stop=-1,setpts=PTS:strip_fps=1[own${i}]`,
+      ].join(",");
+      ownGraphs.push(
+        ownAll && glow ? [...bloom(chain, glow), `[g${i}o]${end}`].join(";") : `${chain},${end}`,
+      );
+      const onBars = !ownAll && !restore && fit === "contain" && toOneSize.length > 0;
+      graded = onBars ? onTheBox(r.preAlpha, r.customs, i, ownStack) : r.preAlpha.slice(ownStack);
+      glowOnBars = onBars;
+    } else if (own) {
+      ownGraphs.push(
+        `[${r.inputIdx}:v]tpad=stop_mode=clone:stop=-1,setpts=PTS:strip_fps=1[own${i}]`,
+      );
+    }
+    if (!fpsFirst) parts.push(...pixels);
     if (inp.loop?.graphAfterFit) {
       if (gradeOnce) parts.push(...graded);
       parts.push(...loopParts);
     }
-    // The CFR normalisation (`fpsFilter` above), here unless a look's window already ran it first.
-    if (!windowVideo) parts.push(fpsFilter);
+    // The CFR normalisation (`fpsFilter` above), here unless it already ran first.
+    if (!fpsFirst) parts.push(fpsFilter);
     // Centered crossfade: freeze a lead-in at the FRONT (leadIn) so this clip's
     // dissolve starts half the window before the cut, and hold the last frame at
     // the BACK (holdDur) so the outgoing clip persists under the next clip's
@@ -3029,32 +3260,36 @@ function buildSingleRenderCommandOnce(
         ...(win.marks ? ["showinfo=checksum=0"] : []),
         ...pixels,
       );
+    // The zoomed picture laid on a clear box of the largest size (`clearBox`), for what runs after it.
+    const lay =
+      clearBox && zoom
+        ? `split=2[zb${i}][zp${i}];[zb${i}]scale=${clearBox.w}:${clearBox.h}:flags=neighbor,format=yuva420p,lutyuv=a=0[zc${i}];` +
+          `[zp${i}]${zoom}[zz${i}];[zc${i}][zz${i}]overlay=x=(W-w)/2:y=(H-h)/2:threads=1`
+        : null;
+    if (lay !== null) zoom = null;
+    if (stretched)
+      parts.push(
+        `split=2[zs${i}][zr${i}];[zs${i}]scale=${stretched.w}:${stretched.h}:flags=neighbor`,
+      );
+    else if (lay !== null) parts.push(lay);
+    // The pictures a clip's own graph gave of one shape are one size here (above). Held to the first's all the same, so that one the read did not see
+    // cannot break what runs after.
+    else if (sized?.sameShape && sizeAnim !== null && fit !== "stretch")
+      parts.push(
+        `split=2[one${i}][first${i}];[first${i}]trim=end_frame=1[onesize${i}];[one${i}][onesize${i}]scale=w=rw:h=rh:flags=neighbor`,
+      );
     // Colour grade + ordered effects act on the opaque, scaled clip, before a contained clip's bars (a picture held once already ran them, before its repeat).
     if (!gradeOnce) parts.push(...graded);
     // Alpha-aware transform stage: fit/crop and per-clip opacity precede rotation.
     // The rotated surface retains its corners; only the canvas clips them. format=yuva420p adds the alpha
     // plane only when one of them is present so the no-transform path is unchanged.
-    const opaAnim = r.opacity !== undefined && !isNum(r.opacity) ? r.opacity : null;
-    const dimConst = isNum(r.opacity) && r.opacity < 1;
-    const rotAnim = r.rotate !== undefined && !isNum(r.rotate) ? r.rotate : null;
-    const hasRotate = isNum(r.rotate) || rotAnim !== null;
-    // Fade in/out ramps the clip's ALPHA (visual fade) — the video twin of `afade`,
-    // the same `fade` field for both media; mirrors the preview's fadeMul.
-    const fadeExpr = fadeAlphaExpr(r.tin, r.tout, r.fadeIn, r.fadeOut);
     // The frames this clip is drawn on (whole clip, never the partition's slice): the lean windows of fix 2 are the same text in every partition.
     const drawn = framesOf(r.span, fps);
     const alpha: string[] = [];
     let rotationFilter: string | null = null;
-    const coverAperture = sizeAnim !== null && fit === "cover";
-    if (
-      hasRotate ||
-      dimConst ||
-      opaAnim !== null ||
-      cross !== null ||
-      fadeExpr !== null ||
-      coverAperture
-    )
-      alpha.push("format=yuva420p");
+    // Pictures cut to their box before the zoom (`toOneSize`) have no overflow left.
+    const coverAperture = sizeAnim !== null && fit === "cover" && toOneSize.length === 0;
+    if (seeThrough || coverAperture) alpha.push("format=yuva420p");
     if (hasRotate) {
       const aExpr =
         rotAnim !== null
@@ -3153,6 +3388,7 @@ function buildSingleRenderCommandOnce(
             fps,
             first: anchor + rel,
             unproven:
+              glowOnBars ||
               Math.abs(r.speed - 1) > 1e-6 ||
               sizeAnim !== null ||
               !preAlphaIsLeanSafe(r.preAlpha) ||
@@ -3178,7 +3414,8 @@ function buildSingleRenderCommandOnce(
       const boxHeight = r.sizeH !== undefined ? compileAnim(r.sizeH, "T", r.tin) : String(h);
       const targetWidth = `max(2,round((${boxWidth})/2)*2)`;
       const targetHeight = `max(2,round((${boxHeight})/2)*2)`;
-      const coverScale = `max((${targetWidth})/W,(${targetHeight})/H)`;
+      // On a clear box the picture is at its zoom's size already.
+      const coverScale = clearBox ? "1" : `max((${targetWidth})/W,(${targetHeight})/H)`;
       const apertureWidth = `((${targetWidth})/(${coverScale}))`;
       const apertureHeight = `((${targetHeight})/(${coverScale}))`;
       const aperture =
@@ -3187,7 +3424,7 @@ function buildSingleRenderCommandOnce(
         `gte(Y,(H-(${apertureHeight}))/2)*lt(Y,(H+(${apertureHeight}))/2)'`;
       // Fix 1 (Phase 3a): the aperture as an exact mask stream merged FIRST into the alpha plane (leanMasks.ts), where the lean path is on and
       // the shape is proven; every other clip keeps today's per-pixel `geq` below, byte for byte.
-      if (lean && preScale !== null) {
+      if (lean && preScale !== null && !clearBox) {
         const visible = framesOf(r.span, fps);
         const mask = leanZoomMask({
           lean,
@@ -3246,27 +3483,22 @@ function buildSingleRenderCommandOnce(
       if (steps.length === 0) return `${lead}${fromPad ? "null" : ""}[v${i}]`;
       return `${lead}${fromPad ? "" : ","}${steps.join(",")}${turnAndFit ? "" : `[v${i}]`}`;
     };
-    // Glow (soft bloom) is spliced between the texture stage and the alpha stage:
-    // brighten highlights, blur, screen-blend back, then a contained clip's bars (art-daddy/backlog#771, above), then apply rotate/opacity.
-    // It blooms in YUV (glowFormat).
-    // When the bars went in before it (`glowOnBars`), the blur is weighted by the alpha (premultiplied, blurred, divided again), so
-    // the bloom is the picture's alone and does not fade at its edges; the screen keeps the clip's alpha, so the bars stay clear.
-    // premultiply works only in 4:4:4 with alpha, and lutyuv's 200 and 16 are 8-bit values, so the bloom runs in yuva444p, and a
-    // `scale` at each end keeps its format from the clip's chain (filters a split feeds take one format with it).
-    // The picture the alpha stage takes: the texture stage's chain, or the glow's output pad.
+    // The picture the alpha stage takes: the texture stage's chain, or the glow's output pad (`bloom` above).
     let picture = parts.join(",");
-    if (glow) {
-      const highlights = `lutyuv=y='if(gt(val,200),val,16)':u=128:v=128`;
-      const blur = `gblur=sigma=${(glow.sig * pxScale).toFixed(4)}`;
-      chains.push(`${picture}[g${i}]`);
-      chains.push(`[g${i}]${glowFormat(r.preAlpha)}split=2[g${i}a][g${i}b]`);
-      chains.push(
-        glowOnBars
-          ? `[g${i}b]scale,format=pix_fmts=yuva444p,${highlights},premultiply=inplace=1,${blur},unpremultiply=inplace=1,scale[g${i}bl]`
-          : `[g${i}b]${highlights},${blur}[g${i}bl]`,
-      );
-      chains.push(`[g${i}a][g${i}bl]blend=c0_mode=screen:c0_opacity=${glow.op.toFixed(4)}[g${i}o]`);
+    const bloomed = glow !== null && !ownAll;
+    if (bloomed) {
+      chains.push(...bloom(picture, glow));
       picture = `[g${i}o]`;
+    }
+    if (stretched) {
+      // Back to each picture's own size, then the zoom, onto the box.
+      if (!bloomed) {
+        chains.push(`${picture}[zx${i}]`);
+        picture = `[zx${i}]`;
+      }
+      picture +=
+        `[zr${i}]scale=w='iw*rw/${stretched.w}+0*n':h='ih*rh/${stretched.h}':eval=frame:flags=neighbor,` +
+        lay;
     }
     if (leanMask) {
       // The picture, then its mask stream, merged at the very START of the alpha stage: alphamerge replaces the alpha plane, so anything that touches alpha
@@ -3281,11 +3513,11 @@ function buildSingleRenderCommandOnce(
       // `scale` reads that size from the picture's first frame (one frame, so it never waits for the picture to reach the mask's first frame, which in a
       // streamed part comes later) and, at the size the mask was drawn for, passes each mask frame on as it is. At any other size the merge and the darken
       // pass the picture on and the aperture `geq` cuts it (above; art-daddy/backlog#965).
-      const carry = glow !== null && !r.preAlphaOpaque;
+      const carry = bloomed && !r.preAlphaOpaque;
       chains.push(
         carry
           ? `${picture}${alpha[0]},split=3[leanpic${i}][leankeep${i}][leanref${i}]`
-          : `${picture}${glow ? "" : ","}${alpha[0]},split=2[leanpic${i}][leanref${i}]`,
+          : `${picture}${bloomed ? "" : ","}${alpha[0]},split=2[leanpic${i}][leanref${i}]`,
       );
       chains.push(`${leanMask.text}[leanmask${i}]`);
       chains.push(`[leanref${i}]trim=end_frame=1[leansize${i}]`);
@@ -3300,12 +3532,12 @@ function buildSingleRenderCommandOnce(
     } else if (crossMask) {
       // The transition's mask in its `geq`'s place, after the bars a glow left for last (their alpha is 0, and the darken merge keeps it 0).
       chains.push(
-        `${picture}${glow ? "" : ","}${[...barsAfterGlow, alpha[0]].join(",")}[xfpic${i}]`,
+        `${picture}${bloomed ? "" : ","}${[...barsAfterGlow, alpha[0]].join(",")}[xfpic${i}]`,
       );
       chains.push(`${crossMask.mask}[xfmask${i}]`);
       chains.push(finish(`[xfpic${i}][xfmask${i}]${crossMask.merge}`, false, alpha.slice(1)));
     } else {
-      chains.push(finish(picture, glow !== null, [...barsAfterGlow, ...alpha]));
+      chains.push(finish(picture, bloomed && !stretched, [...barsAfterGlow, ...alpha]));
     }
     // Overlay position is integer-only in ffmpeg; round the animated expression
     // (and the WebGL box) so both snap to the same pixel. When the box size
@@ -3716,7 +3948,11 @@ function buildSingleRenderCommandOnce(
       ...(!win && brand?.endcard ? [brand.endcard] : []),
     ]),
   ];
-  cmd.push("-filter_complex", filterComplex, "-map", `[${last}]`);
+  cmd.push(
+    ...[filterComplex, ...ownGraphs].flatMap((graph) => ["-filter_complex", graph]),
+    "-map",
+    `[${last}]`,
+  );
   if (win) {
     cmd.push("-frames:v", "1", "-an", ...(window?.outputArgs ?? []), outPath);
     return {
@@ -3748,13 +3984,14 @@ function buildSingleRenderCommandOnce(
   if (options.engine === "partition-pipes-v1") {
     // The final x264's threads are the policy's (at the normal setting four up to DCI 4K; above it, built frugal or on the threads before, and
     // at the faster setting, the count before: one up to 1080p, two above and one above 4096x4096, art-daddy/backlog#599), whatever the rung: the
-    // streamed engine has only the normal rung (`ladderOf`), and its gentler command is its frugal build (art-daddy/backlog#596). A producer (not
-    // composed) encodes its part's lossless intermediate, whose threads `sliceIntermediate` sets.
+    // streamed engine has only the normal rung (`ladderOf`), and its gentler command is its frugal build (art-daddy/backlog#596). A segment of a
+    // long export (ExportOptions `segmentPart`) encodes its frames as the final encodes them, on the final's threads (art-daddy/backlog#606). A
+    // producer (not composed) encodes its part's lossless intermediate, whose threads `sliceIntermediate` sets.
     if (!chip)
       cmd.push(
         "-threads:v",
         String(
-          composed
+          composed || options.segmentPart === true
             ? finalEncoderPolicy({ width: ow, height: oh }, options.engine, options.mode, {
                 faster: options.faster,
                 frugal: onThreadsBefore(options),
@@ -3775,9 +4012,10 @@ function buildSingleRenderCommandOnce(
     const crf = crfFor(options.quality);
     if (crf !== null) cmd.push("-crf", String(crf));
     // A streamed final above LARGE_PICTURE_PIXELS (exportOptions.ts says why) looks at most LARGE_PICTURE_LOOKAHEAD frames ahead, and so does the
-    // one command that draws such an export as the streamed engine draws it (planRenderCommand's one pass): the same encoder, the same file.
+    // one command that draws such an export as the streamed engine draws it (planRenderCommand's one pass), and a segment, which encodes as
+    // the final does: the same encoder, the same file.
     if (
-      (composed || (!win && filePrefix === "")) &&
+      (composed || options.segmentPart === true || (!win && filePrefix === "")) &&
       options.engine === "partition-pipes-v1" &&
       ow * oh > LARGE_PICTURE_PIXELS &&
       (X264_PRESET_LOOKAHEAD[preset ?? "medium"] ?? Infinity) > LARGE_PICTURE_LOOKAHEAD
@@ -4288,42 +4526,47 @@ function soundThroughEndCard(aout: string, capped: number | null, totalDuration:
   return `[${aout}]asetpts=N/SR/TB${capped !== null ? `,atrim=duration=${capped.toFixed(6)}` : ""},apad=whole_dur=${totalDuration.toFixed(9)},atrim=duration=${totalDuration.toFixed(9)}[abrand]`;
 }
 
-/** A long export the graphics chip encodes, drawn in segments (exportSegments.ts, art-daddy/backlog#474 phase 3): each of its parts (`ranges`:
- *  today's parts, or those cut on the streamed final's key frame grid where every clip is read alike, `segmentedOnTheSameBudget`) is drawn by
- *  the builder its producer is drawn by, finished as the streamed final finishes those frames (the step that drops the colour tags the lossless
- *  intermediate drops, the delivery scale, the watermark, and the end card on the last segment), and encoded by the chip with the export's own
- *  settings into a file of its own, its key frames forced onto the streamed final's grid (keyframeGrid.ts, art-daddy/backlog#831); the sound
- *  is today's continuous mix, written once; the join copies the segments' video in order, each at its exact length (`segments.ffconcat`), and
- *  finishes and encodes the sound as today's final does. No lossless intermediate is written or read. The lean mask budget is spent part by
- *  part, as the producers spend it. Null when there are fewer than two parts, a segment's command does not fit the command budget or the
- *  final's key frame grid is not known: the export then keeps its streamed plan. */
-function segmentedChipPlan(
+/** A long export drawn in segments (exportSegments.ts, art-daddy/backlog#474 phase 3), where the graphics chip encodes it or, since
+ *  art-daddy/backlog#606, the processor's x264 at the normal setting on its four threads: each of its parts (`ranges`: today's parts, or
+ *  those cut on the streamed final's key frame grid where the chip encodes and every clip is read alike, `segmentedOnTheSameBudget`) is drawn
+ *  by the builder its producer is drawn by, finished as the streamed final finishes those frames (the step that drops the colour tags the
+ *  lossless intermediate drops, the delivery scale, the watermark, and the end card on the last segment), and encoded by the streamed final's
+ *  own encoder, told what the final is told, into a file of its own: the chip's key frames forced onto the streamed final's grid
+ *  (keyframeGrid.ts, art-daddy/backlog#831, `keyframes` "grid"), x264's where x264 puts them (`keyframes` "own"); the sound is today's
+ *  continuous mix, written once; the join copies the segments' video in order, each at its exact length (`segments.ffconcat`), and finishes
+ *  and encodes the sound as today's final does. No lossless intermediate is written or read. The lean mask budget is spent part by part, as
+ *  the producers spend it. Null when there are fewer than two parts, a segment's command does not fit the command budget or, where the chip
+ *  encodes, the final's key frame grid is not known: the export then keeps its streamed plan. */
+function segmentedPlan(
   raw: Timeline,
   outPath: string,
   options: ExportOptions,
   streamed: CompiledRenderPlan,
   ranges: ReadonlyArray<{ from: number; to: number }>,
+  keyframes: SegmentKeyframes,
 ): CompiledRenderPlan | null {
   const lean = options.lean;
-  if (!lean) return segmentedChipPlanOnce(raw, outPath, options, streamed, ranges);
+  if (!lean) return segmentedPlanOnce(raw, outPath, options, streamed, ranges, keyframes);
   const budget = lean.budget ?? freshMaskBudget();
   return ownMaskBudget(budget, () =>
-    segmentedChipPlanOnce(
+    segmentedPlanOnce(
       raw,
       outPath,
       { ...options, lean: { ...lean, budget } },
       streamed,
       ranges,
+      keyframes,
     ),
   );
 }
 
-function segmentedChipPlanOnce(
+function segmentedPlanOnce(
   raw: Timeline,
   outPath: string,
   options: ExportOptions,
   streamed: CompiledRenderPlan,
   ranges: ReadonlyArray<{ from: number; to: number }>,
+  keyframes: SegmentKeyframes,
 ): CompiledRenderPlan | null {
   if (ranges.length < 2) return null;
   const timeline = toSecondsView(raw);
@@ -4350,7 +4593,9 @@ function segmentedChipPlanOnce(
     // them (fix 3, decoderBudget.ts) on the export's memory ceiling shared by the segments that may run at once (segmentsAtOnce), so those
     // segments' decoders together hold no more than one command's may. One segment of the 10-minute vertical edit on this PC's AMD chip took
     // 40.0 s on one decoder thread a clip and 19.6 s on four, every packet the chip made the same (E-THREADS, 10 Dec 2026). Without a ceiling
-    // (a plan not built for this PC's memory) they keep their producer's one thread a clip.
+    // (a plan not built for this PC's memory) they keep their producer's one thread a clip. Where x264 encodes, it paces the segment as it
+    // paces the streamed final, so the ceiling never reaches its decoders (buildSingleRenderCommand reads it only where the chip encodes) and
+    // they keep their producer's one thread a clip, while its x264 runs the final's own threads (art-daddy/backlog#606).
     const branding =
       options.branding && index < ranges.length - 1
         ? { ...options.branding, endcard: null, endcardDuration: 0 }
@@ -4375,12 +4620,16 @@ function segmentedChipPlanOnce(
       prefix,
       sound ? "video" : "all",
     );
-    // The segment's key frames fall on the one-piece file's grid (keyframeGrid.ts): its frames are the export's from `range.from - from` on.
-    const keyframes = segmentKeyframeArgs(streamed.args, segment.args, range.from - from);
-    if (keyframes === null) return null;
+    // The chip's segment's key frames fall on the one-piece file's grid (keyframeGrid.ts): its frames are the export's from `range.from - from`
+    // on. x264's fall where x264 puts them, as in the one-piece file (`segmentedOnTheSameBudget`).
+    const forced =
+      keyframes === "own"
+        ? []
+        : segmentKeyframeArgs(streamed.args, segment.args, range.from - from);
+    if (forced === null) return null;
     const args = [...segment.args];
     const format = args.lastIndexOf("-f");
-    args.splice(format, 2, ...keyframes, "-f", "nut");
+    args.splice(format, 2, ...forced, "-f", "nut");
     let staged = graphFromFile(args, segment.assFiles, `${prefix}${GRAPH_FILE}`, true);
     if (commandLength(staged.args) > COMMAND_BUDGET)
       staged = shortInputPaths(staged, segment.stillImages, prefix);
@@ -4409,7 +4658,7 @@ function segmentedChipPlanOnce(
   };
 }
 
-/** The join of a segmented export: the segments' video copied as the chip made it, in the order and at the lengths `segments.ffconcat` lists
+/** The join of a segmented export: the segments' video copied as their encoder made it, in the order and at the lengths `segments.ffconcat` lists
  *  (frame k at k / fps), and the continuous sound (`audio.nut`) finished as the streamed final finishes it (`composedSound`, and
  *  `soundThroughEndCard` when the last segment drew the end card) and encoded once, as the final encodes it. The file's frames and length are
  *  the final's: the video's frames, then the card's (`brandedFrameCount`). */
@@ -4846,19 +5095,23 @@ function shortInputPaths(
 }
 
 /** The args to run and the files to stage for them. A command over ARG_BUDGET reads its filter
- *  graph from a staged file (`-/filter_complex`, ffmpeg 7+) instead of the command line. */
+ *  graph from a staged file (`-/filter_complex`, ffmpeg 7+) instead of the command line, and each
+ *  graph a clip has of its own from one beside it. */
 export function graphFromFile(
   args: readonly string[],
   assFiles: readonly { name: string; content: string }[],
   graphFile = GRAPH_FILE,
   force = false,
 ): { args: string[]; files: { name: string; content: string }[] } {
-  const at = args.indexOf("-filter_complex");
-  if (at < 0 || (!force && commandLength(args) <= ARG_BUDGET))
-    return { args: [...args], files: [...assFiles] };
   const out = [...args];
-  out.splice(at, 2, "-/filter_complex", graphFile);
-  return { args: out, files: [...assFiles, { name: graphFile, content: args[at + 1] }] };
+  const files = [...assFiles];
+  if (!force && commandLength(args) <= ARG_BUDGET) return { args: out, files };
+  for (let at = 0, graphs = 0; (at = out.indexOf("-filter_complex", at)) >= 0; graphs++) {
+    const name = graphs === 0 ? graphFile : graphFile.replace(/(\.\w+)?$/, `_${graphs}$1`);
+    files.push({ name, content: out[at + 1] });
+    out.splice(at, 2, "-/filter_complex", name);
+  }
+  return { args: out, files };
 }
 
 /** Run an ffmpeg render whose filter_complex may reference libass caption files by BARE name
@@ -5409,6 +5662,7 @@ async function prepareRender(
   kind: "deliverable" | "working",
   options: ExportOptions = {},
   routing?: { args: Args; processor: boolean; again?: boolean },
+  kept?: BrandingSwitches,
 ): Promise<
   | { ok: false; result: Result }
   | {
@@ -5424,6 +5678,7 @@ async function prepareRender(
     kind,
     options.mode,
     routing && !routing.again ? signInWaitSaid(ctx) : undefined,
+    kept,
   );
   if (!r.ok) return r;
   const routed = routing && kind === "deliverable" ? decideRoute(ctx, routing.args) : null;
@@ -5444,6 +5699,9 @@ async function prepareRender(
     branding: r.branding,
     // Fast draws the whole timeline at the size it delivers, from the start (art-daddy/backlog#609): on the chip and on the processor alike.
     ...(routed?.quick ? { drawSmall: true } : {}),
+    // Read once, here, for a deliverable: the processor's x264 draws a long export in segments only on a PC with enough logical processors
+    // (exportSegments.ts SEGMENT_X264_MIN_PROCESSORS, art-daddy/backlog#606), and every rebuild of the plan keeps this reading.
+    ...(kind === "deliverable" ? { processors: logicalProcessors() } : {}),
   };
   // A working render is a frame source nobody watches: it keeps 0.27.0's recipe. A deliverable gets the lean render paths.
   const plan =
@@ -5634,6 +5892,7 @@ export async function loadForRender(
   kind: "deliverable" | "working",
   requestedMode?: ExportMode,
   onSignInWait?: (waiting: boolean) => void,
+  kept?: BrandingSwitches,
 ): Promise<
   | { ok: false; result: Result }
   | {
@@ -5747,13 +6006,18 @@ export async function loadForRender(
   const extraWarnings: string[] = await resolveExportSources(ctx, seconds);
   // What each video source decodes to, for the decoder budget of the export's command, and its colour, by which a segmented export may ask to
   // cut its parts on the key frame grid (decodedFrames.ts, `joinsMayMove`; the cut itself moves only by a read of its own): a deliverable only,
-  // the one build that is planned under a memory ceiling.
+  // the one build that is planned under a memory ceiling. In the same time, which of its clips meet a change of their file's picture
+  // (pictureChanges.ts).
   if (kind === "deliverable") {
-    const frames = readDeadline();
+    const reads = readDeadline();
+    const stop = { deadline: reads.signal, cancel: ctx.signal };
     try {
-      await noteDecodedFrames(ctx, seconds, { deadline: frames.signal, cancel: ctx.signal });
+      await Promise.all([
+        noteDecodedFrames(ctx, seconds, stop),
+        notePictureChanges(ctx, seconds, stop),
+      ]);
     } finally {
-      frames.done();
+      reads.done();
     }
   }
 
@@ -5766,6 +6030,7 @@ export async function loadForRender(
       ctx.signal,
       ctx.work,
       onSignInWait,
+      kept,
     );
     branding = b.branding ?? undefined;
     if (b.warning) extraWarnings.push(b.warning);
@@ -6594,6 +6859,26 @@ function verbatimStem(path: unknown): string | null {
   return stem === "" ? null : stem;
 }
 
+/** What an export was admitted with, which the app's own restart of one drawn in segments keeps to: what stood at the
+ *  file the person named (`standingAt`; absent when the app chose a free name itself) and the brand it carried. */
+export interface AsAdmitted {
+  readonly standing?: string | null;
+  readonly brand: Branding | null;
+}
+
+/** What is at `path`, as one string: "" for nothing, a file's size and last write. Null when the platform cannot tell. */
+async function standingAt(store: ProjectStoreAccess, path: string): Promise<string | null> {
+  const seen = await store.lookAt(path);
+  if (seen === null) return (await store.exists(path).catch(() => true)) ? null : "";
+  if (seen.kind === "missing") return "";
+  return seen.kind === "file" && seen.mtimeMs !== null ? `${seen.size}:${seen.mtimeMs}` : null;
+}
+
+const drawnParts = (branding: Branding | null): BrandingSwitches => ({
+  watermark: !!branding?.watermark,
+  endCard: !!branding?.endcard,
+});
+
 /** Returns as soon as the export is QUEUED. Everything that can refuse it — validation,
  *  unresolved media, offline sources, a busy destination — still happens in this turn; only the
  *  encode is deferred, and the chat is told when it lands. `retrying` is set only by the chat card's
@@ -6614,6 +6899,7 @@ export async function exportTimelineTool(
     /** The app's own restart of an export that spent extra memory for speed and stopped for memory: built frugal (ExportOptions `frugal`). */
     frugal?: true;
     restart?: RestartLink;
+    held?: AsAdmitted;
   },
   moved?: MovedTo,
 ): Promise<Result> {
@@ -6661,6 +6947,11 @@ export async function exportTimelineTool(
     const free = await freeName(ctx.store, f.dir, stem, ".mp4", new Set(), ctx.signal);
     Object.assign(dest, { path: free.path, filename: free.filename, defaulted: false });
   }
+  // What stood at a file the person named, as they chose it: the app's restart of a segmented export replaces only that.
+  const named = !folder && !dest.defaulted;
+  const standing = named
+    ? await checkForExport(ctx.signal, () => standingAt(ctx.store, dest.path))
+    : undefined;
   // Media linked in place can be moved or deleted between import and export. Premiere renders
   // red "Media Offline" frames; shipping a deliverable with holes in it is worse than being told,
   // so name what is gone. Checked here rather than in runRenderPlan: preview shares that path and
@@ -6692,6 +6983,11 @@ export async function exportTimelineTool(
       error: "export requires atomic destination-volume staging on this platform",
     };
   const target = stagingPathFor(dest.path);
+  // The app's own restart of an export drawn in segments is the export the person started: under the branding it began
+  // with, only while what stood at the name they chose is still there, and replacing no file (exportQueue.ts publishes it
+  // beside whatever is there when it finishes).
+  const restartOfSegments =
+    retrying?.restart?.kind === "auto" && retrying.restart.meta.reason === SEGMENTS_RESTART_REASON;
   const prepared = await prepareRender(
     ctx,
     target,
@@ -6713,6 +7009,7 @@ export async function exportTimelineTool(
       ...(exportFlag("segments") && !retrying?.unsegmented ? {} : { segments: false }),
     },
     { args, processor: retrying?.processor === true, again: retrying !== undefined },
+    restartOfSegments && retrying?.held ? drawnParts(retrying.held.brand) : undefined,
   );
   if (!prepared.ok) return prepared.result;
   // An export the app starts again by itself goes on with the project the first attempt was admitted on: an export is a
@@ -6727,6 +7024,26 @@ export async function exportTimelineTool(
       error:
         "the project was edited after this export began, so it was not started again by itself",
     };
+
+  if (restartOfSegments) {
+    const held = retrying?.held;
+    const now = named
+      ? await checkForExport(ctx.signal, () => standingAt(ctx.store, dest.path))
+      : undefined;
+    if (!held || (named && (now === null || now !== held.standing)))
+      return {
+        ok: false,
+        error:
+          "the file at the chosen name changed after this export began, so it was not started again by itself",
+      };
+    // The whole brand, the size of the mark included: with no policy this time the mark is drawn full frame.
+    if (canonical(prepared.branding ?? null) !== canonical(held.brand))
+      return {
+        ok: false,
+        error:
+          "the branding this export would carry changed after it began, so it was not started again by itself",
+      };
+  }
 
   const sub = await queueRenderJob(
     ctx,
@@ -6755,7 +7072,10 @@ export async function exportTimelineTool(
       ...(prepared.route?.quick ? { route: "quick" as const } : {}),
       // If it fails, one click on the chat card starts it again, and the app's own restart starts it the same way: given with the
       // request, so the export has it from the moment it is admitted, however soon it fails.
-      startAgain: retryOf(callArgs, ctx, moved, retrying?.plain, retrying?.unsegmented),
+      startAgain: retryOf(callArgs, ctx, moved, retrying?.plain, retrying?.unsegmented, undefined, {
+        standing,
+        brand: prepared.branding ?? null,
+      }),
     },
   );
 
@@ -6830,6 +7150,7 @@ export function retryOf(
   staysPlain?: true,
   staysUnsegmented?: true,
   clip?: ClipAgain,
+  held?: AsAdmitted,
 ): ExportRetry {
   const request = { ...args };
   const later = ctx.detach?.() ?? ctx;
@@ -6868,6 +7189,7 @@ export function retryOf(
         ...(options.unsegmented || staysUnsegmented ? { unsegmented: true as const } : {}),
         ...(options.frugal ? { frugal: true as const } : {}),
         ...(clip ? { clip } : {}),
+        ...(held ? { held } : {}),
       },
       folder ? { dir: folder } : undefined,
     );
@@ -6943,7 +7265,7 @@ export interface Carried {
 }
 
 /** The population this PC's measurements of a plan's export are kept under and read from (exportOptions.ts `CalibrationEngine`): its
- *  selection's backend, except a long export drawn in segments (`segmentedChipPlan`), which runs on the one-pass engine's backend as a plain
+ *  selection's backend, except a long export drawn in segments (`segmentedPlan`), which runs on the one-pass engine's backend as a plain
  *  step sequence but is measured apart, as `segments-v1`. The ONE reading for a plan: what its run is learned under (`prepareRenderSubmission`)
  *  and what its rung, its frugal build and its estimate read (`planned`, the queue through the recorded descriptor). */
 export function calibrationEngineOf(plan: RenderPlan): CalibrationEngine {
@@ -6986,16 +7308,22 @@ async function planned(
   const within = (free !== null ? rebuildWithin(job.plan, ceilingBytes(free)) : null) ?? job.plan;
   const history = useExportJob.getState().calibrations;
   const quality = job.quality || "medium";
+  // A long export the processor's x264 draws in segments holds two of its encoders at once: kept only where this PC's runs say they fit
+  // ({@link segmentsKept}), else the streamed export it replaces, whose four threads are read next.
+  const kept = segmentsKept(within, { quality, history, free })
+    ? within
+    : (rebuilders.get(within)?.({ segments: false }) ?? within);
   // With a switch of the four threads off, and wherever they are not kept, the export is built as one started with the switches off is, its
   // encoder's choice included. The old count with the choice made while they were on was a third command, which neither switch position
   // runs: an 8K canvas delivered at 4K whose four threads did not fit ran x264's own preset on two threads, where the same export started with
   // a switch off runs veryfast on them, because the choice read the four threads' history and not the old count's (review of
   // art-daddy/artdaddy#190, round 6). The preset changes the file, not only the time. The frugal build below, and the app's own restart after
-  // a memory stop (built frugal), take the choice made on the old count from the builder (`choiceOnItsThreads`).
+  // a memory stop (built frugal), take the choice made on the old count from the builder (`choiceOnItsThreads`). A segmented export the
+  // processor draws is built so too: on the old count it is the streamed export it replaces (exportSegments.ts refuses the old count).
   const built =
-    extraThreadsSwitchedOn() && fourThreadsKept(within, { quality, history, free, restartable })
-      ? within
-      : (rebuildSwitchedOff(within) ?? within);
+    extraThreadsSwitchedOn() && fourThreadsKept(kept, { quality, history, free, restartable })
+      ? kept
+      : (rebuildSwitchedOff(kept) ?? kept);
   const shape = {
     workload: calibrationWorkloadOf(built),
     output: built.output,
@@ -7046,7 +7374,9 @@ async function planned(
  *    whose producers hand their frames over raw, spends nothing a frugal build leaves out) speaks as one kept with it. Runs at four threads
  *    speak for themselves (the frugal choice of `planned` reads them) once one of them measured its peak: one that measured none (a time and a
  *    file only) says nothing about their memory, so the old count's runs are read as if it were not there. With nothing measured the four
- *    threads run, the restart their net.
+ *  threads run, the restart their net. The old count's runs are read where the export the old count builds is filed: for a segmented
+ *  export the processor draws (art-daddy/backlog#606), the streamed export it replaces, never in segments ({@link segmentsKept} reads them
+ *  for its two encoders at once).
  *  True for every plan that does not run them. Pure but for the plan's rebuild. */
 function fourThreadsKept(
   plan: RenderPlan,
@@ -7059,20 +7389,61 @@ function fourThreadsKept(
 ): boolean {
   if (!runsExtraThreads(plan.encoder)) return true;
   if (!on.restartable) return false;
-  const engine = calibrationEngineOf(plan);
-  const of = (encoder: ExportEncoder) =>
+  const of = (engine: CalibrationEngine, encoder: ExportEncoder) =>
     [plan.workload, plan.output, on.quality, engine, on.history, encoder] as const;
   if (
     on.free === null ||
-    predictPeak(extraMemoryPeaks(...of(plan.encoder ?? "x264-crf")), rungOf(plan.rung)) !== null
+    predictPeak(
+      extraMemoryPeaks(...of(calibrationEngineOf(plan), plan.encoder ?? "x264-crf")),
+      rungOf(plan.rung),
+    ) !== null
   )
     return true;
   const before = rebuildThreadsBefore(plan);
   if (!before) return true;
-  const withFour = encoderPeaks(...of(before.encoder ?? "x264-crf")).map((sample) =>
+  const withFour = encoderPeaks(
+    ...of(calibrationEngineOf(before), before.encoder ?? "x264-crf"),
+  ).map((sample) =>
     sample.bytes === null ? sample : { ...sample, bytes: sample.bytes + STREAMED_X264_EXTRA_BYTES },
   );
   return peaksFit(withFour, on.free, rungOf(plan.rung));
+}
+
+/** Whether a long export the processor's x264 draws in segments (exportSegments.ts, art-daddy/backlog#606) keeps them. SEGMENTS_AT_ONCE
+ *  segments run side by side, each its own producer and its own x264 on the streamed final's four threads, so the export holds up to that many
+ *  times what the streamed export it replaces holds (on L10, 20 Dec 2026, each piece's x264 peaked within 4% of the one-piece encode's), and
+ *  the plan cannot see that on a PC that never ran them. So, where this PC can say what it has free:
+ *  - its own runs in segments decide once one of them measured its peak, finished or stopped (the reading of `peaksFit`);
+ *  - else its runs of the streamed export on the same four threads, each peak taken SEGMENTS_AT_ONCE times;
+ *  - else its runs of the streamed export on the old count, each with what four threads may add (STREAMED_X264_EXTRA_BYTES), taken
+ *    SEGMENTS_AT_ONCE times.
+ *  Where that does not fit, the export is the streamed one (`segments: false`, today's command), whose four threads {@link fourThreadsKept}
+ *  reads next. With nothing measured the segments run, the restart their net: a memory stop of one is started again frugal, streamed on the
+ *  old count (exportRestart.ts, the row `extra_memory`, render.ts `spendsExtraMemory`), at whatever point it comes. Every count errs high: two
+ *  segments hold two encoders but no more producers than the streamed export's parts. True for every plan that is not one of the processor's
+ *  in segments, a chip's included (its segments run each on the chip, under the same ceiling as before). Pure. */
+function segmentsKept(
+  plan: RenderPlan,
+  on: { quality: string; history: readonly ExportCalibration[]; free: number | null },
+): boolean {
+  if (!plan.segments || !runsExtraThreads(plan.encoder) || on.free === null) return true;
+  const rung = rungOf(plan.rung);
+  const of = (engine: CalibrationEngine, encoder: ExportEncoder) =>
+    [plan.workload, plan.output, on.quality, engine, on.history, encoder] as const;
+  const own = encoderPeaks(...of("segments-v1", plan.encoder ?? "x264-crf"));
+  if (predictPeak(own, rung) !== null) return peaksFit(own, on.free, rung);
+  const side = (samples: PeakSample[], add: number) =>
+    samples.map((sample) =>
+      sample.bytes === null
+        ? sample
+        : { ...sample, bytes: (sample.bytes + add) * SEGMENTS_AT_ONCE },
+    );
+  const streamed = encoderPeaks(...of("partition-pipes-v1", plan.encoder ?? "x264-crf"));
+  if (predictPeak(streamed, rung) !== null) return peaksFit(side(streamed, 0), on.free, rung);
+  const before = rebuildThreadsBefore(plan);
+  if (!before) return true;
+  const old = encoderPeaks(...of(calibrationEngineOf(before), before.encoder ?? "x264-crf"));
+  return peaksFit(side(old, STREAMED_X264_EXTRA_BYTES), on.free, rung);
 }
 
 /** What the PC has for an export now, or null when it cannot be read; never throws. */
@@ -7447,6 +7818,10 @@ export async function prepareRenderSubmission(
         warnings?: string[];
       };
       if (stop.why !== null) throw refused();
+      if (!res.ok && carry?.restart && String(res.error).includes(RESTART_SOURCES_CHANGED))
+        throw new RestartRefusedError(
+          `${RESTART_SOURCES_CHANGED}: a file this export reads is not what its first attempt read`,
+        );
       if (!res.ok)
         throw new ExportRunError(
           String(res.error ?? "render failed"),
