@@ -51,7 +51,8 @@ import {
 } from "../timeline/exportAwaiting";
 import type { ExportReasonCode } from "../api/exportReason";
 import type { Clip, Timeline } from "../timeline/model";
-import { musicCall } from "../tools/genCalls";
+import { musicCall, voiceCall } from "../tools/genCalls";
+import { voiceoverReply } from "../tools/audio";
 import {
   fileMedia,
   registerStudioStubs,
@@ -330,23 +331,12 @@ export function registerJobStubs(
 
   registry.register("generate_voiceover", async (args) => {
     const a = args ?? {};
+    // The app's own refusals and reply (tools/genCalls.ts voiceCall, tools/audio.ts voiceoverReply).
+    const call = voiceCall(a);
+    if ("error" in call) return { ok: false, error: call.error };
     const ref = nextRef("voiceover");
-    await start(
-      "generate_voiceover",
-      [ref],
-      "audio",
-      str(a.text, "a voiceover"),
-      LANDED_SECONDS.voiceover,
-    );
-    return {
-      ok: true,
-      status: "generating",
-      voice: str(a.voice, "Charon"),
-      model: str(a.model, "tts-1"),
-      style: a.style ?? null,
-      language: a.language ?? null,
-      media_ref: ref,
-    };
+    await start("generate_voiceover", [ref], "audio", call.text, LANDED_SECONDS.voiceover);
+    return voiceoverReply(call, a, ref);
   });
 
   registry.register("generate_music", async (args) => {

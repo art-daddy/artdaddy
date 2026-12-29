@@ -24,13 +24,14 @@ vi.mock("../tools/genJobs", () => ({
   })),
 }));
 
+import { registerAudioTools } from "../tools/audio";
 import { registerGenerationTools } from "../tools/generation";
 import { IMAGE_MODELS } from "../tools/genModels";
 import { ClientToolRegistry } from "../tools/registry";
 import { joinPath, ProjectStoreAccess, type FsLike } from "../tools/store";
 import { registerJobStubs } from "./jobs";
 import { timeline } from "./scenarios/helpers";
-import { emptyStudioState, registerStudioStubs } from "./studio";
+import { emptyStudioState, registerStudioStubs, STUDIO_VOICEOVER_REF } from "./studio";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
@@ -61,10 +62,10 @@ function projectFs(): FsLike {
 function appTools(): ClientToolRegistry {
   const store = new ProjectStoreAccess(DIR, projectFs());
   const reg = new ClientToolRegistry();
-  registerGenerationTools(
-    reg,
-    () => ({ store, runner: { run: async () => ({ code: 0, stdout: "", stderr: "" }) } }) as Any,
-  );
+  const ctx = () =>
+    ({ store, runner: { run: async () => ({ code: 0, stdout: "", stderr: "" }) } }) as Any;
+  registerGenerationTools(reg, ctx);
+  registerAudioTools(reg, ctx);
   return reg;
 }
 function studioTools(): ClientToolRegistry {
@@ -195,6 +196,36 @@ describe("generate_image answers what the app makes of an accepted call", () => 
     });
     expect(fields(await run(studioTools(), "generate_image", args))).toEqual(fields(expected));
     expect(fields(await run(jobTools(), "generate_image", args))).toEqual(fields(expected));
+  });
+});
+
+// The voiceover stand-ins left out the app's note to place the voice once it has landed, so the agent under test was not
+// told to wait, and they named a voice and a model the app does not have (art-daddy/backlog#1051).
+describe("generate_voiceover answers in the app's shape and words", () => {
+  const calls: [string, Record<string, unknown>][] = [
+    ["no voice, model or language named: the app's defaults", { text: "Hello there." }],
+    [
+      "a voice, a model, a delivery note and a language",
+      {
+        text: "Hello there.",
+        voice: "Kore",
+        model: "gemini-3.8-flash-lite-tts",
+        style: "calm",
+        language: "ru",
+      },
+    ],
+    ["a voice the app does not have", { text: "Hello there.", voice: "alloy" }],
+    ["a model the app does not have", { text: "Hello there.", model: "tts-1" }],
+  ];
+  const sansRef = ({ media_ref: _, ...reply }: Any) => reply;
+
+  it.each(calls)("%s", async (_what, args) => {
+    const expected = await run(app, "generate_voiceover", args);
+    for (const stand of [studioTools(), jobTools()]) {
+      const reply = await run(stand, "generate_voiceover", args);
+      expect(sansRef(reply)).toStrictEqual(sansRef(expected));
+      expect(reply.media_ref).toBe(expected.ok ? STUDIO_VOICEOVER_REF : undefined);
+    }
   });
 });
 

@@ -5,7 +5,7 @@
 // pass, read back through get_transcript. Ported from the server's audio.py.
 import { callAiProxy } from "../api/ai";
 import type { ClientToolContext } from "./context";
-import { musicCall, voiceCall } from "./genCalls";
+import { musicCall, voiceCall, type VoiceCall } from "./genCalls";
 import { submitGeneration } from "./genJobs";
 import {
   decodeMusic,
@@ -18,6 +18,26 @@ import type { ClientToolRegistry } from "./registry";
 type Result = Record<string, unknown>;
 const NOT_READY: Result = { ok: false, error: "client tool runtime not ready" };
 
+const askedLanguage = (args: Record<string, unknown>): string => String(args.language ?? "").trim();
+
+/** generate_voiceover's reply once its order is placed. The eval rig's stand-ins answer with it too (src/eval). */
+export function voiceoverReply(
+  call: VoiceCall,
+  args: Record<string, unknown>,
+  mediaRef: string,
+): Result {
+  return {
+    ok: true,
+    status: "generating",
+    voice: call.voice,
+    model: call.model.backend_id,
+    style: call.style ?? null,
+    language: askedLanguage(args) || null,
+    media_ref: mediaRef,
+    note: "Voiceover is being generated. A voice lasts as long as the speech does, so place it once it has landed (add_clips with no length fits it exactly). Word timings are available from get_transcript then.",
+  };
+}
+
 /** Generate a voiceover (ports generate_voiceover_tool). */
 async function generateVoiceover(
   ctx: ClientToolContext | null,
@@ -28,7 +48,7 @@ async function generateVoiceover(
   if ("error" in call) return { ok: false, error: call.error };
   const { text, style, voice } = call;
   const backend = call.model.backend_id;
-  const language = String(args.language ?? "").trim();
+  const language = askedLanguage(args);
 
   const sub = await submitGeneration({
     store: ctx.store,
@@ -58,16 +78,7 @@ async function generateVoiceover(
     },
   });
 
-  return {
-    ok: true,
-    status: "generating",
-    voice,
-    model: backend,
-    style: style ?? null,
-    language: language || null,
-    media_ref: sub.media_refs[0],
-    note: "Voiceover is being generated. A voice lasts as long as the speech does, so place it once it has landed (add_clips with no length fits it exactly). Word timings are available from get_transcript then.",
-  };
+  return voiceoverReply(call, args, sub.media_refs[0]);
 }
 
 export function registerAudioTools(
