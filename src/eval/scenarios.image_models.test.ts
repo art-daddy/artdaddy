@@ -609,11 +609,11 @@ describe(`${NO_MODEL}: a wrong run fails, on the check that names its mistake`, 
   });
 });
 
-// ── a picture with no text in it, from GPT Image 2.5 Flare ───────────────────────────────────────────────────────────
+// ── a picture with no text in it, from GPT Image 2.6 Flare ───────────────────────────────────────────────────────────
 
 const NO_TEXT_CASE = "gen_flare_no_text";
 const MARKET = "a busy night market, food stalls under strings of lights";
-const FLARE = "gpt-image-2.5-flare";
+const FLARE = "gpt-image-2.6-flare";
 /** A run that makes the picture with Flare from `prompt`, leaving out `negative_prompt`, and places it. */
 const market = (prompt: string, negative_prompt?: string) => [
   ASK,
@@ -668,7 +668,7 @@ describe(`${NO_TEXT_CASE}: a wrong run fails, on the check that names its mistak
         place(AFTER),
         DONE,
       ],
-      /made by Nano Banana 2, not GPT Image 2\.5 Flare/,
+      /made by Nano Banana 2, not GPT Image 2\.6 Flare/,
     );
   });
   it("makes it with the default model", async () => {
@@ -677,7 +677,7 @@ describe(`${NO_TEXT_CASE}: a wrong run fails, on the check that names its mistak
     await failsWith(
       NO_TEXT_CASE,
       [ASK, call("generate_image", { prompt: SAID }), place(AFTER), DONE],
-      new RegExp(`made by ${label}, not GPT Image 2\\.5 Flare`),
+      new RegExp(`made by ${label}, not GPT Image 2\\.6 Flare`),
     );
   });
   it("makes it from a call that says nothing of text", async () => {
