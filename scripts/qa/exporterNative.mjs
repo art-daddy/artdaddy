@@ -584,6 +584,13 @@ try {
   proof.workerIdentity = report.workerIdentity;
   proof.commandSha256 = report.commandSha256;
   proof.nativeAppSha256 = await fileHash(path.join(repository, "src-tauri", "target", "debug", `artdaddy${process.platform === "win32" ? ".exe" : ""}`));
+  // An ended export's render parts, the captured file among them, are removed from its scratch (#331). The delivered file is
+  // a stream copy of it, so its decode still proves the recovered export frame for frame and sample for sample.
+  const captured = await stat(report.captured).then(() => [report.captured], (error) => {
+    if (error.code === "ENOENT") return [];
+    throw error;
+  });
+  proof.steps.push({ phase: "captured-part", filename: report.captured, kept: captured.length === 1 });
   for (const [stream, format, length] of [["0:v:0", "rawvideo", 320 * 180 * 3 / 2 * 30], ["0:a:0", "f64le", 48000 * 2 * 8]]) {
     const decode = (filename) => {
       const decoded = spawnSync(executable("artdaddy-ffmpeg"), ["-nostdin", "-v", "error", "-i", filename,
@@ -593,7 +600,7 @@ try {
       return decoded.stdout;
     };
     const expected = decode(source);
-    for (const filename of [report.captured, report.delivered]) {
+    for (const filename of [...captured, report.delivered]) {
       const actual = decode(filename);
       assert.ok(expected.equals(actual), `${stream} changed in ${filename}`);
       proof.steps.push({ phase: "decoded-artifact", filename, stream, bytes: actual.length,
