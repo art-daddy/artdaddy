@@ -117,8 +117,8 @@ describe("the settings line", () => {
 
   it("says what will be made, with the settings the call left open filled in", () => {
     expect(
-      lines("generate_image", { prompt: "a car", model: "gpt-image-2.5-sunburst", count: 2 }),
-    ).toEqual(["GPT Image 2.5 Sunburst · 9:16 · 1K · high · 2 pictures"]);
+      lines("generate_image", { prompt: "a car", model: "gpt-image-2.6-sunburst", count: 2 }),
+    ).toEqual(["GPT Image 2.6 Sunburst · 9:16 · 1K · high · 2 pictures"]);
     // GPT Image 2 picks its own quality when none is asked for, so none is promised.
     expect(lines("generate_image", { prompt: "a car", model: "gpt-image-2" })).toEqual([
       "GPT Image 2 · 9:16 · 1K · 1 picture",

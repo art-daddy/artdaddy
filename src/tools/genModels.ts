@@ -119,7 +119,7 @@ export const IMAGE_MODELS: (GenModel & { max_reference_images: number })[] = [
     good_for: "cheaper",
   },
   // The GPT and MAI models have no field for a negative prompt and take no seed. (An older app's negative prompt the server
-  // drops, or refuses for GPT Image 2.5 and 2.6.)
+  // drops, or refuses for GPT Image 2.6.)
   {
     id: "gpt-image-1.5",
     kind: "image",
@@ -188,42 +188,6 @@ export const IMAGE_MODELS: (GenModel & { max_reference_images: number })[] = [
     supports_negative_prompt: false,
     supports_seed: false,
     good_for: "quick",
-    notes: GPT_4K_NOTE,
-  },
-  // GPT Image 2.5 (Azure, version 2026-09-08). Its quality defaults to high, as the server fills it for an app that sends none.
-  {
-    id: "gpt-image-2.5-sunburst",
-    kind: "image",
-    provider: "gpt-image",
-    backend_id: "gpt-image-2.5-sunburst",
-    label: "GPT Image 2.5 Sunburst",
-    aspect_ratios: ["9:16", "16:9", "1:1"],
-    resolutions: ["1K", "2K", "4K"],
-    qualities: ["low", "medium", "high", "xhigh", "max"],
-    default_quality: "high",
-    max_images: 4,
-    supports_reference_images: true,
-    max_reference_images: 16,
-    supports_negative_prompt: false,
-    supports_seed: false,
-    good_for: "on-screen text and layout",
-    notes: GPT_4K_NOTE,
-  },
-  {
-    id: "gpt-image-2.5-flare",
-    kind: "image",
-    provider: "gpt-image",
-    backend_id: "gpt-image-2.5-flare",
-    label: "GPT Image 2.5 Flare",
-    aspect_ratios: ["9:16", "16:9", "1:1"],
-    resolutions: ["1K", "2K", "4K"],
-    qualities: ["low", "medium", "high", "xhigh", "max"],
-    default_quality: "high",
-    max_images: 4,
-    supports_reference_images: true,
-    max_reference_images: 16,
-    supports_negative_prompt: false,
-    supports_seed: false,
     notes: GPT_4K_NOTE,
   },
   {

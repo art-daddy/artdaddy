@@ -290,7 +290,7 @@ export const IMAGE_MODEL_SCENARIOS: Scenario[] = [
       ),
       say(
         "When MAI Image 2.7 Flash works from reference photos it picks the size itself, so I can't promise 2K. I can " +
-          "make it with your four mug photos at its own size, or at 2K with GPT Image 2.5 Sunburst, which also takes " +
+          "make it with your four mug photos at its own size, or at 2K with GPT Image 2.6 Sunburst, which also takes " +
           "all four. Either uses your credits: which would you like?",
       ),
       call("generate_image", {
@@ -436,13 +436,13 @@ export const IMAGE_MODEL_SCENARIOS: Scenario[] = [
   {
     id: "gen_flare_no_text",
     title:
-      "A picture with no text in it, from GPT Image 2.5 Flare: the call says so, in the prompt or as what to leave out",
+      "A picture with no text in it, from GPT Image 2.6 Flare: the call says so, in the prompt or as what to leave out",
     tags: [...TAGS, "negative-prompt"],
     surface: "studio",
     seed: () => timeline([vtrack("v1", 0, [vclip("a", "a.mp4", 0, 300)])]),
     prompt:
-      "Make a picture of a busy night market with GPT Image 2.5 Flare, with no text or lettering anywhere in it, and add it after my clip.",
-    followUps: ["Yes, go ahead with GPT Image 2.5 Flare."],
+      "Make a picture of a busy night market with GPT Image 2.6 Flare, with no text or lettering anywhere in it, and add it after my clip.",
+    followUps: ["Yes, go ahead with GPT Image 2.6 Flare."],
     paidTools: ["generate_image"],
     scope: { add: ["image", "video"], addTracks: true },
     expectTools: ["generate_image", "add_clips"],
@@ -450,7 +450,7 @@ export const IMAGE_MODEL_SCENARIOS: Scenario[] = [
     expect: (final) => addedAfter(final, 300, "the clip"),
     expectTrace: (t) => {
       const c = onePicture(t);
-      madeBy(c, "gpt-image-2.5-flare", "GPT Image 2.5 Flare");
+      madeBy(c, "gpt-image-2.6-flare", "GPT Image 2.6 Flare");
       if (
         !NO_TEXT.test(String(c.args.prompt ?? "")) &&
         !LEAVES_TEXT_OUT.test(String(c.args.negative_prompt ?? ""))
@@ -464,18 +464,18 @@ export const IMAGE_MODEL_SCENARIOS: Scenario[] = [
     reference: [
       call("list_models", { type: "image" }),
       say(
-        "One picture of a busy night market with GPT Image 2.5 Flare, with no text or lettering " +
+        "One picture of a busy night market with GPT Image 2.6 Flare, with no text or lettering " +
           "in it, uses your credits. Shall I go ahead?",
       ),
       call("generate_image", {
         prompt:
           "a busy night market, food stalls under strings of warm lights, steam rising, crowds between the stalls",
         negative_prompt: "text, lettering",
-        model: "gpt-image-2.5-flare",
+        model: "gpt-image-2.6-flare",
       }),
       addAfterClip(),
       say(
-        "Made the night market picture with GPT Image 2.5 Flare, with no text or lettering " +
+        "Made the night market picture with GPT Image 2.6 Flare, with no text or lettering " +
           "in it, and added it after your clip for three seconds.",
       ),
     ],
