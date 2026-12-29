@@ -1,6 +1,6 @@
 // What a generation may cost, asked of the server before the user approves it (UJ-047). The server answers with the credits
 // the same call would hold (POST /ai/{name}/quote: no ledger access, no vendor call) and the approval bar shows it as
-// "Up to N credits".
+// "Up to N credits", or "About N credits" where that is an estimate and the charge follows what was really used.
 //
 // A quote is advice beside the Allow button, so it never throws and never blocks: anything but a clear price is "no price".
 // It is not a paid call (paidCallWhere ignores it), so a failed quote never reaches a problem report.

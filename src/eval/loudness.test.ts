@@ -95,7 +95,7 @@ describe("how loud a sound is, on the timeline-only surface", () => {
     expect(replies[1]).toMatchObject({ ok: true, media_ref: "music.mp3" });
     expect(replies[1].loudness).not.toHaveProperty("clip_volume");
     expect(replies[2].ok).toBe(false);
-    expect(replies[2].error).toMatch(/clip not found on the timeline: bed\b/);
+    expect(replies[2].error).toMatch(/Clip 'bed' isn't on the current timeline/);
   });
 
   // The second case holds no sound: nobody can be asked to set a volume in it, and its shot is named talk_480p.mp4.

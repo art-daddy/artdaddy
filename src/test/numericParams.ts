@@ -22,7 +22,7 @@ export const typesOf = (s: ParamSchema): string[] =>
 export const takesNumber = (s: ParamSchema): boolean =>
   typesOf(s).some((t) => t === "number" || t === "integer");
 
-/** Every active tool of either surface: manage_project is MCP's alone, and it counts too. */
+/** Every active tool of either surface, one offered over MCP alone included. */
 export function activeTools(): RawTool[] {
   const byName = new Map<string, RawTool>();
   for (const tool of [...toolsForSurface("app"), ...toolsForSurface("mcp")])

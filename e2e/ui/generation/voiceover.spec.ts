@@ -212,7 +212,7 @@ test.describe("voice-over on the 3.8 voices", () => {
       );
       const priced = startTimer(waitName("generation", "a voice-over's price in the approval bar"));
       await qa.send("Record a short welcome narration");
-      await expect(gen.priceLine).toHaveText("Up to 4 credits · you have 488 left", {
+      await expect(gen.priceLine).toHaveText("About 4 credits · you have 488 left", {
         timeout: 15_000,
       });
       priced.stop();
@@ -295,7 +295,7 @@ test.describe("voice-over on the 3.8 voices", () => {
       plainText("The narration is ready."),
     );
     await qa.send("Narrate the whole workshop script");
-    await expect(gen.priceLine).toHaveText("Up to 40 credits · you have 488 left", {
+    await expect(gen.priceLine).toHaveText("About 40 credits · you have 488 left", {
       timeout: 15_000,
     });
     priced.stop();
@@ -343,16 +343,11 @@ test.describe("voice-over on the 3.8 voices", () => {
     );
     const id = await qa.openProject("sweep_qa_voice_refused");
     await qa.send("Record it with the 3.9 voice, then with Morgan");
-    await gen.allowButton.click();
-    await expect.poll(() => told.length, { timeout: 20_000 }).toBe(1);
-    await gen.allowButton.click();
+    // No Allow card for either: the turn goes on to its reply on its own.
     await expect(qa.reply("Neither of those is available.")).toBeVisible({ timeout: 20_000 });
     await qa.idle();
     expect(quotesAfterModel).toBe(0);
-    test.info().annotations.push({
-      type: "price questions for a voice the tool refuses",
-      description: String(gen.desk.quotes.length - quotesAfterModel),
-    });
+    expect(gen.desk.quotes).toHaveLength(0);
     expect(gen.desk.calls()).toHaveLength(0);
     expect(await gen.generatedRows(id)).toHaveLength(0);
     expect(told.map((t) => String(t.result.error))).toEqual([
@@ -754,7 +749,7 @@ test.describe("voice-over on the 3.8 voices", () => {
 test.describe("the voice names: two on offer, the old names still taken", () => {
   test.setTimeout(150_000);
 
-  test("list_models and the tool's own choices offer the same two voices, each once under its own name, and the default is the first", async ({
+  test("list_models offers the two voices, each once under its own name, and the default is the first", async ({
     qa,
   }) => {
     const answers: Array<Record<string, unknown>> = [];
@@ -789,19 +784,6 @@ test.describe("the voice names: two on offer, the old names still taken", () => 
       expect(new Set(ids).size, `ids of list ${i}`).toBe(ids.length);
       expect((answer.defaults as Record<string, unknown>).tts, `default of list ${i}`).toBe(FLASH);
     }
-    // The tool's own schema (what the agent is sent) offers the same two, the default named.
-    const catalog = JSON.parse(
-      await fsp.readFile(path.resolve("src/contract/catalog.json"), "utf8"),
-    ) as {
-      tools: Array<{
-        name: string;
-        parameters: { properties: { model: { enum: string[]; description: string } } };
-      }>;
-    };
-    const model = catalog.tools.find((t) => t.name === "generate_voiceover")!.parameters.properties
-      .model;
-    expect(model.enum).toEqual([FLASH, FLASH_LITE]);
-    expect(model.description).toContain(`default ${FLASH}`);
   });
 
   // The names an older chat, a note or a library row may carry that are not the app's own ids: Google's ids and the labels.
@@ -830,7 +812,7 @@ test.describe("the voice names: two on offer, the old names still taken", () => 
         plainText("The narration is ready."),
       );
       await qa.send("Record a short welcome narration");
-      await expect(gen.priceLine).toHaveText("Up to 4 credits · you have 488 left", {
+      await expect(gen.priceLine).toHaveText("About 4 credits · you have 488 left", {
         timeout: 15_000,
       });
       await gen.allowButton.click();
@@ -911,7 +893,7 @@ test.describe("the voice names: two on offer, the old names still taken", () => 
       plainText("The second line is ready."),
     );
     await qa.send("Record one more line for this project in the voice it used");
-    await expect(gen.priceLine).toHaveText("Up to 3 credits · you have 488 left", {
+    await expect(gen.priceLine).toHaveText("About 3 credits · you have 488 left", {
       timeout: 15_000,
     });
     await gen.allowButton.click();

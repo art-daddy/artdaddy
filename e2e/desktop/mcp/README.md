@@ -65,7 +65,7 @@ test builds' folder, art-daddy/backlog#465, shared by every test build: qa skill
 (the time and two random bytes) and puts it in every name it gives:
 `sweep_alltools_<run>…`, `sweep_mcpbeh_<run>…`, its media or export folder beside the checkout (`_artdaddy-alltools-<run>`,
 `_artdaddy-mcpbeh-<run>`). Before anything runs it reads the project list (`projects.json`) and the projects folder. It
-records each project the app's replies say they created (`manage_project` create, `new_project`, `duplicate_project`) and
+records each project the app's replies say they created (`manage_project` create and duplicate) and
 the bundle `pack_project` wrote into Downloads, and at the end removes exactly those through the app (the folder and the
 list entry together), never one that was there before the run, whatever it is called. Once the app has quit it checks, in
 every mode, that each one is gone from the projects folder and from the project list: something left, a project that
@@ -94,7 +94,7 @@ port, whatever it runs, and reads the holder in full (its pid, program file and 
 two seconds each. Who holds the port is read on Windows only: off Windows a lane sends nothing. What it cannot close:
 the port could change hands in the few milliseconds between the checks and the request.
 
-The lanes never write the project list and never open a project. Removing the run's open project makes the app pick the
+The lanes never write the project list and open no project but their own. Removing the run's open project makes the app pick the
 most recently opened one left as the active project, the one a test build opens next; a lane only reads `activeProjectId`
 before the run and after the clean-up, prints both, and prints a warning when they differ (not a failure). The list is the
 test builds', never the installed app's (art-daddy/backlog#465). Both values, what the run made and what was left are in
@@ -107,8 +107,8 @@ the project the app has open, and attached to a running app that can be the owne
 goes through one door: before the run has a project of its own, only `manage_project` list and current and the run's
 own creation pass; the run's project is the id the app's reply to that creation named, only when it is this run's (absent
 before the run). Every later call, reads included, first asks the app `manage_project` current and is made only when the
-answer is that project, and a call that names a project (`open_project`, `rename_project`, `duplicate_project`,
-`manage_project` open) must name one the run made. Otherwise the lane stops there: that call and every later one are not
+answer is that project, and a call that names a project (`manage_project` with `project_id` or `id`, or a `project`
+argument) must name one the run made. Otherwise the lane stops there: that call and every later one are not
 made, the clean-up runs and the lane fails (exit 1, `guard.stopped` in the report; `guard.checked` counts the calls the
 door let through). What it cannot close: the app could change its open project between the answer and the call (the
 protocol has no "only if this project is open"); the next call's check sees it. The app being a test build of the lane's
@@ -137,17 +137,17 @@ canvas), both with their types, so a number saved as text fails.
 python <wiki>/scripts/dispatch.py slot real-app --item <item> -- node --experimental-websocket e2e/desktop/mcp/numberText.mjs [filter] [--label L] [--hold <stop file>]
 ```
 
-| Scenario                          | The calls                                                                                                                             | Checked on                                                                     |
-| --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
-| `size-json-text`                  | `size` as the JSON text of `{width, height}` (with `fps: "null"`, as sent), of 1080x1350 without spaces, of a preset, of `"1280x720"` | the canvas in both files                                                       |
-| `size-null-text`                  | `size: "null"` with `fps: 24`; `size: "null"` alone                                                                                   | the canvas kept, 24 fps, the clip rescaled; alone, the words `size: null` gets |
-| `number-text`                     | `size: {width: "1920", height: "1080"}`, `fps: "24"`, keyframes `{t: "30", v: "0.25"}`; a time `"0.25"`                               | numbers in both files and in the keyframes; the fraction refused               |
-| `manage-project-fps-text`         | `manage_project` create with `fps: "25"` (the bridge answers it, not the registry)                                                    | the new project's canvas                                                       |
-| `not-a-number-text`               | `fps` `"24fps"`, `"abc"`, `""`, `"999"`; `size` `{width: "1920px", height: "1080px"}`, `"abc"`, `""`                                  | the canvas kept; each answer recorded                                          |
-| `one-side-units`                  | `size: {width: "1920px", height: "1080"}`                                                                                             | the canvas not half-applied (an expected failure while the bug stands)         |
-| `object-size`                     | an object, `"1920x1080"`, a preset object                                                                                             | the canvas                                                                     |
-| `still-refused`                   | a negative width, a width past 8192 (as a number, in JSON text, as text), JSON text cut short, a list                                 | refused in plain words; nothing moved                                          |
-| `manage-project-fps-out-of-range` | `manage_project` create with `fps` `"-24"` and -24                                                                                    | the frame rate saved (an expected failure while the bug stands)                |
+| Scenario                          | The calls                                                                                                                             | Checked on                                                                        |
+| --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| `size-json-text`                  | `size` as the JSON text of `{width, height}` (with `fps: "null"`, as sent), of 1080x1350 without spaces, of a preset, of `"1280x720"` | the canvas in both files                                                          |
+| `size-null-text`                  | `size: "null"` with `fps: 24`; `size: "null"` alone                                                                                   | the canvas kept, 24 fps, the clip rescaled; alone, the words `size: null` gets    |
+| `number-text`                     | `size: {width: "1920", height: "1080"}`, `fps: "24"`, keyframes `{t: "30", v: "0.25"}`; a time `"0.25"`                               | numbers in both files and in the keyframes; the fraction refused                  |
+| `manage-project-fps-text`         | `manage_project` create with `fps: "25"` (the bridge answers it, not the registry)                                                    | the new project's canvas                                                          |
+| `not-a-number-text`               | `fps` `"24fps"`, `"abc"`, `""`, `"999"`; `size` `{width: "1920px", height: "1080px"}`, `"abc"`, `""`                                  | the canvas kept; each answer recorded                                             |
+| `one-side-units`                  | `size: {width: "1920px", height: "1080"}`                                                                                             | the canvas not half-applied (an expected failure while the bug stands)            |
+| `object-size`                     | an object, `"1920x1080"`, a preset object                                                                                             | the canvas                                                                        |
+| `still-refused`                   | a negative width, a width past 8192 (as a number, in JSON text, as text), JSON text cut short, a list                                 | refused in plain words; nothing moved                                             |
+| `manage-project-fps-out-of-range` | `manage_project` create with `fps` `"-24"`, -24 and 500                                                                               | the call refused with what is allowed (1 to 120), and no such project in the list |
 
 `--hold <file>` keeps the app up after the scenarios with two fresh projects (their ids in `<run>/hold.json`) for an
 outside agent to work on, until that file exists, then keeps what the agent left in them (recorded, not judged: read the

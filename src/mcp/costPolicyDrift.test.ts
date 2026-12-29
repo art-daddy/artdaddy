@@ -19,9 +19,6 @@ function identifiersIn(text: string): string[] {
 }
 
 const offered = new Set(toolNames());
-// manage_project exists only for MCP (an external session has no window to click in), so it is
-// callable without appearing in the server catalog.
-const MCP_ONLY = ["manage_project"];
 // Fields a tool's REPLY carries, which are not parameters. The prose names them so an agent reads
 // the reply the way it was meant. Each one counts only while the code that builds the reply still
 // returns it (a property of that name in the file that builds it), so a field the app stops
@@ -43,7 +40,6 @@ const returned = (field: string): boolean =>
   returns(readFileSync(path.join(SRC, REPLY_FIELDS[field]), "utf8"), field);
 const vocabulary = new Set([
   ...offered,
-  ...MCP_ONLY,
   ...Object.values(paramsByTool()).flatMap((t) => t.params),
   ...Object.keys(REPLY_FIELDS).filter(returned),
 ]);

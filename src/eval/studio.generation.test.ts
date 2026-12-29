@@ -1,8 +1,8 @@
 // The generation stand-ins answer as the app's own tools do (tools/generation.ts): list_models from the app's catalog,
-// and generate_image's refusals before anything is spent, word for word. An agent that looks up a model, or asks for a
-// size or a list of references the app refuses, must be told here what the app would tell it, or a case about it
-// measures the rig (the stand-in once listed two models the app does not have, and made a 4K picture with a model
-// whose largest size is 2K).
+// and generate_image's and generate_video's refusals before anything is spent, word for word. An agent that looks up a
+// model, or asks for a size or a list of references the app refuses, must be told here what the app would tell it, or a
+// case about it measures the rig (the stand-in once listed two models the app does not have, and made a 4K picture with
+// a model whose largest size is 2K).
 import { describe, expect, it, vi } from "vitest";
 
 // The app's tool reaches the provider, the image encoder and the job queue only after its checks; none of that runs
@@ -38,7 +38,8 @@ type Any = any;
 const DIR = "C:/proj";
 const LOOKS = ["look-0.png", "look-1.png", "look-2.png", "look-3.png", "look-4.png", "look-5.png"];
 
-/** A project folder holding the reference pictures, and the bytes the (mocked) encoder hands back. */
+/** A project folder holding the reference pictures and the project's timeline (the shape a call that names no aspect ratio
+ *  follows), and the bytes the (mocked) encoder hands back. */
 function projectFs(): FsLike {
   const files = new Set([
     ...LOOKS.map((n) => joinPath(DIR, n)),
@@ -46,7 +47,9 @@ function projectFs(): FsLike {
   ]);
   return {
     exists: async (p) => files.has(joinPath(p)),
-    readTextFile: async () => {
+    readTextFile: async (p) => {
+      if (joinPath(p) === joinPath(DIR, "internals/timeline.json"))
+        return JSON.stringify(timeline([]));
       throw new Error("ENOENT");
     },
     writeTextFile: async () => undefined,
@@ -99,7 +102,7 @@ describe("list_models answers from the app's catalog", () => {
 
   it("lists every image model the app offers, each with its sizes and reference limit", async () => {
     const listed = (await run(studioTools(), "list_models", { type: "image" })).models as Any[];
-    expect(listed.map((m) => m.id)).toEqual(IMAGE_MODELS.map((m) => m.id));
+    expect(listed.map((m) => m.id).sort()).toEqual(IMAGE_MODELS.map((m) => m.id).sort());
     expect(listed.find((m) => m.id === "mai-image-2.7-flash")).toMatchObject({
       resolutions: ["1K", "2K"],
       max_reference_images: 5,
@@ -130,6 +133,23 @@ describe("generate_image refuses what the app refuses, before anything is spent,
     ["a reference that is not a name", { prompt: "x", reference_images: ["look-0.png", ""] }],
     ["references that are not a list", { prompt: "x", reference_images: "look-0.png" }],
     ["a quality the model does not offer", { prompt: "x", model: "gpt-image-2", quality: "ultra" }],
+    [
+      "a quality from a model without one",
+      { prompt: "x", model: "mai-image-2.7", quality: "high" },
+    ],
+    [
+      "a size from MAI 2.7 Flash with references, which it sizes itself",
+      {
+        prompt: "x",
+        model: "mai-image-2.7-flash",
+        resolution: "2K",
+        reference_images: LOOKS.slice(0, 5),
+      },
+    ],
+    [
+      "two pictures from MAI with references, which makes one",
+      { prompt: "x", model: "mai-image-2.7", count: 2, reference_images: LOOKS.slice(0, 2) },
+    ],
     ["a shape no model makes", { prompt: "x", aspect_ratio: "4:3" }],
   ];
 
@@ -145,21 +165,20 @@ describe("generate_image answers what the app makes of an accepted call", () => 
   const accepted: [string, Record<string, unknown>][] = [
     ["no model named: the default", { prompt: "x" }],
     [
-      "MAI 2.7 Flash at 2K with five references",
-      {
-        prompt: "x",
-        model: "mai-image-2.7-flash",
-        resolution: "2K",
-        reference_images: LOOKS.slice(0, 5),
-      },
+      "MAI 2.7 Flash with five references",
+      { prompt: "x", model: "mai-image-2.7-flash", reference_images: LOOKS.slice(0, 5) },
     ],
     [
       "the retired MAI name, made by MAI 2.7",
       { prompt: "x", model: "MAI Image 2.5", resolution: "2K" },
     ],
     [
-      "a quality a MAI model has no lever for, left out as the app does",
-      { prompt: "x", model: "mai-image-2.7", quality: "high" },
+      "settings that ask for nothing, on a model without them",
+      { prompt: "x", model: "nano-banana", quality: "auto", resolution: "1K" },
+    ],
+    [
+      "what to leave out, on a model without a field for it",
+      { prompt: "x", model: "gpt-image-2", negative_prompt: "text, watermark" },
     ],
     ["more pictures than a call makes", { prompt: "x", count: 9 }],
   ];
@@ -176,5 +195,75 @@ describe("generate_image answers what the app makes of an accepted call", () => 
     });
     expect(fields(await run(studioTools(), "generate_image", args))).toEqual(fields(expected));
     expect(fields(await run(jobTools(), "generate_image", args))).toEqual(fields(expected));
+  });
+});
+
+// The video stand-ins made any clip they were asked for, at any size, from any model name, so a case about a model's
+// sizes or its sound measured the rig: they made a 4K shot with Veo, which the app refuses.
+describe("generate_video refuses what the app refuses, before anything is spent, in its words", () => {
+  const refused: [string, Record<string, unknown>][] = [
+    ["no prompt", { prompt: "  " }],
+    ["a model the app does not have", { prompt: "x", model: "sora-2" }],
+    ["an image model", { prompt: "x", model: "mai-image-2.7" }],
+    ["4k from Veo", { prompt: "x", model: "veo-3.1", resolution: "4k" }],
+    [
+      "a size written in upper case",
+      { prompt: "x", model: "gemini-omni-1.2-flash", resolution: "4K" },
+    ],
+    [
+      "a silent clip from Omni",
+      { prompt: "x", model: "gemini-omni-1.2-flash", generate_audio: false },
+    ],
+    [
+      "a length the model does not make",
+      { prompt: "x", model: "gemini-omni-1.2-flash", duration: 10 },
+    ],
+    [
+      "4 seconds from references, which always make 8",
+      { prompt: "x", model: "veo-3.1", duration: 4, reference_images: ["look-0.png"] },
+    ],
+    ["an end frame without a start frame", { prompt: "x", end_frame: "look-1.png" }],
+    [
+      "references with a start frame",
+      { prompt: "x", start_frame: "look-0.png", reference_images: ["look-1.png"] },
+    ],
+    ["a shape no model makes", { prompt: "x", aspect_ratio: "4:3" }],
+  ];
+
+  it.each(refused)("%s", async (_what, args) => {
+    const expected = await run(app, "generate_video", args);
+    expect(expected.ok, "the app refuses it").toBe(false);
+    expect(await run(studioTools(), "generate_video", args)).toEqual(expected);
+    expect(await run(jobTools(), "generate_video", args)).toEqual(expected);
+  });
+});
+
+describe("generate_video answers what the app makes of an accepted call", () => {
+  const accepted: [string, Record<string, unknown>][] = [
+    ["no model named: the default", { prompt: "x" }],
+    [
+      "Omni at 4k from a start frame",
+      { prompt: "x", model: "gemini-omni-1.2-flash", resolution: "4k", start_frame: "look-0.png" },
+    ],
+    [
+      "what to leave out, to Omni, which has no field for it",
+      { prompt: "x", model: "gemini-omni-1.2-flash", negative_prompt: "people" },
+    ],
+    [
+      "Veo at 1080p in 16:9",
+      { prompt: "x", model: "veo-3.1", resolution: "1080p", aspect_ratio: "16:9" },
+    ],
+    [
+      "Omni from references",
+      { prompt: "x", model: "gemini-omni-1.2-flash", reference_images: LOOKS.slice(0, 3) },
+    ],
+  ];
+
+  it.each(accepted)("%s", async (_what, args) => {
+    const expected = await run(app, "generate_video", args);
+    expect(expected.ok, String(expected.error)).toBe(true);
+    const fields = (r: Any) => ({ ok: r.ok, model: r.model, kind: r.kind, status: r.status });
+    expect(fields(await run(studioTools(), "generate_video", args))).toEqual(fields(expected));
+    expect(fields(await run(jobTools(), "generate_video", args))).toEqual(fields(expected));
   });
 });

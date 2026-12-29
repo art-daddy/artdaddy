@@ -27,6 +27,13 @@ const LEGACY_RELEASE = "0.21.5";
 const LEGACY_SOURCE_SHA256 = "37a97dc95368bd889d31b358f6e45afacbcabced2e56e19234b55c51b38aa88a";
 const LEGACY_SNAPSHOT_ID = "15f51a071da6f7ad5789a5e1e757a37caefdbca21a9d4429eac692279c2e98d5";
 const LEGACY_SOURCE = join(CLIENT_DIR, "src/contract/legacy", `${LEGACY_RELEASE}.json`);
+// 0.21.5 shipped five project tools that manage_project has since replaced. Its snapshot is immutable and
+// was built with their metadata, so the legacy build keeps it here once their definitions are gone (the
+// snapshot's id above still proves every byte).
+const LEGACY_REPLACED_METADATA = new Map(
+  ["duplicate_project", "list_projects", "new_project", "open_project", "rename_project"]
+    .map((name) => [name, { effect: "app-operation" }]),
+);
 
 function write(path, content) {
   if (CHECK) {
@@ -102,6 +109,19 @@ function buildCatalog() {
       catalog.removed_tools.some((name) => typeof name !== "string" || names.has(name))) {
     throw new Error("removed tool tombstones must be unique and cannot have a retained definition");
   }
+  const replaced = catalog.replaced_tools ?? {};
+  if (typeof replaced !== "object" || Array.isArray(replaced)) {
+    throw new Error("replaced_tools must map an old tool name to what replaced it");
+  }
+  for (const [name, entry] of Object.entries(replaced)) {
+    const target = catalog.tools.find((tool) => tool.name === entry?.tool && tool.status === "active");
+    const actions = target?.parameters.properties.action?.enum;
+    if (!catalog.removed_tools.includes(name) || !target || typeof entry.reply !== "string" ||
+        !entry.reply.includes(entry.tool) ||
+        (entry.action !== undefined && !(Array.isArray(actions) && actions.includes(entry.action)))) {
+      throw new Error(`a replaced tool must be a removed name whose reply names an active tool and its action: ${name}`);
+    }
+  }
   return { source, catalog, id: createHash("sha256").update(source).digest("hex") };
 }
 
@@ -124,7 +144,8 @@ async function main() {
     retained_release: LEGACY_RELEASE,
     released_bundle_sha256: LEGACY_SOURCE_SHA256,
     tools: released.tools.map(tool => {
-      const metadata = byName.get(tool.name);
+      const metadata = byName.get(tool.name) ??
+        (catalog.removed_tools.includes(tool.name) ? LEGACY_REPLACED_METADATA.get(tool.name) : undefined);
       if (!metadata) throw new Error(`legacy tool has no canonical metadata: ${tool.name}`);
       return { ...tool, status: "active", surfaces: ["app"], effect: metadata.effect,
         ...(metadata.omit_for_native_video ? { omit_for_native_video: true } : {}),

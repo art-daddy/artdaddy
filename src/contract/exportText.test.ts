@@ -91,7 +91,8 @@ const LEGIT: readonly string[] = [
   "Pass `mode` when the person says which ('quality' for a final export, 'fast' for a quick one, a draft or a preview); otherwise leave it and `advanced` out, and the app picks as its Export window opens, or replies 'choose' when Quality would take 5 minutes or more: then ask the person once, with both sizes and times, never when they already said.",
   "When the user says which, pass it and nothing else: 'quality' for a final or best export, 'fast' when they want it quick, a draft, a preview or are in a hurry.",
   "Never cancel a running export to start it again as `mode` 'fast' without the user's yes.",
-  "If an export fails, say in plain words what happened and offer to try again as it was; do not start it again, or change a setting without the user's yes.",
+  "If an export fails, say in plain words what happened and offer to try again as it was, unless its `failure` says trying again will not help: then pass on what it says to do instead.",
+  "Do not start it again, or change a setting, without the user's yes.",
   "Never guess how long an export takes; quote only a time the app gives you (`time_left_s`), when asked.",
   "A slow export is not a failed one: do NOT cancel it or lower its settings because it is slow or looks stuck.",
   "Cancel a RUNNING export only when the user's own latest message asks you to stop it or to replace it.",
@@ -223,6 +224,11 @@ const RULES: ReadonlyArray<{ at: string; rule: string; pattern: RegExp }> = [
     at: "export",
     rule: "after a failure, try again as it was",
     pattern: /offer to try again as it was/,
+  },
+  {
+    at: "export",
+    rule: "no other go is offered when the failure says it will not help",
+    pattern: /Do not offer that when its `failure` says trying again will not help/,
   },
   {
     at: "export",

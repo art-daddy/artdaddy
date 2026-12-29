@@ -539,6 +539,7 @@ test("a call that names a project the run did not make stops the run, even while
     ["rename_project", (b) => ({ project: b.owner, name: "renamed" })],
     ["duplicate_project", (b) => ({ project: b.owner })],
     ["manage_project", (b) => ({ action: "open", id: b.owner })],
+    ["manage_project", (b) => ({ action: "open", project_id: b.owner })],
     ["open_project", () => ({ project: null })],
     ["open_project", (b) => ({ project: path.join("..", b.owner) })],
   ];

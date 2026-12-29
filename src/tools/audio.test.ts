@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { CommandResult, CommandRunner } from "./command";
 import type { ClientToolContext } from "./context";
 import { registerAudioTools } from "./audio";
+import { DEFAULTS } from "./genModels";
 import { ClientToolRegistry } from "./registry";
 import { ProjectStoreAccess, joinPath, type FsLike } from "./store";
 
@@ -516,7 +517,6 @@ describe("generate_music — success", () => {
         bpm: 120.7,
         style_instructions: "epic strings",
         lyrics: "la la",
-        seed: 7,
         model: "lyria-3-clip",
       },
       musicCtx(),
@@ -526,31 +526,63 @@ describe("generate_music — success", () => {
     expect(r.prompt).toBe("rock, happy, 120 BPM, epic strings, my prompt\nLyrics:\nla la");
     expect(r.instrumental).toBe(false); // forced off by lyrics
     expect(jobMeta().lyrics).toBe("generated lyrics");
-    expect(r.seed).toBe(7);
+    expect(r.seed).toBeNull(); // none asked
 
     const { body } = lastProxyCall();
     expect(body.args.backend_id).toBe("lyria-3-clip-preview");
     expect(body.args.interactions).toBe(true);
     expect(body.args.negative_prompt).toBe(""); // non-instrumental => no negative
-    expect(body.args.seed).toBe(7);
   });
 
-  it("drops lyrics + style instructions on a model that lacks support", async () => {
+  it("sends a seed to the model that takes one, and names it", async () => {
     musicOk();
-    const r = await runTool(
-      "generate_music",
-      { prompt: "x", lyrics: "la la", style_instructions: "epic" },
-      musicCtx(),
-    );
+    const r = await runTool("generate_music", { prompt: "x", seed: 7 }, musicCtx());
     expect(r.ok).toBe(true);
-    expect(r.instrumental).toBe(true); // lyrics stripped => stays instrumental
-    expect(r.prompt).toBe("instrumental, x");
-    expect(jobMeta().lyrics).toBeNull();
+    expect(r.seed).toBe(7);
+    expect(lastProxyCall().body.args.seed).toBe(7);
+  });
+
+  // The default model sings nothing: dropped, the lyrics would have bought an instrumental the person did not ask for.
+  it("refuses lyrics or style instructions a model does not take before anything is submitted, and names those that do", async () => {
+    musicOk();
+    for (const [asked, says] of [
+      [{ lyrics: "la la" }, "takes no lyrics"],
+      [{ style_instructions: "epic" }, "takes no style_instructions"],
+      [
+        { lyrics: "la la", style_instructions: "epic" },
+        "takes no lyrics and no style_instructions",
+      ],
+    ] as const) {
+      const r = await runTool("generate_music", { prompt: "x", ...asked }, musicCtx());
+      expect(r.ok, says).toBe(false);
+      expect(String(r.error)).toContain(`${DEFAULTS.music} ${says}`);
+      expect(String(r.error)).toContain("(lyria-3-clip, lyria-3-pro)");
+    }
+    expect(proxy).not.toHaveBeenCalled();
+    expect(submit).not.toHaveBeenCalled();
+  });
+
+  it("makes the instrumental when the lyrics and the style it was given are blank", async () => {
+    musicOk();
+    for (const blank of ["", "   ", null]) {
+      const r = await runTool(
+        "generate_music",
+        { prompt: "x", lyrics: blank, style_instructions: blank },
+        musicCtx(),
+      );
+      expect(r.ok, JSON.stringify(blank)).toBe(true);
+      expect(r.prompt).toBe("instrumental, x");
+      expect(jobMeta().lyrics).toBeNull();
+    }
   });
 
   it("honours an explicit instrumental=false without lyrics", async () => {
     musicOk();
-    const r = await runTool("generate_music", { prompt: "x", instrumental: false }, musicCtx());
+    const r = await runTool(
+      "generate_music",
+      { prompt: "x", instrumental: false, model: "lyria-3-clip" },
+      musicCtx(),
+    );
     expect(r.ok).toBe(true);
     expect(r.instrumental).toBe(false);
     expect(r.prompt).toBe("x"); // no "instrumental" token

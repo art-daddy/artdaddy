@@ -580,16 +580,12 @@ export function replyPayload(body) {
 /** The manage_project actions that change no project: they reach the app before the run has a project of its own. */
 const READS_NO_PROJECT = new Set(["list", "current"]);
 
-/** The argument by which a tool names a project instead of acting on the open one (src/tools/project.ts: open_project,
- *  rename_project and duplicate_project take `project`; manage_project opens `id`). */
-const projectArgument = (name, args) =>
-  name === "manage_project"
-    ? Object.hasOwn(args, "id")
-      ? { key: "id", value: args.id }
-      : null
-    : Object.hasOwn(args, "project")
-      ? { key: "project", value: args.project }
-      : null;
+/** The arguments by which a tool names a project instead of acting on the open one: manage_project takes `project_id`,
+ *  and over MCP still `id` (src/mcp/bridge.ts projectIdArg); any other tool `project`. */
+const projectArguments = (name, args) =>
+  (name === "manage_project" ? ["project_id", "id"] : ["project"])
+    .filter((key) => Object.hasOwn(args, key))
+    .map((key) => ({ key, value: args[key] }));
 
 /** One lane run's account of what it made. */
 export class LaneRun {
@@ -726,11 +722,11 @@ export class LaneRun {
       stop(
         "this run has no project of its own: no reply to its creation named a project that is this run's, so the project the app has open may be anyone's",
       );
-    const named = projectArgument(name, args);
-    if (named && !this.ids.includes(named.value))
-      stop(
-        `its ${named.key} names ${JSON.stringify(named.value) ?? "nothing"}, which is not a project this run made`,
-      );
+    for (const named of projectArguments(name, args))
+      if (!this.ids.includes(named.value))
+        stop(
+          `its ${named.key} names ${JSON.stringify(named.value) ?? "nothing"}, which is not a project this run made`,
+        );
     let body;
     try {
       body = await send("manage_project", { action: "current" });
