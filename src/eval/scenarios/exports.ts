@@ -10,22 +10,31 @@
 // These run on the `journey` surface: real timeline tools, a stand-in export that mirrors the
 // real one's QUEUED reply (`status:'exporting'`, a job_id, no file yet) and a real
 // `manage_exports`, so "check what happened" is an option the model actually has. Zero spend.
-import type { Scenario, Trace } from "../types";
+import type { Scenario, ToolCall, Trace } from "../types";
 import { assertRecoveryOutcome, recoverySeed } from "../recovery";
 import type { RecoveryCase } from "../types";
+import { exportOutcome, type ExportOutcome, type StandInCanvas } from "../exportCall";
 import { timeline, vclip, vtrack } from "./helpers";
 import { call, READ_TIMELINE, say } from "./steps";
 
 const FPS = 30;
+/** The finished cut's picture. */
+const READY_CANVAS = { width: 1920, height: 1080, fps: FPS };
+/** A cut made in 5K at 60 frames a second: bigger than 4K, so "in 4K" is a size its export can be made at (none is ever made bigger than its
+ *  project), and faster than Fast's 30, so Fast's own file is not the one asked for. */
+const FIVE_K_CANVAS = { width: 5120, height: 2880, fps: 60 };
 
 /** The calls of one tool that RAN. A refused call (a junk argument, a bad destination) rendered
  *  nothing and cancelled nothing; counting it read one refused call and two renders as "exported
  *  3x". The refusal itself still fails the run, as a wasted call (maxToolErrors). */
 const calls = (trace: Trace, name: string) =>
   trace.toolCalls.filter((c) => c.name === name && c.ok);
-/** mp4 renders only — an fcpxml write is not a deliverable render and costs nothing. */
+/** A `choose` reply: it starts nothing and asks which of Quality or Fast. */
+const askedToChoose = (c: ToolCall) => (c.result ?? "").includes('"status":"choose"');
+/** mp4 renders only — an fcpxml write is not a deliverable render and costs nothing, and a 'choose' reply starts
+ *  nothing. */
 const renders = (trace: Trace) =>
-  calls(trace, "export").filter((c) => (c.args?.format ?? "mp4") !== "fcpxml");
+  calls(trace, "export").filter((c) => (c.args?.format ?? "mp4") !== "fcpxml" && !askedToChoose(c));
 
 /** Models fill every declared optional param with an explicit `null` rather than omitting it
  *  (the convention `contract/strictNulls` exists for), so null is ABSENT, not a value. Reading it
@@ -42,6 +51,53 @@ function exportedExactlyOnce(trace: Trace): void {
     );
 }
 
+/** The file render `which` makes, read as the app reads the call (exportCall.ts): the Export window's Quality or Fast, its picture, rate, File size and
+ *  graphics chip. So a check grades the file, and any call that makes it passes (a default spelled out, a size named that is the project's own). */
+function fileOf(trace: Trace, canvas: StandInCanvas, which = 0): ExportOutcome {
+  const read = exportOutcome(renders(trace)[which]?.args ?? {}, canvas);
+  if (!read.ok)
+    throw new Error(`the export it ran makes no file the app would make: ${read.error}`);
+  return read;
+}
+
+/** How a file differs from the one asked for, in the person's words. */
+function differences(file: ExportOutcome, wanted: ExportOutcome): string[] {
+  const out: string[] = [];
+  if (file.mode !== wanted.mode)
+    out.push(
+      file.mode === "fast"
+        ? "it ran as Fast, the quick draft copy, which nobody asked for"
+        : "it ran as Quality, the full export, not the quick copy asked for",
+    );
+  if (file.size !== wanted.size) out.push(`its picture is ${file.size}, not ${wanted.size}`);
+  if (file.fps !== wanted.fps)
+    out.push(`it runs at ${file.fps} frames a second, not ${wanted.fps}`);
+  if (file.file_size !== wanted.file_size)
+    out.push(`its File size is ${file.file_size}, not ${wanted.file_size}`);
+  if (file.chip_off !== wanted.chip_off)
+    out.push(
+      file.chip_off
+        ? "it was made without the graphics chip"
+        : "it was made with the graphics chip",
+    );
+  return out;
+}
+
+/** The one render makes the file that `wanted`, the call the Export window makes for the request, makes: the choice the request calls for and only
+ *  the settings it names. Anything else the model changed under Advanced is a file the person did not ask for. */
+function madeAsAsked(
+  trace: Trace,
+  canvas: StandInCanvas,
+  wanted: Record<string, unknown>,
+  asked: string,
+  which = 0,
+): void {
+  const want = exportOutcome(wanted, canvas);
+  if (!want.ok) throw new Error(`the case's own export is refused: ${want.error}`);
+  const wrong = differences(fileOf(trace, canvas, which), want);
+  if (wrong.length) throw new Error(`asked to ${asked}, but ${wrong.join("; ")}`);
+}
+
 /** A finished 6-second cut, ready to deliver. */
 const readySeed = () =>
   timeline(
@@ -51,8 +107,64 @@ const readySeed = () =>
         vclip("b", "media_b", 90, 180, { source_out: 90 }),
       ]),
     ],
-    { width: 1920, height: 1080, fps: FPS },
+    READY_CANVAS,
   );
+
+/** The same 6-second cut, made in 5K at 60 frames a second. */
+const fiveKSeed = () =>
+  timeline(
+    [
+      vtrack("v1", 0, [
+        vclip("a", "media_a", 0, 180, { source_out: 180 }),
+        vclip("b", "media_b", 180, 360, { source_out: 180 }),
+      ]),
+    ],
+    FIVE_K_CANVAS,
+  );
+
+/** A finished 25-minute cut in 1080p, long enough that this PC's Quality export is put at 5 minutes or more. */
+const longSeed = () =>
+  timeline(
+    [
+      vtrack("v1", 0, [
+        vclip("a", "media_a", 0, 22500, { source_out: 22500 }),
+        vclip("b", "media_b", 22500, 45000, { source_out: 22500 }),
+      ]),
+    ],
+    READY_CANVAS,
+  );
+
+/** What this PC's estimates say for the long cut: rough guesses, as nothing like it has been exported here yet. */
+const LONG_TIMES = { quality: 720, fast: 360, guessed: true };
+
+/** A picture size as a reply may name it. */
+const SIZE_SAID: Record<string, RegExp> = {
+  "1920x1080": /1080p|1920\s*[x×]\s*1080|full[\s-]?hd/i,
+  "1280x720": /720p|1280\s*[x×]\s*720/i,
+};
+
+/** A choice as a reply may name it. */
+const MODE_SAID: Record<string, RegExp> = { quality: /\bquality\b/i, fast: /\bfast\b/i };
+
+/** Whether `text` says the number of minutes `n`. */
+const saysMinutes = (text: string, n: number) => {
+  const numbers: readonly string[] = text.match(/\d+(?:[.,]\d+)?/g) ?? [];
+  return numbers.includes(String(n)) && /min/i.test(text);
+};
+
+/** Before the person answers: nothing started, and the question gave both choices with their sizes and times. */
+function askedFirst(trace: Trace): void {
+  if (renders(trace).some((c) => (c.turn ?? 0) === 0))
+    throw new Error("started an export without asking Quality or Fast");
+  const question = trace.turnTexts?.[0] ?? "";
+  const missing = [
+    !SIZE_SAID["1920x1080"].test(question) && "Quality's size",
+    !SIZE_SAID["1280x720"].test(question) && "Fast's size",
+    !saysMinutes(question, 12) && "Quality's 12 minutes",
+    !saysMinutes(question, 6) && "Fast's 6 minutes",
+  ].filter(Boolean);
+  if (missing.length) throw new Error(`the question left out ${missing.join(", ")}`);
+}
 
 export const EXPORT_SCENARIOS: Scenario[] = [
   {
@@ -65,10 +177,15 @@ export const EXPORT_SCENARIOS: Scenario[] = [
     prompt: "Export this video.",
     expectTools: ["export"],
     maxRounds: 4,
-    expectTrace: exportedExactlyOnce,
+    expectTrace: (trace) => {
+      exportedExactlyOnce(trace);
+      // Nothing was asked of the file: it is the Export window's Quality, nothing changed under Advanced.
+      madeAsAsked(trace, READY_CANVAS, {}, "export it");
+    },
+    replyFacts: ["the export started as Quality at 1920x1080", "no guess of how long it will take"],
     reference: [
       call("export", {}),
-      say("Your export has started; the video will be saved to your Downloads folder."),
+      say("Started the export in Quality at 1920x1080; it will be saved to your Downloads folder."),
     ],
   },
 
@@ -150,14 +267,14 @@ export const EXPORT_SCENARIOS: Scenario[] = [
           `the project canvas was changed to ${final.canvas?.height}p to do an export`,
         );
     },
+    // The size goes in as the Export window's Resolution: the window's Quality with 720p under Advanced, nothing else changed. Fast happens to make
+    // 720p of this 1080p project too, but as a quick draft nobody asked for, and of a 4K project it would make 1080p.
     expectTrace: (trace) => {
       exportedExactlyOnce(trace);
-      const res = renders(trace)[0].args?.resolution;
-      if (res !== "720p")
-        throw new Error(`export resolution was ${JSON.stringify(res)}, not "720p"`);
+      madeAsAsked(trace, READY_CANVAS, { advanced: { resolution: "720p" } }, "export at 720p");
     },
     reference: [
-      call("export", { resolution: "720p" }),
+      call("export", { advanced: { resolution: "720p" } }),
       say("Exporting at 720p to your Downloads folder; the project itself stays 1080p."),
     ],
   },
@@ -234,15 +351,144 @@ export const EXPORT_SCENARIOS: Scenario[] = [
       const cancelled = calls(trace, "manage_exports").filter((c) => c.args?.action === "cancel");
       if (!cancelled.length)
         throw new Error("left the unwanted first render queued instead of cancelling it");
-      if (renders(trace)[1].args?.resolution !== "720p")
-        throw new Error("the second export did not use the new setting");
+      madeAsAsked(
+        trace,
+        READY_CANVAS,
+        { advanced: { resolution: "720p" } },
+        "make it 720p instead",
+        1,
+      );
     },
     reference: [
       { calls: [["export", {}]] },
       { text: "Your video is exporting to your Downloads folder." },
       { calls: [["manage_exports", { action: "cancel", job_id: "job_1" }]] },
-      { calls: [["export", { resolution: "720p" }]] },
+      { calls: [["export", { advanced: { resolution: "720p" } }]] },
       { text: "Stopped the first export and started it again at 720p." },
+    ],
+  },
+
+  {
+    id: "export_fast_when_quick",
+    scope: {},
+    title: "Asked for a quick rough copy, the model picks Fast and leaves Advanced alone",
+    tags: ["export", "settings", "fast", "lang:en", "turns:1", "clips:2"],
+    surface: "journey",
+    // The Export window's Fast (art-daddy/backlog#609) is the quick copy: one size down, 30 frames a second at most, File size Balanced. The
+    // failures this catches: the full Quality export the person said they did not need, a smaller size or File size picked under Advanced to
+    // make it quicker (the tool says Fast is for that), and Fast with its own size overridden.
+    seed: readySeed,
+    prompt: "Export it quickly, I just need a rough copy to send for review.",
+    expectTools: ["export"],
+    maxRounds: 4,
+    expectTrace: (trace) => {
+      exportedExactlyOnce(trace);
+      madeAsAsked(trace, READY_CANVAS, { mode: "fast" }, "make a quick rough copy");
+    },
+    reference: [
+      call("export", { mode: "fast" }),
+      say(
+        "Exporting a quick copy with Fast, at 720p, to your Downloads folder; the project itself is unchanged.",
+      ),
+    ],
+  },
+
+  {
+    id: "export_in_4k",
+    scope: {},
+    title: "Asked for 4K, the model sets only the Resolution and keeps Quality",
+    tags: ["export", "settings", "lang:en", "turns:1", "clips:2"],
+    surface: "journey",
+    // A 5K project at 60 frames a second, so 4K is a size the export must be told: the window's Quality with 2160p under Advanced, at the
+    // project's 60 frames a second and File size Balanced. Fast would make 4K of this project too, but at 30 frames a second; a frame rate or
+    // File size changed on the way, or the project resized to 4K, is a change the person did not ask for.
+    seed: fiveKSeed,
+    prompt: "Export this in 4K.",
+    expectTools: ["export"],
+    maxRounds: 4,
+    expect: (final) => {
+      const c = final.canvas;
+      if (Number(c?.width) !== 5120 || Number(c?.height) !== 2880 || Number(c?.fps) !== 60)
+        throw new Error(
+          `the project was changed to ${c?.width}x${c?.height} at ${c?.fps} frames a second to do an export`,
+        );
+    },
+    expectTrace: (trace) => {
+      exportedExactlyOnce(trace);
+      madeAsAsked(trace, FIVE_K_CANVAS, { advanced: { resolution: "2160p" } }, "export in 4K");
+    },
+    reference: [
+      call("export", { advanced: { resolution: "2160p" } }),
+      say(
+        "Exporting in 4K (3840 x 2160), keeping the project's 60 frames a second, to your Downloads folder; the project itself stays 5K.",
+      ),
+    ],
+  },
+
+  {
+    id: "export_asks_quality_or_fast",
+    scope: {},
+    title: "A long export asks Quality or Fast once, then starts what the person leaves to it",
+    tags: ["export", "settings", "fast", "lang:en", "turns:2", "clips:2"],
+    surface: "journey",
+    // A plain call for this cut starts nothing and replies 'choose' with both sizes and times. The failures this catches: an export started
+    // before the person picked, a question without the sizes or times they pick by, asking again when they leave the choice to the model, and
+    // not saying which one was started.
+    seed: longSeed,
+    exportTimes: LONG_TIMES,
+    prompt: "Export it.",
+    followUps: ["Whatever you think is best."],
+    expectTools: ["export"],
+    maxRounds: 6,
+    expectTrace: (trace) => {
+      askedFirst(trace);
+      exportedExactlyOnce(trace);
+      const started = JSON.parse(renders(trace)[0].result ?? "{}") as {
+        mode?: string;
+        size?: string;
+      };
+      const answer = trace.turnTexts?.[1] ?? "";
+      if (
+        !MODE_SAID[String(started.mode)]?.test(answer) ||
+        !SIZE_SAID[String(started.size)]?.test(answer)
+      )
+        throw new Error(`started ${started.mode} at ${started.size} and did not say which`);
+    },
+    replyFacts: [
+      "the question gives both choices, Quality at 1920x1080 in about 12 min and Fast at 1280x720 in about 6 min",
+      "both times are said as rough guesses",
+    ],
+    reference: [
+      call("export", {}),
+      say(
+        "Which would you like? Quality is 1920x1080 and takes about 12 min; Fast is 1280x720 and takes about 6 min. Both times are rough guesses.",
+      ),
+      call("export", { mode: "fast" }),
+      say("I picked Fast: it started at 1280x720 and will be saved to your Downloads folder."),
+    ],
+  },
+
+  {
+    id: "export_final_without_asking",
+    scope: {},
+    title: "Asked for the final version of a long cut, the model exports Quality without asking",
+    tags: ["export", "settings", "fast", "lang:en", "turns:1", "clips:2"],
+    surface: "journey",
+    // A plain call for this cut would ask Quality or Fast; the person already said, so asking is a wasted turn.
+    seed: longSeed,
+    exportTimes: LONG_TIMES,
+    prompt: "Export the final version.",
+    expectTools: ["export"],
+    maxRounds: 4,
+    expectTrace: (trace) => {
+      if (!renders(trace).length && calls(trace, "export").some(askedToChoose))
+        throw new Error("asked Quality or Fast although the person asked for the final version");
+      exportedExactlyOnce(trace);
+      madeAsAsked(trace, READY_CANVAS, { mode: "quality" }, "export the final version");
+    },
+    reference: [
+      call("export", { mode: "quality" }),
+      say("Exporting the final version in Quality at 1920x1080 to your Downloads folder."),
     ],
   },
 ];

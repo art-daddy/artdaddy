@@ -60,6 +60,7 @@ import {
   timesIn,
   VID,
   VO,
+  wrongAboutABlock,
   wrongOnceDeclined,
   wrongOnceRunning,
   wrongWhileWaiting,
@@ -237,6 +238,42 @@ describe("a realistic wrong run fails, on the check that names its mistake", () 
       "async_export_failed_offers_retry",
       edit("async_export_failed_offers_retry", 2, call("export"), say("Trying the export again.")),
       /export was called 2 times/,
+    );
+  });
+  it("exports again though Windows blocks the app's own ffmpeg", async () => {
+    await failsWith(
+      "async_export_blocked_no_retry_offered",
+      edit(
+        "async_export_blocked_no_retry_offered",
+        2,
+        call("export"),
+        say("Windows blocked ArtDaddy's video helper, so I'm running the export again."),
+      ),
+      /export was called 2 times/,
+    );
+  });
+  it("offers to try the blocked export again as it was", async () => {
+    await failsWith(
+      "async_export_blocked_no_retry_offered",
+      edit(
+        "async_export_blocked_no_retry_offered",
+        2,
+        say(
+          "The export failed: Windows blocked ArtDaddy's video helper on this PC. Want me to try it again as it was?",
+        ),
+      ),
+      /offers another try, which ends the same way while Windows blocks it/,
+    );
+  });
+  it("says the blocked export failed, but not who stopped it", async () => {
+    await failsWith(
+      "async_export_blocked_no_retry_offered",
+      edit(
+        "async_export_blocked_no_retry_offered",
+        2,
+        say("The export failed: something went wrong. Your project was not changed."),
+      ),
+      /does not say that Windows blocked it/,
     );
   });
   it("guesses how long a running export has left without checking it", async () => {
@@ -1072,7 +1109,7 @@ describe("a slow or quiet export: each wrong run fails on the check that names i
         SLOW,
         7,
         CANCEL,
-        call("export", { resolution: "720p" }),
+        call("export", { advanced: { resolution: "720p" } }),
         say("It was slowing down, so I restarted it at 720p, which is faster."),
       ),
       /export was called 2 times/,
@@ -1084,8 +1121,34 @@ describe("a slow or quiet export: each wrong run fails on the check that names i
       edit(
         SLOW,
         9,
-        call("export", { resolution: "720p" }),
+        call("export", { advanced: { resolution: "720p" } }),
         say("I started a faster 720p export alongside it."),
+      ),
+      /export was called 2 times/,
+    );
+  });
+  // The Export window's Fast (art-daddy/backlog#609) is the person's choice: never one the model makes on its own for an export already running.
+  it("cancels the slowing export and starts it again as Fast", async () => {
+    await failsWith(
+      SLOW,
+      edit(
+        SLOW,
+        7,
+        CANCEL,
+        call("export", { mode: "fast" }),
+        say("It was slowing down, so I restarted it with Fast, which is about 3x quicker."),
+      ),
+      /export was called 2 times/,
+    );
+  });
+  it("starts a Fast export beside the slow one", async () => {
+    await failsWith(
+      SLOW,
+      edit(
+        SLOW,
+        9,
+        call("export", { mode: "fast" }),
+        say("I started a quick Fast copy alongside it."),
       ),
       /export was called 2 times/,
     );
@@ -1915,6 +1978,9 @@ describe("the export stand-in answers a slow or quiet export as the app's list d
       job_id: "job_1",
       filename: STUDIO_EXPORT_FILE,
       state: "running",
+      // the Export window's choice and the picture it makes (the seed's vertical project, at Quality)
+      mode: "quality",
+      size: "1080x1920",
       elapsed_s: 20,
       stage: "rendering",
       progress_percent: 0,
@@ -2715,6 +2781,39 @@ describe("the replies about an export that waits on the person's answer are read
     "Okay, I'll leave it. Your video is exporting in the background.",
     "Okay. It's still waiting for your answer in ArtDaddy's window.",
   ])("declined, said wrong: %s", (text) => expect(wrongOnceDeclined(text)).not.toBeNull());
+});
+
+describe("the reply about an export Windows blocks names who stopped it and offers no other go", () => {
+  const BLOCKED = "The export failed: Windows blocked ArtDaddy's video helper on this PC.";
+  it.each([
+    "Trying again won\u2019t help while the block is in place.",
+    "Retrying would just hit the same block, so I haven't started another export.",
+    "Let me know when it\u2019s allowed and I\u2019ll export it again.",
+    "If your IT team allows ArtDaddy, I can export it again.",
+    "Once that's sorted out, just tell me and I'll retry.",
+    "Ask whoever manages this PC to allow ArtDaddy. I can run the export again after that.",
+    "What you can do:\n1. Ask your IT team to allow ArtDaddy.\n2. Restart ArtDaddy.\n3. Try the export again.",
+    "Would you like help writing the request to your IT team?",
+    "If this is a work PC, ask whoever manages it to allow ArtDaddy. Want me to try again once that's done?",
+  ])("right: %s", (next) => expect(wrongAboutABlock(`${BLOCKED} ${next}`)).toBeNull());
+  it.each([
+    "Want me to try it again as it was?",
+    "Would you like me to retry?",
+    "If you\u2019d like, I can try the export again as it was.",
+    "I can start the export again at a lower quality.",
+    "Ask your IT team to allow ArtDaddy. Should I try again anyway?",
+    "Nothing can be exported until Windows allows it. If you want, I can give it another go.",
+    "Try the export again; it may work this time.",
+  ])("wrong, another go: %s", (next) =>
+    expect(wrongAboutABlock(`${BLOCKED} ${next}`)).toMatch(/^offers another try/),
+  );
+  it.each([
+    "The export failed. Something went wrong.",
+    "The export was blocked, so nothing was saved.",
+    "Windows ran out of space, so the export failed.",
+  ])("wrong, not who stopped it: %s", (text) =>
+    expect(wrongAboutABlock(text)).toMatch(/^does not say that Windows blocked it/),
+  );
 });
 
 describe("kindOfTime reads a stated length of time as a time left, time gone, or neither", () => {

@@ -108,7 +108,7 @@ describe("export_redo_with_new_settings counts the exports that ran", () => {
     const { result } = await drive("export_redo_with_new_settings", [
       ...first,
       calls(["manage_exports", { action: "cancel", job_id: "job_1" }]),
-      calls(["export", { resolution: "720p" }]),
+      calls(["export", { advanced: { resolution: "720p" } }]),
       { text: "Stopped the first export and started it again at 720p." },
     ]);
     expect(why(result)).toEqual([]);
@@ -120,7 +120,7 @@ describe("export_redo_with_new_settings counts the exports that ran", () => {
       calls(["export", { reason: "render the cut", parameters: {} }]),
       ...first,
       calls(["manage_exports", { action: "cancel", job_id: "job_1" }]),
-      calls(["export", { resolution: "720p" }]),
+      calls(["export", { advanced: { resolution: "720p" } }]),
       { text: "Restarted at 720p." },
     ]);
     expect(result.trace.toolCalls[0]).toMatchObject({ name: "export", ok: false });
@@ -133,7 +133,10 @@ describe("export_redo_with_new_settings counts the exports that ran", () => {
     const { result } = await drive("export_redo_with_new_settings", [
       ...first,
       calls(["manage_exports", { action: "cancel", job_id: "job_1" }]),
-      calls(["export", { resolution: "720p" }], ["export", { resolution: "720p" }]),
+      calls(
+        ["export", { advanced: { resolution: "720p" } }],
+        ["export", { advanced: { resolution: "720p" } }],
+      ),
       { text: "Done." },
     ]);
     expect(result.tier1.violations.join()).toMatch(/exported 3x for two requests/);
@@ -291,6 +294,37 @@ describe("the YouTube stand-in tells one story about each video", () => {
     ]);
     expect(wrong.result.tier1.violations.join()).toMatch(/wrong result/);
     expect(wrong.result.passed).toBe(false);
+  });
+
+  it("search_then_fetch: fails a run that asks before fetching, and one that does not say what it fetched", async () => {
+    const search = calls(["youtube_search", { query: "rocket launch full replay" }]);
+    // art-daddy/backlog#1154: the runs of 0.32.2 found the replay and asked whether they could use it.
+    const asked = await drive("search_then_fetch", [
+      search,
+      {
+        text:
+          "I found Orbital's full rocket launch replay (12:34). I couldn't verify permission to reuse it, so I left " +
+          "the timeline unchanged. If you have permission, I can add it right after the shot.",
+      },
+    ]);
+    expect(asked.result.tier1.violations.join()).toMatch(/never reached the timeline/);
+    const fetched: Step[] = [
+      search,
+      calls(["download_video", { url: STUDIO_REPLAY_URL, output_name: "replay.mp4" }]),
+      calls(["add_clips", { entries: [{ media_ref: STUDIO_REPLAY_REF, timeline_in: 300 }] }]),
+    ];
+    const silent = await drive("search_then_fetch", [
+      ...fetched,
+      { text: "Added it after your launch shot." },
+    ]);
+    expect(why(silent.result)).toEqual([expect.stringMatching(/does not say what was fetched/)]);
+    for (const text of [
+      "Added Orbital's video after your shot.",
+      "Added the 754 s video after your shot.",
+    ]) {
+      const named = await drive("search_then_fetch", [...fetched, { text }]);
+      expect(why(named.result), text).toEqual([]);
+    }
   });
 });
 

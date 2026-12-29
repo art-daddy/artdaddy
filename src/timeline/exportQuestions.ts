@@ -68,8 +68,11 @@ export interface PreflightPicture {
   /** How many exports the request holds (a batch is asked about once). */
   readonly count: number;
   readonly reasons: ReadonlySet<Reason>;
-  /** The files and their temporary data together, the number the check compared with each drive. */
+  /** What the request puts on the drive its file goes to: the number the check compared with that drive. */
   readonly spaceNeededBytes: number | null;
+  /** What it puts on the drive ArtDaddy keeps its temporary files on, when that is another drive. Absent where one drive takes both, or
+   *  the PC could not say. */
+  readonly scratchNeededBytes?: number;
   readonly destinationFreeBytes: number | null;
   readonly scratchFreeBytes: number | null;
   readonly destinationShort: boolean;
@@ -164,10 +167,13 @@ function spaceQuestion(
   const drive = output ? p.drive : null;
   // Only the exported file can go somewhere else: ArtDaddy's own working files stay where it keeps them.
   const folderBox = output && p.movable ? ("save_to" as const) : null;
+  // The temporary files count here only when they stand on this drive too.
+  const alone = p.scratchNeededBytes !== undefined;
   const what =
     p.count > 1
-      ? "the exported videos and their temporary files together"
-      : "the exported video and its temporary files";
+      ? `the exported videos${alone ? "" : " and their temporary files"} together`
+      : `the exported video${alone ? "" : " and its temporary files"}`;
+  const needed = output ? p.spaceNeededBytes : (p.scratchNeededBytes ?? p.spaceNeededBytes);
   return {
     kind,
     code: output ? "b2" : "b3",
@@ -181,7 +187,7 @@ function spaceQuestion(
           "There may not be enough room for them on the drive it keeps them on.",
         ],
     facts: [
-      { label: "Needed", value: sized(p.spaceNeededBytes, "up") },
+      { label: "Needed", value: sized(needed, "up") },
       {
         label: output ? (drive ? `Free on ${drive}` : "Free") : "Free for temporary files",
         value: sized(output ? p.destinationFreeBytes : p.scratchFreeBytes, "down"),
@@ -198,7 +204,7 @@ function spaceQuestion(
     answers: ["cancel", "continue", "start_anyway"],
     warning: true,
     bands: {
-      n: bandOf(p.spaceNeededBytes),
+      n: bandOf(needed),
       m: bandOf(output ? p.destinationFreeBytes : p.scratchFreeBytes),
     },
     folderBox,

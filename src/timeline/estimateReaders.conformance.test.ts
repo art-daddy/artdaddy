@@ -12,6 +12,8 @@
 // names the test that checks the VALUE it decides with (its `proof`): a reader handed the other estimate under the same spelling
 // (`choose(fullShown)` for `choose(full)`) changes no count, so only that test can catch it (round 2 of the review, S2). The live time left
 // of a running export reads no estimate at all ({@link NO_ESTIMATE}).
+// ONE exception (art-daddy/backlog#609): where the Quality | Fast choice starts (exportEstimates.ts, exportStart.ts) reads the shown estimate,
+// so what the window and a plain call decide and say is the time the export's card then expects. Its rows name their test too.
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -47,6 +49,12 @@ const DECISION_IS_RULE_BEFORE: Proof = {
 };
 const HELD_OFF: Proof = {
   none: "the new estimate (estimate_v2) is off in this build; where it is on, its time is both estimates",
+};
+/** A plain call asks, and says the time, by the card's corrected time: with the rule before's slowest run it would ask about a two-minute export and quote twenty minutes. */
+const PLAIN_CALL_READS_THE_CARD: Proof = {
+  file: "src/timeline/exportItems.plainCall.test.ts",
+  title:
+    "reads this PC's history as the export card does: the corrected time, not the slowest run, says whether it asks and what it quotes",
 };
 
 /** `<file> <function>` for a call, `<file> .<field>` for a read of a field. */
@@ -223,10 +231,22 @@ const READERS: Record<string, { count: number; reads: Reads; why: string; proof?
   "src/timeline/exportRoute.ts .fullSeconds": {
     count: 1,
     reads: "decision",
-    why: "routeQuestionDue, whether a question holds an export: no caller yet; the window of art-daddy/artdaddy#255 gives it the decision estimate",
+    why: "routeQuestionDue, whether a question holds an export: no caller yet. The window of art-daddy/artdaddy#255 decides by exportStart.ts, which reads the shown estimate",
     proof: {
-      none: "no caller yet: the window of art-daddy/artdaddy#255 brings the first, with the test of its value",
+      none: "no caller: the value the window and a plain call decide with is checked at exportEstimates.ts",
     },
+  },
+  "src/timeline/exportEstimates.ts estimateForDialog": {
+    count: 2,
+    reads: "shown",
+    why: "Quality's and Fast's estimate for the rule of where the choice starts (exportStart.ts): the window's start, whether a plain call asks, and the times and figure they say, as the card will",
+    proof: PLAIN_CALL_READS_THE_CARD,
+  },
+  "src/timeline/exportStart.ts describeExportTime": {
+    count: 2,
+    reads: "shown",
+    why: "the window's line of both times and a 'choose' reply: the card's corrected time, the one the start was decided on",
+    proof: PLAIN_CALL_READS_THE_CARD,
   },
   "src/timeline/exportWords.ts .fullSeconds": {
     count: 1,
@@ -330,7 +350,7 @@ describe("which estimate of an export's time each reader gets", () => {
 
   it("every reader that acts by itself names the test of the value it decides with, and that test is there (round 2 of the review, S2)", () => {
     const unproven = Object.entries(READERS).flatMap(([key, r]) => {
-      if (r.reads !== "decision" && r.reads !== "both") return [];
+      if (r.reads !== "decision" && r.reads !== "both" && !r.proof) return [];
       if (!r.proof) return [`${key}: no proof`];
       if ("none" in r.proof) return r.proof.none.trim() ? [] : [`${key}: an empty reason`];
       const path = join(ROOT, r.proof.file);

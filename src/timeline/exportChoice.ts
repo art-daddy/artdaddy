@@ -27,6 +27,7 @@ import {
   deliveredPicture,
   estimateForDialog,
   extraThreadsSwitchedOn,
+  logicalProcessors,
   promiseLineOf,
   promiseMultipleOf,
   type DialogEstimate,
@@ -62,6 +63,8 @@ export interface ChoiceInput {
   readonly waitMs?: number;
   /** A look for the Export dialog, not an export: the chip's untold test results are left for the export that follows. */
   readonly preview?: boolean;
+  /** This export alone is made without the graphics chip (ExportOptions `chipOff`): no chip is looked for, as for a person's Full. */
+  readonly chipOff?: boolean;
 }
 
 /** What an export records about how its encoder was chosen: plain data, kept with the plan, the job and the report. */
@@ -175,9 +178,9 @@ export async function decideExportEncoder(
   const picture = deliveredPicture(input.workload, settings);
   const sizeClass = sizeClassOf(picture.width, picture.height, picture.fps);
 
-  // A person's Full never needs a chip, so none is tested for it.
+  // A person's Full never needs a chip, so none is tested for it; nor does an export asked for without one.
   let found: ChipLookup = { chip: null, events: [] };
-  if (input.request !== "full" && sizeClass !== null) {
+  if (input.request !== "full" && input.chipOff !== true && sizeClass !== null) {
     // The wait is said over however it ends, a lookup that throws included.
     try {
       const asked = lookup(
@@ -199,13 +202,16 @@ export async function decideExportEncoder(
 
   // The choice reads the decision estimate, staging's rule exactly (exportOptions.ts estimateExport); what a person reads in the Mode row
   // and what the facts record is the shown one of the same exports (shownEstimate), so the correction never changes the export by itself.
+  // The processor's estimates read the population the planner builds on this PC, whose logical processors decide whether its long export is
+  // drawn in segments (art-daddy/backlog#606).
+  const processors = logicalProcessors();
   const fullAsked = { ...settings, mode: "quality" as const };
   const fastAsked = { ...settings, mode: "fast" as const };
-  const full = decisionForDialog(input.workload, fullAsked, input.history);
+  const full = decisionForDialog(input.workload, fullAsked, input.history, { processors });
   const fast = chip
     ? decisionForDialog(input.workload, fastAsked, input.history, { chip: chip.maker })
     : null;
-  const fullShown = estimateForDialog(input.workload, fullAsked, input.history);
+  const fullShown = estimateForDialog(input.workload, fullAsked, input.history, { processors });
   const fastShown = chip
     ? estimateForDialog(input.workload, fastAsked, input.history, { chip: chip.maker })
     : null;
@@ -236,7 +242,7 @@ export async function decideExportEncoder(
   const facts = factsOf(choice, fullShown);
   // The same rule on the threads before art-daddy/backlog#596, for an export the switches turn back to them after this choice. Whether the chip
   // is used never reads the processor's estimate (`chooseEncoder`), so the two choices differ only on the processor: its preset and its facts.
-  const beforeRoute = { threadsBefore: true };
+  const beforeRoute = { threadsBefore: true, processors };
   const fullBefore =
     !onChip && extraThreadsSwitchedOn()
       ? decisionForDialog(input.workload, fullAsked, input.history, beforeRoute)

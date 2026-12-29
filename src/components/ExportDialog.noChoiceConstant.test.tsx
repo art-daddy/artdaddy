@@ -69,7 +69,7 @@ const mount = (onStart: (settings: ExportSettings) => void = noop) =>
   render(<ExportDialog open onCancel={noop} onStart={onStart} workload={PROJECT} quickRoute />);
 
 describe("the real dialog with FAST_CHOICE_OFFERED false", () => {
-  it("draws no choice row and no line under the door, though the dialog was handed quickRoute; the rest of the dialog is there once", async () => {
+  it("draws no choice row and no line under it, though the dialog was handed quickRoute; the rest of the dialog is there once, Resolution in front", async () => {
     mount();
     await settle();
     expect(screen.queryByRole("radiogroup", { name: "export choice" })).toBeNull();
@@ -79,11 +79,11 @@ describe("the real dialog with FAST_CHOICE_OFFERED false", () => {
     expect(screen.getByRole("combobox", { name: "resolution" })).toBeInTheDocument();
     expect(screen.getAllByRole("button", { name: "Export" })).toHaveLength(1);
     expect(screen.getAllByRole("button", { name: "Cancel" })).toHaveLength(1);
+    expect(screen.getByRole("combobox", { name: "resolution" })).toBeVisible();
     fireEvent.click(door());
-    expect(screen.queryByText(/Project size and frame rate/)).toBeNull();
-    expect(screen.queryByText(/One size smaller/)).toBeNull();
-    expect(screen.queryByText(/Medium quality\./)).toBeNull();
-    expect(screen.getByLabelText("quality")).toHaveDisplayValue("Medium");
+    expect(screen.queryByTestId("export-choice-line")).toBeNull();
+    expect(screen.queryByText(/frames a second/)).toBeNull();
+    expect(screen.getByLabelText("file size")).toHaveDisplayValue("Balanced");
   });
 
   it("lists the ladder rates alone: 72 fps has no 18 fps, which only a dialog that offers Fast adds", async () => {
@@ -110,7 +110,7 @@ describe("the real dialog with FAST_CHOICE_OFFERED false", () => {
       target: { value: "720p" },
     });
     fireEvent.click(door());
-    fireEvent.change(screen.getByLabelText("quality"), { target: { value: "high" } });
+    fireEvent.change(screen.getByLabelText("file size"), { target: { value: "high" } });
     fireEvent.change(rateBox(), { target: { value: "24" } });
     fireEvent.click(screen.getByRole("button", { name: "Export" }));
     expect(onStart).toHaveBeenCalledTimes(1);

@@ -34,6 +34,7 @@ import {
   retryExport,
   whenExportsSettle,
 } from "./exportQueue";
+import { savedBesideNote } from "./exportWords";
 import { addClipsTool } from "./placement";
 
 const reported = vi.hoisted(() => [] as Record<string, unknown>[]);
@@ -386,6 +387,30 @@ describe("separate clips on a Mac's chip, when the chip fails some of them", () 
         [asked[1], "done"],
       ]),
     );
+  });
+
+  // art-daddy/backlog#1192: a clip saved somewhere else that had to take another name says why, as the whole timeline's does.
+  it("says why a clip saved somewhere else has another name, when its own is taken there", async () => {
+    const t = await threeClips();
+    const call = await t.exportClips([t.clips.a]);
+    expect(call.ok, call.error).toBe(true);
+    await flush();
+    const [first] = (call.exports as Any[]).map((file) => file.job_id as string);
+    t.jobs.exit(
+      first,
+      -1,
+      encoderEnd("failed") + "native render failed: No space left on device\n",
+    );
+    await whenExportsSettle();
+    await t.fs.writeTextFile("E:/Elsewhere/a.mp4", "another film");
+    await retryExport(first, t.store, { saveTo: "E:/Elsewhere" });
+    await until(() => expect(t.jobs.started).toHaveLength(2));
+    t.jobs.exit(t.jobs.started[1], 0);
+    await whenExportsSettle();
+    expect(listExportRecords()).toMatchObject([
+      { state: "done", filename: "a 2.mp4", note: savedBesideNote("a.mp4", "a 2.mp4") },
+    ]);
+    expect(await t.fs.readTextFile("E:/Elsewhere/a.mp4")).toBe("another film");
   });
 
   it("tells the call once, with the failure, when the restart is refused because the project was edited in the meantime", async () => {

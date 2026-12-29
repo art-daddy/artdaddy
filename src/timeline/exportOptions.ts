@@ -279,8 +279,9 @@ export interface ExportCalibration {
   /** What its TIME is worth to the estimate (art-daddy/backlog#366); everything else it measured (the memory peak and the rung the plan
    *  reads, the temporary space, the file's size) is worth the same whatever this says. `watched`: the run's watch saw it working from its
    *  start to its end, so its time is this PC's pace (every measurement learned since that rule). `disproved`: a later export of its kind
-   *  took less than an {@link OUTRUN_FACTOR}th of the time it says, and nothing it measured explains that (see {@link disproves}), so the
-   *  estimate does not read its time. Absent: saved before that rule, and nothing has disproved it. */
+   *  took less than an {@link OUTRUN_FACTOR}th of the time it says, and nothing it measured explains that (see {@link disproves}), or an
+   *  older build saved it for a run nobody watched (store/exportJob.ts), so the estimate does not read its time. Absent: saved before that
+   *  rule, and nothing has disproved it. */
   readonly timing?: CalibrationTiming;
   /** For a measurement learned under that rule: its run's longest standstill, in seconds, when it stood still that long at all
    *  (exportTrace.ts `STANDSTILL_SECONDS`; the time before its first picture counts), its processes busy or unread. A standstill can
@@ -319,8 +320,15 @@ export function executionEngineOf(population: CalibrationEngine): ExportEngine {
   return population === "segments-v1" ? "file-sequence-v1" : population;
 }
 
-/** Where the processor's measurements of the same export are kept: the processor never segments (x264 runs across a join), so an export the
- *  chip draws in segments is one the processor streams. */
+/** The engine whose final encoder a population's exports run, for its encoder id (`finalEncoderPolicy`): each segment of a segmented export is
+ *  encoded as the streamed final encodes its frames (render.ts `segmentedPlan`), so on the streamed engine's encoder, the chip or x264 on the
+ *  final's threads (art-daddy/backlog#606), though its steps run as the one-pass engine's backend runs them ({@link executionEngineOf}). */
+export function encoderEngineOf(population: CalibrationEngine): ExportEngine {
+  return population === "segments-v1" ? "partition-pipes-v1" : population;
+}
+
+/** Where the processor's frugal measurements of the same export are kept (the held estimate reads them, estimator.ts): a frugal build is
+ *  never drawn in segments, so the processor's frugal run of an export drawn in segments is a streamed one. */
 export function processorPopulationOf(population: CalibrationEngine): CalibrationEngine {
   return population === "segments-v1" ? "partition-pipes-v1" : population;
 }
@@ -834,7 +842,8 @@ function pcCorrectedSeconds(
 
 /** The decision estimate: what the app decides with by itself (the encoder's setting, the questions that hold an export, its execution
  *  limit, the queue's admission, a restart's route). The rule before art-daddy/backlog#366, exactly ({@link slowestEstimate}): the
- *  correction a person reads ({@link shownEstimate}) never changes or holds an export by itself. Which reader gets which of the two is
+ *  correction a person reads ({@link shownEstimate}) never changes or holds an export by itself. The one exception is where the Quality |
+ *  Fast choice starts (exportEstimates.ts, art-daddy/backlog#609), which follows the card's time. Which reader gets which of the two is
  *  listed in estimateReaders.conformance.test.ts. */
 export function estimateExport(
   workload: RenderWorkload,
@@ -847,7 +856,8 @@ export function estimateExport(
   return slowestEstimate(workload, output, quality, engine, history, encoder);
 }
 
-/** The shown estimate: what a person reads (the dialog, the Mode row, the card, the assistant, the help banner). Its sizes and memory as
+/** The shown estimate: what a person reads (the dialog, the Mode row, the card, the assistant, the help banner), and where the Quality |
+ *  Fast choice starts. Its sizes and memory as
  *  {@link estimateExport} reads them, and its time corrected by this PC's own exports ({@link pcCorrectedSeconds}), or, with none, the
  *  guess from its size. Its time is a rough guess unless enough exports of exactly its kind measured it ({@link sureOfKind}). An export
  *  whose sizes give no guess (an empty timeline: nothing to draw) has no time, never zero (review of art-daddy/artdaddy#303, F7). Under the
@@ -1072,12 +1082,20 @@ export function recordedPicture(
  *  (`exportFlag("segments")`, and the chip maker's own, segmentMakers.ts): with either off the dialog reads the streamed export or one pass the
  *  door then builds. What the dialog cannot see keeps the plan's own population apart from this one: a frugal build, a plain Try again, a
  *  start again of a segmented export (which the door builds without segments), a command too long, the switch turning between the dialog
- *  and the hand-over, or, at the edge of the limit, a sound clip whose file proves to have no sound stream, which the render drops. */
+ *  and the hand-over, or, at the edge of the limit, a sound clip whose file proves to have no sound stream, which the render drops. Where the
+ *  processor's x264 encodes, the route says what the plan is built with (the faster setting, the threads before art-daddy/backlog#596, the
+ *  PC's logical processors: art-daddy/backlog#606); the planner's own memory checks (render.ts `segmentsKept`, `fourThreadsKept`) are not
+ *  seen here either. */
 export function dialogCalibrationEngine(
   workload: RenderWorkload,
   output: ExportCalibration["output"],
   mode: ExportMode,
-  route: { chip?: ChipMaker | null },
+  route: {
+    chip?: ChipMaker | null;
+    faster?: boolean;
+    threadsBefore?: boolean;
+    processors?: number;
+  },
   quality: ExportQuality,
   /** The canvas whose picture the one-pass size is judged by: the project's, as everything the app decides with reads it, or, for the time a
    *  person reads, the one the render composites ({@link compositeSize}). */
@@ -1101,6 +1119,12 @@ export function dialogCalibrationEngine(
         !exportFlag("segments") || segmentMakerSwitchedOff(encoder === "chip" ? route.chip : null),
       encoder,
       maker: route.chip ?? null,
+      encoderId: finalEncoderPolicy(output, "partition-pipes-v1", mode, {
+        chip: route.chip,
+        faster: route.faster,
+        frugal: route.threadsBefore,
+      }).encoder,
+      processors: route.processors ?? 0,
       fps,
       canvasFps: workload.fps,
       outFps: output.fps,
@@ -1129,7 +1153,9 @@ export function estimateForDialog(
   settings: DialogSettings,
   history: readonly ExportCalibration[],
   /** The chip Fast would run on, and whether the faster processor setting is meant: which encoder is estimated. `threadsBefore`: the
-   *  streamed final's x264 on the threads before art-daddy/backlog#596, as the switches of the four threads being off build it. */
+   *  streamed final's x264 on the threads before art-daddy/backlog#596, as the switches of the four threads being off build it. `processors`:
+   *  the PC's logical processors ({@link logicalProcessors}), on which the processor's long export may be drawn in segments
+   *  (art-daddy/backlog#606). */
   route: DialogRoute = {},
 ): DialogEstimate {
   const output = recordedPicture(workload, settings);
@@ -1161,6 +1187,7 @@ interface DialogRoute {
   chip?: ChipMaker | null;
   faster?: boolean;
   threadsBefore?: boolean;
+  processors?: number;
 }
 
 /** `picture`: the picture the estimate is read for, and the canvas whose size decides the engine ({@link dialogCalibrationEngine}). */
@@ -1181,7 +1208,7 @@ function dialogEstimateBy(
     settings.quality,
     canvas,
   );
-  const { encoder } = finalEncoderPolicy(output, executionEngineOf(population), settings.mode, {
+  const { encoder } = finalEncoderPolicy(output, encoderEngineOf(population), settings.mode, {
     chip: route.chip,
     faster: route.faster,
     frugal: route.threadsBefore,
@@ -1343,6 +1370,59 @@ export function promiseMultipleOf(line: PromiseLine): 2 | 4 {
   return line === "hd" ? 2 : 4;
 }
 
+/** What each export of a request finds on the drives it writes to: everything the request puts on the drive its file goes to, and everything it
+ *  puts on the drive the exporter keeps its temporary files on. The two add up only where they are one drive. A drive the PC could not name is
+ *  taken to be the same one, so a question can come too early and never too late. A size nothing has measured (null) counts as nothing: each
+ *  figure is the least the request needs there. */
+export function roomNeeded(
+  exports: readonly {
+    readonly finalBytes: number | null;
+    readonly temporaryBytes: number | null;
+    readonly resources: Pick<ExportResources, "scratch_volume" | "destination_volume">;
+  }[],
+): { readonly destination: number; readonly scratch: number }[] {
+  const same = (a: string | undefined, b: string | undefined): boolean =>
+    a === undefined || b === undefined || a === b;
+  const putOn = (drive: string | undefined): number =>
+    exports.reduce(
+      (total, { finalBytes, temporaryBytes, resources }) =>
+        total +
+        (same(drive, resources.destination_volume) ? (finalBytes ?? 0) : 0) +
+        (same(drive, resources.scratch_volume) ? (temporaryBytes ?? 0) : 0),
+      0,
+    );
+  return exports.map(({ resources }) => ({
+    destination: putOn(resources.destination_volume),
+    scratch: putOn(resources.scratch_volume),
+  }));
+}
+
+/** The first export of a request whose file goes to a drive with less room than the request needs there, and the first whose temporary files do
+ *  (its place in the list, -1 for none). An export says so only where its own share of that drive is known: one that nothing is known of, as a
+ *  copy from the library, hides no shortage of the others and takes no blame for it (art-daddy/backlog#86). */
+export function drivesShort(
+  exports: readonly {
+    readonly finalBytes: number | null;
+    readonly temporaryBytes: number | null;
+    readonly resources: Pick<
+      ExportResources,
+      "scratch_volume" | "destination_volume" | "scratch_free_bytes" | "destination_free_bytes"
+    >;
+  }[],
+  needed = roomNeeded(exports),
+): { readonly destination: number; readonly scratch: number } {
+  const short = (own: number | null, need: number, free: number | null): boolean =>
+    own !== null && free !== null && need > free;
+  return {
+    destination: exports.findIndex(({ finalBytes, resources }, index) =>
+      short(finalBytes, needed[index].destination, resources.destination_free_bytes),
+    ),
+    scratch: exports.findIndex(({ temporaryBytes, resources }, index) =>
+      short(temporaryBytes, needed[index].scratch, resources.scratch_free_bytes),
+    ),
+  };
+}
+
 export function assessExport(
   workload: RenderWorkload,
   resources: ExportResources,
@@ -1387,11 +1467,8 @@ export function assessExport(
     reasons.push("disk_unknown");
   else {
     if (temporary + final > budgets.temporaryBytes) reasons.push("temporary_limit");
-    if (
-      temporary + final > resources.scratch_free_bytes ||
-      temporary + final > resources.destination_free_bytes
-    )
-      reasons.push("disk_shortage");
+    const short = drivesShort([{ finalBytes: final, temporaryBytes: temporary, resources }]);
+    if (short.destination >= 0 || short.scratch >= 0) reasons.push("disk_shortage");
   }
   if (estimates.seconds === null || !valid(budgets.executionSeconds)) reasons.push("time_unknown");
   else if (lowEndOf(estimates.seconds, measured.secondsLow) > budgets.executionSeconds)
@@ -1420,6 +1497,9 @@ export interface ExportOptions {
   chip?: ChipMaker;
   /** The processor's faster setting (x264 `veryfast`), chosen for a slow export on a PC with no usable chip. */
   faster?: boolean;
+  /** This export alone is made without the graphics chip: no chip is looked for, offered or used, as if the person's Graphics chip switch were Off (the `export` tool's
+   *  `advanced.graphics_chip` 'off', exportToolArgs.ts). Absent: the app's own rule, which reads that switch itself. */
+  chipOff?: boolean;
   /** How the encoder was chosen (exportChoice.ts): carried onto the plan, and onto every rebuild of it. */
   choice?: ChoiceFacts;
   /** How gentle the export runs (exportPlan.ts): 0, the default, is today's command; 1 and 2 use fewer decoder
@@ -1495,10 +1575,35 @@ export interface ExportOptions {
   /** Long exports in segments (exportSegments.ts, art-daddy/backlog#474 phase 3): false keeps today's streamed plan for an export the rule would
    *  draw in segments (the export's door passes the server's switch here). Absent: segments wherever `segmentRefusal` admits them. */
   segments?: boolean;
+  /** Draw the whole timeline at the delivered size from the start (art-daddy/backlog#609): every frame is drawn on a canvas of
+   *  `outputSize(canvas, resolution)`, as if the project had been made at that size, instead of drawn at the project's size and shrunk at
+   *  the end. Every pixel-valued setting is scaled by the one factor (drawScale.ts holds the rule for each). Set by one place, `prepareRender`
+   *  for a Fast export (the Export window's, or the `export` tool's `mode` 'fast' from the chat or MCP); absent (Quality, a clip on its own, a
+   *  working render) is today's plan, byte for byte. A size that would not shrink, burned-in text, a moving zoom or a hand-written ffmpeg effect
+   *  draws at the project's size as before (render.ts `drawnComposite`). */
+  drawSmall?: boolean;
+  /** The logical processors this PC reports ({@link logicalProcessors}), read once by the export's door (render.ts `prepareRender`) for a
+   *  deliverable: the processor's x264 draws a long export in segments only on a PC of SEGMENT_X264_MIN_PROCESSORS or more (exportSegments.ts,
+   *  art-daddy/backlog#606). Kept on every rebuild of the plan, so a start again is drawn for the PC its export was planned on. Absent (every
+   *  other build) or 0: a PC that did not say, whose x264 keeps today's streamed plan. Nothing else reads it. */
+  processors?: number;
   /** Set by render.ts alone, on the build of ONE segment of a segmented export: the part drawn as its producer draws it, then finished as the
    *  streamed final finishes it (the step that drops the colour tags the lossless intermediate drops, the delivery scale, the watermark, and the
-   *  end card on the last segment) and encoded by the chip into its own file. */
+   *  end card on the last segment) and encoded as the streamed final encodes it, by the chip or by x264 on the final's threads, into its own
+   *  file. */
   segmentPart?: true;
+}
+
+/** The logical processors this PC reports (`navigator.hardwareConcurrency`), or 0 where it reports none or cannot be read. Read by the export's
+ *  door alone (render.ts `prepareRender`), never by the builder, so a plan is built from its options only. A Mac's and a Linux PC's web view
+ *  report at most 8, so their x264 never draws a long export in segments (art-daddy/backlog#606). */
+export function logicalProcessors(): number {
+  try {
+    const count = Number(globalThis.navigator?.hardwareConcurrency);
+    return Number.isFinite(count) && count > 0 ? Math.floor(count) : 0;
+  } catch {
+    return 0;
+  }
 }
 
 /** The SHORTER side each preset targets. Reading presets off the short side means "1080p" is the

@@ -85,7 +85,17 @@ export interface ExportDelivery {
   identity: { sha256: string; size: number } | null;
   created_at: number;
   followups_done: boolean;
+  /** The launch of the app that admitted it ({@link JobSupervisor.launchId}). Absent in a record an older version kept. */
+  admitted_launch?: string | null;
+  /** Whether everybody who is to hear how it ended has: its record can be open long after (a library that would not take the file), and its file in
+   *  place before. Absent in a record an older version kept, which does not know. */
+  told?: boolean | null;
   source?: ExportDeliverySource;
+  /** The encoder ended well: the finished film is whole on the disk, saved or not. */
+  producer_complete?: boolean;
+  /** The film waits to be saved and holds its name against no export (jobs.rs `set_aside`); only the app process's `list`
+   *  says so. */
+  set_aside?: boolean;
   /** The failed export this one is the app's own restart of: it replaces no file and reads only what that one read. */
   restart_of?: string;
 }
@@ -96,19 +106,31 @@ export type ExportDeliverySource =
 export interface ExportDeliveryPort {
   protocol(): Promise<number>;
   stageScratch(id: string, files: readonly AssFile[], fonts: readonly string[]): Promise<string>;
+  /** The person has just chosen `destPath` with Save As, for an export not admitted yet: until `release(token)`, a film that
+   *  waits to be saved goes beside that name (jobs.rs `claim_export_name`). */
+  claim(token: string, destPath: string): Promise<void>;
+  release(token: string): Promise<void>;
   prepare(
     id: string,
     projectDir: string,
     stagePath: string,
     destPath: string,
     source: ExportDeliverySource,
+    /** The person chose `destPath` with Save As for this export (see `publish`). */
+    replace?: boolean,
+    /** See {@link ExportDelivery.restart_of}. */
     restartOf?: string,
   ): Promise<ExportDelivery>;
   verify(id: string): Promise<ExportDelivery>;
-  publish(id: string): Promise<ExportDelivery>;
+  /** Saves the checked film. Nothing at its destination is replaced - it is saved under a new name beside it, returned as
+   *  `dest_path` - unless `replace` is asked and the export was admitted with it. */
+  publish(id: string, replace?: boolean): Promise<ExportDelivery>;
   cancel(id: string): Promise<boolean>;
-  fail(id: string): Promise<boolean>;
+  /** `unchecked`: how the page's own check of the film ended, when it made one and failed (exportQueue.ts `RunOutcome`). */
+  fail(id: string, options?: { unchecked?: boolean }): Promise<boolean>;
   complete(id: string): Promise<boolean>;
+  /** Note that the export's end was told ({@link ExportDelivery.told}). */
+  told(id: string): Promise<boolean>;
   copy(id: string): Promise<void>;
   list(): Promise<ExportDelivery[]>;
 }
@@ -133,11 +155,13 @@ class TauriJobSupervisor implements JobSupervisor {
   // its sound) are held to the same rule here.
   readonly delivery: ExportDeliveryPort = {
     protocol: () => this.invoke<number>("jobs_export_protocol"),
+    claim: (token, destPath) => this.invoke<void>("jobs_claim_export_name", { token, destPath }),
+    release: (token) => this.invoke<void>("jobs_release_export_name", { token }),
     stageScratch: async (id, files, fonts) => {
       refuseCopyPaths([...files.flatMap((f) => listedFiles(f.content)), ...fonts]);
       return this.invoke<string>("jobs_stage_render_scratch", { id, files, fonts });
     },
-    prepare: async (id, projectDir, stagePath, destPath, source, restartOf) => {
+    prepare: async (id, projectDir, stagePath, destPath, source, replace, restartOf) => {
       refuseCopyPaths(source.kind === "copy" ? [source.path] : source.paths);
       return this.invoke<ExportDelivery>("jobs_prepare_export", {
         id,
@@ -145,14 +169,24 @@ class TauriJobSupervisor implements JobSupervisor {
         stagePath,
         destPath,
         source,
+        ...(replace ? { replace } : {}),
         ...(restartOf ? { restartOf } : {}),
       });
     },
     verify: (id) => this.invoke<ExportDelivery>("jobs_verify_export", { id }),
-    publish: (id) => this.invoke<ExportDelivery>("jobs_publish_export", { id }),
+    publish: (id, replace) =>
+      this.invoke<ExportDelivery>("jobs_publish_export", {
+        id,
+        ...(replace ? { replace } : {}),
+      }),
     cancel: (id) => this.invoke<boolean>("jobs_cancel_export", { id }),
-    fail: (id) => this.invoke<boolean>("jobs_fail_export", { id }),
+    fail: (id, options) =>
+      this.invoke<boolean>("jobs_fail_export", {
+        id,
+        ...(options?.unchecked === undefined ? {} : { unchecked: options.unchecked }),
+      }),
     complete: (id) => this.invoke<boolean>("jobs_complete_export", { id }),
+    told: (id) => this.invoke<boolean>("jobs_export_told", { id }),
     copy: (id) => this.invoke<void>("jobs_copy_export", { id }),
     list: () => this.invoke<ExportDelivery[]>("jobs_export_intents"),
   };

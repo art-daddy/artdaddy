@@ -348,14 +348,24 @@ test.describe("styled word-by-word captions in the preview (art-daddy/backlog#48
         animation: { preset: "word-reveal" },
       },
     ]);
-    // "Like and" is red (dark to the luma the stage is read by); "subscribe" and "now" come on at 75 and 113.
+    // "Like" is on the stage from frame 0; "and", "subscribe" and "now" come on at 38, 75 and 113, in the caption's look
+    // (row 11). Every later frame read must show its new word: a picture held still can still be the frame before's.
     const before = await stagesAt(
       qa,
       [12, 50, 90, 130],
       "edit-before",
       30,
-      (k, l, earlier) => k < 2 || compare(earlier[k - 1], l).gained > 12,
+      (k, l, earlier) => k === 0 || compare(earlier[k - 1], l).gained > 12,
     );
+    for (const i of [1, 2, 3])
+      expect(
+        compare(before[i - 1], before[i]).gained,
+        `before the edit, a word has arrived by frame ${[12, 50, 90, 130][i]}`,
+      ).toBeGreaterThan(12);
+    // Parked past the caption, so that until the stage draws the reworded caption it can only be blank: the first
+    // reading after the edit cannot be the old words held still.
+    await stepTo(qa.page, 150);
+    await expect.poll(async () => (await look(qa.page)).ink).toBe(0);
     qa.server.script(
       callTools([
         {
