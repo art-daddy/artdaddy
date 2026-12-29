@@ -14,6 +14,7 @@ import {
   catalogIdentity,
   contractVersion,
   paramSchema,
+  replacedToolReply,
   setContract,
   toolByName,
 } from ".";
@@ -53,7 +54,27 @@ describe("the bundled catalog", () => {
     expect(refused.length).toBeGreaterThan(0);
     for (const tool of refused) expect(toolByName(tool.name)).toBeUndefined();
     expect(toolByName("clip_video")).toBeUndefined();
-    expect(toolByName("manage_project")).toBeUndefined();
+    expect(toolByName("manage_project")).toBeTruthy();
+  });
+
+  it("offers no tool it replaced, and each replaced name's reply names an offered tool and one of its actions", () => {
+    const replaced = Object.entries(catalog.replaced_tools);
+    expect(replaced.length).toBeGreaterThan(0);
+    for (const [old, { tool, action }] of replaced) {
+      expect(toolByName(old), old).toBeUndefined();
+      expect(catalog.removed_tools, old).toContain(old);
+      expect(toolByName(tool), old).toBeTruthy();
+      const actions = paramSchema(tool)?.properties?.action?.enum ?? [];
+      expect(actions, old).toContain(action);
+      const reply = replacedToolReply(old);
+      expect(reply, old).toContain(`call ${tool} with action '${action}'`);
+      expect(reply, old).toMatch(/Nothing was done\.$/);
+    }
+  });
+
+  it("has no reply for a name it never replaced, an inherited key included", () => {
+    for (const name of ["manage_project", "add_clips", "never_a_tool", "__proto__", "toString", ""])
+      expect(replacedToolReply(name), name).toBeNull();
   });
 
   it("names every tool exactly once", () => {
@@ -186,6 +207,46 @@ describe("generated trusted catalog artifacts", () => {
       }
     },
   );
+
+  it.each([
+    [
+      "an action its tool does not have",
+      (entry: Record<string, unknown>) => (entry.action = "delete"),
+    ],
+    ["a tool that is not offered", (entry: Record<string, unknown>) => (entry.tool = "clip_video")],
+    [
+      "a reply that does not name its tool",
+      (entry: Record<string, unknown>) => (entry.reply = "Nothing was done."),
+    ],
+  ])("refuses a replaced tool name with %s before emitting a trusted artifact", (_case, spoil) => {
+    const environment = fixture();
+    try {
+      const source = JSON.parse(readFileSync(environment.source, "utf8"));
+      const [first] = Object.keys(source.replaced_tools);
+      spoil(source.replaced_tools[first]);
+      writeFileSync(environment.source, JSON.stringify(source) + "\n");
+      const result = environment.run();
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain(first);
+      expect(() => readFileSync(join(environment.artifacts, "catalog.json"))).toThrow();
+    } finally {
+      rmSync(environment.root, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses a replaced tool name that is not also removed, before emitting a trusted artifact", () => {
+    const environment = fixture();
+    try {
+      const source = JSON.parse(readFileSync(environment.source, "utf8"));
+      const [first] = Object.keys(source.replaced_tools);
+      source.removed_tools = source.removed_tools.filter((name: string) => name !== first);
+      writeFileSync(environment.source, JSON.stringify(source) + "\n");
+      expect(environment.run().status).toBe(1);
+      expect(() => readFileSync(join(environment.artifacts, "catalog.json"))).toThrow();
+    } finally {
+      rmSync(environment.root, { recursive: true, force: true });
+    }
+  });
 
   it.each(["released-bytes", "canonical-metadata"])(
     "refuses changed legacy %s without replacing retained artifacts",

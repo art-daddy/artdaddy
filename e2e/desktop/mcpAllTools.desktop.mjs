@@ -233,16 +233,13 @@ try {
   await step("manage_project", { action: "list" });
   await step("manage_project", { action: "create", name: NAME });
   const projectId = run.project;
-  await step("list_projects", {});
+  await step("manage_project", { action: "current" });
   await step("get_project_state", {});
   await step("set_project_settings", { fps: 30 });
-  await step("rename_project", { name: `${NAME}-renamed` });
-  const second = await step("new_project", { name: `${NAME}-second` });
-  run.noteCreated(second?.id, "new_project");
-  await step("open_project", { project: projectId });
-  const copy = await step("duplicate_project", {});
-  run.noteCreated(copy?.id, "duplicate_project");
-  await step("open_project", { project: projectId });
+  await step("manage_project", { action: "rename", name: `${NAME}-renamed` });
+  const copy = await step("manage_project", { action: "duplicate" });
+  run.noteCreated(copy?.created, "manage_project duplicate");
+  await step("manage_project", { action: "open", project_id: projectId });
 
   // A withdrawn tool is gone for an agent: not listed, and a call by its name is refused as unknown (with no project
   // open the app says so first, which is why this waits for one).
@@ -401,6 +398,10 @@ try {
   await step("youtube_search", { query: "b-roll" });
   await step("video_get_metadata", { url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ" });
   await step("get_page_image", { url: "https://example.com" });
+
+  // Last, because over MCP create opens the new project and the door lets a call through only while the run's first
+  // project is the open one.
+  await step("manage_project", { action: "create", name: `${NAME}-second`, aspect: "16:9" });
 
   // ---- paid tools: recorded as skipped, so the report names every advertised tool ----
   for (const t of PAID_TOOLS) if (!results.some((r) => r.name === t)) record(t, "skip", PAID_WHY);

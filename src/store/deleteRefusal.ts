@@ -15,7 +15,8 @@ export function deleteRefusal(error: string, label: string, tracks: readonly Tra
   const locked = /track '([^']+)' is locked/.exec(error);
   if (locked)
     return `Couldn't delete: track ${track(locked[1])} is locked. Unlock it to delete its clips.`;
-  if (/no matching clip ids|no longer exists/.test(error)) return CLIP_GONE;
+  // A clip the timeline does not hold, in the words every clip-id tool uses (timeline/errors.ts, clipGone).
+  if (/no matching clip ids|isn't on the current timeline/.test(error)) return CLIP_GONE;
   const syncLocked = /sync-locked track '([^']+)' can't absorb/.exec(error);
   if (syncLocked)
     return `Couldn't delete: closing the gap would make clips overlap on track ${track(syncLocked[1])}, which follows ripple edits (sync lock). Release its sync lock or make room on it first.`;

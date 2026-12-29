@@ -99,6 +99,13 @@ export interface LoopDeps {
   infer: (roundInput: RoundInput, attachments?: InferenceAttachment[]) => Promise<RoundResultDTO>;
   /** Execute one (client) tool and return its result object. */
   runTool: (name: string, args: Record<string, unknown>, trace: ToolTrace) => Promise<unknown>;
+  /** A call the person is about to be asked about, with every setting it left open filled in; null when it has none to fill.
+   *  Asked once per call, before the question: what the card showed is what an Allow runs, whatever changed in between.
+   *  Optional: without it a call runs as the model wrote it. */
+  settle?: (name: string, args: Record<string, unknown>) => Promise<Record<string, unknown> | null>;
+  /** Why the tool would refuse a call the person is about to be asked about, in its words, or null. Such a call is answered
+   *  with them instead of being asked about, so no Allow is given for a call that will not be made. Optional. */
+  refusal?: (name: string, args: Record<string, unknown>) => Promise<string | null>;
   /** Read a tool result's `_attachments` (media the model should SEE) into
    *  inference attachments for the NEXT round. Optional. */
   collectAttachments?: (rawAttachments: unknown) => Promise<InferenceAttachment[]>;
@@ -120,13 +127,17 @@ export interface LoopDeps {
   noteForRound?: () => Record<string, string> | null;
 }
 
-function pendingDict(c: PendingCall): Record<string, unknown> {
+function pendingDict(
+  c: PendingCall,
+  settled?: Record<string, unknown> | null,
+): Record<string, unknown> {
   return {
     call_id: c.call_id,
     name: c.name,
     arguments: c.arguments ?? {},
     rationale: c.rationale ?? "",
     reasoning_summary: c.reasoning_summary ?? [],
+    ...(settled ? { settled } : {}),
   };
 }
 
@@ -184,6 +195,10 @@ export class ClientTurnRunner {
   private late = false;
   // The calls of this round that were run or answered: none is run, asked for or decided again, by any drive.
   private answered = new Set<string>();
+  // The calls of this round the person was asked about, as the card showed them (LoopDeps.settle).
+  private settled = new Map<string, Record<string, unknown> | null>();
+  // The calls of this round their tool refuses (LoopDeps.refusal), by its words: answered in turn, never asked about.
+  private refused = new Map<string, string>();
 
   constructor(private readonly d: LoopDeps) {}
 
@@ -235,10 +250,15 @@ export class ClientTurnRunner {
     }
   }
 
-  /** The gated calls of this round still waiting for an answer: never one that ran or was answered. */
+  /** Whether a call of this round may still be answered by the person: one that ran, was answered or is refused may not. */
+  private answerable(call: PendingCall): boolean {
+    return !this.answered.has(call.call_id) && !this.refused.has(call.call_id);
+  }
+
+  /** The gated calls of this round still waiting for an answer: never one that ran, was answered or is refused. */
   private undecided(): PendingCall[] {
     return this.batch.filter(
-      (c) => !this.shouldAuto(c) && !this.decisions.has(c.call_id) && !this.answered.has(c.call_id),
+      (c) => !this.shouldAuto(c) && !this.decisions.has(c.call_id) && this.answerable(c),
     );
   }
 
@@ -341,6 +361,8 @@ export class ClientTurnRunner {
     this.callRound.clear();
     this.rationale.clear();
     this.answered.clear();
+    this.settled.clear();
+    this.refused.clear();
     for (const c of this.batch) this.callRound.set(c.call_id, round);
     const first = this.batch[0];
     if (first?.rationale) this.rationale.set(first.call_id, first.rationale);
@@ -362,13 +384,25 @@ export class ClientTurnRunner {
       // start another round). The in-flight round is aborted separately.
       if (this.d.stopped()) return this.endTurn();
       if (this.batch.length === 0) break;
+      const why = this.refused.get(this.batch[0].call_id);
+      if (why !== undefined) {
+        this.recordRefusal(this.batch[0], why);
+        continue;
+      }
 
       // Ask for EVERY approval this round needs in one go. A round with three paid reads
       // used to interrupt the user three times; now it asks once and each call still
       // carries its own Allow/Deny.
       const undecided = this.undecided();
       if (undecided.length > 0) {
-        this.d.emit("awaiting_approval", { calls: undecided.map(pendingDict) });
+        const unread = undecided.filter((c) => !this.settled.has(c.call_id));
+        if (unread.length && (this.d.settle || this.d.refusal)) {
+          for (const c of unread) await this.readForAsking(c);
+          continue; // Stop, or a switch to Autopilot, may have come meanwhile
+        }
+        this.d.emit("awaiting_approval", {
+          calls: undecided.map((c) => pendingDict(c, this.settled.get(c.call_id))),
+        });
         this.d.emit("turn_paused", this.d.session());
         return; // paused for approval — approve()/deny() resume
       }
@@ -410,6 +444,17 @@ export class ClientTurnRunner {
     this.results = [];
     this.addRoundNote(sent);
     await this.runRound({ tool_results: sent }, atts, sent);
+  }
+
+  /** Read a call before the person is asked about it: why its tool would refuse it, else its settled form. */
+  private async readForAsking(call: PendingCall): Promise<void> {
+    const why = (await this.d.refusal?.(call.name, call.arguments).catch(() => null)) ?? null;
+    if (why !== null) this.refused.set(call.call_id, why);
+    const settled =
+      why === null && this.d.settle
+        ? await this.d.settle(call.name, call.arguments).catch(() => null)
+        : null;
+    this.settled.set(call.call_id, settled);
   }
 
   /** Send one model round and carry on with its answer. The round is remembered while it has no
@@ -468,7 +513,7 @@ export class ClientTurnRunner {
     const out: PendingCall[] = [];
     for (const call of this.batch) {
       if (out.length >= MAX_CONCURRENT_READS) break;
-      if (toolEffect(call.name) !== "read") break;
+      if (toolEffect(call.name) !== "read" || this.refused.has(call.call_id)) break;
       const decided = this.decisions.get(call.call_id);
       if (decided && !decided.allowed) break; // a denial is recorded, not run
       out.push(call);
@@ -479,6 +524,23 @@ export class ClientTurnRunner {
   /** Answer a call the user refused, truthfully, without running it. */
   private recordDenial(call: PendingCall, reason?: string): void {
     const result = { ok: false, error: reason || "user denied this tool call" };
+    this.answerUnrun(call, result);
+    // A refusal never reaches the dispatch boundary, so this is the only place it can be
+    // counted -- and "the user said no" is a different signal from "the tool failed".
+    recordToolDenied(call.name, call.call_id, result.error, this.d.eventContext());
+  }
+
+  /** Answer a call its tool refuses with the tool's own words: the answer running it would give, with nobody asked. It
+   *  counts as a step, so a model that keeps asking the same is checked in with. */
+  private recordRefusal(call: PendingCall, why: string): void {
+    const result = { ok: false, error: why };
+    this.autoSteps += 1;
+    createToolTrace(call.name, call.arguments, this.d.eventContext(), call.call_id).result(result);
+    this.answerUnrun(call, result);
+  }
+
+  /** Answer the call at the head of the batch without running it. */
+  private answerUnrun(call: PendingCall, result: Record<string, unknown>): void {
     this.answered.add(call.call_id);
     this.emitCall(call);
     this.d.emit("tool_result", {
@@ -487,9 +549,6 @@ export class ClientTurnRunner {
       name: call.name,
       model_result: result,
     });
-    // A refusal never reaches the dispatch boundary, so this is the only place it can be
-    // counted -- and "the user said no" is a different signal from "the tool failed".
-    recordToolDenied(call.name, call.call_id, result.error, this.d.eventContext());
     this.results.push({ call_id: call.call_id, name: call.name, result });
     this.batch.shift();
   }
@@ -551,7 +610,8 @@ export class ClientTurnRunner {
     );
     let result: Record<string, unknown>;
     try {
-      result = asResult(await this.d.runTool(call.name, call.arguments, trace));
+      const args = this.settled.get(call.call_id) ?? call.arguments;
+      result = asResult(await this.d.runTool(call.name, args, trace));
       trace.result(result);
     } catch (e) {
       if (this.d.stopped() && looksLikeAbort(e)) {
@@ -626,10 +686,8 @@ export class ClientTurnRunner {
     callId: string | undefined,
     decision: { allowed: boolean; reason?: string },
   ): Promise<void> {
-    const id =
-      callId ??
-      this.batch.find((c) => !this.shouldAuto(c) && !this.answered.has(c.call_id))?.call_id;
-    if (!id || this.answered.has(id) || !this.batch.some((c) => c.call_id === id)) return;
+    const id = callId ?? this.batch.find((c) => !this.shouldAuto(c) && this.answerable(c))?.call_id;
+    if (!id || !this.batch.some((c) => c.call_id === id && this.answerable(c))) return;
     this.decisions.set(id, decision);
     if (this.driving) {
       this.late = true;

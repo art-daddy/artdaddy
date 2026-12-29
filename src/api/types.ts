@@ -130,6 +130,9 @@ export interface PendingApproval {
   call_id: string;
   name: string;
   arguments: Record<string, unknown>;
+  /** The call with every setting it left open filled in (tools/genCalls.ts settledCall): what the card shows and what an
+   *  Allow runs. Absent on a call with no such settings. */
+  settled?: Record<string, unknown>;
   rationale: string;
   reasoning_summary: string[];
 }

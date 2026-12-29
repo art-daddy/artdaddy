@@ -1,9 +1,10 @@
-// The image and voice models the app offers (genModels.ts) against the limits the server admits them by: its price table
-// (src/akaru/server/pricing_table.py, whose keys are the models it runs) and its retired models
-// (src/akaru/retired_models.py). The app refuses what a model cannot take before anything is spent, and the server refuses
-// the rest after the person approved the price: a limit the two disagree on is a picture the person asked for and approved
-// that the server then refuses (a resolution or a reference the app sends and the server does not take), or a lever the app
-// hides that the server would take. Every value is read from both sides as they are; neither keeps a copy of the other.
+// The image, video and voice models the app offers (genModels.ts) against the limits the server admits them by: its price table
+// (src/akaru/server/pricing_table.py, whose keys are the models it runs), its retired models (src/akaru/retired_models.py)
+// and its own check of the request (src/akaru/server/ai_pricing.py). The app refuses what a model cannot take before anything is
+// spent, or writes it into the prompt (what to leave out, on a model without a field for it), and the server refuses the rest
+// after the person approved the price: a limit the two disagree on is a picture the person asked for and approved that the
+// server then refuses (a resolution or a reference the app sends and the server does not take), or a lever the app hides that
+// the server would take. Every value is read from both sides as they are; neither keeps a copy of the other.
 //
 // The server is its own repository. This runs when a checkout of it sits beside this one (ARTDADDY_SERVER_DIR, else
 // ../Akaru: the folder codegen writes to) with a Python that can import it, and is skipped otherwise (CI has no server).
@@ -18,6 +19,7 @@ import {
   RETIRED_IMAGE_MODELS,
   resolveTtsBackend,
   TTS_MODELS,
+  VIDEO_MODELS,
 } from "./genModels";
 
 interface ServerImageModel {
@@ -27,9 +29,21 @@ interface ServerImageModel {
   qualities: string[];
   max_count: number;
   max_reference_images: number;
+  /** Whether the server's own request check refuses a call that carries the `negative_prompt` field. */
+  refuses_negative_prompt: boolean;
+}
+/** A video model the server prices, and which of a few calls the app may send it the server refuses (`refused`, by name:
+ *  `silent`, `negative_prompt`, `frames_<seconds>`, `references_<count>`), from the server's own request check. */
+interface ServerVideoModel {
+  provider: string;
+  aspect_ratios: string[];
+  resolutions: string[];
+  durations: number[];
+  refused: string[];
 }
 interface ServerLimits {
   image: Record<string, ServerImageModel>;
+  video: Record<string, ServerVideoModel>;
   /** The voice models the server prices, by vendor id. */
   tts: string[];
   /** Each retired model by its vendor id, and the vendor id of the model that serves its requests (null: refused). */
@@ -40,7 +54,11 @@ const SERVER = process.env.ARTDADDY_SERVER_DIR
   ? resolve(process.env.ARTDADDY_SERVER_DIR)
   : resolve(__dirname, "../../../Akaru");
 
-// Prints the server's own values; imports only the two modules, which call nothing outside this computer.
+/** The most reference pictures the app sends with a video, on any model. */
+const MOST_REFERENCES = Math.max(...VIDEO_MODELS.map((m) => m.max_reference_images ?? 0));
+
+// Prints the server's own values; imports only the three modules, which call nothing outside this computer. A call is put
+// through the server's own request check (ai_pricing.validate_and_clamp), the one that refuses it after the person approved.
 const READ_LIMITS = `
 import json
 from src.akaru.server import pricing_table as pt
@@ -49,6 +67,26 @@ try:
     retired = {r.model: getattr(r, "served_by", None) for r in rm.RETIRED}
 except ImportError:
     retired = {}
+from src.akaru.server import ai_pricing as ap
+
+def refuses(tool, k, s, extra):
+    try:
+        ap.validate_and_clamp(tool, {"provider": s.provider, "backend_id": k, "prompt": "a van", **extra})
+    except ap.ProxyRejected:
+        return True
+    return False
+
+def refused(k, s):
+    calls = {
+        "silent": {"generate_audio": False},
+        "negative_prompt": {"negative_prompt": "shaky"},
+    }
+    for n in range(1, ${MOST_REFERENCES} + 1):
+        calls["references_%d" % n] = {"reference_images": ["vref%d" % i for i in range(n)], "duration": 8}
+    for d in s.durations:
+        calls["frames_%d" % d] = {"start_frame": "start_frame", "end_frame": "end_frame", "duration": d}
+    return [name for name, extra in calls.items() if refuses("generate_video", k, s, extra)]
+
 print(json.dumps({
     "image": {
         k: {
@@ -58,8 +96,19 @@ print(json.dumps({
             "qualities": list(s.qualities),
             "max_count": s.max_count,
             "max_reference_images": s.max_reference_images,
+            "refuses_negative_prompt": refuses("generate_image", k, s, {"negative_prompt": "shaky"}),
         }
         for k, s in pt.IMAGE.items()
+    },
+    "video": {
+        k: {
+            "provider": s.provider,
+            "aspect_ratios": list(s.aspect_ratios),
+            "resolutions": list(s.resolutions),
+            "durations": list(s.durations),
+            "refused": refused(k, s),
+        }
+        for k, s in pt.VIDEO.items()
     },
     "tts": list(pt.TTS.keys()),
     "retired": retired,
@@ -95,7 +144,7 @@ function readServer(): ServerLimits | string {
 
 const server = readServer();
 const skip = typeof server === "string";
-const limits = skip ? ({ image: {}, tts: [], retired: {} } as ServerLimits) : server;
+const limits = skip ? ({ image: {}, video: {}, tts: [], retired: {} } as ServerLimits) : server;
 if (skip) console.info(`genModels.server.conformance: skipped, ${server}`);
 
 describe.skipIf(skip)(
@@ -117,6 +166,11 @@ describe.skipIf(skip)(
         expect([...row.aspect_ratios].sort(), "aspect ratios").toEqual([...m.aspect_ratios].sort());
         expect([...row.qualities].sort(), "qualities").toEqual([...(m.qualities ?? [])].sort());
         expect(row.max_count, "pictures a call").toBe(m.max_images ?? 1);
+        // The app sends the field only to a model it says takes one, and writes a line into the prompt for the others.
+        if (m.supports_negative_prompt)
+          expect(row.refuses_negative_prompt, "the negative_prompt field the app sends").toBe(
+            false,
+          );
       },
     );
 
@@ -132,6 +186,49 @@ describe.skipIf(skip)(
         );
       }
     });
+  },
+);
+
+describe.skipIf(skip)(
+  `the video models the app offers, against the server's limits (${SERVER})`,
+  () => {
+    it.each(VIDEO_MODELS.map((m) => [m.id, m] as const))(
+      "%s runs on the server as itself, which takes the calls the app sends and refuses the ones it refuses",
+      (_id, m) => {
+        const row = limits.video[m.backend_id];
+        expect(row, `the server does not run ${m.backend_id}`).toBeDefined();
+        expect(
+          Object.keys(limits.retired),
+          `the server has ${m.backend_id} as retired, so it would not run it as itself`,
+        ).not.toContain(m.backend_id);
+        expect(row.provider, "provider").toBe(m.provider);
+        // In order: a call that names no resolution is made, and priced, at the model's first.
+        expect(row.resolutions, "resolutions").toEqual(m.resolutions ?? []);
+        expect([...row.aspect_ratios].sort(), "aspect ratios").toEqual([...m.aspect_ratios].sort());
+        expect(
+          (m.durations ?? []).filter((seconds) => !row.durations.includes(seconds)),
+          "lengths the app offers that the server does not make",
+        ).toEqual([]);
+        expect(
+          row.refused.includes("silent"),
+          "a silent clip, which the app has to refuse first where the server does",
+        ).toBe(m.can_be_silent === false);
+        expect(
+          row.refused.includes("negative_prompt"),
+          "the negative_prompt field, which the app sends only where the server takes it",
+        ).toBe(!m.supports_negative_prompt);
+        // A first and last frame at every length the app offers, and as many references as the app sends (always 8 s).
+        if (m.supports_end_frame)
+          for (const seconds of m.durations ?? [])
+            expect(row.refused, `a first and last frame at ${seconds} s`).not.toContain(
+              `frames_${seconds}`,
+            );
+        if (m.supports_reference_images)
+          expect(row.refused, `${m.max_reference_images} reference images`).not.toContain(
+            `references_${m.max_reference_images}`,
+          );
+      },
+    );
   },
 );
 

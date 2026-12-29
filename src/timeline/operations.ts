@@ -18,7 +18,7 @@
 //   2. Throw `OpError` to refuse. The caller's apply turns that into `{ok:false}` with nothing
 //      written; inside a gesture it rolls the whole intent back.
 //   3. Frames come from the timeline (`canvasFps`), so a caller never does fps math itself.
-import { OpError } from "./errors";
+import { OpError, clipGone } from "./errors";
 import { canvasFps, newId, toFrames } from "./frames";
 import {
   appendMediaClip,
@@ -68,17 +68,9 @@ function assertEditable(track: Track): void {
     throw new OpError(`track '${track.id}' is locked — unlock it to edit its clips`);
 }
 
-/** A clip id the timeline no longer holds.
- *
- *  A bare "not found" tells the model nothing it can act on, so it retries the same dead id.
- *  The id was almost always valid when it was read: a manual delete, an undo, or a checkpoint
- *  restore moved underneath the turn, and nothing reports those to the agent. Name the
- *  recovery ("re-read with get_timeline for current ids"). */
+/** A clip id the timeline does not hold, in the words every clip-id tool uses (`clipGone`). */
 export function missingClip(clipId: unknown): OpError {
-  return new OpError(
-    `clip '${String(clipId)}' no longer exists — it was removed, or the timeline changed ` +
-      "under this turn; re-read get_timeline for current ids",
-  );
+  return new OpError(clipGone(clipId));
 }
 
 export function requireClip(timeline: Timeline, clipId: unknown): [Track, Clip] {
@@ -903,12 +895,23 @@ export function pasteClips(
   return { new_clip_ids: newIds };
 }
 
-/** Remove clips and everything linked to them. */
+/** The ids a call named that the timeline no longer holds, said as `missingClip` says them, for a call that still did
+ *  what its other ids asked. */
+function goneNotes(gone: readonly string[]): OperationResult {
+  return gone.length ? { notes: gone.map((id) => missingClip(id).message) } : {};
+}
+
+/** Remove clips and everything linked to them. An id that is gone is named in a note when others are removed, and
+ *  refused, with nothing removed, when no id the call names is still there. */
 export function removeClips(timeline: Timeline, clipIds: unknown[]): OperationResult {
   const ids = new Set(clipIds.map(String));
+  const gone: string[] = [];
   for (const cid of [...ids]) {
     const found = findClip(timeline, cid);
-    if (!found) continue;
+    if (!found) {
+      gone.push(cid);
+      continue;
+    }
     assertEditable(found[0]);
     for (const [, pc] of linkPartners(timeline, found[1])) if (pc.id) ids.add(pc.id);
   }
@@ -921,8 +924,8 @@ export function removeClips(timeline: Timeline, clipIds: unknown[]): OperationRe
     }
     track.clips = keep;
   }
-  if (removed === 0) throw new OpError("no matching clip ids");
-  return { removed };
+  if (removed === 0) throw gone.length ? missingClip(gone[0]) : new OpError("no matching clip ids");
+  return { removed, ...goneNotes(gone) };
 }
 
 /** Stamp ONE new link_group across the given clips plus anything already linked to them, so
@@ -939,12 +942,17 @@ export function linkClips(timeline: Timeline, clipIds: string[]): OperationResul
   return { linked: members.size, link_group: lg };
 }
 
-/** Dissolve the link group(s) the named clips belong to — a group is dissolved whole. */
+/** Dissolve the link group(s) the named clips belong to — a group is dissolved whole. An id that is gone is told apart
+ *  from a clip that is there but linked to nothing: only the first needs the timeline read again. */
 export function unlinkClips(timeline: Timeline, clipIds: string[]): OperationResult {
   const members = new Set<Clip>();
+  const gone: string[] = [];
   for (const cid of clipIds) {
     const found = findClip(timeline, cid);
-    if (!found) continue;
+    if (!found) {
+      gone.push(cid);
+      continue;
+    }
     assertEditable(found[0]);
     members.add(found[1]);
     for (const [, pc] of linkPartners(timeline, found[1])) members.add(pc);
@@ -956,8 +964,8 @@ export function unlinkClips(timeline: Timeline, clipIds: string[]): OperationRes
       n++;
     }
   }
-  if (n === 0) throw new OpError("no linked clips to unlink");
-  return { unlinked: n };
+  if (n === 0) throw gone.length ? missingClip(gone[0]) : new OpError("no linked clips to unlink");
+  return { unlinked: n, ...goneNotes(gone) };
 }
 
 /** Set or clear a clip's inbound crossfade. NON-SHIFTING (Premiere model B): a transition is

@@ -9,6 +9,7 @@ import {
 } from "./loop";
 import type { InferenceAttachment, RoundInput, RoundResultDTO } from "./types";
 import { agentEventContext, type ToolTrace } from "../api/agentEvents";
+import { refusedCall, settledCall } from "../tools/genCalls";
 
 function rr(over: Partial<RoundResultDTO>): RoundResultDTO {
   return {
@@ -33,7 +34,12 @@ function toolCall(
 
 function harness(
   rounds: RoundResultDTO[],
-  opts: { mode?: ApprovalMode; noteForRound?: LoopDeps["noteForRound"] } = {},
+  opts: {
+    mode?: ApprovalMode;
+    noteForRound?: LoopDeps["noteForRound"];
+    settle?: LoopDeps["settle"];
+    refusal?: LoopDeps["refusal"];
+  } = {},
 ) {
   const events: { event: string; data: Record<string, unknown> }[] = [];
   let mode: ApprovalMode = opts.mode ?? "default";
@@ -60,6 +66,8 @@ function harness(
     eventContext: agentEventContext,
     infer,
     runTool,
+    settle: opts.settle,
+    refusal: opts.refusal,
     collectAttachments,
     emit: (event, data) => events.push({ event, data }),
     mode: () => mode,
@@ -420,6 +428,137 @@ describe("ClientTurnRunner", () => {
 
 // Client-owned history (Phase 1, option A): the server rebuilds the model's input from the
 // transcript every round, so the transcript must carry exactly what the model saw.
+describe("a paid call is worked out before the question, and that call is the one that runs", () => {
+  const VERTICAL = { width: 1080, height: 1920 };
+  const WIDE = { width: 1920, height: 1080 };
+  // What the model wrote: the model, the shape and the length are left open.
+  const asked = { prompt: "a red kite over the bay" };
+
+  /** A project whose shape a test can change, and a loop that works its calls out from it. */
+  function onProject(tool: string, mode: ApprovalMode = "default") {
+    const project = { canvas: VERTICAL };
+    const settle = vi.fn(async (name: string, args: Record<string, unknown>) =>
+      settledCall(name, args, project.canvas),
+    );
+    const h = harness([toolCall(tool, "c1", asked)], { mode, settle });
+    const card = () =>
+      (
+        h.events.filter((e) => e.event === "awaiting_approval").at(-1)?.data.calls as {
+          arguments: Record<string, unknown>;
+          settled?: Record<string, unknown>;
+        }[]
+      )[0];
+    return { ...h, project, settle, card };
+  }
+
+  it.each(["generate_image", "generate_video"])(
+    "%s: an Allow runs what the card showed, though the project was made wide in between",
+    async (tool) => {
+      const h = onProject(tool);
+      await h.runner.start("one for this scene");
+      const shown = h.card().settled!;
+      expect(shown).toMatchObject({ ...asked, aspect_ratio: "9:16" });
+      h.project.canvas = WIDE;
+      await h.runner.approve("c1");
+      const ran = h.runTool.mock.calls[0][1]!;
+      expect(ran).toEqual(shown);
+      // The tool works its call out once more, on the project as it is now: it comes to the same call.
+      expect(settledCall(tool, ran, h.project.canvas)).toEqual(shown);
+      expect(h.settle).toHaveBeenCalledTimes(1);
+      // The conversation keeps the call as the model wrote it.
+      expect(h.card().arguments).toEqual(asked);
+      expect(h.events.find((e) => e.event === "tool_call")?.data.args).toEqual(asked);
+    },
+  );
+
+  it("the next round's call is worked out anew, though it has the same id", async () => {
+    const h = onProject("generate_image");
+    h.infer
+      .mockResolvedValueOnce(toolCall("generate_image", "c1", asked))
+      .mockResolvedValueOnce(toolCall("generate_image", "c1", asked));
+    await h.runner.start("one for this scene");
+    h.project.canvas = WIDE;
+    await h.runner.approve("c1");
+    expect(h.card().settled).toMatchObject({ aspect_ratio: "16:9" });
+  });
+
+  it("a call that cannot be worked out is asked about, and run, as the model wrote it", async () => {
+    const h = onProject("generate_image");
+    h.settle.mockRejectedValueOnce(new Error("the project cannot be read"));
+    await h.runner.start("one for this scene");
+    expect(h.card()).not.toHaveProperty("settled");
+    await h.runner.approve("c1");
+    expect(h.runTool.mock.calls[0][1]).toEqual(asked);
+  });
+
+  it("Stop while it is being worked out ends the turn without a question", async () => {
+    const h = onProject("generate_image");
+    h.settle.mockImplementationOnce(async () => {
+      h.setStopped(true);
+      return { ...asked };
+    });
+    await h.runner.start("one for this scene");
+    expect(h.names()).toEqual(["turn_start", "turn_done"]);
+    expect(h.runTool).not.toHaveBeenCalled();
+  });
+
+  it("on Autopilot nobody is asked, so nothing is worked out ahead of the tool", async () => {
+    const h = onProject("generate_image", "autopilot");
+    await h.runner.start("one for this scene");
+    expect(h.settle).not.toHaveBeenCalled();
+    expect(h.runTool.mock.calls[0][1]).toEqual(asked);
+  });
+});
+
+describe("a paid call its tool would refuse is not asked about", () => {
+  const paid = (...calls: [string, Record<string, unknown>][]) =>
+    rr({
+      kind: "tool_calls",
+      pending_calls: calls.map(([call_id, args]) => ({
+        call_id,
+        name: "generate_image",
+        arguments: args,
+      })),
+    });
+  const refusal = async (name: string, args: Record<string, unknown>) =>
+    refusedCall(name, args, null);
+  const seeded = { prompt: "a blue square", seed: 42 };
+
+  it("gets no card and no run, only the refusal; the call beside it is still asked about", async () => {
+    const h = harness([paid(["c1", seeded], ["c2", { prompt: "a red kite" }])], { refusal });
+    await h.runner.start("two pictures");
+    const asked = h.events.find((e) => e.event === "awaiting_approval")?.data.calls;
+    expect((asked as { call_id: string }[]).map((c) => c.call_id)).toEqual(["c2"]);
+    await h.runner.approve("c1"); // it has no card: there is nothing to allow
+    expect(h.runTool).not.toHaveBeenCalled();
+    await h.runner.approve();
+    expect(h.runTool.mock.calls.map((c) => c[1])).toEqual([{ prompt: "a red kite" }]);
+    const sent = (h.infer.mock.calls[1][0] as RoundInput).tool_results!;
+    expect(sent.map((r) => r.call_id)).toEqual(["c1", "c2"]);
+    expect(sent[0].result).toEqual({
+      ok: false,
+      error: refusedCall("generate_image", seeded, null),
+    });
+  });
+
+  it("asks nothing when every call of the round is refused", async () => {
+    const h = harness([paid(["c1", seeded])], { refusal });
+    await h.runner.start("one");
+    expect(h.names()).toEqual(["turn_start", "tool_call", "tool_result", "text", "turn_done"]);
+    expect(h.runTool).not.toHaveBeenCalled();
+  });
+
+  it("a model that keeps repeating it still reaches the Continue check", async () => {
+    const h = harness(
+      Array.from({ length: CONTINUE_CAPS.default + 5 }, (_, i) => paid([`c${i}`, seeded])),
+      { refusal },
+    );
+    await h.runner.start("one");
+    expect(h.events.at(-1)?.data.can_continue).toBe(true);
+    expect(h.infer).toHaveBeenCalledTimes(CONTINUE_CAPS.default);
+  });
+});
+
 describe("ClientTurnRunner records what the model saw", () => {
   it("keeps the exact result under model_result, even fields the envelope would overwrite", async () => {
     const h = harness([toolCall("get_project_state"), rr({ kind: "text", final_text: "ok" })]);

@@ -9,6 +9,7 @@ import path from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Timeline } from "../timeline/model";
+import { missingClipMessage } from "../contract/params";
 import { ClientToolRegistry } from "../tools/registry";
 import { driveScripted } from "./reference";
 import { ALL_SCENARIOS } from "./scenarios";
@@ -42,15 +43,11 @@ const placedLate = (): Timeline =>
 function studioOver(initial: Timeline | null) {
   let current = initial;
   const registry = new ClientToolRegistry();
-  registerStudioStubs(
-    registry,
-    emptyStudioState(),
-    30,
-    current ? async () => current as Timeline : undefined,
-  );
+  const state = emptyStudioState();
+  registerStudioStubs(registry, state, 30, current ? async () => current as Timeline : undefined);
   const call = async (name: string, args: Record<string, unknown> = {}) =>
     (await registry.run(name, args)) as Record<string, unknown>;
-  return { call, set: (tl: Timeline) => (current = tl) };
+  return { call, set: (tl: Timeline) => (current = tl), state };
 }
 
 type Moment = { start_frame: number; end_frame: number; peak_frame: number };
@@ -157,6 +154,23 @@ describe("the studio stand-ins state the case's own project", () => {
     const look = await call("inspect_color", { clip_id: "a" });
     expect(look.ok).toBe(true);
     expect(look).not.toHaveProperty("canvas");
+  });
+
+  // The app's inspect_color refuses a clip id the timeline does not hold (tools/inspect.ts); a stand-in that measured
+  // it anyway would tell an agent a deleted clip is still there.
+  it("refuses a clip that is not on the timeline in the app's words, and counts no look", async () => {
+    const { call, set, state } = studioOver(widescreen());
+    expect(await call("inspect_color", { clip_id: "gone" })).toEqual({
+      ok: false,
+      error: missingClipMessage("inspect_color", "gone"),
+    });
+    expect(state.inspections).toEqual([]);
+    set(timeline([vtrack("v1", 0, [vclip("b", "b.mp4", 0, 150)])]));
+    expect((await call("inspect_color", { clip_id: "a" })).error).toBe(
+      missingClipMessage("inspect_color", "a"),
+    );
+    expect((await call("inspect_color", { clip_id: "b" })).ok).toBe(true);
+    expect(state.inspections).toEqual([{ tool: "inspect_color", subject: "b" }]);
   });
 
   it("with no timeline to read, answers as it always did", async () => {

@@ -467,7 +467,7 @@ describe("client tools E2E (real binaries)", () => {
     };
     try {
       const activeBefore = ((await listProjectsTool({}, pctx)) as Rec).active_project_id;
-      const np = (await newProjectTool({ name: "Smoke Reel", aspect_ratio: "9:16" }, pctx)) as Rec;
+      const np = (await newProjectTool({ name: "Smoke Reel", aspect: "9:16" }, pctx)) as Rec;
       expect(np.ok).toBe(true);
       // new/duplicate return the project id; the dir is <projects>/<id> (no `path` field).
       const npDir = joinPath(projectsDir, np.id as string);
@@ -479,7 +479,7 @@ describe("client tools E2E (real binaries)", () => {
       // Only the user opening a project moves the active one; an agent tool never does (3h part 3).
       expect(ls.active_project_id).toBe(activeBefore);
 
-      const dup = (await duplicateProjectTool({ project: np.id as string }, pctx)) as Rec;
+      const dup = (await duplicateProjectTool({ project_id: np.id as string }, pctx)) as Rec;
       expect(dup.ok).toBe(true);
       expect(((await listProjectsTool({}, pctx)) as Rec).active_project_id).toBe(activeBefore);
       const dupDir = joinPath(projectsDir, dup.id as string);

@@ -33,7 +33,7 @@ describe("tools/list", () => {
     }
   });
 
-  it("appends manage_project, which exists only for MCP", async () => {
+  it("lists manage_project once (the door answers it itself)", async () => {
     const listed = names(await listTools());
     expect(listed).toContain("manage_project");
     expect(listed.filter((n) => n === "manage_project")).toHaveLength(1);

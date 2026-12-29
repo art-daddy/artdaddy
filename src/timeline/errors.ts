@@ -14,3 +14,10 @@ export class OpError extends ArtDaddyError {
 export function timelineUnreadable(detail: string): string {
   return `the project's timeline could not be read (${detail}). Nothing can be read or edited until it is repaired: tell the user, and don't try to rebuild it.`;
 }
+
+/** What every clip-id tool tells the model about an id the timeline does not hold. The id was usually read before a
+ *  manual delete, an undo or a restore moved underneath the turn, but it may be a typo, so the text blames nobody: it
+ *  names the id and the read that gives the current ones. A bare "not found" made the model retry the same dead id. */
+export function clipGone(clipId: unknown): string {
+  return `Clip '${String(clipId)}' isn't on the current timeline. Re-read get_timeline for current IDs.`;
+}
