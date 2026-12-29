@@ -410,7 +410,7 @@ describe("generate_image — model & param resolution", () => {
   it("puts what to leave out at the end of the prompt on a model without a field for it, and says so", async () => {
     const r = await runTool(
       "generate_image",
-      { prompt: "a cat", model: "gpt-image-2.5-sunburst", negative_prompt: " text, watermark. " },
+      { prompt: "a cat", model: "gpt-image-2.6-sunburst", negative_prompt: " text, watermark. " },
       ctxWith(),
     );
     expect(r.ok).toBe(true);
@@ -445,7 +445,7 @@ describe("generate_image — model & param resolution", () => {
       [{ resolution: "2K" }, "nano-banana-pro"],
       [{ resolution: "4K" }, "nano-banana-pro"],
       [{ quality: "high" }, "gpt-image-2"],
-      [{ quality: "max" }, "gpt-image-2.5-sunburst"],
+      [{ quality: "max" }, "gpt-image-2.6-sunburst"],
       [{ quality: "ultra" }, "no image model has ultra"],
     ] as const) {
       const r = await runTool(

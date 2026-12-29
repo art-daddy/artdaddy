@@ -133,11 +133,11 @@ describe("the price beside the buttons", () => {
 
 describe("what an Allow makes", () => {
   it("shows the settings the call left open, and prices that call, whatever the project is by now", async () => {
-    const asked = { prompt: "a car", model: "gpt-image-2.5-sunburst", negative_prompt: "text" };
+    const asked = { prompt: "a car", model: "gpt-image-2.6-sunburst", negative_prompt: "text" };
     const settled = settledCall("generate_image", asked, { width: 1920, height: 1080 })!;
     render(bar({ ...pending("generate_image", asked), settled }));
     expect(
-      screen.getByText("GPT Image 2.5 Sunburst · 16:9 · 1K · high · 1 picture"),
+      screen.getByText("GPT Image 2.6 Sunburst · 16:9 · 1K · high · 1 picture"),
     ).toBeInTheDocument();
     expect(screen.getByText("Do not include: text.")).toBeInTheDocument();
     await screen.findByText(/About 96/);
