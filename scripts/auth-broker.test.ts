@@ -3,8 +3,7 @@ import vm from "node:vm";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 
-const APPROVED_API =
-  "https://akaru-server.ambitioustree-4d826744.centralindia.azurecontainerapps.io";
+const APPROVED_API = "https://api.artdaddy.app";
 const html = readFileSync(resolve(process.cwd(), "auth-broker/index.html"), "utf8");
 const source = html.match(/<script>([\s\S]*?)<\/script>/)?.[1];
 
