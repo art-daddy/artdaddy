@@ -42,8 +42,9 @@ import { isWebUrl } from "../../scripts/webUrl.mjs";
 import { useDocuments } from "./documents";
 import { registerJourneyStubs, type JourneyState } from "./journey";
 import { clipKind } from "../timeline/helpers";
-import { imageCall, LINE_NOTE, musicCall, videoCall } from "../tools/genCalls";
+import { imageCall, LINE_NOTE, musicCall, videoCall, voiceCall } from "../tools/genCalls";
 import { callPrompt, type CanvasShape, listModelsReply } from "../tools/genModels";
+import { voiceoverReply } from "../tools/audio";
 import { unknownParamsRefusal } from "../tools/registry";
 
 /** What the studio stubs recorded, for a scenario's `expectTrace` grader. */
@@ -1216,18 +1217,12 @@ export function registerStudioStubs(
 
   registry.register("generate_voiceover", async (args) => {
     const a = (args ?? {}) as Record<string, unknown>;
-    const text = str(a.text ?? a.script, "Welcome to the show.");
-    state.generated.push({ media_ref: STUDIO_VOICEOVER_REF, kind: "audio", prompt: text });
+    // The app's own refusals and reply (tools/genCalls.ts voiceCall, tools/audio.ts voiceoverReply).
+    const call = voiceCall(a);
+    if ("error" in call) return { ok: false, error: call.error };
+    state.generated.push({ media_ref: STUDIO_VOICEOVER_REF, kind: "audio", prompt: call.text });
     generated(STUDIO_VOICEOVER_REF, "audio", `${STUDIO_VOICEOVER_REF}.mp3`);
-    return {
-      ok: true,
-      status: "generating",
-      voice: str(a.voice, "alloy"),
-      model: str(a.model, "tts-1"),
-      style: null,
-      language: null,
-      media_ref: STUDIO_VOICEOVER_REF,
-    };
+    return voiceoverReply(call, a, STUDIO_VOICEOVER_REF);
   });
 
   registry.register("generate_music", async (args) => {
