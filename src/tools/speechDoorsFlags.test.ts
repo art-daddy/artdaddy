@@ -2,7 +2,8 @@
 // captions, a look, get_transcript. (The background transcriber is store/indexCoordinatorFlags.test.ts.) These drive the
 // real entry points with a fake transcriber and a fake server, and check what each answered and what the app holds
 // afterwards. The last test walks every source file, so a new place that starts speech work cannot forget to ask.
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { readdirSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -165,28 +166,33 @@ describe("a request that needs words", () => {
 describe("every file that starts speech work", () => {
   /** Every non-test source file of the app. */
   const sources = (dir: string): string[] =>
-    readdirSync(dir).flatMap((name) => {
-      const full = path.join(dir, name);
-      if (statSync(full).isDirectory())
-        return ["__fixtures__", "node_modules", "test", "eval"].includes(name) ? [] : sources(full);
-      return /\.(ts|tsx)$/.test(name) && !/\.(test|e2e|smoke\.e2e|real\.e2e)\.tsx?$/.test(name)
+    readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory())
+        return ["__fixtures__", "node_modules", "test", "eval"].includes(entry.name)
+          ? []
+          : sources(full);
+      return /\.(ts|tsx)$/.test(entry.name) &&
+        !/\.(test|e2e|smoke\.e2e|real\.e2e)\.tsx?$/.test(entry.name)
         ? [full]
         : [];
     });
   /** The code of a file, without its comments. */
-  const code = (file: string): string =>
-    readFileSync(file, "utf8")
-      .replace(/\/\*[\s\S]*?\*\//g, "")
-      .replace(/(^|[^:"'`])\/\/.*$/gm, "$1");
+  const code = (text: string): string =>
+    text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:"'`])\/\/.*$/gm, "$1");
 
-  it("asks the server's switches, so that a new place that starts a transcription cannot forget to", () => {
+  it("asks the server's switches, so that a new place that starts a transcription cannot forget to", async () => {
     const root = path.join(__dirname, "..");
     const rel = (file: string): string => path.relative(root, file).replace(/\\/g, "/");
-    const starters = sources(root).filter((file) =>
-      /\b(?:runWhisper|transcribeSpan|ensureTranscripts?|hearNextPart)\(/.test(code(file)),
+    // Read side by side: the first read of a file on a busy Windows PC waits for a virus scan.
+    const read = await Promise.all(
+      sources(root).map(async (file) => ({ file, code: code(await readFile(file, "utf8")) })),
+    );
+    const starters = read.filter((source) =>
+      /\b(?:runWhisper|transcribeSpan|ensureTranscripts?|hearNextPart)\(/.test(source.code),
     );
     // The walk found the places known today (it would pass for nothing if it looked in the wrong folder).
-    expect(starters.map(rel)).toEqual(
+    expect(starters.map((source) => rel(source.file))).toEqual(
       expect.arrayContaining([
         "store/indexCoordinator.ts",
         "tools/captionTranscript.ts",
@@ -194,10 +200,10 @@ describe("every file that starts speech work", () => {
         "tools/transcribe.ts",
       ]),
     );
-    for (const file of starters)
+    for (const source of starters)
       expect(
-        code(file),
-        `${rel(file)} starts speech work and must call refreshExportFlags()`,
+        source.code,
+        `${rel(source.file)} starts speech work and must call refreshExportFlags()`,
       ).toMatch(/\brefreshExportFlags\(\)/);
   });
 });

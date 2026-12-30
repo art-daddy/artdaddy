@@ -13,7 +13,8 @@
 // template that is not a constant of the source, which stands in as "x". The directions the card stops at
 // (lib/forTheModel.ts) are held to the same source: each is words the app writes, never a word or two that what a person
 // named or wrote could hold, and none starts inside what the app's own words quote, where the card passes over a name.
-import { readdirSync, readFileSync } from "node:fs";
+import { readdirSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
 
 import { fireEvent, render, screen } from "@testing-library/react";
@@ -88,16 +89,22 @@ function sources(dir: string): string[] {
 const isPlus = (node: ts.Node): node is ts.BinaryExpression =>
   ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken;
 
+/** The app's source, read and parsed once for every test here: parsing it in each took most of each test's time. The files are
+ *  read side by side, as the first read of one on a busy Windows PC waits for a virus scan. */
+const PARSED: readonly ts.SourceFile[] = await Promise.all(
+  sources(SRC).map(async (file) => {
+    const code = await readFile(file, "utf8");
+    const kind = file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
+    return ts.createSourceFile(file, code, ts.ScriptTarget.Latest, true, kind);
+  }),
+);
+
 /** Every string in the source, each with where it is written: a literal, a template or a sum of them, a constant
  *  written in capitals (UPPER_CASE) read as the source declares it. `except` leaves files out, by their path in src. */
 function sourceStrings(except: readonly string[] = []): Map<string, string> {
-  const files = sources(SRC)
-    .filter((file) => !except.includes(path.relative(SRC, file).split(path.sep).join("/")))
-    .map((file) => {
-      const code = readFileSync(file, "utf8");
-      const kind = file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
-      return ts.createSourceFile(file, code, ts.ScriptTarget.Latest, true, kind);
-    });
+  const files = PARSED.filter(
+    (file) => !except.includes(path.relative(SRC, file.fileName).split(path.sep).join("/")),
+  );
   // A constant of the same name in two modules is not read: it stands in.
   const declared = new Map<string, ts.Expression | null>();
   for (const file of files)
