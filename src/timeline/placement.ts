@@ -2,6 +2,7 @@
 // the async PREFLIGHT a rule may not do (resolve the path, ffprobe duration / has-audio), then a
 // call into timeline/operations.ts. The probes run BEFORE the mutation lease is taken, so a rule
 // stays sync and the lease is never held across I/O.
+import { lengthArgs, lengthSeconds } from "../media/pictureLength";
 import { importingMatch, type ImportingRow } from "../tools/importing";
 import { stderrExcerpt, type CommandResult, type CommandRunner } from "../tools/command";
 import type { ClientToolContext } from "../tools/context";
@@ -142,8 +143,8 @@ export function clearDurationCache(): void {
 }
 
 /** Source media duration in seconds (cached). A probe FAILURE (ffprobe exits
- *  non-zero) is surfaced as an OpError; a runner that THROWS, or a valid file
- *  with no duration (a still image), yields 0 (callers apply a still default).
+ *  non-zero) is surfaced as an OpError; a runner that THROWS, a file with no duration, or a single
+ *  picture (media/pictureLength.ts) yields 0 (callers apply a still default).
  *  `fresh` reads the file as it is now and leaves the cache as it was, and `signal` stops the
  *  read: for the transcription queue, which keys what it measured by the file's size and time
  *  written (art-daddy/backlog#1081). A caller that passes neither gets what it always got. */
@@ -157,13 +158,12 @@ export async function sourceDurationSeconds(
   if (cached !== undefined) return cached;
   let dur = 0;
   try {
-    const args = ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", source];
+    const args = lengthArgs(source);
     const r = await (opts?.signal
       ? runner.run("ffprobe", args, opts.signal)
       : runner.run("ffprobe", args));
     if (r.code !== 0) throw new OpError(probeFail("duration", source, r));
-    const v = parseFloat(r.stdout.trim());
-    if (Number.isFinite(v)) dur = v; // code 0 + no duration (a still image) -> 0
+    dur = lengthSeconds(source, r.stdout);
   } catch (e) {
     if (e instanceof OpError) throw e;
     dur = 0; // ffprobe unavailable (threw) -> 0 (still-default / graceful)

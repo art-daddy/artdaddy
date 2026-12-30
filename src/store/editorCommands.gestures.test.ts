@@ -58,6 +58,19 @@ function ffprobe(seconds: Record<string, number>, damaged: string[] = []): Comma
       const name = Object.keys(seconds).find((n) => file.endsWith(n));
       if (program === "ffprobe" && args.includes("format=duration") && name)
         return { code: 0, stdout: `${seconds[name]}\n`, stderr: "" };
+      // A picture's probe also asks its demuxer and frame count (media/pictureLength.ts).
+      if (program === "ffprobe" && args.some((a) => a.startsWith("format=format_name")) && name) {
+        const format_name = name.endsWith(".jpg") ? "image2" : "gif";
+        const nb_frames = String(Math.max(1, Math.round(seconds[name] * 10)));
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            format: { format_name, duration: String(seconds[name]) },
+            streams: [{ codec_type: "video", nb_frames }],
+          }),
+          stderr: "",
+        };
+      }
       if (program === "ffprobe" && args.includes("-select_streams"))
         return {
           code: 0,
@@ -676,6 +689,23 @@ describe("dropping files onto a lane", () => {
     ]);
     await ed().undo();
     same(opened);
+  });
+
+  // ffprobe calls a JPEG over about 2 KB 0.04 s long, one frame, and a one-frame GIF its one frame's
+  // delay; a picture is not that short. An animation is as long as it plays.
+  it.each([
+    ["photo.jpg", 0.04, 150],
+    ["still.gif", 0.04, 150],
+    ["sticker.gif", 12, 360],
+  ])("%s (ffprobe says %s s) dragged or dropped in is %i frames", async (file, seconds, frames) => {
+    await open(lanes(), { [file]: seconds });
+    await ed().addClip(file, "v1", 60);
+    await ed().addClips([file], "v1", 90 + frames);
+    expect(onLane("v1")).toEqual([
+      [0, 30],
+      [60, 60 + frames],
+      [90 + frames, 90 + 2 * frames],
+    ]);
   });
 
   it.each([

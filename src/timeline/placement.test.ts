@@ -1,8 +1,17 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { existsSync } from "node:fs";
+import path from "node:path";
 
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+
+import { __setCanvasChangeConfirmationForTests } from "../lib/confirm";
+import type { EditorState } from "../store/editor";
+import { makeEditorCommands } from "../store/editorCommands";
+import { libRef, nodeRunner } from "../tools/__e2e";
+import { probePath } from "../tools/media";
 import { INTERNAL_DIR, joinPath, type LibraryClip, type ProjectStoreAccess } from "../tools/store";
 import { SAVED_NO_GRANT_REFUSAL } from "../test/savedRefusals";
-import { audioRunner, makeRunner, seededCtx, videoRunner } from "../test/timelineKit";
+import { shippedSidecarPath } from "../test/sidecars";
+import { audioRunner, makeRunner, MemFs, seededCtx, videoRunner } from "../test/timelineKit";
 import { loadTimeline } from "./engine";
 import { clipKind } from "./helpers";
 import { getTimelineTool } from "./ops";
@@ -757,6 +766,114 @@ describe("a placed clip is never longer than its media", () => {
       ctx,
     );
     expect((await span(store, "v1")).slice(0, 2)).toEqual([0, 150]);
+  });
+});
+
+// ffprobe's `image2` reader gives a JPEG over about 2 KB a made-up length of 0.04 s, one frame, and a
+// one-frame GIF lasts its one frame's delay. A single picture has no length: every door that asks how
+// long it is gets a still. An animation keeps the length it plays.
+describe("a single picture's length never comes from the probe", () => {
+  const ok = (stdout: string) => ({ code: 0, stdout, stderr: "" });
+  const FILES: Record<string, { format: string; duration: string; frames?: string }> = {
+    "photo.jpg": { format: "image2", duration: "0.040000" },
+    "still.gif": { format: "gif", duration: "0.040000", frames: "1" },
+    "sticker.gif": { format: "gif", duration: "12.000000", frames: "120" },
+  };
+  const probes = makeRunner((p, a) => {
+    if (p !== "ffprobe") return ok("");
+    if (a.includes("-select_streams"))
+      return ok(a[a.indexOf("-select_streams") + 1] === "v" ? "1" : "");
+    const { format, duration, frames } = FILES[path.basename(a[a.length - 1])];
+    if (a.includes("format=duration")) return ok(duration);
+    return ok(
+      JSON.stringify({
+        format: { format_name: format, duration },
+        streams: [{ codec_type: "video", nb_frames: frames }],
+      }),
+    );
+  });
+  const lengths = async (store: ProjectStoreAccess) =>
+    (await loadTimeline(store)).tracks
+      .find((t) => t.id === "v1")!
+      .clips!.map((c) => (c.timeline_out as number) - (c.timeline_in as number));
+
+  it.each([
+    ["photo.jpg", "with no length", {}, 150],
+    ["photo.jpg", "with a source_span", { source_span: [0, 20] }, 600],
+    ["still.gif", "with no length", {}, 150],
+    ["still.gif", "with a source_span", { source_span: [0, 20] }, 600],
+    ["sticker.gif", "with no length", {}, 360],
+    ["sticker.gif", "with a source_span past its end", { source_span: [0, 20] }, 360],
+  ])("add_clips %s %s", async (media_ref, _, asked, frames) => {
+    const { ctx, store } = await seededCtx(probes);
+    const r = (await addClipsTool(
+      { entries: [{ media_ref, timeline_in: 0, ...asked }] },
+      ctx,
+    )) as Any;
+    expect(r.ok, r.error).toBe(true);
+    expect(await lengths(store)).toEqual([frames]);
+  });
+
+  it.each([
+    ["photo.jpg", 150],
+    ["sticker.gif", 360],
+  ])("insert_clips %s with no length", async (media_ref, frames) => {
+    const { ctx, store } = await seededCtx(probes);
+    const r = (await insertClipsTool(
+      { at: 0, track_id: "v1", entries: [{ media_ref }] },
+      ctx,
+    )) as Any;
+    expect(r.ok, r.error).toBe(true);
+    expect(await lengths(store)).toEqual([frames]);
+  });
+
+  // The same against the real ffprobe: a committed JPEG big enough for it to say 0.04 s, and two
+  // GIFs. Skipped where the sidecar is not staged (CI's unit job).
+  describe.skipIf(!existsSync(shippedSidecarPath("ffprobe")))("real files", () => {
+    const fixtures = path.resolve("src", "tools", "__fixtures__", "media");
+    /** The project in memory; its media the real files on disk. */
+    class MediaOnDisk extends MemFs {
+      override async exists(p: string) {
+        return (await super.exists(p)) || existsSync(p);
+      }
+    }
+    beforeEach(() => __setCanvasChangeConfirmationForTests(async () => false));
+    afterEach(() => __setCanvasChangeConfirmationForTests(null));
+
+    it.each([
+      [path.resolve("assets", "hero.jpg"), "image2,0.040000", 150, 600, null],
+      [path.join(fixtures, "still.gif"), "gif,0.040000", 150, 600, null],
+      [path.join(fixtures, "anim_12s.gif"), "gif,12.000000", 360, 360, 12],
+    ])("%s (%s)", async (file, reading, frames, spanFrames, seconds) => {
+      const probed = await nodeRunner.run("ffprobe", [
+        ...["-v", "error", "-show_entries", "format=duration:format=format_name"],
+        ...["-of", "csv=p=0", file],
+      ]);
+      expect(probed.stdout.trim()).toBe(reading);
+
+      const { ctx, store } = await seededCtx(nodeRunner, undefined, new MediaOnDisk());
+      const media_ref = await libRef(ctx, file);
+      const placed = frames + spanFrames;
+      const results = [
+        await addClipsTool({ entries: [{ media_ref, timeline_in: 0 }] }, ctx),
+        await addClipsTool(
+          { entries: [{ media_ref, timeline_in: frames, source_span: [0, 20] }] },
+          ctx,
+        ),
+        await insertClipsTool({ at: placed, track_id: "v1", entries: [{ media_ref }] }, ctx),
+      ] as Any[];
+      expect(results.map((r) => r.error)).toEqual([undefined, undefined, undefined]);
+      const timeline = await loadTimeline(store);
+      const editor = makeEditorCommands(
+        () => ({ store, timeline }) as unknown as EditorState,
+        () => {},
+        () => nodeRunner,
+      );
+      await editor.addClip(media_ref, "v1", placed + frames); // dragged from the library
+      await editor.addClips([media_ref], "v1", placed + 2 * frames); // dropped from the computer
+      expect(await lengths(store)).toEqual([frames, spanFrames, frames, frames, frames]);
+      expect((await probePath(nodeRunner, file)).duration_s).toBe(seconds);
+    });
   });
 });
 

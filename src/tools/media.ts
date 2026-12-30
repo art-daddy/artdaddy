@@ -6,6 +6,7 @@ import { fillArgs, restorePlaceholders } from "./ffmpegArgs";
 import { AAC_SAMPLE_RATE, replacedRates } from "./ffmpegPolicy";
 import { shortHash } from "./hash";
 import { stillPicture } from "../media/stillPicture";
+import { isSinglePicture, SINGLE_PICTURE } from "../media/pictureLength";
 import { dropOwnedOutput, prepareOwnedOutput, registerOwnedOutput } from "./import";
 import { unresolvedReadReply, unresolvedRefError } from "./refState";
 import type { ClientToolRegistry } from "./registry";
@@ -153,7 +154,8 @@ export function parseProbe(path: string, raw: string, options: ProbeOptions = {}
   return {
     ok: true,
     path,
-    duration_s: numOrNull(fmt.duration),
+    // A single picture has no length of its own, whatever ffprobe says (media/pictureLength.ts).
+    duration_s: isSinglePicture(path, fmt.format_name, streams) ? null : numOrNull(fmt.duration),
     format: fmt.format_name ?? null,
     size_bytes: numOrNull(fmt.size),
     n_streams: streams.length,
@@ -182,9 +184,6 @@ export async function probePath(
   if (res.ok) await turnByFrame(runner, path, res, options.signal);
   return res;
 }
-
-/** ffmpeg's single-picture demuxers (`jpeg_pipe`, `png_pipe`, `webp_pipe`, ..., and `image2`). */
-const SINGLE_PICTURE = /(^|,)(\w+_pipe|image2)(,|$)/;
 
 /** A still turned by its EXIF orientation is decoded UPRIGHT everywhere (ffmpeg and the WebView
  *  alike), but ffprobe's STREAM keeps the stored size: the orientation reaches only the decoded
