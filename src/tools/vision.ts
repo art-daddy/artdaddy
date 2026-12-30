@@ -10,7 +10,7 @@ import { encodeImageForGemini } from "./geminiEncode";
 import { seenGraph, type SeenBackground } from "../media/seenBackground";
 import { seenBackgroundOf } from "../media/seenPicture";
 import { stillPicture } from "../media/stillPicture";
-import { unresolvedRefError } from "./refState";
+import { mediaStatusReply, unresolvedReadReply } from "./refState";
 import type { ClientToolRegistry } from "./registry";
 
 type Result = Record<string, unknown>;
@@ -30,7 +30,7 @@ async function visionDescribe(
   const prompt = String(args.prompt ?? "Describe what you see in this image.");
   const abs = await ctx.store.resolveMediaRef(mediaRef);
   if (!abs) {
-    return unresolvedRefError(
+    return unresolvedReadReply(
       ctx,
       mediaRef,
       `image not found: ${mediaRef}. Pass a library asset id or a project-relative artifact ref (not a system path).`,
@@ -110,7 +110,11 @@ async function imageAsk(
       return { ok: false, error: `image[${i}]: must be an object` };
     const ref = String(spec.media_ref ?? "");
     const abs = ref ? await ctx.store.resolveMediaRef(ref) : null;
-    if (!abs) return { ok: false, error: `image[${i}]: must supply a media_ref` };
+    if (!abs) {
+      const state = ref ? await mediaStatusReply(ctx, ref) : null;
+      if (state) return state;
+      return { ok: false, error: `image[${i}]: must supply a media_ref` };
+    }
     const key = `img${i}`;
     const enc = await encodeImageForGemini(ctx, abs, { maxDim: 1536, quality: 85, tag: "vision" });
     media[key] = { b64: toB64(await ctx.store.readBytes(enc)), ext: ".jpg" };
@@ -324,7 +328,7 @@ async function findContent(
   const resolved = await ctx.store.resolveMediaRef(mediaRef);
   if (!resolved)
     return {
-      ...(await unresolvedRefError(ctx, mediaRef, `image not found: ${mediaRef}`)),
+      ...(await unresolvedReadReply(ctx, mediaRef, `image not found: ${mediaRef}`)),
       prompt,
     };
   // A HEIF-family still is measured and sliced as its decoded picture (media/stillPicture.ts), and one with

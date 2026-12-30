@@ -10,8 +10,10 @@
 // that takes a `media_ref` fails here until it is either wired up or explicitly exempted. That is
 // the whole point: the previous shape of this rule was "each caller remembers", which is how the
 // gap existed in the first place.
-import { describe, expect, it, vi, beforeAll, afterAll, afterEach } from "vitest";
+import { describe, expect, it, vi, beforeAll, beforeEach, afterAll, afterEach } from "vitest";
 
+import { toolEffect } from "../agent/toolEffect";
+import { callAiProxy } from "../api/ai";
 import { __resetExportFlags, __setExportFlag } from "../api/exportFlags";
 import { paramsByTool } from "../contract/views";
 import { resetImportBatches, withImportBatch } from "../store/importJobs";
@@ -55,6 +57,7 @@ afterAll(async () => {
   resetImportBatches();
 });
 afterEach(() => __resetExportFlags());
+beforeEach(() => vi.mocked(callAiProxy).mockClear());
 /** What the in-app agent was told before MCP had its own wording. Frozen: that agent IS told when
  *  the media lands, so this is true for it, and changing it changes what the model does. */
 const APP_PENDING = `'${PENDING}' is still being generated, so there is nothing to read yet. The ref is correct; you will be told when it lands. Don't re-generate it and don't guess a file path.`;
@@ -84,9 +87,11 @@ class Fs implements FsLike {
 
 /** A catalog holding one generating row and one failed row, and NO files on disk — exactly the
  *  state a generation tool leaves behind between submit and settle. `surface` is who is calling:
- *  left out it is the in-app agent, which is what every context was before MCP had its own wording. */
-function ctx(surface?: Surface): ClientToolContext {
+ *  left out it is the in-app agent, which is what every context was before MCP had its own wording.
+ *  `timeline` is written when given. */
+function ctx(surface?: Surface, timeline?: unknown): ClientToolContext {
   const fs = new Fs();
+  if (timeline) fs.files.set(joinPath(DIR, "internals/timeline.json"), JSON.stringify(timeline));
   fs.files.set(
     joinPath(DIR, "internals/library.json"),
     JSON.stringify({
@@ -177,10 +182,21 @@ describe("every tool that takes a media_ref knows 'pending' from 'unknown'", () 
 
   for (const name of takesMediaRef) {
     if (EXEMPT.includes(name)) continue;
+    // A read answers a generation in flight, or a failed one, with the media's state as a normal reply
+    // (art-daddy/backlog#449); a tool that changes something refuses.
+    const isRead = toolEffect(name) === "read";
+    /** What a reply says about media still being made. */
+    const pendingSaid = (r: Any): string => String((isRead ? r?.note : r?.error) ?? "");
 
     it(`${name}: a generating ref is reported as pending, not as a wrong ref`, async () => {
       const r = (await CALLS[name](PENDING)) as Any;
-      const msg = String(r?.error ?? "");
+      if (isRead) {
+        expect(r).toMatchObject({ ok: true, status: "generating", pending: true });
+        expect(r).not.toHaveProperty("error");
+        expect(r.eta_s).toBeGreaterThanOrEqual(10);
+        expect(callAiProxy).not.toHaveBeenCalled();
+      } else expect(r.ok).toBe(false);
+      const msg = pendingSaid(r);
       expect(msg).toMatch(/still being generated/i);
       // The failure this replaces: the model reads "not found", concludes its ref is wrong, and
       // invents a path. So the old wording must be GONE, not merely accompanied.
@@ -190,6 +206,11 @@ describe("every tool that takes a media_ref knows 'pending' from 'unknown'", () 
 
     it(`${name}: a FAILED generation says so instead of inviting a retry of the same ref`, async () => {
       const r = (await CALLS[name](FAILED)) as Any;
+      if (isRead) {
+        expect(r).toMatchObject({ ok: true, status: "failed" });
+        expect(r).not.toHaveProperty("pending");
+        expect(callAiProxy).not.toHaveBeenCalled();
+      } else expect(r.ok).toBe(false);
       const msg = String(r?.error ?? "");
       expect(msg).toMatch(/failed to generate/i);
       expect(msg).toContain("content filter"); // the provider's reason survives to the model
@@ -240,10 +261,10 @@ describe("every tool that takes a media_ref knows 'pending' from 'unknown'", () 
 
     // The in-app agent is told when background media lands, and what it reads here must not change:
     // this is the sentence as it was before MCP had its own wording.
-    it(`${name}: for the in-app agent the pending answer is the frozen sentence, with no structured status`, async () => {
+    it(`${name}: for the in-app agent the pending answer is the frozen sentence, with no time to ask again`, async () => {
       const r = (await CALLS[name](PENDING, "app")) as Any;
-      expect(r.error).toBe(APP_PENDING);
-      expect(r).not.toHaveProperty("pending");
+      expect(pendingSaid(r)).toBe(APP_PENDING);
+      if (!isRead) expect(r).not.toHaveProperty("pending");
       expect(r).not.toHaveProperty("retry_after_s");
     });
 
@@ -256,7 +277,7 @@ describe("every tool that takes a media_ref knows 'pending' from 'unknown'", () 
       expect(r.eta_s).toBeGreaterThanOrEqual(10);
       expect(r.retry_after_s).toBeGreaterThanOrEqual(10);
       expect(r.retry_after_s).toBeLessThanOrEqual(60);
-      const msg = String(r.error);
+      const msg = pendingSaid(r);
       expect(msg).toMatch(/still being generated/i);
       expect(msg).toMatch(/nothing will tell you/i);
       expect(msg).toContain(`${r.retry_after_s} s`);
@@ -276,4 +297,41 @@ describe("every tool that takes a media_ref knows 'pending' from 'unknown'", () 
       }
     });
   }
+
+  // Reads that name their media another way than `media_ref` (art-daddy/backlog#449).
+  // Withdrawn from the served contract but still registered, so the walk above does not reach them.
+  it.each(["probe_media", "vision_describe", "find_content"])(
+    "%s, no longer offered but still registered, answers a generating ref the same way",
+    async (name) => {
+      const r = (await CALLS[name](PENDING)) as Any;
+      expect(r).toMatchObject({ ok: true, status: "generating", note: APP_PENDING });
+      expect(callAiProxy).not.toHaveBeenCalled();
+    },
+  );
+
+  it("image_ask, which names its media in images[], answers a generating one the same way", async () => {
+    const r = await viaRegistry(registerVisionTools, "image_ask", {
+      images: [{ media_ref: PENDING }],
+      prompt: "x",
+    });
+    expect(r).toMatchObject({ ok: true, status: "generating", note: APP_PENDING });
+    expect(callAiProxy).not.toHaveBeenCalled();
+  });
+
+  it("inspect_color of a clip playing generating media answers its state, not a frame error", async () => {
+    const timeline = {
+      canvas: { fps: 30 },
+      tracks: [
+        {
+          id: "v1",
+          kind: "video",
+          clips: [
+            { id: "c1", kind: "video", media_ref: PENDING, timeline_in: 0, timeline_out: 30 },
+          ],
+        },
+      ],
+    };
+    const r = await inspectColorTool({ clip_id: "c1" }, ctx("app", timeline));
+    expect(r).toMatchObject({ ok: true, status: "generating", note: APP_PENDING });
+  });
 });

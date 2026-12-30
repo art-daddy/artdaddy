@@ -13,7 +13,7 @@ import { missingClipMessage } from "../contract/params";
 import { jobResult, jobSupervisor, runAsJob, whenJobEnds, type JobView } from "./jobSupervisor";
 import { shortHash } from "./media";
 import type { ClientToolRegistry } from "./registry";
-import { MediaOfflineError } from "./refState";
+import { MediaOfflineError, mediaStatusReply, type MediaStatusReply } from "./refState";
 import { cpuOnlyNow, holdCpuOnly, isGpuCrash } from "./speechBackend";
 import {
   engineBlockedByWindows,
@@ -4550,6 +4550,10 @@ async function getTranscript(args: Args, ctx: ClientToolContext): Promise<Result
   audio.sort((a, b) => (Number(a[1].timeline_in) || 0) - (Number(b[1].timeline_in) || 0));
 
   const failures: Array<{ clip_id: string; error: string }> = [];
+  /** Clips whose media is still being generated, and those whose generation failed: neither is a
+   *  transcription failure (art-daddy/backlog#449). */
+  const generating: Array<MediaStatusReply & { clip_id: string; track_id: string }> = [];
+  const unmade: Array<{ clip_id: string; error: string }> = [];
   /** How many of those the person stopped in the app (Cancel on the chip), not failed. */
   let stoppedByPerson = 0;
   /** How many of those failed because the speech engine cannot start on this PC. */
@@ -4561,6 +4565,15 @@ async function getTranscript(args: Args, ctx: ClientToolContext): Promise<Result
     try {
       uses.push({ track, clip, src: await sourcePath(ctx, String(clip.media_ref)), span });
     } catch (e) {
+      const state = await mediaStatusReply(ctx, String(clip.media_ref));
+      if (state?.status === "generating") {
+        generating.push({ ...state, clip_id: String(clip.id), track_id: track });
+        continue;
+      }
+      if (state) {
+        unmade.push({ clip_id: String(clip.id), error: state.error! });
+        continue;
+      }
       // Swallowing this made a BROKEN transcriber indistinguishable from silence:
       // the tool reported success with no words and the model concluded the footage
       // had no speech. Keep going (one bad source shouldn't sink the rest) but
@@ -4745,7 +4758,7 @@ async function getTranscript(args: Args, ctx: ClientToolContext): Promise<Result
     .flatMap((c) => (c.words as Array<[number, string, number, number]>).map((r) => r[1]))
     .join(" ");
   // Every audio source failed -> an empty transcript would be a lie, not a result.
-  if (failures.length && !clipsOut.length && !pending.length) {
+  if (failures.length && !clipsOut.length && !pending.length && !generating.length) {
     // The person stopped it in the app: nothing failed, and the assistant is told not to start it again.
     if (stoppedByPerson === failures.length)
       return { ok: false, reason: "cancelled", error: failures[0].error, failed: failures };
@@ -4766,6 +4779,31 @@ async function getTranscript(args: Args, ctx: ClientToolContext): Promise<Result
   const waiting = handed
     ? "they are being transcribed in the background, only the parts the clips play"
     : "transcribing them takes longer than one call waits";
+  const notes: string[] = [];
+  if (pending.length)
+    notes.push(
+      `No words yet for ${pending.length} clip(s) in in_progress: ${waiting}. Call get_transcript again for them; their absence here is not silence.`,
+    );
+  if (generating.length) {
+    const next =
+      ctx.surface === "mcp"
+        ? "Nothing will tell you when that media lands: call get_transcript again no sooner than its retry_after_s."
+        : "You will be told when that media lands; call get_transcript again then.";
+    notes.push(
+      `No words yet for ${generating.length} clip(s) whose media is still being generated (status "generating"): there is nothing to transcribe yet. ${next} Their absence here is not silence.`,
+    );
+  }
+  const stillToCome = [
+    ...pending,
+    ...generating.map(({ clip_id, track_id, status, eta_s, retry_after_s }) => ({
+      clip_id,
+      track_id,
+      status,
+      eta_s,
+      ...(retry_after_s ? { retry_after_s } : {}),
+    })),
+  ];
+  const failed = [...failures, ...unmade];
   return {
     ok: true,
     fps,
@@ -4776,13 +4814,8 @@ async function getTranscript(args: Args, ctx: ClientToolContext): Promise<Result
     truncated,
     script_preview: preview.slice(0, 600),
     script_chars: preview.length,
-    ...(failures.length ? { failed: failures } : {}),
-    ...(pending.length
-      ? {
-          in_progress: pending,
-          note: `No words yet for ${pending.length} clip(s) in in_progress: ${waiting}. Call get_transcript again for them; their absence here is not silence.`,
-        }
-      : {}),
+    ...(failed.length ? { failed } : {}),
+    ...(stillToCome.length ? { in_progress: stillToCome, note: notes.join(" ") } : {}),
   };
 }
 

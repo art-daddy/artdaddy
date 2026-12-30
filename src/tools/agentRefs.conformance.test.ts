@@ -9,6 +9,7 @@
 // early cannot pass by never getting to the resolver.
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { toolEffect } from "../agent/toolEffect";
 import { __resetExportFlags, __setExportFlag } from "../api/exportFlags";
 import { allTools, paramSchema, type ParamSchema } from "../contract";
 import { SEEN_PROBE_BYTES } from "../media/seenBackground";
@@ -935,8 +936,10 @@ describe("a ref to media being made, failed, offline or still importing is never
   const probedStateFile = (): string[] =>
     calls.flat().filter((a) => /media_gen_wait1|media_gen_bad1|Moved|Import_in_flight1/.test(a));
 
-  /** What the tool said about the ref: its error, or (inspect_color's reference) the said refusal. */
-  const said = (r: Any): string => String(r?.error ?? r?.reference_error ?? "");
+  /** What the tool said about the ref: its error, (inspect_color's reference) the said refusal, or the
+   *  note of a read's answer on media still being made. */
+  const said = (r: Any): string =>
+    String(r?.error ?? r?.reference_error ?? (r?.status === "generating" ? r.note : ""));
 
   const walked = Object.entries(PARAMS).filter(
     (e): e is [string, (typeof PARAMS)[string] & { call: Call }] =>
@@ -985,9 +988,14 @@ describe("a ref to media being made, failed, offline or still importing is never
         expect(said(app)).toMatch(/you will be told when it lands/i);
         expect(said(mcp)).toMatch(/nothing will tell you/i);
         expect(said(mcp)).not.toMatch(/you will be told/i);
-        expect(app).not.toHaveProperty("pending");
-        // A refusal carries the typed status an outside caller can act on.
-        if (mcp.ok === false) {
+        // A read answers with the media's state, a change refuses (art-daddy/backlog#449); inspect_color
+        // says a reference it cannot read inside its reply.
+        const answered = toolEffect(param.split(" ")[0]) === "read" && !app.reference_error;
+        if (answered) expect(app).toMatchObject({ ok: true, status: "generating" });
+        else expect(app).not.toHaveProperty("pending");
+        expect(app).not.toHaveProperty("retry_after_s");
+        // The typed status an outside caller can act on.
+        if (answered || mcp.ok === false) {
           expect(mcp).toMatchObject({ pending: true, status: "generating" });
           expect(mcp.retry_after_s).toBeGreaterThanOrEqual(10);
         }

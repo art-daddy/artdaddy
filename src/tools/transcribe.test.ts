@@ -2997,6 +2997,57 @@ describe("getTranscriptTool (timeline transcript)", () => {
     ).toHaveLength(3);
   });
 
+  // A voice-over still being made is not a broken transcriber: the reply says where it stands (art-daddy/backlog#449).
+  it("answers clips whose media is still being generated, or failed to generate, with their state", async () => {
+    const fs = new MockFs();
+    fs.touch(joinPath(DIR, "c1.mp4"));
+    fs.putModel();
+    await fs.writeTextFile(
+      joinPath(DIR, "internals", "library.json"),
+      JSON.stringify({
+        clips: [
+          {
+            id: "media_gen_vo",
+            path: "library/media_gen_vo.wav",
+            kind: "audio",
+            status: "generating",
+            added_at: Date.now() / 1000,
+          },
+          {
+            id: "media_gen_bad",
+            path: "library/media_gen_bad.wav",
+            kind: "audio",
+            status: "failed",
+            error: "content filter",
+          },
+        ],
+      }),
+    );
+    const timeline = JSON.parse(timelineWith(["c1", "c2", "c3"]));
+    timeline.tracks[0].clips[1].media_ref = "media_gen_vo";
+    timeline.tracks[0].clips[2].media_ref = "media_gen_bad";
+    await fs.writeTextFile(joinPath(DIR, "internals", "timeline.json"), JSON.stringify(timeline));
+
+    const ctx = ctxWith(transcribeRunner(fs), fs);
+    const r = (await getTranscriptTool({}, ctx)) as Any;
+    expect(r.ok).toBe(true);
+    expect(r.clips.map((c: Any) => c.clip_id)).toEqual(["c1"]);
+    expect(r.in_progress).toEqual([
+      { clip_id: "c2", track_id: "a1", status: "generating", eta_s: expect.any(Number) },
+    ]);
+    expect(r.note).toMatch(/still being generated.*You will be told/);
+    expect(r.failed).toEqual([
+      { clip_id: "c3", error: expect.stringContaining("failed to generate: content filter") },
+    ]);
+
+    // Only media being made: nothing failed, and an outside caller is told when to ask again.
+    const only = (await getTranscriptTool({ clip_id: "c2" }, { ...ctx, surface: "mcp" })) as Any;
+    expect(only).toMatchObject({ ok: true, clips: [] });
+    expect(only.in_progress[0].retry_after_s).toBeGreaterThanOrEqual(10);
+    expect(only.note).toMatch(/Nothing will tell you/);
+    expect(only).not.toHaveProperty("failed");
+  });
+
   it("still returns the clips it COULD transcribe, and names the ones it could not", async () => {
     const fs = new MockFs();
     fs.touch(joinPath(DIR, "c1.mp4")); // transcribes

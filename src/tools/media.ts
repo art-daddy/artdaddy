@@ -7,7 +7,7 @@ import { AAC_SAMPLE_RATE, replacedRates } from "./ffmpegPolicy";
 import { shortHash } from "./hash";
 import { stillPicture } from "../media/stillPicture";
 import { dropOwnedOutput, prepareOwnedOutput, registerOwnedOutput } from "./import";
-import { unresolvedRefError } from "./refState";
+import { unresolvedReadReply, unresolvedRefError } from "./refState";
 import type { ClientToolRegistry } from "./registry";
 import { kindOf } from "../media/formats";
 
@@ -249,7 +249,7 @@ export async function probeMediaTool(
   const mediaRef = String(args.media_ref ?? "").trim();
   const path = await ctx.store.resolveMediaRef(mediaRef);
   if (!path) {
-    return unresolvedRefError(
+    return unresolvedReadReply(
       ctx,
       mediaRef,
       `media not found: ${mediaRef}. Pass a library asset id or filename (not a system path).`,

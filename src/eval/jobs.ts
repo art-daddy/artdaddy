@@ -13,8 +13,9 @@
 //     registerPendingClip), so the REAL timeline tools answer as they do in the app: add_clips places a still-generating
 //     image or video and refuses still-generating audio with no length, in the app's words. Landing flips the row the
 //     way the app does after a restart (reconcilePendingMedia), and a failure marks it as the app does (failPendingClip).
-//   - A look at a ref that has not landed, a video started from a frame that has not landed, and an export of a timeline
-//     that holds one, answer with the app's own refusals (tools/refState.ts, timeline/render.ts).
+//   - A look at a ref that has not landed answers its state, as the app's reads do (tools/refState.ts); a video started
+//     from a frame that has not landed, and an export of a timeline that holds one, answer with the app's own refusals
+//     (tools/refState.ts, timeline/render.ts).
 //   - Speech a case names (`words`) is transcribed in the background as the app does on the person's computer: until its
 //     job lands, get_transcript lists it `in_progress` and add_captions refuses with the app's own reply
 //     (tools/captionTranscript.ts); after, both answer from the case's words, and get_transcript says where the voice
@@ -32,7 +33,7 @@ import { playedSpan } from "../tools/speechSpans";
 import type { ClientToolContext } from "../tools/context";
 import { registerLibraryTools } from "../tools/library";
 import { ClientToolRegistry } from "../tools/registry";
-import { unresolvedRefError } from "../tools/refState";
+import { mediaStatusReply, unresolvedRefError } from "../tools/refState";
 import { joinPath, type LibraryClip, type ProjectStoreAccess } from "../tools/store";
 import { clipSourceSpanSeconds, clipSpanToFrames } from "../timeline/helpers";
 import { exportDestination, unresolvedMediaBlockers } from "../timeline/render";
@@ -360,8 +361,10 @@ export function registerJobStubs(
   // ── looks at media: nothing to read until it lands ─────────────────────────────────────────────────────────────
   for (const name of ["inspect_media", "video_ask", "video_find_moment", "inspect_color"]) {
     registry.register(name, async (args) => {
-      const refused = await notLanded(await subjectRef(args ?? {}));
-      return refused ?? studio.run(name, args ?? {});
+      // As in the app, a look at media that has not landed (or failed) answers its state.
+      const ref = await subjectRef(args ?? {});
+      const status = ref ? await mediaStatusReply(ctx, ref) : null;
+      return status ?? studio.run(name, args ?? {});
     });
   }
 

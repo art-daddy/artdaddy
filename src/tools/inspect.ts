@@ -14,7 +14,7 @@ import { clipAbs, isUnsafeAgentRef, joinPath } from "./store";
 import { probePath, shortHash } from "./media";
 import { encodeImageForGemini, encodeVideoForGemini } from "./geminiEncode";
 import type { ClientToolRegistry } from "./registry";
-import { unresolvedRefError, unresolvedRefMessage } from "./refState";
+import { mediaStatusReply, unresolvedReadReply, unresolvedRefMessage } from "./refState";
 import {
   askedNow,
   normLanguage,
@@ -660,7 +660,7 @@ async function inspectMedia(
     ? await ctx.store.resolveRef(mediaRef)
     : await ctx.store.resolveMediaRef(mediaRef);
   if (!resolved) {
-    return unresolvedRefError(
+    return unresolvedReadReply(
       ctx,
       mediaRef,
       `media not found: ${mediaRef}. Pass a library id/filename or a clip_id.`,
@@ -1641,6 +1641,14 @@ function ffmpegReason(stderr: string): string {
 }
 const STAMPED = /^\d{2}:\d{2}:\d{2}\.\d{3} /;
 
+/** The state of the media a placed clip plays when there is no file for it yet, or null. */
+async function clipMediaStatus(ctx: ClientToolContext, clipId: string): Promise<Result | null> {
+  const timeline = await loadTimeline(ctx.store).catch(() => null);
+  const ref = String((timeline && findClipInTimeline(timeline, clipId)?.media_ref) ?? "");
+  if (!ref || (await ctx.store.resolveRef(ref))) return null;
+  return mediaStatusReply(ctx, ref);
+}
+
 export async function inspectColorTool(
   args: Record<string, unknown>,
   ctx: ClientToolContext | null,
@@ -1659,6 +1667,8 @@ export async function inspectColorTool(
   let frame: string | null;
   let subject: string;
   if (clipId) {
+    const making = await clipMediaStatus(ctx, clipId);
+    if (making) return making;
     const r = await gradedClipFrame(ctx, clipId, atFrame, call);
     if ("error" in r) return { ok: false, error: r.error };
     frame = r.png;
@@ -1670,7 +1680,7 @@ export async function inspectColorTool(
     return { ok: false, error: "provide clip_id or media_ref" };
   }
   if (!frame)
-    return unresolvedRefError(
+    return unresolvedReadReply(
       ctx,
       mediaRef,
       `could not sample a frame from '${mediaRef}'. Pass a library id/filename (import_media a local file first) or a clip_id.`,
