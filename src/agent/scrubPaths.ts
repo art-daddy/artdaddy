@@ -7,9 +7,10 @@
 // replaced by its BASENAME (which hides the directory yet stays a resolvable filename ref); `media_id`s
 // and project-relative refs (`library/<id>`) are NOT absolute and pass through untouched.
 //
-// Cross-cutting: this runs at the ONE boundary every tool result crosses on its way to the model
-// (agent/loop `runAndAdvance`), so no tool — present or future — can leak a path, and it catches paths
-// whether they are a whole field value OR embedded in an error string.
+// Cross-cutting: this runs wherever a tool call's answer goes to the model (agent/loop: a run's result
+// and an answer given without running; mcp/bridge for MCP clients), so no tool — present or future —
+// can leak a path, and it catches paths whether they are a whole field value OR embedded in an error
+// string.
 
 // A Windows drive path (`C:\…` / `D:/…`, guarded by a lookbehind so the `s:/` in `https://` is NOT
 // matched), a UNC path (`\\host\share\…`), or a POSIX absolute path under a KNOWN root (`/Users/…`,

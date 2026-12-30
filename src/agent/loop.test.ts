@@ -582,6 +582,22 @@ describe("a paid look at media not ready yet is not asked about", () => {
     expect(sent.map((r) => r.call_id)).toEqual(["c1", "c2"]);
     expect(sent[0].result).toEqual(status);
   });
+
+  it("an answer given without running is scrubbed of the user's folders, like a run's result", async () => {
+    const error =
+      "'broken' failed to generate: failed to write bytes to file at path: " +
+      "C:/Projects/PRIVATE_PROJECT/library/broken.mp4.tmp with error: disk full";
+    const h = harness([toolCall("video_ask", "c1", { media_ref: "broken" })], {
+      statusAnswer: async () => ({ ok: false, status: "failed", error }),
+    });
+    await h.runner.start("describe it");
+    const sent = (h.infer.mock.calls[1][0] as RoundInput).tool_results![0].result;
+    const recorded = h.events.find((e) => e.event === "tool_result")!.data;
+    for (const seen of [sent, recorded]) {
+      expect(JSON.stringify(seen)).not.toContain("PRIVATE_PROJECT");
+      expect(JSON.stringify(seen)).toContain("broken.mp4.tmp");
+    }
+  });
 });
 
 describe("ClientTurnRunner records what the model saw", () => {

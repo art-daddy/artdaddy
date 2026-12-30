@@ -546,8 +546,9 @@ export class ClientTurnRunner {
     this.answerUnrun(call, result);
   }
 
-  /** Answer the call at the head of the batch without running it. */
-  private answerUnrun(call: PendingCall, result: Record<string, unknown>): void {
+  /** Answer the call at the head of the batch without running it, scrubbed and capped like a run's result. */
+  private answerUnrun(call: PendingCall, answer: Record<string, unknown>): void {
+    const result = capToolResult(scrubAbsolutePaths(answer));
     this.answered.add(call.call_id);
     this.emitCall(call);
     this.d.emit("tool_result", {
