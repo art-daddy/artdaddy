@@ -44,8 +44,14 @@ export default function AccountMenu() {
 
   const signOut = async () => {
     setSigningOut(true);
-    await signOutDesktop();
-    markLocked(); // the gate takes over from here
+    try {
+      await signOutDesktop();
+      markLocked(); // the gate takes over from here
+      setOpen(false);
+    } finally {
+      // The editor stays mounted under the sign-in screen (KeptUnderSignIn), so this state would outlive the sign-out.
+      setSigningOut(false);
+    }
   };
 
   return (
