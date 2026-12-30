@@ -622,8 +622,8 @@ for (const { name, make, kept, from } of SAVED_CROPS)
 // contained picture must bloom as the same picture with no bars at all does (stretched into a box of its own size, where
 // the contained one sits). Padded first, the blur took the bars' black in at the picture's edges and the glow faded
 // there; the bars go in after the bloom, and before a turn, which still turns the box about its centre. After a custom
-// effect, which gets the box with its bars, the bloom leaves the bars out (weighted by their alpha). The grade is one
-// ffmpeg runs in YUV: after an RGB one (vibrance) it blooms in RGB, where white is already full and cannot brighten.
+// effect, which gets the box with its bars, the bloom leaves the bars out (weighted by their alpha). After a grade it blooms
+// in YUV as well (glowFormat): in RGB, white is already full and cannot brighten.
 const UNPADDED = {
   fit: "stretch",
   transform: { position: { x: 0.5, y: 0.5 }, scale_x: SQUARE.w / W, scale_y: 1 },

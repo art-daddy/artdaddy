@@ -14,6 +14,7 @@ import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { readFileSync } from "node:fs";
 
+import { blendLines, gradeFilters } from "./lookFormula";
 import type { Timeline } from "./model";
 import { buildRenderCommand } from "./render";
 
@@ -150,7 +151,39 @@ describe("render corpus (Commit-1 byte-identical gate)", () => {
         },
       ]),
     ]);
-    expect(fc(t)).toMatchSnapshot();
+    const filename = "src/timeline/__snapshots__/render.corpus.test.ts.snap";
+    const baselines = createRequire(`${process.cwd()}/package.json`)(`./${filename}`) as Record<
+      string,
+      string
+    >;
+    const legacy = JSON.parse(
+      baselines[
+        "render corpus (Commit-1 byte-identical gate) > blend mode composites via the split/alphamerge chain 1"
+      ],
+    ) as string;
+    expect(legacy).toMatchSnapshot();
+    // art-daddy/backlog#118, reviewed: the mode works on the colours, as the preview's does (it worked on ffmpeg's YUV planes), so the
+    // lines that blend the layer are lookFormula.ts's. The rest of the graph is the frozen one.
+    const from = legacy.indexOf("[ov0]split=2");
+    const to = legacy.indexOf(";[ov1]scale=");
+    expect(from).toBeGreaterThan(0);
+    expect(to).toBeGreaterThan(from);
+    const blended = blendLines({
+      mode: "screen",
+      below: "ov0",
+      layer: "v1",
+      out: "ov1",
+      prefix: "bl1",
+      src: (spec) => `color=${spec}:s=1920x1080:r=30:d=2.000000`,
+      x: "0",
+      y: "0",
+      gate: "between(t,-0.016667,1.983333)",
+      end: 60,
+      fps: 30,
+    });
+    expect(fc(t), "only the lines of the blend differ from the frozen corpus").toBe(
+      legacy.slice(0, from) + blended.join(";") + legacy.slice(to),
+    );
   });
 
   it("multi-track z-ordering stacks overlays low-z first", () => {
@@ -408,9 +441,18 @@ describe("render corpus (UJ-007: clips whose size does not animate)", () => {
                   "overlay=x=-192:y=-108:",
                   "overlay=x='round((-192.000000)+((2304)-overlay_w)/2)':y='round((-108.000000)+((1296)-overlay_h)/2)':",
                 )
-                // art-daddy/backlog#869: the temperature knob is an RGB filter, so its glow blooms in YUV (before, in
-                // planar RGB, it brightened green alone).
-                .replace("[g0]split=2", "[g0]format=pix_fmts=yuv420p|yuva420p,split=2")
+                // art-daddy/backlog#116: the grade is the preview's, so its filters are lookFormula.ts's.
+                .replace(
+                  "eq=brightness=0.0000:contrast=1.3000:saturation=1.4000:gamma=1.0000,colortemperature=temperature=8450.0",
+                  gradeFilters(clip.color, "0").join(","),
+                )
+                // art-daddy/backlog#869: the glow after a grade blooms in 4:2:0 YUV, whatever the grade hands on (in
+                // planar RGB it brightened green alone).
+                // art-daddy/backlog#116: and the bloom's branch is written before the split (render.splitOrder.test.ts).
+                .replace(
+                  /\[g0\];(\[g0\]split=2\[g0a\]\[g0b\];)(\[g0b\][^;]*;)/,
+                  ",format=pix_fmts=yuv420p|yuva420p[g0];$2$1",
+                )
             : legacy.replace(
                 "chromakey=0x00FF00:0.3000:0.1000",
                 "chromakey=0x00FF00:0.3000:0.1000:threads=1",

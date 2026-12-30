@@ -71,18 +71,21 @@ const FITS = "eq(w,2304)*eq(h,1296)";
  *  size. Each must be there exactly as written; what is left is today's graph when the mask was the only thing the lean path changed. */
 function unmask(fc: string, i = 0): string {
   const fits = String.raw`eq\(w,(\d+)\)\*eq\(h,(\d+)\)`;
-  const merge = new RegExp(
-    String.raw`,split=(2|3)\[leanpic${i}\](\[leankeep${i}\])?\[leanref${i}\];color=c=white:s=(\d+)x(\d+):[^[]*\[leanmask${i}\];` +
-      String.raw`\[leanref${i}\]trim=end_frame=1\[leansize${i}\];\[leanmask${i}\]\[leansize${i}\]scale=w=rw:h=rh\[leanfit${i}\];` +
-      String.raw`\[leanpic${i}\]\[leanfit${i}\]alphamerge=enable='${fits}'` +
-      String.raw`(\[leanmasked${i}\];\[leankeep${i}\]\[leanmasked${i}\]blend=c3_mode=darken)?,`,
+  const mask =
+    String.raw`color=c=white:s=(\d+)x(\d+):[^[]*\[leanmask${i}\];` +
+    String.raw`\[leanref${i}\]trim=end_frame=1\[leansize${i}\];\[leanmask${i}\]\[leansize${i}\]scale=w=rw:h=rh\[leanfit${i}\];` +
+    String.raw`\[leanpic${i}\]\[leanfit${i}\]alphamerge=enable='${fits}'`;
+  const plain = new RegExp(String.raw`,split=2\[leanpic${i}\]\[leanref${i}\];${mask},`);
+  // a darken merge splits the picture three ways that meet again, so its split stands after them (render.splitOrder.test.ts)
+  const darkened = new RegExp(
+    String.raw`\[leanhead${i}\];${mask}\[leanmasked${i}\];\[leanhead${i}\]split=3\[leanpic${i}\]\[leankeep${i}\]\[leanref${i}\];` +
+      String.raw`\[leankeep${i}\]\[leanmasked${i}\]blend=c3_mode=darken,`,
   );
+  const merge = darkened.test(fc) ? darkened : plain;
   const m = merge.exec(fc);
   if (!m) throw new Error(`no size-safe mask merge for clip ${i}`);
-  const [, ways, keep, width, height, fitW, fitH, darken] = m;
-  // a darken merge splits the picture three ways, a plain one two; the merge takes the mask at the size it was drawn for
-  expect(ways === "3").toBe(keep !== undefined);
-  expect(darken !== undefined).toBe(keep !== undefined);
+  const [, width, height, fitW, fitH] = m;
+  // the merge takes the mask at the size it was drawn for
   expect([fitW, fitH]).toEqual([width, height]);
   const gate = `:enable='not(eq(w,${width})*eq(h,${height}))'`;
   const rest = fc.replace(merge, ",");
@@ -242,7 +245,7 @@ describe("fix 1: the builder", () => {
       const fc = plan.filterComplex;
       expect(plan.lean, JSON.stringify(rotate)).toEqual({ ran: ["zoom"], kept: [] });
       expect(fc).toMatch(
-        /\[leanpic0\]\[leanfit0\]alphamerge=enable='[^']*',geq=[^;]*:enable='not\([^']*\)',split=2\[rotationSource0\]\[fitSource0\];/,
+        /\[leanpic0\]\[leanfit0\]alphamerge=enable='[^']*',geq=[^;]*:enable='not\([^']*\)',null\[turn0\];/,
       );
       expect(unmask(fc)).toBe(base.filterComplex);
     }
@@ -475,11 +478,9 @@ describe("fix 1: shapes where the mask would change the picture keep today's geq
     const plan = lean(extra);
     const fc = plan.filterComplex;
     expect(plan.lean, what).toEqual({ ran: ["zoom"], kept: [] });
+    expect(fc, what).toMatch(/\[g0o\]format=yuva420p\[leanhead0\];color=c=white:/);
     expect(fc, what).toMatch(
-      /\[g0o\]format=yuva420p,split=3\[leanpic0\]\[leankeep0\]\[leanref0\];/,
-    );
-    expect(fc, what).toMatch(
-      /\[leanpic0\]\[leanfit0\]alphamerge=enable='[^']*'\[leanmasked0\];\[leankeep0\]\[leanmasked0\]blend=c3_mode=darken,/,
+      /\[leanpic0\]\[leanfit0\]alphamerge=enable='[^']*'\[leanmasked0\];\[leanhead0\]split=3\[leanpic0\]\[leankeep0\]\[leanref0\];\[leankeep0\]\[leanmasked0\]blend=c3_mode=darken,/,
     );
     // the lean graph without its mask, merge and darken is today's graph: nothing else in the graph moved
     expect(unmask(fc), what).toBe(base);
@@ -546,7 +547,7 @@ describe("fix 1: shapes where the mask would change the picture keep today's geq
     }
   });
 
-  it("a clip with every grade knob set takes the mask: each grade filter is one named, allowed filter", () => {
+  it("a clip with every grade knob set takes the mask: a grade's filters keep the size and an opaque alpha, whatever its values", () => {
     const color = {
       exposure: 0.2,
       brightness: 0.05,
@@ -681,7 +682,10 @@ describe("art-daddy/backlog#739: a glowing zoom's mask takes only the room the z
     (graphsOf(plan).match(/\[leanpic\d+\]\[leanfit\d+\]alphamerge/g) ?? []).length;
   /** The masks merged with a bloom's output: a glowing clip's. */
   const bloomedIn = (plan: RenderPlan): number =>
-    (graphsOf(plan).match(/\[g\d+o\]format=yuva420p,split=[23]\[leanpic\d+\]/g) ?? []).length;
+    (
+      graphsOf(plan).match(/\[g\d+o\]format=yuva420p(?:,split=2\[leanpic\d+\]|\[leanhead\d+\])/g) ??
+      []
+    ).length;
   /** The plan with room for every mask, and the plan (and its budget) with one character, or one box, less than those masks take. */
   const roomyAndTight = (t: Timeline, short: "chars" | "boxes", options: ExportOptions = {}) => {
     const roomy = fresh();

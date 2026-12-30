@@ -11,6 +11,7 @@ import { fadeMul, hasVal, sampleAnim } from "../timeline/anim";
 import type { Animatable, Clip, Timeline } from "../timeline/model";
 import { assertNever, transitionProgress } from "../timeline/transition";
 import { joinWords } from "../timeline/wordJoin";
+import { bakeCurves, gradeOf, NEUTRAL_GRADE, type Grade } from "../timeline/lookFormula";
 import {
   onCanvasFrames,
   resolveRenderPlan,
@@ -37,7 +38,7 @@ export interface Rect {
  *  (0..1). For video, `sourceTime` is the source-space seconds to sample.
  *  `rotate` (radians, clockwise) spins the quad around `clipBox`'s centre and
  *  clips the result to `clipBox` (matching ffmpeg rotate=...:ow=iw:oh=ih). */
-export interface Layer {
+export interface Layer extends Grade {
   source: string;
   kind: "image" | "video";
   sourceTime?: number;
@@ -51,14 +52,9 @@ export interface Layer {
   src: Rect;
   rotate: number;
   clipBox: Rect;
-  eq: [number, number, number, number];
-  exposure: number;
-  wb: [number, number, number];
-  levels: [number, number, number, number];
-  hs: [number, number];
   /** Flattened per-clip effect stack (blur/glow/grain/vignette/chroma/...). */
   fx: Fx;
-  /** 256x1 RGBA tone-curve ramp (R/G/B per channel, A master); absent when ungraded. */
+  /** 256x1 RGBA tone-curve ramp (`bakeCurves`); absent when ungraded. */
   curve?: Uint8Array;
   blend: BlendKind;
   /** Wipe/whip transition (masked by the renderer): kind + 0..1 progress. */
@@ -111,45 +107,6 @@ export const clipOf = (layer: Layer): ClipPlace | undefined => places.get(layer)
 
 function num(v: unknown, d = 0): number {
   return typeof v === "number" && !Number.isNaN(v) ? v : d;
-}
-
-/** The preview shader's colour-grade uniforms — an APPROXIMATION of the ffmpeg
- *  export grade: primaries (brightness/contrast/saturation/gamma), exposure,
- *  white balance (temperature/tint), levels (blacks/whites) and highlights/
- *  shadows. Wheels / curves / LUT are export-only for now. */
-export interface Grade {
-  eq: [number, number, number, number];
-  exposure: number;
-  wb: [number, number, number];
-  levels: [number, number, number, number];
-  hs: [number, number];
-}
-const NEUTRAL_GRADE: Grade = {
-  eq: [0, 1, 1, 1],
-  exposure: 0,
-  wb: [1, 1, 1],
-  levels: [0, 1, 0, 1],
-  hs: [0, 0],
-};
-function colorGrade(color: unknown): Grade {
-  if (!color || typeof color !== "object") return NEUTRAL_GRADE;
-  const c = color as Record<string, unknown>;
-  const n = (k: string, d: number): number => (typeof c[k] === "number" ? (c[k] as number) : d);
-  const temp = (n("temperature", 6500) - 6500) / 6500;
-  const blacks = n("blacks", 0);
-  const whites = n("whites", 0);
-  return {
-    eq: [n("brightness", 0), n("contrast", 1), n("saturation", 1), n("gamma", 1)],
-    exposure: n("exposure", 0),
-    wb: [1 + temp * 0.2, 1 + n("tint", 0) * 0.1, 1 - temp * 0.2],
-    levels: [
-      blacks < 0 ? -blacks * 0.5 : 0,
-      whites > 0 ? 1 - whites * 0.5 : 1,
-      blacks > 0 ? blacks * 0.5 : 0,
-      whites < 0 ? 1 + whites * 0.5 : 1,
-    ],
-    hs: [n("highlights", 0), n("shadows", 0)],
-  };
 }
 
 /** Per-clip effect stack, flattened for the shader. Mirrors render.ts::effectFilters,
@@ -246,58 +203,6 @@ export function effectsOf(effects: unknown, glow?: unknown): Fx {
     }
   }
   return fx;
-}
-
-/** Sample a [[x,y]..] control-point curve at `x` (piecewise linear, clamped). */
-function curveAt(points: [number, number][], x: number): number {
-  if (points.length === 0) return x;
-  if (x <= points[0][0]) return points[0][1];
-  for (let i = 1; i < points.length; i++) {
-    const [x0, y0] = points[i - 1];
-    const [x1, y1] = points[i];
-    if (x <= x1) {
-      const t = x1 === x0 ? 0 : (x - x0) / (x1 - x0);
-      return y0 + (y1 - y0) * t;
-    }
-  }
-  return points[points.length - 1][1];
-}
-
-function curvePoints(v: unknown): [number, number][] {
-  if (!Array.isArray(v)) return [];
-  const pts = v
-    .filter((p): p is number[] => Array.isArray(p) && typeof p[0] === "number")
-    .map((p) => [Math.min(1, Math.max(0, p[0])), Math.min(1, Math.max(0, Number(p[1])))]) as [
-    number,
-    number,
-  ][];
-  return pts.sort((a, b) => a[0] - b[0]);
-}
-
-/** Bake master + per-channel tone curves into a 256x1 RGBA ramp (R/G/B = per-channel,
- *  A = master) so the shader can apply them with a texture lookup. Undefined when the
- *  grade has no curves, so the common path uploads nothing. */
-export function bakeCurves(color: unknown): Uint8Array | undefined {
-  if (!color || typeof color !== "object") return undefined;
-  const c = color as Record<string, unknown>;
-  const master = curvePoints(c.masterCurve);
-  const red = curvePoints(c.redCurve);
-  const green = curvePoints(c.greenCurve);
-  const blue = curvePoints(c.blueCurve);
-  if (!master.length && !red.length && !green.length && !blue.length) return undefined;
-  const out = new Uint8Array(256 * 4);
-  for (let i = 0; i < 256; i++) {
-    const x = i / 255;
-    out[i * 4 + 0] = Math.round(255 * Math.min(1, Math.max(0, red.length ? curveAt(red, x) : x)));
-    out[i * 4 + 1] = Math.round(
-      255 * Math.min(1, Math.max(0, green.length ? curveAt(green, x) : x)),
-    );
-    out[i * 4 + 2] = Math.round(255 * Math.min(1, Math.max(0, blue.length ? curveAt(blue, x) : x)));
-    out[i * 4 + 3] = Math.round(
-      255 * Math.min(1, Math.max(0, master.length ? curveAt(master, x) : x)),
-    );
-  }
-  return out;
 }
 
 /** A clip's transform box, normalised to the canvas: centre + size (1 = full canvas) plus its
@@ -649,7 +554,7 @@ export function buildScene(
         src,
         rotate,
         clipBox: box,
-        ...colorGrade(pc?.media.color),
+        ...gradeOf(pc?.media.color),
         fx: effectsOf(pc?.media.effects, pc?.media.glow),
         ...(bakeCurves(pc?.media.color) ? { curve: bakeCurves(pc?.media.color) } : {}),
         blend: pc?.media.blend ?? "normal",

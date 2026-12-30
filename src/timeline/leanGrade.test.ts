@@ -4,6 +4,7 @@ import catalog from "../contract/catalog.json";
 import type { LeanOptions } from "./leanOptions";
 import { gradeStackIsFrameIndependent, leanGradeOnce, type GradeOnceRequest } from "./leanGrade";
 import { LeanTally } from "./leanRecord";
+import { gradeFilters } from "./lookFormula";
 import type { Timeline } from "./model";
 import { buildRenderCommand } from "./render";
 
@@ -47,6 +48,18 @@ describe("leanGradeOnce: a picture's grade and spatial effects on its one frame"
       expect(leanGradeOnce(req), bad).toBe(false);
       expect(tally.record(), bad).toEqual({ ran: [], kept: ["not_proven"] });
     }
+  });
+
+  it("the grade's own filters, whose tables no list can name, need no proof; every filter after them still does", () => {
+    const own = gradeFilters({ exposure: 0.05, highlights: 0.2 }, "0");
+    const spatial = request({ preAlpha: [...own, "gblur=sigma=6.0000"], graded: own.length });
+    expect(leanGradeOnce(spatial.req)).toBe(true);
+    const random = request({
+      preAlpha: [...own, "noise=alls=15.0000:allf=t"],
+      graded: own.length,
+    });
+    expect(leanGradeOnce(random.req)).toBe(false);
+    expect(random.tally.record()).toEqual({ ran: [], kept: ["not_proven"] });
   });
 
   it("nothing to move, nothing held once, the switch off and the plain retry: today's place, counted only where a speed-up was really declined", () => {
@@ -126,9 +139,11 @@ const picture = (extra: Record<string, unknown> = {}, seconds = 2) => ({
   ...extra,
 });
 const LOOK = { exposure: 0.05, contrast: 1.06, saturation: 1.04, temperature: 6000, vibrance: 0.1 };
+const LOOK_FILTERS = gradeFilters(LOOK, "0");
 const chainOf = (graph: string): string =>
   graph.split(";").find((c) => c.startsWith("[0:v]")) ?? "";
-const tokens = (chain: string): string[] => chain.replace(/\[[^\]]*\]/g, "").split(",");
+/** Every filter of a graph: a grade with highlights or shadows takes more than one chain. */
+const tokens = (graph: string): string[] => graph.replace(/\[[^\]]*\]/g, "").split(/[,;]/);
 
 describe("the builder: the grade of a held picture runs on its one frame", () => {
   it("the grade and the spatial effects come right after the fit and before the repeat; none is left behind after the clip's retiming stamps", () => {
@@ -137,12 +152,12 @@ describe("the builder: the grade of a held picture runs on its one frame", () =>
     ]);
     const lean = buildRenderCommand(t, OUT, { lean: { stills: true, grade: true } } as Any);
     const chain = chainOf(lean.filterComplex);
-    expect(chain).toMatch(
-      /crop=108:192,exposure=exposure=0\.0500,eq=[^,]*,colortemperature=[^,]*,vibrance=intensity=0\.1000:threads=1,gblur=sigma=6\.0000,loop=loop=-1:size=1:start=0,settb=1\/30,setpts=N,trim=duration=2\.000000,fps=fps=30/,
+    expect(chain).toContain(
+      `crop=108:192,${LOOK_FILTERS.join(",")},gblur=sigma=6.0000,loop=loop=-1:size=1:start=0,settb=1/30,setpts=N,trim=duration=2.000000,fps=fps=30`,
     );
     const afterStamps = chain.slice(chain.indexOf("setpts=PTS-STARTPTS"));
-    for (const name of ["exposure=", "eq=", "colortemperature=", "vibrance=", "gblur="])
-      expect(afterStamps, name).not.toContain(name);
+    for (const filter of [...LOOK_FILTERS, "gblur="])
+      expect(afterStamps, filter).not.toContain(filter);
     expect(lean.lean).toEqual({ ran: ["stills", "grade"], kept: ["flag_off"] });
   });
 
@@ -152,7 +167,7 @@ describe("the builder: the grade of a held picture runs on its one frame", () =>
     const off = buildRenderCommand(grade, OUT, { lean: { stills: true, grade: false } } as Any);
     expect(off.filterComplex).toBe(heldOnly.filterComplex);
     expect(off.lean?.kept).toContain("flag_off");
-    expect(chainOf(off.filterComplex)).toMatch(/setpts=PTS-STARTPTS\+0,exposure=/);
+    expect(chainOf(off.filterComplex)).toContain(`setpts=PTS-STARTPTS+0,${LOOK_FILTERS.join(",")}`);
 
     const vignette = project([
       picture({ color: LOOK, effects: [{ type: "vignette", params: {} }] }),
@@ -209,8 +224,8 @@ describe("the builder: the grade of a held picture runs on its one frame", () =>
           ]);
           const held = buildRenderCommand(t, OUT, { lean: { stills: true } } as Any);
           const once = buildRenderCommand(t, OUT, { lean: { stills: true, grade: true } } as Any);
-          const a = tokens(chainOf(held.filterComplex));
-          const b = tokens(chainOf(once.filterComplex));
+          const a = tokens(held.filterComplex);
+          const b = tokens(once.filterComplex);
           return JSON.stringify([...a].sort()) === JSON.stringify([...b].sort());
         },
       ),

@@ -42,6 +42,7 @@ import {
   type RenderPlan,
 } from "./render";
 import { readLeanFlags } from "./leanOptions";
+import { gradeFilters } from "./lookFormula";
 import { joinPath, ProjectStoreAccess, type FsLike } from "../tools/store";
 import { buildScene } from "../preview/scene";
 import {
@@ -502,7 +503,7 @@ describe("buildRenderCommand — one frame (UJ-012)", () => {
         ...filters.map((f) => chain.indexOf(f)).filter((i) => i >= 0),
         Number.POSITIVE_INFINITY,
       );
-    const pixelWork = ["crop=", "hflip", "vflip", "scale=", "pad=", "eq=", "gblur="];
+    const pixelWork = ["crop=", "hflip", "vflip", "scale=", "pad=", "lutrgb=", "gblur="];
     const trimOf = (chain: string): number => Number(/trim=start_pts=(\d+)/.exec(chain)?.[1]);
     for (const [frame, seeked] of [
       [30 * 540, true], // deep in: seeked, two seconds early
@@ -2902,10 +2903,15 @@ describe("buildRenderCommand", () => {
         "overlay=x='round((672.000000)+((960)-overlay_w)/2)':y='round((162.000000)+((540)-overlay_h)/2)':",
       )
       .replace(bars, "")
-      .replace("gblur=sigma=5.0000", `gblur=sigma=5.0000${barsAfter}`);
+      .replace("gblur=sigma=5.0000", `gblur=sigma=5.0000${barsAfter}`)
+      // art-daddy/backlog#116: the grade is the preview's, so its filters are lookFormula.ts's.
+      .replace(
+        "eq=brightness=0.2000:contrast=1.2000:saturation=1.0000:gamma=1.0000",
+        gradeFilters({ brightness: 0.2, contrast: 1.2 }, "0").join(","),
+      );
     expect(
       plan.filterComplex,
-      "reviewed audio normalization, mix-rate boundary, centre-preserving unclipped rotation and bars after the grade",
+      "reviewed audio normalization, mix-rate boundary, centre-preserving unclipped rotation, the preview's grade and bars after it",
     ).toBe(expected);
   });
 
@@ -3570,7 +3576,16 @@ describe("buildRenderCommand", () => {
     // art-daddy/backlog#276: no branch of the graph ends in a sink of its own (scale2ref's reference output went to a nullsink,
     // and ffmpeg rendered the clip's frames ahead of time for it).
     expect(g).not.toMatch(/nullsink|scale2ref/);
-    const looks = ["eq=", "vignette", "unsharp", "hqdn3d", "gblur", "noise=", "tmix", "chromakey"];
+    const looks = [
+      "lutrgb=",
+      "vignette",
+      "unsharp",
+      "hqdn3d",
+      "gblur",
+      "noise=",
+      "tmix",
+      "chromakey",
+    ];
     for (const f of [...looks, "split=2[g0a]", "rotate=", "geq="]) {
       expect(g.indexOf(f), f).toBeGreaterThan(-1);
       expect(g.indexOf(f), `${f} runs before the size changes`).toBeLessThan(perFrame[0]);
@@ -3578,7 +3593,7 @@ describe("buildRenderCommand", () => {
     // ...and they run at ONE size: a fixed scale comes first.
     const first = g.split(";").find((c) => c.startsWith("[0:v]"))!;
     expect(first).toMatch(/scale=w=\d+:h=\d+/);
-    expect(first.indexOf("scale=w=")).toBeLessThan(first.indexOf("eq="));
+    expect(first.indexOf("scale=w=")).toBeLessThan(first.indexOf("lutrgb="));
   });
 
   it("the looks run at the LARGEST size the zoom reaches, so the zoom only ever shrinks them", () => {
@@ -3631,6 +3646,13 @@ describe("buildRenderCommand", () => {
   });
 
   it("emits colour grade + effect filters (no longer deferred)", () => {
+    const color = {
+      brightness: 0.1,
+      contrast: 1.2,
+      saturation: 0.8,
+      gamma: 1.1,
+      temperature: 5000,
+    };
     const plan = buildRenderCommand(
       tl([
         {
@@ -3639,7 +3661,7 @@ describe("buildRenderCommand", () => {
           source_out: 2,
           timeline_in: 0,
           timeline_out: 2,
-          color: { brightness: 0.1, contrast: 1.2, saturation: 0.8, gamma: 1.1, temperature: 5000 },
+          color,
           effects: [
             { type: "blur", params: { radius: 4 } },
             { type: "grain", params: { grain: 10 } },
@@ -3648,19 +3670,13 @@ describe("buildRenderCommand", () => {
       ]),
       "/o.mp4",
     );
+    // The grade whole (what its filters do to the colours is lookFormula.smoke.e2e.ts's), then the effects in their order.
     expect(plan.filterComplex).toContain(
-      "eq=brightness=0.1000:contrast=1.2000:saturation=0.8000:gamma=1.1000",
+      `,${gradeFilters(color, "0").join(",")},gblur=sigma=4.0000,noise=alls=10.0000:allf=t`,
     );
-    expect(plan.filterComplex).toContain("colortemperature=temperature=8450.0");
-    expect(plan.filterComplex).toContain("gblur=sigma=4.0000");
-    expect(plan.filterComplex).toContain("noise=alls=10.0000:allf=t");
     expect(plan.warnings.some((w) => w.includes("color") || w.includes("effects"))).toBe(false);
   });
 
-  // The knob ran BACKWARDS on export while the preview and the docs both said "higher is warmer":
-  // ffmpeg's colortemperature models the light source, so a bigger number cools. Asserting the
-  // literal string (as this file used to) restates whatever the code does and cannot catch a flip.
-  // These assert the RULE, and tie it to the other owner of the same knob.
   it("normalizes sparse source timestamps to project CFR before compositing", () => {
     const plan = buildRenderCommand(
       tl([
@@ -3677,9 +3693,12 @@ describe("buildRenderCommand", () => {
     expect(plan.filterComplex).toContain("fps=fps=30:start_time=0:round=near:eof_action=round");
   });
 
+  // The knob once ran BACKWARDS on export while the preview and the docs both said "higher is warmer" (ffmpeg's own
+  // colortemperature models the light source, so a bigger number cools). Asserting the filter's text restates whatever the code
+  // does and cannot catch a flip. This asserts the RULE on the gains the filter gives, and holds them to the preview's.
   it("grades warmer as temperature RISES, agreeing with the preview", () => {
-    const emitted = (kelvin: number): number => {
-      const plan = buildRenderCommand(
+    const graphOf = (color?: Any): string =>
+      buildRenderCommand(
         tl([
           {
             media_ref: "/a.mp4",
@@ -3687,45 +3706,52 @@ describe("buildRenderCommand", () => {
             source_out: 2,
             timeline_in: 0,
             timeline_out: 2,
-            color: { temperature: kelvin },
+            ...(color ? { color } : {}),
           },
         ]),
         "/o.mp4",
-      );
-      const m = /colortemperature=temperature=([\d.]+)/.exec(plan.filterComplex);
-      expect(m).not.toBeNull();
-      return Number(m![1]);
+      ).filterComplex;
+    const exported = (kelvin: number): { red: number; blue: number } => {
+      const graph = graphOf({ temperature: kelvin });
+      const gain = (channel: string): number => {
+        const found = new RegExp(
+          `[=:]${channel}='[^']*clip\\(1\\*([\\d.]+)\\*ld\\(0\\)\\+0,0,1\\)`,
+        );
+        expect(graph, `${kelvin} K, ${channel}`).toMatch(found);
+        return Number(found.exec(graph)![1]);
+      };
+      return { red: gain("r"), blue: gain("b") };
     };
-    // ffmpeg warms as its own number FALLS, so a warmer request must emit a SMALLER one.
-    expect(emitted(9000)).toBeLessThan(emitted(6500));
-    expect(emitted(6500)).toBeLessThan(emitted(4000));
-    // Neutral stays neutral, or every ungraded-but-present clip picks up a tint.
-    expect(emitted(6500)).toBe(6500);
-    // Never outside the filter's accepted range, however extreme the request.
-    expect(emitted(40000)).toBeGreaterThanOrEqual(1000);
-    expect(emitted(1000)).toBeLessThanOrEqual(40000);
-    // Parity: the preview reddens as Kelvin rises (scene.test.ts pins that), so the export must
-    // warm over the same interval. If either owner flips, these disagree and this fails.
-    const previewRed = (kelvin: number): number =>
+    const previewed = (kelvin: number): number[] =>
       buildScene(
         tl([
           { media_ref: "a.png", timeline_in: 0, timeline_out: 30, color: { temperature: kelvin } },
         ]),
         0,
         new Map() as Any,
-      ).layers[0].wb[0];
-    expect(previewRed(9000)).toBeGreaterThan(previewRed(4000)); // preview: warmer
-    expect(emitted(9000)).toBeLessThan(emitted(4000)); // export: warmer too
-
-    // The knob must keep RESOLVING across the contract's declared range, not flatten against the
-    // filter's 1000 K floor. A linear reflection bottomed out at 12000 K, so every setting above
-    // it exported an identical frame while the UI still moved.
-    const high = [12000, 16000, 20000, 28000, 40000].map(emitted);
-    expect(new Set(high).size).toBe(high.length);
-    for (let i = 1; i < high.length; i++) expect(high[i]).toBeLessThan(high[i - 1]);
+      ).layers[0].wb;
+    // The contract's whole range. The knob keeps resolving to its end: a linear reflection once bottomed out at 12000 K, so every
+    // setting above it exported an identical frame while the UI still moved.
+    const steps = [1000, 4000, 6400, 9000, 12000, 16000, 20000, 28000, 40000];
+    const gains = steps.map(exported);
+    steps.forEach((kelvin, i) => {
+      const [red, , blue] = previewed(kelvin);
+      expect(gains[i].red, `${kelvin} K, red`).toBeCloseTo(red, 6);
+      expect(gains[i].blue, `${kelvin} K, blue`).toBeCloseTo(blue, 6);
+      if (i === 0) return;
+      expect(gains[i].red, `${kelvin} K is redder than ${steps[i - 1]} K`).toBeGreaterThan(
+        gains[i - 1].red,
+      );
+      expect(gains[i].blue, `${kelvin} K is less blue than ${steps[i - 1]} K`).toBeLessThan(
+        gains[i - 1].blue,
+      );
+    });
+    // Neutral stays neutral, or every ungraded-but-present clip picks up a tint.
+    expect(graphOf({ temperature: 6500 })).toBe(graphOf());
   });
 
   it("emits extra colour knobs and effect types (denoise/sharpen/custom)", () => {
+    const color = { exposure: 0.5, tint: 0.2, vibrance: 0.3 };
     const plan = buildRenderCommand(
       tl([
         {
@@ -3734,7 +3760,7 @@ describe("buildRenderCommand", () => {
           source_out: 2,
           timeline_in: 0,
           timeline_out: 2,
-          color: { exposure: 0.5, tint: 0.2, vibrance: 0.3, lut: "/luts/film.cube" },
+          color: { ...color, lut: "/luts/film.cube" },
           effects: [
             { type: "denoise" },
             { type: "sharpen" },
@@ -3747,11 +3773,10 @@ describe("buildRenderCommand", () => {
       ]),
       "/o.mp4",
     );
-    expect(plan.filterComplex).toContain("exposure=exposure=0.5000");
-    expect(plan.filterComplex).toContain("colorbalance=gm=0.2000");
-    expect(plan.filterComplex).toContain("vibrance=intensity=0.3000");
-    expect(plan.filterComplex).toContain("lut3d=file=/luts/film.cube");
-    expect(plan.filterComplex).toContain("hqdn3d=4.0000");
+    // The LUT takes the graded colours, and the effects follow. A custom effect's text gets RGB after a LUT, as it always did.
+    const graded = gradeFilters(color, "0", ["lut3d=file=/luts/film.cube"], true);
+    expect(graded.at(-1)).toBe("lut3d=file=/luts/film.cube");
+    expect(plan.filterComplex).toContain(`,${graded.join(",")},hqdn3d=4.0000`);
     expect(plan.filterComplex).toContain("unsharp=luma_msize_x=5");
     expect(plan.filterComplex).toContain("vignette=angle=0.7854");
     expect(plan.filterComplex).toContain("tmix=frames=5");
@@ -3849,6 +3874,18 @@ describe("buildRenderCommand", () => {
   });
 
   it("emits levels, colour wheels, and tone curves", () => {
+    const color = {
+      blacks: 0.4,
+      whites: 0.2,
+      shadows: 0.3,
+      highlights: -0.2,
+      shadowsHue: 210,
+      shadowsAmount: 0.5,
+      masterCurve: [
+        [0, 0.05],
+        [1, 0.95],
+      ],
+    };
     const plan = buildRenderCommand(
       tl([
         {
@@ -3857,26 +3894,14 @@ describe("buildRenderCommand", () => {
           source_out: 2,
           timeline_in: 0,
           timeline_out: 2,
-          color: {
-            blacks: 0.4,
-            whites: 0.2,
-            shadows: 0.3,
-            highlights: -0.2,
-            shadowsHue: 210,
-            shadowsAmount: 0.5,
-            masterCurve: [
-              [0, 0.05],
-              [1, 0.95],
-            ],
-          },
+          color,
         },
       ]),
       "/o.mp4",
     );
-    expect(plan.filterComplex).toContain("colorlevels=rimin=");
-    expect(plan.filterComplex).toContain("colorbalance=rs=-0.2500");
-    expect(plan.filterComplex).toContain("curves=master='0/0 0.25/0.2950 0.75/0.7200 1/1'");
-    expect(plan.filterComplex).toContain("curves=master='0.0000/0.0500 1.0000/0.9500'");
+    // The highlights and shadows take a branch of the graph; the grade's filters stay together around it, in their order.
+    expect(plan.filterComplex).toContain(`,${gradeFilters(color, "0").join(",")}`);
+    expect(plan.filterComplex).toContain("colorbalance=rs=-0.25:gs=0:bs=0.25:rm=0:");
   });
 
   it("renders chroma-key, clarity, and glow-as-effect", () => {
@@ -3923,9 +3948,9 @@ describe("buildRenderCommand", () => {
     expect(plan.filterComplex).toContain("blend=c0_mode=screen:c0_opacity=");
   });
 
-  // art-daddy/backlog#869 (glowAfterGrade.smoke.e2e.ts measures the pixels): after a filter not known to keep YUV the glow
-  // blooms in YUV, and a custom effect's text cannot hide an RGB filter behind a YUV one; after YUV filters alone, or none,
-  // the glow keeps the graph it had.
+  // art-daddy/backlog#869 (glowAfterGrade.smoke.e2e.ts measures the pixels): after a filter not known to keep YUV, or a grade,
+  // the glow blooms in YUV, and a custom effect's text cannot hide an RGB filter behind a YUV one; after YUV filters alone, or
+  // none, the glow keeps the graph it had.
   it("blooms in YUV after any filter not known to keep YUV, and keeps its graph after the YUV ones", () => {
     const glowGraph = (fields: Record<string, unknown>): string =>
       buildRenderCommand(
@@ -3946,20 +3971,24 @@ describe("buildRenderCommand", () => {
     for (const fields of [
       { color: { vibrance: 0.3 } },
       { color: { exposure: 0.1, brightness: 0.1 } },
+      { color: { brightness: 0.1, contrast: 1.1 } },
       custom("colorchannelmixer=rr=1"),
       custom("eq=contrast=1.1,colorchannelmixer=rr=1"),
       custom("eq=contrast=1.1[x];[x]lutrgb=r=val"),
     ])
       expect(glowGraph(fields), JSON.stringify(fields)).toContain(
-        "[g0]format=pix_fmts=yuv420p|yuva420p,split=2[g0a]",
+        ",format=pix_fmts=yuv420p|yuva420p[g0];",
       );
     for (const fields of [
       {},
-      { color: { brightness: 0.1, contrast: 1.1 } },
+      { color: { brightness: 0, contrast: 1, exposure: 0, vibrance: 0 } }, // a grade at rest is none
       { effects: [{ type: "blur", params: { radius: 4 } }] },
       custom("eq=contrast='1.1'"),
-    ])
-      expect(glowGraph(fields), JSON.stringify(fields)).toContain("[g0]split=2[g0a]");
+    ]) {
+      const graph = glowGraph(fields);
+      expect(graph, JSON.stringify(fields)).toContain("[g0]split=2[g0a]");
+      expect(graph, JSON.stringify(fields)).not.toContain("format=pix_fmts=yuv420p|yuva420p[g0]");
+    }
   });
 
   it("renders a non-normal blend as a masked-blend sub-graph", () => {
@@ -3976,8 +4005,11 @@ describe("buildRenderCommand", () => {
       ]),
       "/o.mp4",
     );
-    expect(plan.filterComplex).toContain("blend=all_mode=multiply:shortest=1");
-    expect(plan.filterComplex).toContain("alphamerge");
+    // The three colour planes in the mode and the layer's alpha passed on. `all_mode` would put the alpha through the mode as well.
+    expect(plan.filterComplex).toContain(
+      "blend=c0_mode=multiply:c1_mode=multiply:c2_mode=multiply:c3_mode=normal:c3_opacity=0:shortest=1",
+    );
+    expect(plan.filterComplex).not.toContain("all_mode");
   });
 
   it("renders a crossfade transition centered on the cut", () => {
@@ -4728,7 +4760,7 @@ describe("buildRenderCommand", () => {
       "/o.mp4",
     );
     expect(g.filterComplex).toContain("blend=c0_mode=screen:c0_opacity=0.4000");
-    expect(g.filterComplex).toContain("blend=all_mode=screen:shortest=1");
+    expect(g.filterComplex).toContain("blend=c0_mode=screen:c1_mode=screen:c2_mode=screen:");
     const a = buildRenderCommand(
       tl([
         {

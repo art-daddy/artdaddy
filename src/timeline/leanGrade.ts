@@ -5,8 +5,8 @@
 import type { LeanOptions } from "./leanOptions";
 import type { LeanTally } from "./leanRecord";
 
-/** The ffmpeg filters that return the same output frame for the same input frame, however often and whenever they run: the grade's own filters (`colorFilters`, render.ts) and the two spatial effects with
- *  fixed parameters. An allow-list, because a deny-list misses the next filter. */
+/** The ffmpeg filters that return the same output frame for the same input frame, however often and whenever they run: ffmpeg's own colour filters and the two spatial effects with fixed parameters. An
+ *  allow-list, because a deny-list misses the next filter. A clip's grade is not looked up here: its filters are ours and constant (`GradeOnceRequest.graded`). */
 const FRAME_INDEPENDENT = new Set([
   "exposure",
   "eq",
@@ -54,6 +54,9 @@ export interface GradeOnceRequest {
   tally: LeanTally;
   /** The clip's pre-alpha filters in the order it runs them today (grade, then effects). */
   preAlpha: readonly string[];
+  /** How many of them, from the first, are the grade's own (`VRec.graded`, render.ts): constants whoever wrote the clip, so their text is not
+   *  checked. Left out: none. */
+  graded?: number;
   /** Fix 3 repeats this picture's one decoded frame in the graph (leanStills.ts): without that there is no repeat to move the stack in front of. */
   heldOnce: boolean;
 }
@@ -68,7 +71,7 @@ export function leanGradeOnce(req: GradeOnceRequest): boolean {
       tally.kept("flag_off");
       return false;
     }
-    if (!gradeStackIsFrameIndependent(req.preAlpha)) {
+    if (!gradeStackIsFrameIndependent(req.preAlpha.slice(req.graded ?? 0))) {
       tally.kept("not_proven");
       return false;
     }

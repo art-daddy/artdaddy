@@ -8,6 +8,7 @@ import { NEUTRAL_FX } from "./scene";
 import { KEY_GLSL } from "./chromaKey";
 import { ORIENT_GLSL, type Orientation, UPRIGHT } from "./orientation";
 import { assertNever } from "../timeline/transition";
+import { GRADE_GLSL } from "../timeline/lookFormula";
 import type { BlendKind } from "../timeline/renderPlan";
 
 const VERT = `#version 300 es
@@ -41,6 +42,8 @@ uniform float u_exposure;  // stops; 0 = none
 uniform vec3 u_wb;         // white-balance rgb gain; (1,1,1) = none
 uniform vec4 u_levels;     // inBlack, inWhite, outBlack, outWhite; (0,1,0,1) = none
 uniform vec2 u_hs;         // highlights, shadows; (0,0) = none
+uniform float u_vibrance;  // 0 = none
+uniform mat3 u_wheels;     // the colour wheels' pushes: shadows, mids, highs; all 0 = none
 uniform int u_transMode; // 0 none/opacity, 1 wipe-l, 2 wipe-r, 3 whip (soft wipe-l)
 uniform float u_transP;  // transition progress 0..1
 uniform int u_solid;     // 1 = flat colour quad (dip-to-colour midpoint), ignore texture
@@ -50,7 +53,7 @@ uniform vec4 u_fx2;      // glow strength, glow opacity (<0 = auto), clarity, de
 uniform vec4 u_fx3;      // motion smear px, denoise px, chroma similarity (<0 = off), chroma blend
 uniform vec3 u_key;      // chroma key colour
 uniform float u_time;    // seconds; animates grain
-uniform sampler2D u_curve; // 256x1 tone ramp: rgb = per-channel, a = master
+uniform sampler2D u_curve; // 256x1 tone ramp: rgb = per-channel, a = before them, all three
 uniform int u_hasCurve;
 uniform vec4 u_orient;   // how u_tex is stored relative to the shown picture (orientation.ts)
 uniform vec2 u_shown;    // the size of the picture u_tex is a smaller copy of; (0,0) = u_tex is the picture
@@ -58,6 +61,8 @@ out vec4 frag;
 const vec3 LUMA = vec3(0.299, 0.587, 0.114);
 
 ${KEY_GLSL}
+
+${GRADE_GLSL}
 
 ${ORIENT_GLSL}
 
@@ -110,27 +115,7 @@ void main() {
   // motion: ffmpeg tmix averages N PREVIOUS frames; a stateless draw can't, so this
   // approximates the look as a horizontal smear (preview != export, by design).
   if (motionPx > 0.05) c.rgb = ringBlur(v_uv, motionPx, vec2(1.0, 0.15));
-  vec3 rgb = max(c.rgb, 0.0);
-  rgb *= exp2(u_exposure);                             // exposure (stops)
-  rgb *= u_wb;                                         // white balance (temp/tint)
-  rgb = pow(rgb, vec3(1.0 / u_eq.w));                  // gamma
-  rgb = (rgb - 0.5) * u_eq.y + 0.5;                    // contrast
-  rgb = rgb + u_eq.x;                                  // brightness
-  rgb = clamp((rgb - u_levels.x) / max(1e-4, u_levels.y - u_levels.x), 0.0, 1.0);
-  rgb = rgb * (u_levels.w - u_levels.z) + u_levels.z;  // levels (black/white points)
-  float lm = dot(rgb, LUMA);
-  rgb += u_hs.y * 0.3 * (1.0 - smoothstep(0.0, 0.5, lm)); // shadows lift
-  rgb += u_hs.x * 0.3 * smoothstep(0.5, 1.0, lm);         // highlights
-  float luma = dot(rgb, LUMA);
-  rgb = clamp(mix(vec3(luma), rgb, u_eq.z), 0.0, 1.0); // saturation
-  if (u_hasCurve == 1) {                               // master then per-channel, as ffmpeg curves
-    rgb = vec3(texture(u_curve, vec2(rgb.r, 0.5)).a,
-               texture(u_curve, vec2(rgb.g, 0.5)).a,
-               texture(u_curve, vec2(rgb.b, 0.5)).a);
-    rgb = vec3(texture(u_curve, vec2(rgb.r, 0.5)).r,
-               texture(u_curve, vec2(rgb.g, 0.5)).g,
-               texture(u_curve, vec2(rgb.b, 0.5)).b);
-  }
+  vec3 rgb = artdaddy_grade(c.rgb, u_wb * exp2(u_exposure), u_eq, u_levels, u_hs, u_vibrance, u_wheels, u_hasCurve, u_curve);
 
   // --- effects (ffmpeg applies these after the grade) ---
   float sharpen = u_fx1.y;
@@ -180,6 +165,8 @@ void main() {
   else if (u_transMode == 3) { a *= smoothstep(v_quad.x - 0.12, v_quad.x, u_transP); } // whip: soft left wipe
   frag = vec4(rgb * a, a);
 }`;
+
+const NO_WHEELS = [0, 0, 0, 0, 0, 0, 0, 0, 0];
 
 export class PreviewRenderer {
   private readonly gl: WebGL2RenderingContext;
@@ -267,6 +254,8 @@ export class PreviewRenderer {
       wb: uniform("u_wb"),
       levels: uniform("u_levels"),
       hs: uniform("u_hs"),
+      vibrance: uniform("u_vibrance"),
+      wheels: uniform("u_wheels"),
       tex: uniform("u_tex"),
       transMode: uniform("u_transMode"),
       transP: uniform("u_transP"),
@@ -439,6 +428,8 @@ export class PreviewRenderer {
         layer.levels[3],
       );
       gl.uniform2f(this.loc.hs, layer.hs[0], layer.hs[1]);
+      gl.uniform1f(this.loc.vibrance, layer.vibrance ?? 0);
+      gl.uniformMatrix3fv(this.loc.wheels, false, layer.wheels ?? NO_WHEELS);
       const fx = layer.fx ?? NEUTRAL_FX;
       gl.uniform4f(this.loc.fx1, fx.a[0], fx.a[1], fx.a[2], fx.a[3]);
       gl.uniform4f(this.loc.fx2, fx.b[0], fx.b[1], fx.b[2], fx.b[3]);

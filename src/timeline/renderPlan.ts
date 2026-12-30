@@ -326,8 +326,8 @@ function resolveTransition(clip: Clip): ResolvedTransition | null {
 /** CLOSED media-composite unions the plan resolves so both backends dispatch them exhaustively
  *  (`default: assertNever`). Mirrors resolveTransition: a value outside the contract enum coerces to the
  *  exact neutral both backends ALREADY fall back to for an unknown value — fit→"contain" (the
- *  non-"cover" branch in render.ts::boxOf and scene.ts::clipRects), blend→"normal" (parseBlend returns
- *  null, i.e. no blend chain) — so the resolved value is byte-identical to today for every in-contract
+ *  non-"cover" branch in render.ts::boxOf and scene.ts::clipRects), blend→"normal" (no blend chain) —
+ *  so the resolved value is byte-identical to today for every in-contract
  *  input and can never be out of union. Source of truth: timeline.schema.json fit/blend enums. */
 export const FIT_KINDS = ["contain", "cover", "stretch"] as const;
 export type FitKind = (typeof FIT_KINDS)[number];

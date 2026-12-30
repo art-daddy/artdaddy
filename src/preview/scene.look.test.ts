@@ -7,8 +7,9 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 
+import { bakeCurves } from "../timeline/lookFormula";
 import type { Timeline } from "../timeline/model";
-import { bakeCurves, buildScene, effectsOf, NEUTRAL_FX, type Layer } from "./scene";
+import { buildScene, effectsOf, NEUTRAL_FX, type Layer } from "./scene";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;

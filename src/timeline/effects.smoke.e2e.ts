@@ -92,7 +92,11 @@ const CANVAS = { width: 320, height: 240, fps: 30 };
 
 /** A hard-edged source: high spatial frequency + a bright patch on black, so blur,
  *  glow and vignette all have something to measurably act on. */
-async function source(cwd: string): Promise<string> {
+async function source(
+  cwd: string,
+  // A white square dead centre — sharp edges for blur, bright energy for glow.
+  vf = "drawbox=x=120:y=80:w=80:h=80:color=white:t=fill",
+): Promise<string> {
   const src = path.join(cwd, "src.mp4");
   const r = await run(FF!, [
     "-y",
@@ -101,8 +105,7 @@ async function source(cwd: string): Promise<string> {
     "-i",
     "color=c=black:s=320x240:r=30:d=1",
     "-vf",
-    // A white square dead centre — sharp edges for blur, bright energy for glow.
-    "drawbox=x=120:y=80:w=80:h=80:color=white:t=fill",
+    vf,
     "-pix_fmt",
     "yuv420p",
     src,
@@ -159,7 +162,8 @@ const authored = (type: string, params?: Record<string, unknown>): unknown => {
 describe.skipIf(!FF)("effect pixel smoke (bundled ffmpeg)", () => {
   it("higher temperature produces warmer pixels, as the tool contract promises", async () => {
     const cwd = await scratch();
-    const src = await source(cwd);
+    // All mid grey: a white square's warmed red and cooled blue would be cut off at white.
+    const src = await source(cwd, "drawbox=x=0:y=0:w=320:h=240:color=gray:t=fill");
     const cool = await warmth(await renderWith(cwd, src, [], "temp-cool", { temperature: 5000 }));
     const warm = await warmth(await renderWith(cwd, src, [], "temp-warm", { temperature: 8000 }));
     expect(warm, `warmth ${warm} vs ${cool}`).toBeGreaterThan(cool + 2);

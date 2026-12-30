@@ -83,6 +83,8 @@ describe("preview <-> render parity: features BOTH sides honour", () => {
     ["blend mode", { blend: "screen" }],
     ["color grade primaries", { color: { brightness: 0.3, contrast: 1.2 } }],
     ["color exposure", { color: { exposure: 0.5 } }],
+    ["colour wheels", { color: { shadowsHue: 210, shadowsAmount: 0.8 } }],
+    ["vibrance", { color: { vibrance: 1.5 } }],
     ["fade (visual)", { fade: { in: 15 } }],
     ["per-clip effects (blur)", { effects: [{ type: "blur", params: { radius: 5 } }] }],
     ["glow / bloom", { glow: 5 }],
@@ -113,9 +115,6 @@ describe("preview <-> render parity: render-only features (preview GAPS)", () =>
     // A .cube LUT needs the file loaded + a 3D texture; the preview has no asset path for it yet. Known gap,
     // art-daddy/backlog#23.
     ["3D LUT (.cube)", { color: { lut: "media_1.cube" } }],
-    // Hub mismatch 2 (art-daddy/backlog#83): neither is in the preview's shader.
-    ["colour wheels", { color: { shadowsHue: 210, shadowsAmount: 0.8 } }],
-    ["vibrance", { color: { vibrance: 1.5 } }],
   ];
   for (const [name, extra] of gaps) {
     it(`${name}: render reacts`, () => {
