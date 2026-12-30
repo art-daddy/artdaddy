@@ -56,7 +56,6 @@ import {
   resetE2EDocuments,
   runNativeRenderSequence,
 } from "../tools/__e2e";
-import { shippedSidecarPath } from "../test/sidecars";
 import { ensureTimeline, replaceTimeline } from "./engine";
 import { chipVideoArgs, type ChipMaker } from "./exportEncoder";
 import { exportTool } from "./exportItems";
@@ -120,6 +119,22 @@ vi.mock("./exportSegments", async (importOriginal) => {
       rule.answers.push(answer);
       return answer;
     },
+  };
+});
+
+// A busy PC (the whole smoke suite at once) can take longer over one ffprobe than the export's read deadlines allow: the export then takes
+// its fallback, and the two exports of one project differ. The deadlines are render.probeDeadline.test.ts's; here a read gets ten times as long.
+vi.mock("./exportReads", async (importOriginal) => {
+  const real = await importOriginal<typeof import("./exportReads")>();
+  return {
+    ...real,
+    readDeadline: (ms = real.READ_DEADLINE_MS) => real.readDeadline(ms * 10),
+    readWithin: <T>(
+      ms: number,
+      cancel: AbortSignal | undefined,
+      read: (signal: AbortSignal) => Promise<T>,
+      stopped: T,
+    ) => real.readWithin(ms * 10, cancel, read, stopped),
   };
 });
 
@@ -284,7 +299,10 @@ function cuts(
   frames: number,
   each: number,
   args: Rec = {},
-  more: Partial<Pick<Project, "mode" | "maker" | "answer" | "processors">> = {},
+  more: Partial<Pick<Project, "mode" | "maker" | "answer" | "processors">> & {
+    /** Where the project's footage goes, a copy of the shared pattern, for a test that changes or removes it. */
+    footage?: string;
+  } = {},
 ): Project {
   return {
     name,
@@ -295,7 +313,12 @@ function cuts(
     processors: more.processors,
     build: async (ctx) => {
       const seconds = Math.ceil(frames / fps) + 8;
-      const clip = await libRef(ctx, await pattern(fps, seconds), "video");
+      let source = await pattern(fps, seconds);
+      if (more.footage) {
+        await fsp.copyFile(source, more.footage);
+        source = more.footage;
+      }
+      const clip = await libRef(ctx, source, "video");
       const song = await libRef(ctx, await music(seconds), "audio");
       const middle = Math.floor(frames / 2);
       const onGrid = (more.answer ?? null) === null && (more.mode ?? "fast") === "fast";
@@ -373,7 +396,8 @@ const looks: Project = {
 /** Drawn in segments: 42 cuts at 30 frames a second, 1,833 frames. Today's two parts are of 916 and 917 frames (the first one's length in
  *  seconds, 30.5333..., does not end, so the second part's times rest on how the list writes it); the segments are cut on the grid, of 960
  *  and 873 frames. */
-const SEGMENTED: Project[] = [cuts("cuts-30fps-1833-frames", 30, 1833, 45)];
+const segmented = (name: string, footage?: string) => cuts(name, 30, 1833, 45, {}, { footage });
+const SEGMENTED: Project[] = [segmented("cuts-30fps-1833-frames")];
 
 /** Drawn in segments by the processor's x264 (Quality) on a PC of 16 logical processors (art-daddy/backlog#606): 42 cuts at 4 frames a second
  *  (exportSegments.ts `SEGMENT_MIN_FPS`, the lowest rate drawn in segments), 242 frames (60.5 s, the fewest frames past a minute cut evenly in
@@ -503,8 +527,8 @@ async function exportAs(
   framesOnly = false,
 ): Promise<Exported> {
   const label = `${project.name}-${today ? "today" : "automatic"}`;
-  const framesDir = joinPath(ROOT, `${label}-frames`);
-  await fsp.mkdir(framesDir, { recursive: true });
+  // A folder of this export's own: two tests export the same project, and the native program will not write over a file.
+  const framesDir = await fsp.mkdtemp(joinPath(ROOT, `${label}-frames-`));
   const framesFile = joinPath(framesDir, "lossless.mp4");
   const chipEncodes = project.mode === "fast";
   // The chip encodes here, or x264 does (on every PC): its own file is delivered, and the lossless job runs beside it. The chip does not (CI,
@@ -566,18 +590,23 @@ async function exportAs(
   };
 }
 
-/** The project built once in a folder of its own, then exported on Automatic as it is and as today's export. */
-async function bothWays(
-  project: Project,
-): Promise<{ automatic: Exported; today: Exported; dir: string }> {
-  const dir = joinPath(ROOT, project.name);
+/** The project built in `dir`, a folder of its own: its context and the export tool's arguments. */
+async function builtIn(project: Project, dir: string) {
   await nodeFs.mkdir(dir);
   await openE2EDoc(dir);
   const ctx = mkCtx(dir);
   await ensureTimeline(ctx.store);
   chipState.maker = project.maker;
   expect(((await setCanvasTool(project.canvas, ctx)) as Rec).ok).toBe(true);
-  const args = await project.build(ctx);
+  return { ctx, args: await project.build(ctx) };
+}
+
+/** The project built once in a folder of its own, then exported on Automatic as it is and as today's export. */
+async function bothWays(
+  project: Project,
+): Promise<{ automatic: Exported; today: Exported; dir: string }> {
+  const dir = joinPath(ROOT, project.name);
+  const { ctx, args } = await builtIn(project, dir);
   const automatic = await exportAs(project, ctx, args, false);
   const today = await exportAs(project, ctx, args, true);
   return { automatic, today, dir };
@@ -1681,14 +1710,7 @@ function measured(project: Project): Promise<Measured> {
   const known = measuring.get(project.name);
   if (known) return known;
   const made = (async () => {
-    const dir = joinPath(ROOT, `${project.name}-room`);
-    await nodeFs.mkdir(dir);
-    await openE2EDoc(dir);
-    const ctx = mkCtx(dir);
-    await ensureTimeline(ctx.store);
-    chipState.maker = project.maker;
-    expect(((await setCanvasTool(project.canvas, ctx)) as Rec).ok).toBe(true);
-    const args = await project.build(ctx);
+    const { ctx, args } = await builtIn(project, joinPath(ROOT, `${project.name}-room`));
     const own = await exportInRoom(
       ctx,
       `${project.name}-own-room`,
@@ -1860,11 +1882,10 @@ function ffmpegProcesses(): string[] {
   return r.stdout.split(/\r?\n/).filter(Boolean);
 }
 
-/** Those of this run of the test: the program is this checkout's sidecar, or the command line names the test's folder. */
-const ffmpegHere = (all = ffmpegProcesses()): string[] => {
-  const mine = [shippedSidecarPath("ffmpeg"), path.basename(ROOT)].map((s) => s.toLowerCase());
-  return all.filter((line) => mine.some((s) => line.toLowerCase().includes(s)));
-};
+/** Those of this run of the test: the command line names the test's folder, where every source it reads and every file it writes are. The
+ *  program's path says nothing: every test file of this checkout runs the same sidecar. */
+const ffmpegHere = (all = ffmpegProcesses()): string[] =>
+  all.filter((line) => line.toLowerCase().includes(path.basename(ROOT).toLowerCase()));
 
 const NOT_EVEN_IN_ONE_PIECE =
   "This export did not fit the space set aside for exports, even in one piece. Export a shorter part or choose a lower quality.";
@@ -2017,6 +2038,9 @@ describe("QA: a long export that starts again in one piece by itself, as a perso
         },
       });
       expect(got.runs, runsOf(got)).toHaveLength(2);
+      // What the process list is read by: every command of the run that draws names this test's folder.
+      for (const command of commands(got.runs[1].spec))
+        expect(command.join(" "), "a command of the cancelled run").toContain(path.basename(ROOT));
       const running = await cancelled!;
       expect(
         running.here.length,
@@ -2059,43 +2083,35 @@ describe("QA: a long export that starts again in one piece by itself, as a perso
   it.skipIf(!REAL).each(["changed", "removed"])(
     "footage %s while the first attempt drew it: not started again, and the first failure shows",
     async (what) => {
-      const m = await measured(project);
-      const footage = Object.entries(sources).filter(([key]) =>
-        key.startsWith(`pattern-${project.canvas.fps}-`),
-      );
-      expect(footage).toHaveLength(1);
-      const [, source] = footage[0];
-      const kept = `${source}.kept`;
-      await fsp.copyFile(source, kept);
-      try {
-        const got = await exportInRoom(m.ctx, `qa-${what}`, m.args, roomOf(m), {
-          meanwhile: async () => {
-            if (what === "changed") await fsp.appendFile(source, "another video");
-            else await fsp.rm(source);
-          },
-        });
-        expect(got.runs, runsOf(got)).toHaveLength(1);
-        expect(got.ended, runsOf(got)).toMatchObject({ state: "failed", canRetry: true });
-        const failed = got.ended!;
-        const shown = limitThatFired(`${failed.error}\n${failed.stderrTail ?? ""}`, {});
-        expect(shown, `the first failure: ${failed.error}`).toBe("scratch");
-        expect(existsSync(got.delivered), "no file").toBe(false);
-        // What the app decided, last: what the person sees above holds where no restart exists too.
-        expect(
-          got.decisions.map((decision) => decision.record),
-          runsOf(got),
-        ).toEqual(["eligible", "refused_at_door"]);
-        expect(failedAgainWords(failed.restartReason, failed.error, failed.stderrTail)).toBeNull();
-        report({
-          qa: `footage ${what}`,
-          attempts: got.runs.map((run) => run.code),
-          error: failed.error,
-          attempt: failed.attempt,
-        });
-      } finally {
-        await fsp.copyFile(kept, source);
-        await fsp.rm(kept);
-      }
+      const m = await measured(project); // The room's numbers only.
+      // A project of its own on its own copy of the footage, which this case changes or removes: no other test's footage is touched.
+      const footage = joinPath(ROOT, `footage-${what}.mp4`);
+      const own = segmented(`${project.name}-footage-${what}`, footage);
+      const { ctx, args } = await builtIn(own, joinPath(ROOT, own.name));
+      const got = await exportInRoom(ctx, `qa-${what}`, args, roomOf(m), {
+        meanwhile: async () => {
+          if (what === "changed") await fsp.appendFile(footage, "another video");
+          else await fsp.rm(footage);
+        },
+      });
+      expect(got.runs, runsOf(got)).toHaveLength(1);
+      expect(got.ended, runsOf(got)).toMatchObject({ state: "failed", canRetry: true });
+      const failed = got.ended!;
+      const shown = limitThatFired(`${failed.error}\n${failed.stderrTail ?? ""}`, {});
+      expect(shown, `the first failure: ${failed.error}`).toBe("scratch");
+      expect(existsSync(got.delivered), "no file").toBe(false);
+      // What the app decided, last: what the person sees above holds where no restart exists too.
+      expect(
+        got.decisions.map((decision) => decision.record),
+        runsOf(got),
+      ).toEqual(["eligible", "refused_at_door"]);
+      expect(failedAgainWords(failed.restartReason, failed.error, failed.stderrTail)).toBeNull();
+      report({
+        qa: `footage ${what}`,
+        attempts: got.runs.map((run) => run.code),
+        error: failed.error,
+        attempt: failed.attempt,
+      });
     },
     1_800_000,
   );
