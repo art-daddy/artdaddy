@@ -377,7 +377,8 @@ const askedLengthNote = (ref: string, seconds: number, frames: number): string =
   `'${ref}' is still being generated, so it was placed at the ${seconds} s it was asked for (${frames} frames).`;
 
 /** A source_span on media still being generated whose length the request says ({@link knownSeconds}): there is no file
- *  to measure, so the span is held to that length and refused past it, never clamped. */
+ *  to measure. A video's span is held to the length asked for and refused past it, never clamped; a still's is not
+ *  held to anything, as a finished still's is not. */
 function pendingSpanFrames(
   span: unknown,
   fps: number,
@@ -385,11 +386,9 @@ function pendingSpanFrames(
 ): { sIn: number; sOut: number; note?: string } {
   const [sIn, sOut] = sourceSpanFrames(span, fps);
   const seconds = knownSeconds(row) ?? 0;
-  if (sOut > Math.round(seconds * fps)) {
-    const length =
-      row.kind === "image" ? `is given ${seconds} s until it lands` : `was asked for ${seconds} s`;
+  if (row.kind !== "image" && sOut > Math.round(seconds * fps)) {
     throw new OpError(
-      `'${ref}' is still being generated and ${length}, so source_span ${JSON.stringify(span)} ends past it. ` +
+      `'${ref}' is still being generated and was asked for ${seconds} s, so source_span ${JSON.stringify(span)} ends past it. ` +
         `source_span is in SECONDS: pass a span within 0 to ${seconds}, or give a duration (in frames) instead.`,
     );
   }

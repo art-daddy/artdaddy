@@ -1004,36 +1004,43 @@ describe("placing media that is still being generated: the length it can have", 
   });
 
   // #1217: the agent cuts a shot it has just asked for ("its first four seconds") before the file lands. The request
-  // says how long a video is (a still is given 5 s), so a span within that is placed and one past it is refused.
+  // says how long a video is, so a span within that is placed and one past it is refused. A still takes any span, as a
+  // finished one does.
   it.each(["add_clips", "insert_clips"] as const)(
-    "%s: a source_span within the length asked for is placed on a generating video or still, one past it is refused",
+    "%s: a generating video takes a source_span within the length asked for, a generating still takes any",
     async (door) => {
-      for (const [kind, within, past, named] of [
-        ["video", [2, 8], [6, 9], /was asked for 8 s.*0 to 8,/],
-        ["image", [1, 5], [0, 6], /is given 5 s until it lands.*0 to 5,/],
+      for (const [kind, span, refusal] of [
+        ["video", [2, 8], null],
+        ["video", [6, 9], /was asked for 8 s.*0 to 8,/],
+        ["image", [1, 5], null],
+        ["image", [0, 30], null],
       ] as const) {
         const { runner, opened } = probing();
         const { ctx, store } = await seededCtx(runner);
         await catalog(store, [
           { id: "media_gen_s", kind, ...(kind === "video" ? { duration_s: 8 } : {}) },
         ]);
-        const place = async (source_span: readonly number[]): Promise<Any> =>
-          door === "add_clips"
-            ? addClipsTool(
-                { entries: [{ media_ref: "media_gen_s", timeline_in: 0, source_span }] },
-                ctx,
-              )
-            : insertClipsTool({ entries: [{ media_ref: "media_gen_s", source_span }], at: 0 }, ctx);
-        const refused = await place(past);
-        expect(refused.ok, kind).toBe(false);
-        expect(String(refused.error), kind).toMatch(named);
-        await nothingPlaced(store);
-        const r = await place(within);
+        const source_span = [...span];
+        const r = (await (door === "add_clips"
+          ? addClipsTool(
+              { entries: [{ media_ref: "media_gen_s", timeline_in: 0, source_span }] },
+              ctx,
+            )
+          : insertClipsTool(
+              { entries: [{ media_ref: "media_gen_s", source_span }], at: 0 },
+              ctx,
+            ))) as Any;
+        if (refusal) {
+          expect(r.ok, kind).toBe(false);
+          expect(String(r.error), kind).toMatch(refusal);
+          await nothingPlaced(store);
+          continue;
+        }
         expect(r.ok, `${kind}: ${r.error}`).toBe(true);
         const c = await placed(store, "media_gen_s");
-        expect(c.timeline_out - c.timeline_in, kind).toBe((within[1] - within[0]) * FPS);
+        expect(c.timeline_out - c.timeline_in, `${kind} ${span}`).toBe((span[1] - span[0]) * FPS);
         if (kind === "video")
-          expect([c.source_in, c.source_out]).toEqual([within[0] * FPS, within[1] * FPS]);
+          expect([c.source_in, c.source_out]).toEqual([span[0] * FPS, span[1] * FPS]);
         expect(placeholdersProbed(opened)).toEqual([]);
       }
     },
