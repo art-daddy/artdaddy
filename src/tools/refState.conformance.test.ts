@@ -12,6 +12,7 @@
 // gap existed in the first place.
 import { describe, expect, it, vi, beforeAll, beforeEach, afterAll, afterEach } from "vitest";
 
+import { PAID_TOOLS } from "../agent/loop";
 import { toolEffect } from "../agent/toolEffect";
 import { callAiProxy } from "../api/ai";
 import { __resetExportFlags, __setExportFlag } from "../api/exportFlags";
@@ -21,6 +22,7 @@ import { clipVideoTool, cropImageTool, probeMediaTool } from "./media";
 import { inspectColorTool, inspectMediaTool } from "./inspect";
 import { registerVisionTools } from "./vision";
 import { registerVideoTools } from "./video";
+import { paidReadStatus } from "./paidReadStatus";
 import { ClientToolRegistry } from "./registry";
 import type { ClientToolContext } from "./context";
 import { joinPath, ProjectStoreAccess, type DirEntry, type FsLike } from "./store";
@@ -89,8 +91,9 @@ class Fs implements FsLike {
  *  state a generation tool leaves behind between submit and settle. `surface` is who is calling:
  *  left out it is the in-app agent, which is what every context was before MCP had its own wording.
  *  `timeline` is written when given. */
-function ctx(surface?: Surface, timeline?: unknown): ClientToolContext {
+function ctx(surface?: Surface, timeline?: unknown, files: string[] = []): ClientToolContext {
   const fs = new Fs();
+  for (const f of files) fs.files.set(joinPath(DIR, f), "x");
   if (timeline) fs.files.set(joinPath(DIR, "internals/timeline.json"), JSON.stringify(timeline));
   fs.files.set(
     joinPath(DIR, "internals/library.json"),
@@ -169,6 +172,17 @@ async function viaRegistry(
 const EXEMPT: string[] = ["set_clip_properties"];
 
 const contractTools = paramsByTool();
+/** A clip on the timeline playing media still being generated. */
+const CLIP_ON_PENDING = {
+  canvas: { fps: 30 },
+  tracks: [
+    {
+      id: "v1",
+      kind: "video",
+      clips: [{ id: "c1", kind: "video", media_ref: PENDING, timeline_in: 0, timeline_out: 30 }],
+    },
+  ],
+};
 const takesMediaRef = Object.entries(contractTools)
   .filter(([, v]) => v.params.includes("media_ref"))
   .map(([name]) => name)
@@ -319,19 +333,40 @@ describe("every tool that takes a media_ref knows 'pending' from 'unknown'", () 
   });
 
   it("inspect_color of a clip playing generating media answers its state, not a frame error", async () => {
-    const timeline = {
-      canvas: { fps: 30 },
-      tracks: [
-        {
-          id: "v1",
-          kind: "video",
-          clips: [
-            { id: "c1", kind: "video", media_ref: PENDING, timeline_in: 0, timeline_out: 30 },
-          ],
-        },
-      ],
-    };
-    const r = await inspectColorTool({ clip_id: "c1" }, ctx("app", timeline));
+    const r = await inspectColorTool({ clip_id: "c1" }, ctx("app", CLIP_ON_PENDING));
     expect(r).toMatchObject({ ok: true, status: "generating", note: APP_PENDING });
+  });
+
+  // A paid look at media not ready yet is not asked about: the approval gate answers what the tool would
+  // (paidReadStatus.ts).
+  const READY = "library/ready.png";
+  const look = (name: string, ...refs: string[]) =>
+    name === "image_ask"
+      ? { images: refs.map((media_ref) => ({ media_ref })), prompt: "x" }
+      : { media_ref: refs[0], prompt: "x", query: "x" };
+
+  it.each([...PAID_TOOLS].filter((n) => toolEffect(n) === "read"))(
+    "%s: the gate answers a generating or failed ref without asking, and leaves a ready one to the card",
+    async (name) => {
+      const c = ctx("app", undefined, [READY]);
+      expect(await paidReadStatus(c, name, look(name, PENDING))).toMatchObject({
+        status: "generating",
+        note: APP_PENDING,
+      });
+      expect(await paidReadStatus(c, name, look(name, FAILED))).toMatchObject({ status: "failed" });
+      expect(await paidReadStatus(c, name, look(name, READY))).toBeNull();
+      expect(await paidReadStatus(c, name, look(name, "media_typo"))).toBeNull();
+    },
+  );
+
+  it("the gate follows a clip to its media, and reads every image of image_ask", async () => {
+    const c = ctx("app", CLIP_ON_PENDING, [READY]);
+    const state = { status: "generating" };
+    expect(await paidReadStatus(c, "video_ask", { clip_id: "c1", prompt: "x" })).toMatchObject(
+      state,
+    );
+    expect(await paidReadStatus(c, "image_ask", look("image_ask", READY, PENDING))).toMatchObject(
+      state,
+    );
   });
 });

@@ -1138,6 +1138,29 @@ describe("useChat loop deps + remaining actions", () => {
     expect(await lastDeps.settle("video_ask", { media_ref: "m", question: "?" })).toBeNull();
   });
 
+  it("a paid look at media still being generated is given its status to answer with, not a question", async () => {
+    vi.mocked(openToolHost).mockImplementationOnce(
+      (id: string) =>
+        ({
+          projectId: id,
+          ready: Promise.resolve(),
+          has: () => true,
+          run: vi.fn(async () => ({})),
+          store: () => ({
+            resolveMediaRef: async () => null,
+            pendingMedia: async () => ({ id: "media_gen1", status: "generating" }),
+          }),
+        }) as Any,
+    );
+    setDesktop("p1");
+    useChat.setState({ projectId: "p1" });
+    await useChat.getState().send("what is in it");
+    expect(await lastDeps.statusAnswer("video_ask", { media_ref: "media_gen1" })).toMatchObject({
+      status: "generating",
+      pending: true,
+    });
+  });
+
   // A chat saved before manage_project replaced the five project tools still holds calls by their names,
   // and a model may repeat one: it gets the sentence naming what to call instead, and nothing runs.
   it.each([
