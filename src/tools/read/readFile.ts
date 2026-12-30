@@ -15,6 +15,7 @@ import { stoppedAnswer } from "../../lib/stopped";
 import { kindOf } from "../../media/formats";
 import type { ClientToolContext } from "../context";
 import { isAbsolutePath, joinPath, MAX_HEAP_READ_BYTES, type ProjectStoreAccess } from "../store";
+import { mediaStatusReply } from "../refState";
 import { readChat } from "./chat";
 import { decodeText } from "./decodeText";
 import { documentPath, isDocumentRef } from "../../agent/documents";
@@ -393,7 +394,12 @@ export async function readFileTool(
     return isRefusal(read) ? fail(read.error) : reply("chat", "chat", "this chat", read);
   }
   const where = await locate(ctx.store, path);
-  if ("error" in where) return fail(where.error);
+  if ("error" in where) {
+    // Media still being generated, or whose generation failed, has no file yet: answer its state.
+    const state = await mediaStatusReply(ctx, path);
+    if (!state) return fail(where.error);
+    return state.note ? { ...state, note: `${state.note} ${MEDIA_REFUSAL}` } : state;
+  }
   if (ctx.signal?.aborted) return stoppedAnswer();
   let stat: { isDirectory: boolean; size: number } | null;
   try {

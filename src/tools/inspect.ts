@@ -14,7 +14,13 @@ import { clipAbs, isUnsafeAgentRef, joinPath } from "./store";
 import { probePath, shortHash } from "./media";
 import { encodeImageForGemini, encodeVideoForGemini } from "./geminiEncode";
 import type { ClientToolRegistry } from "./registry";
-import { mediaStatusReply, unresolvedReadReply, unresolvedRefMessage } from "./refState";
+import {
+  mediaStatusReply,
+  unresolvedReadReply,
+  unresolvedRefMessage,
+  type MediaStatusReply,
+  type RefReportContext,
+} from "./refState";
 import {
   askedNow,
   normLanguage,
@@ -75,6 +81,7 @@ import {
 } from "../timeline/render";
 import { onCanvasFrames, resolveRenderPlan, type SecondsRenderPlan } from "../timeline/renderPlan";
 import { validateTimeline } from "../timeline/validate";
+import { suppressClip } from "../timeline/visibility";
 import {
   fitDims,
   gridAss,
@@ -1155,20 +1162,45 @@ async function inspectTimeline(
   const planned = planTimelineLook(raw, args);
   if (!planned.ok) return planned.result;
   const { seconds, fps, total, nums, outOfRange } = planned;
-  look.plan(nums.length);
+  // A clip whose media is still being generated, or failed to, has no file to draw: the frames are drawn without
+  // it and say so (art-daddy/backlog#449).
+  const onTimeline = resolveRenderPlan(seconds);
+  const shownAt = nums.map((frame) => visibleClips(onTimeline, frame, fps));
+  const notReady = await notReadyClips(ctx, onTimeline);
+  const skip = new Set(
+    onTimeline.clips.filter((pc) => notReady.has(pc.srcClipId)).map((pc) => pc.clipRef),
+  );
+  // Left in the document's copy, disabled and with no media to resolve: the frames are still drawn over the whole
+  // timeline's length.
+  const drawn = skip.size
+    ? {
+        ...seconds,
+        tracks: (seconds.tracks ?? []).map((t) => ({
+          ...t,
+          clips: (t.clips ?? []).map((c) => {
+            if (!skip.has(c)) return c;
+            const unfiled: Clip = { ...c };
+            delete unfiled.media_ref;
+            suppressClip(unfiled);
+            return unfiled;
+          }),
+        })),
+      }
+    : seconds;
+  const toDraw = nums.filter((_, i) => hasPicture(shownAt[i], notReady));
+  look.plan(toDraw.length);
 
   // Resolve portable "library/<id>" sources to absolute paths, as the export does: ffmpeg can only
   // open a path.
-  const warnings = new Set(await resolveClipSources(ctx, seconds, { stillTiming: true }));
-  const renderPlan = resolveRenderPlan(seconds);
+  const warnings = new Set(await resolveClipSources(ctx, drawn, { stillTiming: true }));
   // Each file is named for the timeline STATE it shows (plus the size, overlay and look-switch mode it was
   // drawn with), never just its frame number: the conversation keeps re-sending the frames an earlier
   // round saw, so a later look at the same frame number must not overwrite one. No key (the
   // platform cannot size a file) gets a one-off name, and is rendered every time: a stale frame is
   // a wrong answer.
-  const key = await previewKey(ctx, seconds);
+  const key = await previewKey(ctx, drawn);
   const state = key ?? nextCallToken();
-  const canvas = canvasPx(seconds);
+  const canvas = canvasPx(drawn);
   const dims = fitDims(canvas.w, canvas.h, TIMELINE_FRAME_EDGE);
   // The look switch (lookLean.ts, both on as it ships): composite at the look's own size, and read a layer from its
   // preview copy. The renderer is the export's either way. Read once a look; its mode is in each frame's name, so a frame
@@ -1180,7 +1212,7 @@ async function inspectTimeline(
   // other look's, at most four timeline frames at once, and share the PC's decoder threads with them. Its report hears how
   // many other looks run beside it, as inspect_media's does.
   const pool = beginLook(
-    Math.min(FRAME_LANES, nums.length),
+    Math.min(FRAME_LANES, toDraw.length),
     (others) => look.together(others),
     "timeline",
   );
@@ -1224,7 +1256,7 @@ async function inspectTimeline(
     });
     // The sources this frame opens, then each one's shape (probed once a look): whether the GPU may decode it (a stream
     // shape this PC has proved identical, lookDecode.ts) and how far before the frame a seek into it must land.
-    const opened = buildRenderCommand(seconds, out, {}, windowOf());
+    const opened = buildRenderCommand(drawn, out, {}, windowOf());
     for (const w of opened.warnings) warnings.add(w);
     const shapes = new Map<string, SourceShape>();
     let heaviest: SourceFacts | undefined;
@@ -1234,7 +1266,7 @@ async function inspectTimeline(
       heaviest = heavierSource(heaviest, shape.facts);
     }
     const onGpu = [...shapes.values()].filter((shape) => shape.flags.length > 0);
-    const plan = buildRenderCommand(seconds, out, {}, windowOf(shapes, onGpu.length > 0));
+    const plan = buildRenderCommand(drawn, out, {}, windowOf(shapes, onGpu.length > 0));
     // Each run waits for a slot of the pool; how long it waited and ran is the frame's own account of its time.
     const times = { wait_ms: 0, run_ms: 0 };
     const pooled: ClientToolContext = {
@@ -1254,7 +1286,7 @@ async function inspectTimeline(
     if (!rendered && onGpu.length && !ctx.signal?.aborted) {
       // A GPU run that did not succeed is redone in software; the shapes are remembered as bad only when
       // software then worked (if it failed too, the file was the problem).
-      rr = await runRenderPlan(pooled, buildRenderCommand(seconds, out, {}, windowOf(shapes)));
+      rr = await runRenderPlan(pooled, buildRenderCommand(drawn, out, {}, windowOf(shapes)));
       rendered = rr.code === 0 && (await ctx.store.exists(out));
       how = "retried";
       if (rendered) for (const shape of onGpu) gpu.decoder.demote(shape.video);
@@ -1298,8 +1330,8 @@ async function inspectTimeline(
   look.framesBegin();
   try {
     await Promise.all(
-      Array.from({ length: Math.min(FRAME_LANES, nums.length) }, async () => {
-        for (let i = next++; i < nums.length; i = next++) shots[i] = await renderFrame(nums[i]);
+      Array.from({ length: Math.min(FRAME_LANES, toDraw.length) }, async () => {
+        for (let i = next++; i < toDraw.length; i = next++) shots[i] = await renderFrame(toDraw[i]);
       }),
     );
   } finally {
@@ -1309,30 +1341,44 @@ async function inspectTimeline(
   if (ctx.signal?.aborted) return stoppedAnswer();
 
   // Rebuilt in frame order: the lanes finish out of order, and the model reads these as a sequence.
+  const shotAt = new Map(shots.map((s) => [s.frame, s]));
+  const answered = reportNotReady(
+    nums.map((frame, i) => {
+      const error = shotAt.get(frame)?.error;
+      return {
+        frame,
+        time_s: round3(frame / fps),
+        ok: !error,
+        visible_clips: shownAt[i],
+        ...(error ? { error } : {}),
+      };
+    }),
+    notReady,
+  );
   const attachments: Attachment[] = [];
-  const frames = shots.map((s) => {
-    const time = s.frame / fps;
-    if (s.path)
-      attachments.push(imageAttachment(s.path, `timeline frame ${s.frame} (${time.toFixed(2)}s)`));
-    return {
-      frame: s.frame,
-      time_s: round3(time),
-      ok: !s.error,
-      visible_clips: visibleClips(renderPlan, s.frame, fps),
-      ...(s.error ? { error: s.error } : {}),
-    };
-  });
+  for (const f of answered.frames) {
+    const path = shotAt.get(f.frame)?.path;
+    if (!path) continue;
+    const without = f.not_drawn?.length
+      ? `, without ${f.not_drawn.length} clip(s) whose media is not ready`
+      : "";
+    attachments.push(
+      imageAttachment(path, `timeline frame ${f.frame} (${(f.frame / fps).toFixed(2)}s)${without}`),
+    );
+  }
   const failed = shots.filter((s) => s.error);
-  if (failed.length === shots.length) return { ok: false, error: failed[0].error, frames };
+  if (shots.length && failed.length === shots.length && !answered.status.not_drawn)
+    return { ok: false, error: failed[0].error, frames: answered.frames };
   return {
     ok: true,
+    ...answered.status,
     canvas: raw.canvas,
     duration_frames: total,
     frame_numbers: nums,
     ...(outOfRange.length ? { out_of_range: outOfRange } : {}),
     coordinate_grid: GRID_NOTE,
     frames_attached: attachments.length,
-    frames,
+    frames: answered.frames,
     ...(warnings.size ? { warnings: [...warnings] } : {}),
     _attachments: attachments,
   };
@@ -1353,6 +1399,72 @@ export function visibleClips(look: SecondsRenderPlan, frame: number, fps: number
     if (frame >= first && frame < end) out.push(pc.srcClipId);
   }
   return out.reverse();
+}
+
+/** What a read answers for `ref` when there is no file for it yet (being generated, or it failed to), or null. */
+async function notReadyStatus(
+  ctx: RefReportContext,
+  ref: string,
+): Promise<MediaStatusReply | null> {
+  return (await ctx.store.resolveRef(ref)) ? null : mediaStatusReply(ctx, ref);
+}
+
+/** The plan's picture clips whose media has no file yet, by clip id (art-daddy/backlog#449). Sound is not in a
+ *  picture. */
+export async function notReadyClips(
+  ctx: RefReportContext,
+  look: SecondsRenderPlan,
+): Promise<Map<string, MediaStatusReply>> {
+  const out = new Map<string, MediaStatusReply>();
+  const statuses = new Map<string, MediaStatusReply | null>();
+  for (const pc of look.clips) {
+    const ref = String(pc.clipRef.media_ref ?? "");
+    if (pc.kind === "audio" || !ref) continue;
+    let status = statuses.get(ref);
+    if (status === undefined) statuses.set(ref, (status = await notReadyStatus(ctx, ref)));
+    if (status) out.set(pc.srcClipId, status);
+  }
+  return out;
+}
+
+/** Whether a frame showing `ids` has a picture: a gap's black, or a clip with a file. */
+function hasPicture(ids: readonly string[], notReady: ReadonlyMap<string, unknown>): boolean {
+  return !ids.length || ids.some((id) => !notReady.has(id));
+}
+
+/** A look's frames over clips that are not ready: each frame names those it was drawn without (`picture: false` when
+ *  there was nothing else to draw), and the answer gives their status. The app's answer and the eval stand-ins' both
+ *  go through it. */
+export function reportNotReady<F extends { visible_clips: string[] }>(
+  frames: F[],
+  notReady: ReadonlyMap<string, MediaStatusReply>,
+): {
+  frames: (F & { not_drawn?: string[]; picture?: false })[];
+  status: { pending?: true; not_drawn?: Result[] };
+} {
+  const shown = new Set<string>();
+  const marked = frames.map((f) => {
+    const missing = f.visible_clips.filter((id) => notReady.has(id));
+    if (!missing.length) return f;
+    for (const id of missing) shown.add(id);
+    return {
+      ...f,
+      not_drawn: missing,
+      ...(hasPicture(f.visible_clips, notReady) ? {} : { picture: false as const }),
+    };
+  });
+  if (!shown.size) return { frames: marked, status: {} };
+  const clips = [...shown].map((id) => {
+    const { ok: _, ...status } = notReady.get(id)!;
+    return { clip_id: id, ...status };
+  });
+  return {
+    frames: marked,
+    status: {
+      ...(clips.some((c) => c.status === "generating") ? { pending: true as const } : {}),
+      not_drawn: clips,
+    },
+  };
 }
 
 /** Cache key for a rendered frame: the RESOLVED timeline plus the size of every media file it
@@ -1645,8 +1757,7 @@ const STAMPED = /^\d{2}:\d{2}:\d{2}\.\d{3} /;
 async function clipMediaStatus(ctx: ClientToolContext, clipId: string): Promise<Result | null> {
   const timeline = await loadTimeline(ctx.store).catch(() => null);
   const ref = String((timeline && findClipInTimeline(timeline, clipId)?.media_ref) ?? "");
-  if (!ref || (await ctx.store.resolveRef(ref))) return null;
-  return mediaStatusReply(ctx, ref);
+  return ref ? notReadyStatus(ctx, ref) : null;
 }
 
 export async function inspectColorTool(

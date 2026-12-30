@@ -33,10 +33,13 @@ import { playedSpan } from "../tools/speechSpans";
 import type { ClientToolContext } from "../tools/context";
 import { registerLibraryTools } from "../tools/library";
 import { ClientToolRegistry } from "../tools/registry";
+import { notReadyClips, reportNotReady } from "../tools/inspect";
 import { mediaStatusReply, unresolvedRefError } from "../tools/refState";
 import { joinPath, type LibraryClip, type ProjectStoreAccess } from "../tools/store";
+import { toSecondsView } from "../timeline/frames";
 import { clipSourceSpanSeconds, clipSpanToFrames } from "../timeline/helpers";
 import { exportDestination, unresolvedMediaBlockers } from "../timeline/render";
+import { resolveRenderPlan } from "../timeline/renderPlan";
 import {
   QUIET_SECONDS,
   longRunNoteForAssistant,
@@ -367,6 +370,17 @@ export function registerJobStubs(
       return status ?? studio.run(name, args ?? {});
     });
   }
+  registry.register("inspect_timeline", async (args) => {
+    const out = (await studio.run("inspect_timeline", args ?? {})) as Record<string, unknown>;
+    if (out.ok !== true) return out;
+    // As in the app, a clip with no file yet is not drawn, and the look gives its status.
+    const plan = resolveRenderPlan(toSecondsView(await env.timeline()));
+    const { frames, status } = reportNotReady(
+      out.frames as { visible_clips: string[] }[],
+      await notReadyClips(ctx, plan),
+    );
+    return { ...out, ...status, frames };
+  });
 
   // ── the library: generated media is a row of the REAL catalog, so the app's own library tool answers for it ─────
   // From the moment it is started (status:'generating' until it lands), by its id, as in the app (tools/library.ts):

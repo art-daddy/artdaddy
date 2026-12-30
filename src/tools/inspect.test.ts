@@ -25,7 +25,7 @@ import { _resetSeenBackgrounds } from "../media/seenPicture";
 import { __resetLookPool, LookPool, TIMELINE_LOOK_SLOTS } from "./lookPool";
 import type { LookReport } from "./lookReport";
 import { proxyRel } from "../preview/proxyPaths";
-import { registerLibraryClip } from "./import";
+import { failPendingClip, registerLibraryClip, registerPendingClip } from "./import";
 import { registerTestDocument, resetTestDocuments } from "../test/timelineKit";
 import { emptyTimeline } from "../timeline/model";
 import { makeStoryboard } from "./storyboard";
@@ -1423,6 +1423,90 @@ function longTimeline(frames: number): unknown {
 }
 
 describe("inspectTimelineTool", () => {
+  /** c1 (a file) under a pending still; then a video still generating, then a still whose generation failed. */
+  async function seedNotReady(fs: MockFs): Promise<void> {
+    const store = new ProjectStoreAccess(DIR, fs);
+    await registerPendingClip(store, {
+      id: "gen_v",
+      filename: "gen_v.mp4",
+      kind: "video",
+      duration_s: 2,
+    });
+    await registerPendingClip(store, { id: "gen_i", filename: "gen_i.png", kind: "image" });
+    await registerPendingClip(store, { id: "gen_f", filename: "gen_f.png", kind: "image" });
+    await failPendingClip(store, "gen_f", "the provider returned nothing");
+    const clip = (id: string, kind: string, media_ref: string, from: number, to: number) => ({
+      id,
+      kind,
+      media_ref,
+      source_in: 0,
+      source_out: to - from,
+      timeline_in: from,
+      timeline_out: to,
+      layout: { x: 0, y: 0, w: 200, h: 100 },
+    });
+    seedTimeline(fs, {
+      ...SEED_TIMELINE,
+      tracks: [
+        {
+          id: "v1",
+          kind: "video",
+          z: 0,
+          clips: [
+            SEED_TIMELINE.tracks[0].clips[0],
+            clip("v", "video", "gen_v", 60, 120),
+            clip("f", "image", "gen_f", 120, 150),
+          ],
+        },
+        { id: "v2", kind: "video", z: 1, clips: [clip("i", "image", "gen_i", 30, 60)] },
+      ],
+    });
+  }
+
+  it("draws a look without media still being generated or failed, and answers their status", async () => {
+    const fs = new MockFs();
+    await seedNotReady(fs);
+    const runner = frameRunner(fs);
+    const r = (await inspectTimelineTool(
+      { start_frame: 0, end_frame: 150, max_frames: 5 },
+      ctxWith(runner, fs),
+    )) as Any;
+    expect(r).toMatchObject({ ok: true, pending: true, frames_attached: 2 });
+    expect(r.error).toBeUndefined();
+    expect(r.frames).toEqual([
+      { frame: 15, time_s: 0.5, ok: true, visible_clips: ["c1"] },
+      { frame: 45, time_s: 1.5, ok: true, visible_clips: ["i", "c1"], not_drawn: ["i"] },
+      { frame: 75, time_s: 2.5, ok: true, visible_clips: ["v"], not_drawn: ["v"], picture: false },
+      { frame: 105, time_s: 3.5, ok: true, visible_clips: ["v"], not_drawn: ["v"], picture: false },
+      { frame: 135, time_s: 4.5, ok: true, visible_clips: ["f"], not_drawn: ["f"], picture: false },
+    ]);
+    expect(r.not_drawn).toEqual([
+      expect.objectContaining({ clip_id: "i", media_ref: "gen_i", status: "generating" }),
+      expect.objectContaining({ clip_id: "v", media_ref: "gen_v", status: "generating" }),
+      expect.objectContaining({
+        clip_id: "f",
+        status: "failed",
+        error: expect.stringMatching(/failed to generate/),
+      }),
+    ]);
+    expect(runner.calls.map((c) => c.frame).sort((a, b) => a - b)).toEqual([15, 45]);
+    expect(runner.calls.some((c) => c.args.some((a) => a.includes("gen_")))).toBe(false);
+    expect(r._attachments.map((a: Any) => a.caption)).toEqual([
+      "timeline frame 15 (0.50s)",
+      "timeline frame 45 (1.50s), without 1 clip(s) whose media is not ready",
+    ]);
+  });
+
+  it("answers a look at nothing but media still being generated without rendering", async () => {
+    const fs = new MockFs();
+    await seedNotReady(fs);
+    const runner = frameRunner(fs);
+    const r = (await inspectTimelineTool({ start_frame: 90 }, ctxWith(runner, fs))) as Any;
+    expect(r).toMatchObject({ ok: true, pending: true, frames_attached: 0 });
+    expect(r.not_drawn).toEqual([expect.objectContaining({ clip_id: "v" })]);
+    expect(runner.calls).toEqual([]);
+  });
+
   it("errors without a context", async () => {
     const r = (await inspectTimelineTool({}, null)) as Any;
     expect(r.ok).toBe(false);
