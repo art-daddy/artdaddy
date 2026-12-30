@@ -634,6 +634,17 @@ describe("MenuBar", () => {
     expect(authState.markLocked).toHaveBeenCalledOnce();
   });
 
+  // The menu stays mounted under the sign-in screen (KeptUnderSignIn), so its state outlives the sign-out.
+  it("offers Sign out again after signing back in", async () => {
+    authState.status = "unlocked";
+    renderBar("/p/test");
+    fireEvent.click(screen.getByRole("button", { name: /account/i }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Sign out" }));
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: /account/i }));
+    expect(screen.getByRole("menuitem", { name: "Sign out" })).toBeEnabled();
+  });
+
   it("File → Close Project closes then navigates home", async () => {
     renderBar("/p/test");
     fireEvent.click(screen.getByRole("button", { name: "File" }));
