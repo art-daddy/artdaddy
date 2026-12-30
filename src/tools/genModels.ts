@@ -49,10 +49,9 @@ export interface GenModel {
 
 /** The sizes of a GPT Image model's 4K tier, as the server asks for them (pricing_table.GPT2_SIZES). */
 const GPT_4K_NOTE = "4K is 3840x2160 or 2160x3840; a square is 2880x2880.";
-/** MAI makes one picture from reference pictures, at a shape and size of its own choosing (references_own_size). It has no field
- *  for what to leave out, and a thing named in a prompt can turn up in the picture. */
+/** MAI has no field for what to leave out, and a thing named in a prompt can turn up in the picture. */
 const MAI_NOTE =
-  "With reference pictures it makes one picture, at a shape and size of its own. Naming a thing to leave out can make it appear: say what should be there instead.";
+  "Naming a thing to leave out can make it appear: say what should be there instead.";
 /** Veo's reference pictures: what the model's reference mode is for. */
 const VEO_REFERENCES_OF = "one person, character or product";
 
@@ -555,6 +554,14 @@ export function modelInfo(m: GenModel, canvas?: CanvasShape | null): Record<stri
     // the first.
     info.default_resolution = m.resolutions[0];
   }
+  // From reference pictures such a model picks the size itself and a call that names one is refused (genCalls.ownSizeRefusal),
+  // so the sizes are listed per case: the person hears it before they are asked to choose.
+  if (m.references_own_size)
+    info.sizes_by_case = {
+      from_text: m.resolutions,
+      with_reference_images:
+        "the model picks the size and shape itself and makes one picture, never 2K or any size or shape asked for. Leave resolution, aspect_ratio and count out, and if the person asked for a size or shape, say this before you ask for their yes.",
+    };
   if (m.qualities?.length) info.qualities = m.qualities;
   if (m.default_quality) info.default_quality = m.default_quality;
   if (m.kind === "image") {
