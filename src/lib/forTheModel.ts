@@ -295,6 +295,8 @@ export const FOR_THE_MODEL: readonly string[] = [
   // tools/transcribe.ts
   "ask for the stretch you need (transcribeSpan)",
   "Call get_transcript again for them; their absence here is not silence.",
+  "Nothing will tell you when that media lands: call get_transcript again",
+  "You will be told when that media lands; call get_transcript again then.",
   // tools/transcriptWords.ts
   "Don't guess what is said.",
   "Tell the user, and ask again later, or ask for a shorter span if you need them sooner.",
