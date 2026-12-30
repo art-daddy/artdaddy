@@ -1,7 +1,7 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 
-import { lengthSeconds } from "./pictureLength";
+import { lengthArgs, lengthSeconds } from "./pictureLength";
 
 const reading = (format_name: string, duration: number, frames: number[]) =>
   JSON.stringify({
@@ -21,6 +21,13 @@ describe("lengthSeconds", () => {
         expect(lengthSeconds("a.avif", reading(format, s, [1, n]))).toBeCloseTo(s, 3);
       }),
     );
+  });
+
+  it("is 0 for an SVG, HEIC or HEIF whatever the probe says, without asking for their streams", () => {
+    for (const source of ["logo.svg", "IMG_0001.HEIC", "photo.heif"]) {
+      expect(lengthSeconds(source, "0.040000")).toBe(0);
+      expect(lengthArgs(source)).toContain("format=duration");
+    }
   });
 
   it("never throws on a junk reading and always gives a number", () => {

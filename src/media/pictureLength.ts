@@ -1,7 +1,15 @@
 // A source's own length, read with ffprobe. A single picture has none, though ffprobe can give it one: `image2` reads a
 // JPEG over about 2 KB as one frame of 0.04 s and a one-frame GIF lasts its one frame's delay, which put a 1-frame clip
 // on the timeline. An animation (GIF, APNG, animated WebP or AVIF) keeps the length ffprobe gives it.
-import { kindOf } from "./formats";
+import { extOf, HEIF_EXTS, kindOf } from "./formats";
+import { isSvgStill } from "./svgPicture";
+
+/** A still its name says is one picture: an SVG, a HEIC or a HEIF (an AVIF may animate). Its streams are never asked
+ *  for, as only the PNG made from it is read (media/stillPicture.ts). */
+function isOnePictureByName(source: string): boolean {
+  const ext = extOf(source);
+  return isSvgStill(source) || (ext !== "avif" && (HEIF_EXTS as readonly string[]).includes(ext));
+}
 
 /** ffmpeg's single-picture demuxers (`jpeg_pipe`, `png_pipe`, `webp_pipe`, ..., and `image2`). */
 export const SINGLE_PICTURE = /(^|,)(\w+_pipe|image2)(,|$)/;
@@ -23,7 +31,7 @@ export function isSinglePicture(
 
 /** The ffprobe arguments that read `source`'s length; an image is also asked what {@link isSinglePicture} needs. */
 export function lengthArgs(source: string): string[] {
-  const image = kindOf(source) === "image";
+  const image = kindOf(source) === "image" && !isOnePictureByName(source);
   const entries = image
     ? "format=format_name,duration:stream=codec_type,nb_frames"
     : "format=duration";
@@ -32,6 +40,7 @@ export function lengthArgs(source: string): string[] {
 
 /** The length in {@link lengthArgs}'s output, in seconds; 0 when there is none, as for a single picture. */
 export function lengthSeconds(source: string, stdout: string): number {
+  if (isOnePictureByName(source)) return 0;
   let seconds = NaN;
   if (kindOf(source) !== "image") seconds = parseFloat(stdout.trim());
   else {
