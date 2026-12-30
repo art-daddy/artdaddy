@@ -6,6 +6,7 @@
 import { callAiProxy, type AiClip } from "../api/ai";
 import type { ClientToolContext } from "./context";
 import { probePath, shortHash } from "./media";
+import { paidReadStatus } from "./paidReadStatus";
 import type { ClientToolRegistry } from "./registry";
 import { INTERNAL_DIR, joinPath } from "./store";
 import { parseStyleMarkdown, SECTION_DISPLAY_NAMES } from "./styleSchema";
@@ -153,6 +154,10 @@ async function extractStyle(
   ) {
     return { ok: false, error: `style '${styleName}' already exists; choose another name` };
   }
+  // A reference still being made, or whose generation failed, answers with its status: nothing is downloaded
+  // or paid for (art-daddy/backlog#449).
+  const notReady = await paidReadStatus(ctx, "extract_style", args);
+  if (notReady) return notReady;
 
   const media: Record<string, AiClip> = {};
   const videoKeys: string[] = [];

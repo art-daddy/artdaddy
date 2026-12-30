@@ -7,11 +7,13 @@ import { loadTimeline } from "../timeline/engine";
 import { findClip } from "../timeline/helpers";
 import { mediaStatusReply, type MediaStatusReply, type RefReportContext } from "./refState";
 
-/** The paid reads that name one file in `media_ref`; image_ask names several in `images`. */
+/** The paid reads that name one file in `media_ref`; image_ask names several in `images`, and extract_style
+ *  in `references`, which may also be links. */
 const ONE_MEDIA = new Set(["video_ask", "video_find_moment", "vision_describe", "find_content"]);
 
 /** The status the tool would answer without a vendor call, or null when it should be asked about as usual.
- *  The media is looked up as the tool looks it up, and only its first ref with no file is answered. */
+ *  The media is looked up as the tool looks it up, and only its first ref with no file is answered; for
+ *  extract_style, which needs every reference and takes links too, the first still being made or failed. */
 export async function paidReadStatus(
   ctx: RefReportContext,
   name: string,
@@ -22,6 +24,15 @@ export async function paidReadStatus(
     const found = findClip(await loadTimeline(ctx.store), clipId);
     const ref = String(found?.[1].media_ref ?? "").trim();
     return ref && !(await ctx.store.resolveRef(ref)) ? mediaStatusReply(ctx, ref) : null;
+  }
+  if (name === "extract_style" && Array.isArray(args.references)) {
+    for (const value of args.references) {
+      const ref = String(value ?? "");
+      if (await ctx.store.resolveMediaRef(ref)) continue;
+      const status = await mediaStatusReply(ctx, ref);
+      if (status) return status;
+    }
+    return null;
   }
   let refs: unknown[] = ONE_MEDIA.has(name) ? [args.media_ref] : [];
   if (name === "image_ask" && Array.isArray(args.images))

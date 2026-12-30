@@ -359,6 +359,16 @@ describe("every tool that takes a media_ref knows 'pending' from 'unknown'", () 
     },
   );
 
+  // Withdrawn and a write (it saves a style), so the walk above does not reach it; its references may be links.
+  it("extract_style: the gate answers a generating or failed reference, past a link, and leaves the rest to the card", async () => {
+    const c = ctx("app", undefined, [READY]);
+    const ask = (...references: string[]) => paidReadStatus(c, "extract_style", { references });
+    const link = "https://youtu.be/abc";
+    expect(await ask(link, PENDING)).toMatchObject({ status: "generating", note: APP_PENDING });
+    expect(await ask(READY, FAILED)).toMatchObject({ status: "failed" });
+    expect(await ask(link, READY, "media_typo")).toBeNull();
+  });
+
   it("the gate follows a clip to its media, and reads every image of image_ask", async () => {
     const c = ctx("app", CLIP_ON_PENDING, [READY]);
     const state = { status: "generating" };
