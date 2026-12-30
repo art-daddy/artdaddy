@@ -14,6 +14,8 @@ import {
   clearHasVideoCache,
   insertClipsTool,
 } from "./placement";
+import { setClipPropertiesTool } from "./props";
+import { validateTimeline } from "./validate";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
@@ -1001,6 +1003,72 @@ describe("placing media that is still being generated: the length it can have", 
     await nothingPlaced(store);
   });
 
+  // #1217: the agent cuts a shot it has just asked for ("its first four seconds") before the file lands. The request
+  // says how long a video is (a still is given 5 s), so a span within that is placed and one past it is refused.
+  it.each(["add_clips", "insert_clips"] as const)(
+    "%s: a source_span within the length asked for is placed on a generating video or still, one past it is refused",
+    async (door) => {
+      for (const [kind, within, past, named] of [
+        ["video", [2, 8], [6, 9], /was asked for 8 s.*0 to 8,/],
+        ["image", [1, 5], [0, 6], /is given 5 s until it lands.*0 to 5,/],
+      ] as const) {
+        const { runner, opened } = probing();
+        const { ctx, store } = await seededCtx(runner);
+        await catalog(store, [
+          { id: "media_gen_s", kind, ...(kind === "video" ? { duration_s: 8 } : {}) },
+        ]);
+        const place = async (source_span: readonly number[]): Promise<Any> =>
+          door === "add_clips"
+            ? addClipsTool(
+                { entries: [{ media_ref: "media_gen_s", timeline_in: 0, source_span }] },
+                ctx,
+              )
+            : insertClipsTool({ entries: [{ media_ref: "media_gen_s", source_span }], at: 0 }, ctx);
+        const refused = await place(past);
+        expect(refused.ok, kind).toBe(false);
+        expect(String(refused.error), kind).toMatch(named);
+        await nothingPlaced(store);
+        const r = await place(within);
+        expect(r.ok, `${kind}: ${r.error}`).toBe(true);
+        const c = await placed(store, "media_gen_s");
+        expect(c.timeline_out - c.timeline_in, kind).toBe((within[1] - within[0]) * FPS);
+        if (kind === "video")
+          expect([c.source_in, c.source_out]).toEqual([within[0] * FPS, within[1] * FPS]);
+        expect(placeholdersProbed(opened)).toEqual([]);
+      }
+    },
+  );
+
+  it("a clip cut from a generating video stays editable when the file lands shorter than asked", async () => {
+    let lasts = 0; // the finished file's seconds; 0 while it is still being made
+    const runner = makeRunner((p, a) => {
+      if (p !== "ffprobe") return { code: 0, stdout: "", stderr: "" };
+      if (!lasts) return { code: 1, stdout: "", stderr: "No such file or directory" };
+      return { code: 0, stdout: a.includes("format=duration") ? String(lasts) : "1", stderr: "" };
+    });
+    const { ctx, store } = await seededCtx(runner);
+    await catalog(store, [{ id: "media_gen_s", kind: "video", duration_s: 8 }]);
+    const r = (await addClipsTool(
+      { entries: [{ media_ref: "media_gen_s", timeline_in: 0, source_span: [0, 8] }] },
+      ctx,
+    )) as Any;
+    expect(r.ok, r.error).toBe(true);
+    lasts = 5;
+    await catalog(store, [
+      { id: "media_gen_s", kind: "video", duration_s: 8, status: undefined }, // ready
+    ]);
+    await store.writeText(joinPath(store.projectDir, "library", "media_gen_s.mp4"), "bytes");
+    const { id } = await placed(store, "media_gen_s");
+    const trimmed = (await setClipPropertiesTool(
+      { clip_ids: [id], properties: { source_in: 30 } },
+      ctx,
+    )) as Any;
+    expect(trimmed.ok, trimmed.error).toBe(true);
+    const c = await placed(store, "media_gen_s");
+    expect([c.source_in, c.source_out, c.timeline_out - c.timeline_in]).toEqual([30, 150, 120]);
+    expect(validateTimeline(await loadTimeline(store))).toEqual([]);
+  });
+
   // The 8: the model passed the right id and asked for loop or stretch, which is what generate_music
   // itself says to do ("rely on loop/stretch"). Both work from the source's real length, which does
   // not exist yet, so the answer is a wait, never an ffprobe error about a file that is not there.
@@ -1008,12 +1076,6 @@ describe("placing media that is still being generated: the length it can have", 
     ["loop", { loop: true, timeline_out: 120 }, /loop and stretch work from/, "audio"],
     ["stretch", { stretch: true, timeline_out: 120 }, /loop and stretch work from/, "audio"],
     ["source_span", { source_span: [0, 2] }, /source_span is cut from/, "audio"],
-    [
-      "source_span on a video of known length",
-      { source_span: [0, 2] },
-      /source_span is cut from/,
-      "video",
-    ],
   ] as const)(
     "%s on a generating clip is a wait, not an ffprobe error",
     async (_name, fields, need, kind) => {
@@ -1123,18 +1185,11 @@ describe("placing media that is still being generated: the length it can have", 
 
   // The insert door has the same three rules as add_clips, and the matrix below accepts either a
   // placement or a refusal, so only a test that names the rule can pin it. Each row names WHY the
-  // finished file is wanted (a refusal for some other reason would pass without it) and the last
-  // one is a video whose length IS known, which is placed the moment the guard goes.
+  // finished file is wanted (a refusal for some other reason would pass without it).
   it.each([
     ["loop", { loop: true, duration: 120 }, /loop and stretch work from/, "audio"],
     ["stretch", { stretch: true, duration: 120 }, /loop and stretch work from/, "audio"],
     ["source_span", { source_span: [0, 2] }, /source_span is cut from/, "audio"],
-    [
-      "source_span on a video of known length",
-      { source_span: [0, 2] },
-      /source_span is cut from/,
-      "video",
-    ],
   ] as const)(
     "insert_clips: %s on a generating clip is a wait, not a placement and not an ffprobe error",
     async (_name, fields, need, kind) => {

@@ -252,6 +252,17 @@ function refuseFrameUnitMixup(span: unknown, wantLen: number, fps: number): void
   );
 }
 
+/** insert_clips: a duration given beside a source_span. The span wins and a disagreeing duration is noted, never
+ *  rejected, unless the span's numbers are plainly that duration's frames. */
+function spanOverDuration(span: unknown, wantLen: number, fps: number): string | null {
+  refuseFrameUnitMixup(span, wantLen, fps);
+  const [rs, re] = span as [number, number];
+  const spanLen = Math.round((Number(re) - Number(rs)) * fps);
+  return Math.abs(spanLen - wantLen) > 1
+    ? `used source_span (~${spanLen} frames); ignored the duration you also set (${wantLen} frames) — they disagreed on the length.`
+    : null;
+}
+
 interface Placement {
   tin: number;
   tout: number;
@@ -365,6 +376,26 @@ function knownSeconds(row: PendingRow): number | null {
 const askedLengthNote = (ref: string, seconds: number, frames: number): string =>
   `'${ref}' is still being generated, so it was placed at the ${seconds} s it was asked for (${frames} frames).`;
 
+/** A source_span on media still being generated whose length the request says ({@link knownSeconds}): there is no file
+ *  to measure, so the span is held to that length and refused past it, never clamped. */
+function pendingSpanFrames(
+  span: unknown,
+  fps: number,
+  { row, ref }: PendingTarget,
+): { sIn: number; sOut: number; note?: string } {
+  const [sIn, sOut] = sourceSpanFrames(span, fps);
+  const seconds = knownSeconds(row) ?? 0;
+  if (sOut > Math.round(seconds * fps)) {
+    const length =
+      row.kind === "image" ? `is given ${seconds} s until it lands` : `was asked for ${seconds} s`;
+    throw new OpError(
+      `'${ref}' is still being generated and ${length}, so source_span ${JSON.stringify(span)} ends past it. ` +
+        `source_span is in SECONDS: pass a span within 0 to ${seconds}, or give a duration (in frames) instead.`,
+    );
+  }
+  return { sIn, sOut };
+}
+
 /** Resolve an add_clips entry's length: ONE of source_span (seconds) or
  *  timeline_out/duration (frames); loop/stretch (audio) fill a longer span.
  *  Fence + report: the model often sets more than one — keep the canonical one
@@ -428,7 +459,9 @@ async function resolvePlace(
     return { tin, tout: toutOf(), sIn: 0, sOut, loop, stretch, note: noteOf() };
   }
   if (spanValid) {
-    if (pending) throw await pendingRefusal(ctx, pending, NEEDS_REAL_SPAN, PLACE_NOW_ADD);
+    // Only the finished file can say how long media of unknown length (audio) is.
+    if (pending && knownSeconds(pending.row) === null)
+      throw await pendingRefusal(ctx, pending, NEEDS_REAL_SPAN, PLACE_NOW_ADD);
     // Class-A cross-check: source_span and timeline_out/duration both set the length.
     // source_span (a real slice of the asset) WINS; if the length the model also set
     // disagrees, coerce to the span and say so (LOUD note) rather than rejecting — a hard
@@ -452,7 +485,9 @@ async function resolvePlace(
         );
       }
     }
-    const spanned = await spanToFrames(ctx, span, fps, abs);
+    const spanned = pending
+      ? pendingSpanFrames(span, fps, pending)
+      : await spanToFrames(ctx, span, fps, abs);
     if (spanned.note) notes.push(spanned.note);
     const { sIn, sOut } = spanned;
     return {
@@ -697,23 +732,34 @@ async function resolveInsertEntry(
     const asksFill = Boolean(entry.loop) || Boolean(entry.stretch);
     if (asksFill && pendingIns.kind !== "audio")
       throw new OpError("loop/stretch apply to audio clips only");
-    // Loop, stretch and a source span all work from the media's real length, which a generating
-    // asset does not have: a wait, not a probe of a file that is not there.
+    // Loop and stretch work from the media's real length, which a generating asset does not have: a
+    // wait, not a probe of a file that is not there.
     if (asksFill) throw await pendingRefusal(ctx, target, NEEDS_REAL_FILL, PLACE_NOW_INSERT);
     const insSpan = entry.source_span;
-    if (
+    const insSpanValid =
       Array.isArray(insSpan) &&
       insSpan.length === 2 &&
       Number.isFinite(Number(insSpan[0])) &&
       Number.isFinite(Number(insSpan[1])) &&
       Number(insSpan[0]) >= 0 &&
-      Number(insSpan[1]) > Number(insSpan[0])
-    )
+      Number(insSpan[1]) > Number(insSpan[0]);
+    // Only the finished file can say how long media of unknown length (audio) is.
+    if (insSpanValid && knownSeconds(pendingIns) === null)
       throw await pendingRefusal(ctx, target, NEEDS_REAL_SPAN, PLACE_NOW_INSERT);
+    const insDur =
+      present(entry.duration) && toFrames(entry.duration, fps) > 0
+        ? toFrames(entry.duration, fps)
+        : null;
     let dur: number;
+    let sIn: number | null = null;
+    let sOut: number | null = null;
     let note: string | undefined;
-    if (present(entry.duration) && toFrames(entry.duration, fps) > 0) {
-      dur = toFrames(entry.duration, fps);
+    if (insSpanValid) {
+      if (insDur !== null) note = spanOverDuration(insSpan, insDur, fps) ?? undefined;
+      ({ sIn, sOut } = pendingSpanFrames(insSpan, fps, target));
+      dur = sOut - sIn;
+    } else if (insDur !== null) {
+      dur = insDur;
     } else {
       // No length given and no file to ask: the request's own length, or a wait.
       const seconds = knownSeconds(pendingIns);
@@ -725,8 +771,8 @@ async function resolveInsertEntry(
       source: pendingIns.id,
       kind: pendingIns.kind,
       dur,
-      sIn: null,
-      sOut: null,
+      sIn,
+      sOut,
       // Optimistic for the same reason as resolveAddEntry, and safe for the same reason.
       hasAudio: pendingIns.kind === "video",
       withAudio: entry.with_audio === false ? false : undefined,
@@ -767,15 +813,8 @@ async function resolveInsertEntry(
     // Class-A cross-check: source_span and duration both set the length. source_span WINS;
     // a disagreeing duration is coerced away with a LOUD note (never rejected).
     if (durValid) {
-      const [rs, re] = span as [number, number];
-      const spanLen = Math.round((Number(re) - Number(rs)) * fps);
-      const wantLen = toFrames(entry.duration, fps);
-      refuseFrameUnitMixup(span, wantLen, fps);
-      if (Math.abs(spanLen - wantLen) > 1) {
-        notes.push(
-          `used source_span (~${spanLen} frames); ignored the duration you also set (${wantLen} frames) — they disagreed on the length.`,
-        );
-      }
+      const note = spanOverDuration(span, toFrames(entry.duration, fps), fps);
+      if (note) notes.push(note);
     }
     // loop/stretch are fill MODES, not a length value — precedence + note (source_span wins).
     if (loop || stretch) {

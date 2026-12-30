@@ -198,14 +198,27 @@ describe("a realistic wrong run fails, on the check that names its mistake", () 
       /runs 240 frames, not four seconds/,
     );
   });
-  // The smoke of 29 Nov: the agent cut the first four seconds off a shot that was still being made.
-  it("cuts the still-generating shot with a source span: the app refuses it", async () => {
-    await failsWith(
+  // The smoke of 29 Nov: the agent cut the first four seconds off a shot that was still being made. The app takes a
+  // source_span within the length asked for (#1217), so that is a correct run too; one past it is still refused.
+  it("cuts the still-generating shot with a source span within its length: the run passes", async () => {
+    const result = await drive(
       "async_generated_video_first_four_seconds",
       edit(
         "async_generated_video_first_four_seconds",
         5,
         place({ media_ref: VID(), timeline_in: 300, source_span: [0, 4] }),
+      ),
+    );
+    expect(why(result)).toEqual([]);
+    expect(result.passed).toBe(true);
+  });
+  it("cuts the still-generating shot with a source span past its length: the app refuses it", async () => {
+    await failsWith(
+      "async_generated_video_first_four_seconds",
+      edit(
+        "async_generated_video_first_four_seconds",
+        5,
+        place({ media_ref: VID(), timeline_in: 300, source_span: [6, 10] }),
       ),
       /tool call\(s\) errored/,
     );

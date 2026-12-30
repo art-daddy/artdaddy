@@ -149,11 +149,12 @@ export async function unresolvedRefMessage(
 }
 
 /** What a placement needs to say about media that is still being made when the entry asks for
- *  something only the finished file can answer: a length nothing gave it, or a loop, a stretch or a
- *  source span, which all work from the source's real length. It used to say "give a length" or, for
- *  loop and stretch, probe the placeholder's file and report ffprobe's "No such file or directory"
- *  (8 of 20 failed calls in a month). The same promise as {@link unresolvedRef}: the in-app agent is
- *  told when the media lands; an outside caller is not, so it gets the time and a typed status.
+ *  something only the finished file can answer: a length nothing gave it, or a loop or a stretch,
+ *  which work from the source's real length, or a source span on media whose length the request
+ *  never said (audio). It used to say "give a length" or, for loop and stretch, probe the
+ *  placeholder's file and report ffprobe's "No such file or directory" (8 of 20 failed calls in a
+ *  month). The same promise as {@link unresolvedRef}: the in-app agent is told when the media lands;
+ *  an outside caller is not, so it gets the time and a typed status.
  *
  *  `need` says why the finished file is wanted; `placeNow` says what to give instead to place it
  *  without waiting. A length given that way is kept as it is: it is never refitted when the media
