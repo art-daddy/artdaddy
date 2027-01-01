@@ -5,8 +5,8 @@
 import fc from "fast-check";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { __setCanvasChangeConfirmationForTests } from "../lib/confirm";
 import { __resetExportFlags, __setExportFlag } from "../api/exportFlags";
+import { __setCanvasChangeConfirmationForTests } from "../store/canvasQuestionHost";
 import { useProjectNotice } from "../store/projectNotice";
 import { makeEditorCommands } from "../store/editorCommands";
 import {
@@ -1052,19 +1052,17 @@ describe("the person's editor commands", () => {
       expect(await savedCanvas(fs)).toEqual({ width: 1920, height: 1080, fps: 30 });
     });
 
-    it("'Keep Current' changes nothing, places the pictures, leaves the project Auto, and the next empty-timeline drop asks again", async () => {
-      const asked = answeringTitled(false);
+    // REPLACED by art-daddy/backlog#1231 (owner, 1 Jan 2027): it used to end "and the next empty-timeline drop asks again".
+    it("'Keep Current' changes nothing and leaves the project Auto, and the next empty-timeline drop asks nothing more", async () => {
+      const asked: string[] = [];
       const { store, ctx } = await project({ auto: true });
-      const refs = LAND;
-      await prepareCanvas(ctx(), refs, async (m, d) => {
-        asked.push({ message: m, title: d.subject ?? "clip" });
+      const keep = async (message: string) => {
+        asked.push(message);
         return false;
-      });
-      await prepareCanvas(ctx(), refs, async (m, d) => {
-        asked.push({ message: m, title: d.subject ?? "clip" });
-        return false;
-      });
-      expect(asked).toHaveLength(2); // nothing was placed in between: the timeline is still empty
+      };
+      await prepareCanvas(ctx(), LAND, keep);
+      await prepareCanvas(ctx(), LAND, keep);
+      expect(asked).toHaveLength(1); // nothing was placed in between: the timeline is still empty
       expect(await canvasOf(store)).toEqual({ width: 1080, height: 1920, fps: 30 });
       expect((await loadTimeline(store)).canvas_auto).toBe(true);
     });
@@ -1322,20 +1320,22 @@ describe("the person's editor commands", () => {
     });
 
     it("what was measured is not remembered: a picture replaced at the same path is measured again, and a probe that failed once is tried again", async () => {
-      const { ctx } = await project({ auto: true });
       const asked: string[] = [];
       const keep = async (message: string) => {
         asked.push(message);
         return false;
       };
+      // A new project each time: one that was asked is not asked again, and so measures nothing.
+      const drop = async () =>
+        prepareCanvas((await project({ auto: true })).ctx(), ["swap1.jpg", "swap2.jpg"], keep);
       CLIPS["swap1.jpg"] = { kind: "image", w: 1920, h: 1080 };
       CLIPS["swap2.jpg"] = { kind: "image", unreadable: true };
       try {
-        await prepareCanvas(ctx(), ["swap1.jpg", "swap2.jpg"], keep);
+        await drop();
         expect(asked.at(-1)).toMatch(/^Most of the pictures you are adding are landscape,/);
         CLIPS["swap1.jpg"] = { kind: "image", w: 1000, h: 1000 }; // the file at that path is another picture now
         CLIPS["swap2.jpg"] = { kind: "image", w: 1000, h: 1000 }; // and the other one reads this time
-        await prepareCanvas(ctx(), ["swap1.jpg", "swap2.jpg"], keep);
+        await drop();
         expect(asked).toHaveLength(2);
         expect(asked.at(-1)).toMatch(/^The pictures you are adding are square,/);
       } finally {

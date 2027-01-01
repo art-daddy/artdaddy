@@ -7,6 +7,7 @@
 // which holds when ARTDADDY_DATA_DIR / ARTDADDY_PROJECTS_DIR are not overridden).
 import { emptyTimeline } from "../timeline/model";
 import { newProjectCanvas } from "../timeline/canvas";
+import { askedRound, markAsked } from "../timeline/canvasQuestion";
 import { setCanvasTool } from "../timeline/ops";
 import { loadTimeline } from "../timeline/engine";
 import { BRAND, IDENTITY } from "../brand";
@@ -980,6 +981,42 @@ export async function setProjectSettingsTool(
     };
   }
   return applied;
+}
+
+/** The open project's project.json as it is saved, or null when it cannot be read. A look and nothing more: the readers that
+ *  recover a damaged file move it aside. */
+async function projectAsSaved(ctx: ClientToolContext): Promise<Result | null> {
+  try {
+    const saved: unknown = JSON.parse(
+      await ctx.store.readText(joinPath(ctx.store.projectDir, INTERNAL_DIR, "project.json")),
+    );
+    return typeof saved === "object" && saved !== null && !Array.isArray(saved)
+      ? (saved as Result)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The answers given since each project was opened, by its store: what the app goes by when one could not be saved. */
+const answeredHere = new WeakMap<object, number>();
+
+/** The round in which the open project's question about its shape was answered (timeline/canvasQuestion.ts), or null. */
+export async function canvasAskedRound(ctx: ClientToolContext): Promise<number | null> {
+  return answeredHere.get(ctx.store) ?? askedRound(await projectAsSaved(ctx));
+}
+
+/** Keep with the open project that its question about its shape was answered, in `round`. It is in project.json, so it goes where the
+ *  project goes, and Undo, which is about the timeline, does not take it back. */
+export async function saveCanvasAsked(ctx: ClientToolContext, round: number): Promise<void> {
+  answeredHere.set(ctx.store, round);
+  // A project.json that cannot be read is left as it is: written over, the project would lose its name and its id for a question.
+  if (!(await projectAsSaved(ctx))) return;
+  const registry = await regOf(ctx);
+  await registry.updateProject(await currentPid(ctx), (fresh) => {
+    if (Object.keys(fresh).length === 0) throw new Error("project.json could not be read");
+    return markAsked(fresh, round);
+  });
 }
 
 export async function renameProjectTool(

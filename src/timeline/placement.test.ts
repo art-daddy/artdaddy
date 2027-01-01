@@ -3,7 +3,7 @@ import path from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-import { __setCanvasChangeConfirmationForTests } from "../lib/confirm";
+import { __setCanvasChangeConfirmationForTests } from "../store/canvasQuestionHost";
 import type { EditorState } from "../store/editor";
 import { makeEditorCommands } from "../store/editorCommands";
 import { libRef, nodeRunner } from "../tools/__e2e";

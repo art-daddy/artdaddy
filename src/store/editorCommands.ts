@@ -16,7 +16,9 @@ import {
 import { findClip } from "../timeline/helpers";
 import { lengthArgs, lengthSeconds } from "../media/pictureLength";
 import { prepareCanvas } from "../timeline/canvasAuto";
-import { confirmCanvasChange } from "../lib/confirm";
+import { openDocumentByDir } from "../project/openDocuments";
+import { confirmCanvasChange } from "./canvasQuestionHost";
+import { useCanvasSetting } from "./canvasSetting";
 import { canvasFps, frameAtSeconds } from "../timeline/frames";
 import { CLIP_GONE, deleteRefusal } from "./deleteRefusal";
 import { useProjectNotice } from "./projectNotice";
@@ -230,6 +232,34 @@ export function makeEditorCommands(
   /** Say `message` in the project's notice bar, while that project is still the open one. */
   const tell = (store: ProjectStoreAccess, message: string): void => {
     if (get().store === store) useProjectNotice.getState().notify(message);
+  };
+  /** Settle the project's shape and rate before anything a person places is counted in frames: the first video clip may change them,
+   *  and media that does not fit puts a question to the person, or is settled by their setting. The question is a job of the open
+   *  project, so closing the project takes it away. False when the project is no longer open: nothing is placed on it then. */
+  const settleCanvas = async (
+    ctx: ClientToolContext,
+    sources: readonly string[],
+  ): Promise<boolean> => {
+    // The timeline is on screen, and takes clips, a moment before its project counts as open: no document yet, or one still opening.
+    const doc = () => openDocumentByDir(ctx.store.projectDir);
+    const isOpen = (): boolean =>
+      get().store !== null && ["opening", "open"].includes(doc()?.phase() ?? "open");
+    const { told } = await prepareCanvas(
+      ctx,
+      sources,
+      async (message, difference) => {
+        const put = (signal?: AbortSignal) => confirmCanvasChange(message, difference, signal);
+        const jobs = doc()?.jobs;
+        if (!isOpen()) throw new Error("the project closed before it was asked");
+        const change = jobs ? await jobs.run({ kind: "canvas.question" }, put) : await put();
+        if (!isOpen()) throw new Error("the project closed while it was asked");
+        return change;
+      },
+      useCanvasSetting.getState().setting,
+    );
+    const open = isOpen();
+    if (told && open) useProjectNotice.getState().notifyPassing(told);
+    return open;
   };
   /** A hand delete that was refused says why in the project's notice bar, while that project is still the open one,
    *  instead of doing nothing on screen (art-daddy/backlog#748). True when it was refused. */
@@ -504,9 +534,7 @@ export function makeEditorCommands(
       const { store, timeline } = get();
       if (!store || !timeline) return;
       const runner = await getRunner();
-      // Before anything is counted in frames: the first video clip may change the frame rate, and a clip that
-      // does not fit a canvas somebody chose puts a question to the person.
-      await prepareCanvas({ store, runner }, [source], confirmCanvasChange);
+      if (!(await settleCanvas({ store, runner }, [source]))) return;
       const fps = canvasFps(await loadTimeline(store).catch(() => timeline));
       const abs = (await store.resolveRef(source)) ?? source;
       const dur = await probeDurationFrames(runner, abs, fps);
@@ -528,8 +556,7 @@ export function makeEditorCommands(
       if (!store || !timeline || !sources.length) return;
       const runner = await getRunner();
       const ctx = { store, runner };
-      // Before anything is counted in frames (see addClip).
-      await prepareCanvas(ctx, sources, confirmCanvasChange);
+      if (!(await settleCanvas(ctx, sources))) return;
       const fps = canvasFps(await loadTimeline(store).catch(() => timeline));
       const at = placedFrame(atFrame, timeline, fps);
       // Probe every file BEFORE taking the lease: `runGesture` holds it for the whole intent, and

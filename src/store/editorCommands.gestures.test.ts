@@ -12,10 +12,10 @@ import { _resetTimelineBus } from "../timeline/bus";
 import { findClip } from "../timeline/helpers";
 import type { Timeline } from "../timeline/model";
 import { clearDurationCache, clearHasAudioCache, clearHasVideoCache } from "../timeline/placement";
-import { __setCanvasChangeConfirmationForTests } from "../lib/confirm";
 import { registerTestDocument, resetTestDocuments } from "../test/timelineKit";
 import type { CommandRunner } from "../tools/command";
 import { type FsLike, ProjectStoreAccess } from "../tools/store";
+import { __setCanvasChangeConfirmationForTests } from "./canvasQuestionHost";
 import { setProjectStoreFactory, setRunnerFactory, useEditor } from "./editor";
 import { useProjectNotice } from "./projectNotice";
 

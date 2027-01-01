@@ -65,6 +65,7 @@ import { BRAND } from "../brand";
 import { useExportJob } from "../store/exportJob";
 import { __resetSpeechJobs, useSpeechJobs } from "../store/speechJobs";
 import { useMcpPanel } from "../store/mcpPanel";
+import { useProjectNotice } from "../store/projectNotice";
 import { unknownParams } from "../contract/params";
 import { plainFailure } from "../timeline/exportWords";
 import { __setExportFlag } from "../api/exportFlags";
@@ -1011,5 +1012,42 @@ describe("Get more credits beside the profile button", () => {
     await balance({ ...FREE, used: 1, remaining: 749 });
     expect(accountReads()).toBe(2);
     expect(screen.getByRole("button", OFFER)).toBeInTheDocument();
+  });
+});
+
+describe("what the app did by itself", () => {
+  const DID = "Project changed to 1920x1080 at 24 fps to match the clip.";
+  const AGAIN = "Project changed to 1080x1920 at 30 fps to match the clip.";
+  const say = (line: string) => act(() => useProjectNotice.getState().notifyPassing(line));
+  const wait = (ms: number) => act(() => vi.advanceTimersByTime(ms));
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => {
+    act(() => useProjectNotice.getState().clear());
+    vi.useRealTimers();
+  });
+
+  it("is said aloud and goes away by itself, and a second one has its whole time", () => {
+    renderBar();
+    say(DID);
+    expect(screen.getByRole("status")).toHaveTextContent(DID);
+    wait(3000);
+    say(AGAIN);
+    wait(3000);
+    expect(screen.getByRole("status")).toHaveTextContent(AGAIN);
+    wait(1000);
+    expect(screen.queryByRole("status")).toBeNull();
+  });
+
+  it("leaves a warning standing, and goes with the project", () => {
+    renderBar();
+    act(() => useProjectNotice.getState().notify("A warning."));
+    say(DID);
+    expect(screen.getByText(DID)).toBeInTheDocument();
+    wait(10_000);
+    expect(screen.queryByText(DID)).toBeNull();
+    expect(screen.getByText("A warning.")).toBeInTheDocument();
+    say(AGAIN);
+    act(() => useProjectNotice.getState().clear()); // what opening another project does
+    expect(screen.queryByText(AGAIN)).toBeNull();
   });
 });

@@ -57,6 +57,7 @@ const TIMELINE = {
 function harness(overrides: Record<string, unknown> = {}) {
   const state: Record<string, unknown> = {
     store: {
+      projectDir: "C:/proj",
       resolveRef: vi.fn(async (r: string) => `/abs/${r}`),
     },
     timeline: JSON.parse(JSON.stringify(TIMELINE)),

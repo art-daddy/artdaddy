@@ -1,8 +1,8 @@
 // The native boxes are the one place a question can open while the window is in the background with nothing of the
-// app's own on screen (a quit from the taskbar while an export runs, a clip dropped from Explorer that does not fit
-// the canvas). Each box the door can show is a wait on the person: the system is asked to call them first, before the
-// box opens (asked after, the box would hold the focus and the window would read as not in front), and the call is
-// taken back once the box has been answered, unless something else still waits on them.
+// app's own on screen (a quit from the taskbar while an export runs). Each box the door can show is a wait on the
+// person: the system is asked to call them first, before the box opens (asked after, the box would hold the focus and
+// the window would read as not in front), and the call is taken back once the box has been answered, unless something
+// else still waits on them.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // The test setup loads this door with the real platform and window. Start from a clean module registry, so the door
@@ -35,7 +35,6 @@ import * as door from "./confirm";
 const QUESTIONS: Record<string, unknown[]> = {
   confirmExport: ["Your PC has 1.9 GB of free memory and this export needs 3.2 GB.", true],
   confirmDestructive: ['Move "sweep_attention" to the trash?'],
-  confirmCanvasChange: ["This clip is 3840x2160 at 24 fps. Change the project to match?"],
   askForText: ["Rename project", "sweep_attention"],
   showMessage: ["That project is open: switch to another one first."],
 };
@@ -130,7 +129,7 @@ describe("the door to the system's own message boxes", () => {
     expect(await door.confirmExport("Heads-up", false)).toBe("continue");
     expect(await door.askForText("Rename project", "a")).toBe("sweep_renamed");
     dialog.confirm.mockResolvedValue(false);
-    expect(await door.confirmCanvasChange("Match?")).toBe(false);
+    expect(await door.confirmDestructive("Delete it?")).toBe(false);
   });
 
   it("tells the person through the dialog plugin's own box in the desktop app, and waits until it is closed", async () => {

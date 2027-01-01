@@ -6,16 +6,18 @@
 // (setCanvasTool), so a canvas somebody chose is never taken from them.
 //
 // Once the canvas is chosen, a clip placed on an EMPTY timeline that does not match it is not adopted:
-//   - the person is asked ("Keep Current" / "Change to Match") by whoever called, through `ask`;
+//   - the person is asked ("Keep Current" / "Change to Match") by whoever called, through `ask`, once per project
+//     and not at all while their setting answers for them (timeline/canvasQuestion.ts has that rule);
 //   - the agent gets a note in the tool result and is told to ask the person. It never changes the canvas.
 // A timeline that already has clips is never asked about and never changed.
 //
 // PICTURES first (UJ-087, owner's answer of 13 Nov, Q2 = B): a batch with no video in it, placed on the empty timeline
 // of an Auto project, does NOT take the canvas (a logo or a screenshot placed first must not set the shape by itself),
 // but it is no longer silent: the pictures' majority shape (16:9, 9:16 or 1:1, from up to 12 of them, as they are SEEN
-// upright) is compared with the canvas, and when they differ the person is asked the same question and the agent is told
-// the canvas is a default nobody chose. A tie, or pictures that already fit, ask and say nothing; a canvas somebody chose
-// is not asked about pictures (they adapt to it, as before). Disable-only server switch: `canvas_ask_stills`.
+// upright) is compared with the canvas, and when they differ the person is asked the same question, under the same rule,
+// and the agent is told the canvas is a default nobody chose. A tie, or pictures that already fit, ask and say nothing; a
+// canvas somebody chose is not asked about pictures (they adapt to it, as before). Disable-only server switch:
+// `canvas_ask_stills`.
 //
 // The agent adopts the SIZE only. It writes frame numbers it read from the canvas before it placed anything,
 // and a frame rate that changed under it would make every one of them wrong, so the frame rate is reported in a
@@ -25,9 +27,17 @@
 import { exportFlag } from "../api/exportFlags";
 import { stillPicture } from "../media/stillPicture";
 import type { ClientToolContext } from "../tools/context";
+import { withProjectLock } from "../tools/coordinator";
 import { probePath } from "../tools/media";
-import { isUnsafeAgentRef } from "../tools/store";
+import { isUnsafeAgentRef, joinPath } from "../tools/store";
 import { ASPECT, MAX_EDGE, MAX_FPS, MIN_EDGE, MIN_FPS } from "./canvas";
+import {
+  ASK_ME,
+  canvasStep,
+  stillCounts,
+  type CanvasSetting,
+  type CanvasStep,
+} from "./canvasQuestion";
 import { loadTimeline } from "./engine";
 import { placeableKind } from "./helpers";
 import type { Canvas, Timeline } from "./model";
@@ -265,6 +275,28 @@ async function firstVideo(
 export interface CanvasPrep {
   /** For the agent: what happened to the canvas, or why it was left alone. */
   note?: string;
+  /** For the person, whose setting changes a project without asking: what it was changed to. */
+  told?: string;
+}
+
+/** The person's question: it gets the words and answers true to change the project to match, false to keep it. It rejects when nobody
+ *  answered, because it could not be shown or its project closed: nothing is changed, and the project does not count as asked. */
+type AskPerson = (message: string, difference: CanvasDifference) => Promise<boolean>;
+
+/** One way to make the project fit what is placed on it, and the words for it. */
+interface CanvasOffer {
+  question: string;
+  difference: CanvasDifference;
+  args: { width: number; height: number; fps?: number };
+  /** Only while nobody has chosen the canvas. */
+  needsAuto: boolean;
+  /** What the project is made to match. */
+  match: "clip" | "picture" | "pictures";
+}
+
+/** What the person is told when their setting changed the project. */
+function changedLine({ difference: d, match }: CanvasOffer): string {
+  return `Project changed to ${d.width}x${d.height} at ${d.fps} fps to match the ${match}.`;
 }
 
 /** What `pictureShapes` found in a batch. */
@@ -336,12 +368,15 @@ async function picturesFirst(
   tl: Timeline,
   refs: readonly string[],
   agent: boolean,
-  ask?: (message: string, difference: CanvasDifference) => Promise<boolean>,
+  ask: AskPerson | undefined,
+  setting: CanvasSetting,
 ): Promise<CanvasPrep> {
   // A disable-only server switch: off is the app as it was, no question and no note.
   if (!exportFlag("canvas_ask_stills")) return {};
-  // The person is never told anything, only asked; with no way to ask (a direct call, the second pass of a drag that already asked) there is nothing to measure.
+  // With no way to reach the person (a direct call, the second pass of a drag that already asked) there is nothing to measure, and nothing either
+  // when the answer is already known.
   if (!agent && !ask) return {};
+  if (!agent && (await stepFor(ctx, setting, true, false)) === "leave") return {};
   const sample = await pictureShapes(ctx, refs);
   if (sample.videoPending) return {};
   const winner = majorityShape(sample.shapes);
@@ -356,66 +391,80 @@ async function picturesFirst(
         ? "all"
         : "most";
   if (agent) return { note: agentPicturesNote(tl.canvas, winner.shape, target, how) };
-  if (ask) {
-    const difference: CanvasDifference = {
+  return askThenApply(ctx, tl, ask, setting, {
+    question: picturesQuestion(tl.canvas, winner.shape, target, how),
+    difference: {
       width: target[0],
       height: target[1],
       fps: tl.canvas.fps,
       sizeDiffers: true,
       fpsDiffers: false,
       subject: "pictures",
-    };
-    await askThenApply(
-      ctx,
-      ask,
-      picturesQuestion(tl.canvas, winner.shape, target, how),
-      difference,
-      tl,
-      { width: target[0], height: target[1] }, // a picture has no frame rate: it stays
-      true,
-    );
-  }
-  return {};
+    },
+    args: { width: target[0], height: target[1] }, // a picture has no frame rate: it stays
+    needsAuto: true,
+    match: how === "one" ? "picture" : "pictures",
+  });
 }
 
-/** Put the person's question and, when they say "Change to Match", change the canvas if the project is still as it was when the clips were measured.
+/** What a person's placement does to the project (canvasQuestion.ts), from their setting and the project's own mark. */
+async function stepFor(
+  ctx: ClientToolContext,
+  setting: CanvasSetting,
+  auto: boolean,
+  video: boolean,
+): Promise<CanvasStep> {
+  const { canvasAskedRound } = await projectTools();
+  const asked = stillCounts(await canvasAskedRound(ctx), setting.since, Date.now());
+  return canvasStep({ choice: setting.choice, asked, auto, video });
+}
+
+/** Put the person's question, or go by the setting that answers it, and change the canvas on a yes if the project is still as it was when the clips were measured.
  *  The dialog is modal for the person but not for the agent, which can place clips, or change the canvas itself, while it is open (and while the pictures are being measured
  *  before it opens); applying an answer to a project that moved on would reshape clips the person never saw the question about. So the timeline is read again before the
  *  question and again after the answer: any clip now on it, a different canvas, or (`needsAuto`) a project that is no longer Auto, and nothing is asked or changed. The write is
  *  a separate step after the second read: a change that lands in the instant between them is not caught. */
 async function askThenApply(
   ctx: ClientToolContext,
-  ask: (message: string, difference: CanvasDifference) => Promise<boolean>,
-  message: string,
-  difference: CanvasDifference,
-  asked: Timeline,
-  args: { width: number; height: number; fps?: number },
-  needsAuto: boolean,
-): Promise<void> {
+  tl: Timeline,
+  ask: AskPerson | undefined,
+  setting: CanvasSetting,
+  offer: CanvasOffer,
+): Promise<CanvasPrep> {
   const unchanged = async (): Promise<boolean> => {
     const now = await loadTimeline(ctx.store);
     return (
       !hasClips(now) &&
-      (!needsAuto || now.canvas_auto === true) &&
-      now.canvas.width === asked.canvas.width &&
-      now.canvas.height === asked.canvas.height &&
-      now.canvas.fps === asked.canvas.fps
+      (!offer.needsAuto || now.canvas_auto === true) &&
+      now.canvas.width === tl.canvas.width &&
+      now.canvas.height === tl.canvas.height &&
+      now.canvas.fps === tl.canvas.fps
     );
   };
-  if (!(await unchanged())) return;
-  if (!(await ask(message, difference))) return;
-  if (!(await unchanged())) return;
-  await applyCanvas(ctx, args);
+  // One question at a time in a project: a clip that arrives while the box is up waits here for the answer, and then finds the project asked.
+  return withProjectLock(joinPath(ctx.store.projectDir, "canvas-question"), async () => {
+    const step = await stepFor(ctx, setting, tl.canvas_auto === true, !offer.difference.subject);
+    if (!ask || step === "leave" || !(await unchanged())) return {};
+    if (step === "change")
+      return (await applyCanvas(ctx, offer.args)) ? { told: changedLine(offer) } : {};
+    const change = await ask(offer.question, offer.difference);
+    // An answer that could not be carried out is not kept: the next clip asks again. One given after the project moved on is: it was asked.
+    if (change && (await unchanged()) && !(await applyCanvas(ctx, offer.args))) return {};
+    const { saveCanvasAsked } = await projectTools();
+    await saveCanvasAsked(ctx, setting.since);
+    return {};
+  });
 }
 
 /** Settle the canvas before clips are placed. Never throws. See the top of the file for the rules.
  *
- *  `ask` is the person's question: it gets the words and answers true to change the project to match. Without
- *  one the canvas is left as it is. */
+ *  `ask` is the person's question and `setting` what this computer answers in its place. Without `ask` nobody is reached, and a canvas
+ *  that does not fit is left as it is. */
 export async function prepareCanvas(
   ctx: ClientToolContext,
   refs: readonly string[],
-  ask?: (message: string, difference: CanvasDifference) => Promise<boolean>,
+  ask?: AskPerson,
+  setting: CanvasSetting = ASK_ME,
 ): Promise<CanvasPrep> {
   try {
     const agent = isAgentCall(ctx);
@@ -425,44 +474,44 @@ export async function prepareCanvas(
     const shape = await firstVideo(ctx, refs);
     // No video in the batch: on an Auto project the pictures' shape is asked about (the person) or reported (the agent), and the
     // canvas is never taken from them (UJ-087); anywhere else nothing happens, as before.
-    if (!shape) return auto ? await picturesFirst(ctx, tl, refs, agent, ask) : {};
+    if (!shape) return auto ? await picturesFirst(ctx, tl, refs, agent, ask, setting) : {};
     const d = canvasDifference(tl.canvas, shape);
     if (!d) {
       // Nothing to change, but the canvas now matches the first clip: the choice has been made.
       if (auto) await applyCanvas(ctx, { width: tl.canvas.width, height: tl.canvas.height });
       return {};
     }
-    if (auto) {
-      await applyCanvas(ctx, {
-        width: d.width,
-        height: d.height,
-        ...(agent ? {} : { fps: d.fps }),
-      });
-      return agent ? { note: agentAdoptedNote(tl.canvas, d) } : {};
+    // The agent goes by the project alone: the person's setting, and what they were asked, are not its business.
+    if (agent) {
+      if (!auto) return { note: agentMismatchNote(tl.canvas, d) };
+      await applyCanvas(ctx, { width: d.width, height: d.height });
+      return { note: agentAdoptedNote(tl.canvas, d) };
     }
-    if (agent) return { note: agentMismatchNote(tl.canvas, d) };
-    if (ask)
-      await askThenApply(
-        ctx,
-        ask,
-        mismatchQuestion(tl.canvas, d),
-        d,
-        tl,
-        { width: d.width, height: d.height, fps: d.fps },
-        false,
-      );
-    return {};
+    const args = { width: d.width, height: d.height, fps: d.fps };
+    const step = await stepFor(ctx, setting, auto, true);
+    if (step === "follow") await applyCanvas(ctx, args);
+    if (step === "follow" || step === "leave") return {};
+    return await askThenApply(ctx, tl, ask, setting, {
+      question: mismatchQuestion(tl.canvas, d),
+      difference: d,
+      args,
+      needsAuto: false,
+      match: "clip",
+    });
   } catch {
     return {};
   }
 }
 
-/** The one canvas tool, which also syncs the project's saved default. Loaded on use: it reaches the tools that
+/** The project tools: the one canvas tool, and the mark that the question was answered. Loaded on use: they reach the tools that
  *  place clips, so a static import would be a cycle. */
+const projectTools = () => import("../tools/project");
+
+/** The one canvas tool, which also syncs the project's saved default. True when the canvas was changed. */
 async function applyCanvas(
   ctx: ClientToolContext,
   args: { width: number; height: number; fps?: number },
-): Promise<void> {
-  const { setProjectSettingsTool } = await import("../tools/project");
-  await setProjectSettingsTool(args, ctx);
+): Promise<boolean> {
+  const { setProjectSettingsTool } = await projectTools();
+  return (await setProjectSettingsTool(args, ctx)).ok === true;
 }
