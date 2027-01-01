@@ -45,6 +45,10 @@ on:
         description: "Produce signed auto-update artifacts (needs the TAURI_SIGNING_PRIVATE_KEY secret)"
         type: boolean
         default: true
+      tester:
+        description: "Build the testers' app instead (ArtDaddy Test: names and a server of its own, never published, never an update). Turn enable_auto_update off with it"
+        type: boolean
+        default: false
       release_tag:
         description: "QA only: attach to this existing release instead of v<version> (a rehearsal on a throwaway draft)"
         type: string
@@ -66,6 +70,8 @@ jobs:
     runs-on: macos-15
     env:
       TRIPLE: aarch64-apple-darwin
+      # What the app's own files are called once it is installed (src-tauri/tauri.tester.conf.json has the testers' names).
+      APP_FILE_NAME: ${{ inputs.tester && 'artdaddy-test' || 'artdaddy' }}
       # .env is gitignored, and VITE_API_BASE_URL is FROZEN INTO THE BUNDLE at build time with a
       # fallback of http://127.0.0.1:8000. Without this the published dmg points every user at
       # their own machine and each AI feature is dead on arrival. Not a secret — it is the same
@@ -76,12 +82,27 @@ jobs:
       # looked like it described everyone.
       VITE_SENTRY_DSN: ${{ secrets.VITE_SENTRY_DSN }}
     steps:
+      - name: A testers' build is never published and never an update
+        if: inputs.tester && (inputs.publish || inputs.enable_auto_update)
+        run: |
+          echo "::error::tester cannot be combined with publish or enable_auto_update: turn both off"
+          exit 1
+
       - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4
         with:
           node-version: 20
           cache: npm
+
+      # The testers' app is built for a server of its own. The second step reads back what the first one set: the
+      # address above is the public one, and a build that kept it must stop here and not after an hour.
+      - name: Take the testers' addresses
+        if: inputs.tester
+        run: node scripts/ci/testerBuild.mjs env
+      - name: The testers' addresses must be in force
+        if: inputs.tester
+        run: node scripts/ci/testerBuild.mjs require
 
       - name: Toolchain versions
         run: |
@@ -254,6 +275,7 @@ jobs:
         run: npx vitest run --config vitest.smoke.config.ts --maxWorkers=2
 
       - name: Build the app
+        if: ${{ !inputs.tester }}
         env:
           # Free, and unrelated to Apple. Without it tauri emits no .app.tar.gz and there is
           # nothing for the updater to fetch, however well the dmg builds.
@@ -298,6 +320,18 @@ jobs:
           # mac updater artifact has ever existed.
           npx tauri build --bundles app,dmg \
             --config "{\"bundle\":{\"macOS\":{\"signingIdentity\":\"$IDENTITY\"}}}"
+
+      # The same app under the testers' names, signed ad hoc (as the release is while it has no Apple identity) and
+      # without the updater key: no installed app may take it for an update.
+      - name: Build the testers' app
+        if: inputs.tester
+        env:
+          # As for the release above.
+          NODE_OPTIONS: --max-old-space-size=4096
+        run: |
+          rm -rf dist
+          npx tauri build --bundles app,dmg --config src-tauri/tauri.tester.conf.json \
+            --config '{"bundle":{"macOS":{"signingIdentity":"-"}}}'
 
       # A green build is not evidence an update can be delivered: `createUpdaterArtifacts` is
       # already true in tauri.conf.json, and this job still produced nothing for months because
@@ -361,6 +395,12 @@ jobs:
           }
           echo "  sentry reporting baked in (project $dsn_id)"
 
+      # The public server's address is in every page, as a name other addresses are compared with, so finding it proves
+      # nothing. scripts/ci/testerBuild.mjs says how an address in use is told from that.
+      - name: The testers' page must use the testers' server
+        if: inputs.tester
+        run: node scripts/ci/testerBuild.mjs page dist/assets
+
       # "It built" is not evidence the app works: assert the bundle CONTAINS the sidecars and
       # the browser resources, because a missing one is silent until a user hits that feature.
       # Checked INSIDE THE MOUNTED DMG, not in target/: the dmg is what a user receives, and
@@ -377,10 +417,10 @@ jobs:
           ls -lh "$DMG"
           MNT="$(mktemp -d)"
           hdiutil attach "$DMG" -mountpoint "$MNT" -nobrowse -readonly -quiet
-          APP="$MNT/artdaddy.app"
+          APP="$MNT/${{ env.APP_FILE_NAME }}.app"
           FAIL=0
           if [ ! -d "$APP" ]; then
-            echo "::error::the dmg has no artdaddy.app in it"; ls -la "$MNT"; FAIL=1
+            echo "::error::the dmg has no ${{ env.APP_FILE_NAME }}.app in it"; ls -la "$MNT"; FAIL=1
           else
             # Read the names out of tauri.conf.json rather than repeating them here. The
             # hand-written list said `ffmpeg ffprobe yt-dlp whisper-cli` and went stale the
@@ -449,6 +489,7 @@ jobs:
           exit $FAIL
 
       - uses: actions/upload-artifact@v4
+        if: ${{ !inputs.tester }}
         # The archive is a convenience, not the deliverable — the comment on the publish step
         # below says so outright. Hard-failing here stopped BOTH the "Launch it" gate and the
         # actual Azure publish when the account's artifact storage quota filled up, and that
@@ -464,6 +505,17 @@ jobs:
             ${{ steps.updater.outputs.sig }}
           if-no-files-found: error
 
+      # To hand out, not to keep: an installer for testers is never a release.
+      - name: Keep the testers' installer for a day
+        if: inputs.tester
+        uses: actions/upload-artifact@v4
+        with:
+          name: artdaddy-test-macos-arm64
+          path: |
+            ${{ steps.verify.outputs.path }}
+          retention-days: 1
+          if-no-files-found: error
+
       # Everything above inspects the artifact. This is the first step that RUNS the app: it
       # installs from the dmg the way a user would, launches it, and requires it to still be
       # alive after a settle period — a Tauri app that cannot create its WKWebView dies within
@@ -477,20 +529,20 @@ jobs:
         run: |
           MNT="$(mktemp -d)"
           hdiutil attach "${{ steps.verify.outputs.path }}" -mountpoint "$MNT" -nobrowse -readonly -quiet
-          rm -rf /Applications/artdaddy.app
-          cp -R "$MNT/artdaddy.app" /Applications/
+          rm -rf /Applications/${{ env.APP_FILE_NAME }}.app
+          cp -R "$MNT/${{ env.APP_FILE_NAME }}.app" /Applications/
           hdiutil detach "$MNT" -quiet || true
           # Installed from a locally built image, so there is no quarantine flag to clear —
           # this does NOT prove a downloaded copy gets past Gatekeeper.
-          xattr -cr /Applications/artdaddy.app || true
+          xattr -cr /Applications/${{ env.APP_FILE_NAME }}.app || true
 
           # Ask the bundle for its executable name instead of assuming it matches productName:
           # the Cargo binary is `app`, and guessing produced a "no such file" that read exactly
           # like the app crashing on launch.
-          EXE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' /Applications/artdaddy.app/Contents/Info.plist)"
+          EXE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' /Applications/${{ env.APP_FILE_NAME }}.app/Contents/Info.plist)"
           echo "CFBundleExecutable: $EXE"
-          ls -la /Applications/artdaddy.app/Contents/MacOS/
-          BIN="/Applications/artdaddy.app/Contents/MacOS/$EXE"
+          ls -la /Applications/${{ env.APP_FILE_NAME }}.app/Contents/MacOS/
+          BIN="/Applications/${{ env.APP_FILE_NAME }}.app/Contents/MacOS/$EXE"
           test -x "$BIN" || { echo "::error::bundle executable $BIN is missing or not executable"; exit 1; }
 
           "$BIN" > /tmp/artdaddy.out 2>/tmp/artdaddy.err &

@@ -19,6 +19,10 @@ on:
         description: "Sign the AppImage for auto-update (requires the existing updater key secret)"
         type: boolean
         default: false
+      tester:
+        description: "Build the testers' app instead (ArtDaddy Test: names and a server of its own, never published, never an update). Turn enable_auto_update off with it"
+        type: boolean
+        default: false
       release_tag:
         description: "QA only: attach to this existing release instead of v<version> (a rehearsal on a throwaway draft)"
         type: string
@@ -51,6 +55,12 @@ jobs:
       VITE_API_BASE_URL: http://127.0.0.1:9
       VITE_SENTRY_DSN: ""
     steps:
+      - name: A testers' build is never published and never an update
+        if: inputs.tester && (inputs.publish || inputs.enable_auto_update)
+        run: |
+          echo "::error::tester cannot be combined with publish or enable_auto_update: turn both off"
+          exit 1
+
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
@@ -143,13 +153,30 @@ jobs:
       VITE_API_BASE_URL: https://api.artdaddy.app
       # See macos-release.yml: without this the build ships with error reporting off.
       VITE_SENTRY_DSN: ${{ secrets.VITE_SENTRY_DSN }}
+      # What the app's own files are called once it is installed (src-tauri/tauri.tester.conf.json has the testers' names).
+      APP_FILE_NAME: ${{ inputs.tester && 'artdaddy-test' || 'artdaddy' }}
     steps:
+      - name: A testers' build is never published and never an update
+        if: inputs.tester && (inputs.publish || inputs.enable_auto_update)
+        run: |
+          echo "::error::tester cannot be combined with publish or enable_auto_update: turn both off"
+          exit 1
+
       - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4
         with:
           node-version: 20
           cache: npm
+
+      # The testers' app is built for a server of its own. The second step reads back what the first one set: the
+      # address above is the public one, and a build that kept it must stop here and not after an hour.
+      - name: Take the testers' addresses
+        if: inputs.tester
+        run: node scripts/ci/testerBuild.mjs env
+      - name: The testers' addresses must be in force
+        if: inputs.tester
+        run: node scripts/ci/testerBuild.mjs require
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -268,6 +295,7 @@ jobs:
         run: npx vitest run --config vitest.smoke.config.ts --maxWorkers=2
 
       - name: Build AppImage and Debian package
+        if: ${{ !inputs.tester }}
         env:
           SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           SIGNING_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
@@ -291,6 +319,16 @@ jobs:
               --config '{"bundle":{"createUpdaterArtifacts":false}}'
           fi
 
+      # The same app under the testers' names, without the updater key: no installed app may take it for an update.
+      - name: Build the testers' AppImage and Debian package
+        if: inputs.tester
+        env:
+          # As for the release above.
+          NODE_OPTIONS: --max-old-space-size=4096
+        run: |
+          rm -rf dist
+          npx tauri build --bundles appimage,deb --config src-tauri/tauri.tester.conf.json
+
       # "The workflow sets the variable" is not evidence the bundle received it — mac shipped
       # with error reporting silently off for every release up to 0.13.1 and nothing failed.
       # dist/ is what tauri just embedded, so assert against that.
@@ -308,6 +346,12 @@ jobs:
             exit 1
           }
           echo "  api base + sentry baked in (project $dsn_id)"
+
+      # The public server's address is in every page, as a name other addresses are compared with, so finding it proves
+      # nothing. scripts/ci/testerBuild.mjs says how an address in use is told from that.
+      - name: The testers' page must use the testers' server
+        if: inputs.tester
+        run: node scripts/ci/testerBuild.mjs page dist/assets
 
       - name: Verify and launch what users receive
         id: artifact
@@ -393,7 +437,7 @@ jobs:
             exit 1
           }
           set +e
-          xvfb-run -a timeout 20s /usr/bin/artdaddy \
+          xvfb-run -a timeout 20s /usr/bin/${{ env.APP_FILE_NAME }} \
             >/tmp/artdaddy-deb.out 2>/tmp/artdaddy-deb.err
           STATUS=$?
           set -e
@@ -420,6 +464,7 @@ jobs:
           }
 
       - uses: actions/upload-artifact@v4
+        if: ${{ !inputs.tester }}
         continue-on-error: true
         with:
           name: artdaddy-linux-x86_64
@@ -428,6 +473,18 @@ jobs:
             ${{ steps.artifact.outputs.deb }}
             ${{ steps.artifact.outputs.appimage }}.sig
           if-no-files-found: warn
+
+      # To hand out, not to keep: an installer for testers is never a release.
+      - name: Keep the testers' installer for a day
+        if: inputs.tester
+        uses: actions/upload-artifact@v4
+        with:
+          name: artdaddy-test-linux-x86_64
+          path: |
+            ${{ steps.artifact.outputs.appimage }}
+            ${{ steps.artifact.outputs.deb }}
+          retention-days: 1
+          if-no-files-found: error
 
       # A draft release is the safe way to build one: nothing is public until it is published. So the
       # upload is verified on the release itself (size and SHA-256 as GitHub holds them), and the public
