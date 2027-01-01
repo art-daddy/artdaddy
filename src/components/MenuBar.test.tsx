@@ -615,6 +615,15 @@ describe("MenuBar", () => {
     expect(screen.getByText(/Now using https:\/\/staging\.example\.com/)).toBeInTheDocument();
   });
 
+  it("About has no Server box in the testers' app, which keeps to the server it was built for", () => {
+    vi.stubGlobal("__ARTDADDY_BUILD__", { production: false, tester: true });
+    renderBar();
+    fireEvent.click(screen.getByRole("button", { name: "Help" }));
+    fireEvent.click(screen.getByText(`About ${BRAND.displayName}`));
+    expect(screen.getByText(/Timeline contract/)).toBeInTheDocument();
+    expect(screen.queryByText("Server")).not.toBeInTheDocument();
+  });
+
   it("offers the profile and the way out from the account menu", () => {
     // Signing IN is no longer reachable from here: the app is gated, so a signed-out user
     // never sees the menu bar at all.

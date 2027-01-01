@@ -23,13 +23,14 @@ import {
   vscodeInstallUrl,
 } from "../mcp/install";
 import type { McpClient } from "../mcp/clientName";
+import { shellSaysTesterBuild } from "../platform/buildProfile";
 import {
   MCP_BIND_WAIT_MS,
-  MCP_PORT,
   McpStartCancelled,
   clearMcpLastError,
   mcpBindFailureReason,
   mcpLastError,
+  mcpPort,
   recordMcpError,
   setMcpEnabledPreference,
   startMcpServer,
@@ -69,7 +70,7 @@ type Client = {
   installer?: () => Promise<InstallOutcome>;
 };
 
-const CLIENTS: Client[] = [
+const ALL_CLIENTS: Client[] = [
   {
     label: "Cursor",
     client: "cursor",
@@ -126,6 +127,11 @@ ArtDaddy must be running for Claude to reach it.`,
     code: antigravityConfigJson(),
   },
 ];
+
+// The connector file for Claude Desktop is made for the shipped app's port, so from the testers' app it would reach that one.
+const CLIENTS = ALL_CLIENTS.filter(
+  (c) => !(shellSaysTesterBuild() && c.client === "claude_desktop"),
+);
 
 /** Copies one block, and counts it as a setup written for that program, so the panel can say later that it produced nothing. */
 function CopyButton({ text, client }: { text: string; client: McpClient }) {
@@ -349,7 +355,7 @@ export default function McpPanel() {
           </div>
           {running ? (
             <div className="text-[11px] text-neutral-500">
-              Running on <span className="font-mono">127.0.0.1:{MCP_PORT}</span>
+              Running on <span className="font-mono">127.0.0.1:{mcpPort()}</span>
             </div>
           ) : waiting ? (
             <div className="text-[11px] text-neutral-500">Starting…</div>
@@ -393,7 +399,7 @@ export default function McpPanel() {
         {running
           ? "Reachable only from this machine — it is not exposed to your network."
           : waiting
-            ? `If the app was just restarted, the old copy can take a few seconds to let go of port ${MCP_PORT}. This waits up to ${MCP_BIND_WAIT_MS / 1000} seconds.`
+            ? `If the app was just restarted, the old copy can take a few seconds to let go of port ${mcpPort()}. This waits up to ${MCP_BIND_WAIT_MS / 1000} seconds.`
             : "Turn this on before adding the server to an agent, or the connection will be refused."}
       </p>
       {!running && !waiting && error ? (

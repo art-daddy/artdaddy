@@ -633,10 +633,15 @@ fn update_exit_hook(
   }
 }
 
+/// The one place that asks the update feed. The testers' app never does (`build_profile::Profile::takes_updates`): to the
+/// page it is always up to date.
 #[cfg(desktop)]
 async fn available_update(app: &tauri::AppHandle) -> Result<Option<tauri_plugin_updater::Update>, String> {
   use tauri::Manager;
   use tauri_plugin_updater::UpdaterExt;
+  if !build_profile_of(app).takes_updates() {
+    return Ok(None);
+  }
   let health = app
     .try_state::<std::sync::Arc<runtime_health::RuntimeHealth>>()
     .map(|state| state.inner().clone());
@@ -1666,6 +1671,34 @@ mod tests {
         body.contains(".on_before_exit(update_exit_hook("),
         "available_update must pass update_exit_hook to the updater builder"
       );
+    }
+
+    /// The testers' app asks no update feed: an update from it would put the shipped app in its place. The updater is
+    /// built in one function of the whole desktop side, and that function leaves before building it in such a build.
+    #[test]
+    fn the_one_place_that_asks_the_update_feed_leaves_first_in_a_build_that_takes_no_updates() {
+      let builder = concat!(".updater", "_builder()");
+      let plain = concat!(".up", "dater()");
+      let sources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+      let mut asks = Vec::new();
+      let mut folders = vec![sources];
+      while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap() {
+          let path = entry.unwrap().path();
+          if path.is_dir() {
+            folders.push(path);
+          } else if path.extension().is_some_and(|e| e == "rs") {
+            let text = std::fs::read_to_string(&path).unwrap();
+            asks.extend((0..text.matches(builder).count() + text.matches(plain).count()).map(|_| path.clone()));
+          }
+        }
+      }
+      assert_eq!(asks.len(), 1, "the update feed is asked in {asks:?}");
+      let source = include_str!("lib.rs").replace("\r\n", "\n");
+      let body = source.split("async fn available_update(").nth(1).and_then(|rest| rest.split("\n}\n").next()).unwrap();
+      let leaves = body.find("if !build_profile_of(app).takes_updates() {\n    return Ok(None);");
+      let asks = body.find(builder).expect("available_update builds the updater");
+      assert!(leaves.is_some_and(|at| at < asks), "available_update asks the feed in a build that takes no updates");
     }
   }
 

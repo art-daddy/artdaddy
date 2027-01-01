@@ -36,6 +36,10 @@ export const BRAND = brand.brand;
  *    is made with them (src-tauri/tauri.dev.conf.json), so its installer never
  *    installs over, closes or takes the link of the installed app, and a dev
  *    build signs in through `devBuild.linkScheme` (art-daddy/backlog#465).
+ *  - `testerBuild` — the names of the testers' app: a release build made with
+ *    src-tauri/tauri.tester.conf.json and installed beside the shipped app. Its
+ *    installers, its data, its sign-in link and its entry in an agent's settings
+ *    are all found by these names.
  *  - `legacyProductNames` — every `productName` this app has been INSTALLED under.
  *    Windows NSIS keys its uninstall entry and install directory by product name,
  *    not by `bundleIdentifier`, so a rename installs a SECOND copy unless the

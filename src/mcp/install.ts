@@ -9,12 +9,15 @@
 // The two link formats differ in a way that is easy to get backwards:
 //   Cursor  — base64 of the INNER server object, with the name as a separate query param.
 //   VS Code — url-encoded JSON of the WHOLE entry, name included, after the scheme.
-import { BRAND } from "../brand";
+import { BRAND, IDENTITY } from "../brand";
 import { platform } from "../platform";
-import { MCP_PORT } from "./service";
+import { shellSaysTesterBuild } from "../platform/buildProfile";
+import { mcpPort } from "./service";
 
-const endpoint = (): string => `http://127.0.0.1:${MCP_PORT}/mcp`;
-const serverName = (): string => BRAND.mcpServerName;
+const endpoint = (): string => `http://127.0.0.1:${mcpPort()}/mcp`;
+/** The testers' app has a name of its own, so setting it up leaves the shipped app's entry where it is. */
+const serverName = (): string =>
+  shellSaysTesterBuild() ? IDENTITY.testerBuild.productName : BRAND.mcpServerName;
 /** A name or an address as a JSON string, so a value that needs escaping cannot break the file it is pasted into. */
 const quoted = (value: string): string => JSON.stringify(value);
 

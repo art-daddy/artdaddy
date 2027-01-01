@@ -83,6 +83,24 @@ describe("initSentry", () => {
     s.initSentry();
     expect((mockInit.mock.calls[0][0] as Any).release).toBe(__ARTDADDY_RELEASE__);
   });
+
+  it("files the testers' app's errors under an environment of their own, and nobody else's there", async () => {
+    vi.stubEnv("VITE_SENTRY_DSN", "https://k@example.com/1");
+    const filedUnder = async (shell: unknown, named: string) => {
+      mockInit.mockClear();
+      vi.stubGlobal("__ARTDADDY_BUILD__", shell);
+      vi.stubEnv("VITE_ARTDADDY_ENV", named);
+      (await fresh()).initSentry();
+      return (mockInit.mock.calls[0][0] as Any).environment;
+    };
+    // Whatever its build named: a variable left at the shipped app's value must not mix the two.
+    for (const named of ["", "alpha", "production", "tester"])
+      expect(await filedUnder({ production: false, tester: true }, named), named).toBe("tester");
+    for (const shell of [{ production: true }, { production: false }, undefined]) {
+      expect(await filedUnder(shell, ""), JSON.stringify(shell)).toBe("alpha");
+      expect(await filedUnder(shell, "beta"), JSON.stringify(shell)).toBe("beta");
+    }
+  });
 });
 
 describe("beforeSend", () => {

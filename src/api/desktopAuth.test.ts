@@ -239,6 +239,41 @@ describe("a test build signs in through its own route, never the installed app's
     expect(localStorage.getItem(SHIPPED_KEY)).toBe(saved);
   });
 
+  // The testers' app is a test build with a link and a saved attempt of its own, beside both of the others'.
+  it("the testers' app signs in on the page its build names and comes back by its own link only", async () => {
+    const TESTER_KEY = "artdaddy-test.desktop_auth_pending";
+    const TESTER_PAGE = "https://testers.example.com/";
+    const [saved, devs] = [theirs(), theirs()];
+    localStorage.setItem(SHIPPED_KEY, saved);
+    localStorage.setItem(DEV_KEY, devs);
+    vi.stubGlobal("__ARTDADDY_BUILD__", { production: false, tester: true });
+    vi.stubEnv("VITE_DEV_SIGN_IN_URL", TESTER_PAGE);
+    const { startDesktopSignIn, handleDeepLinkCallback, getAccessToken } = await importFresh();
+    expect(await startDesktopSignIn()).toEqual({ ok: true });
+    const opened = new URL(invoke.mock.calls[0][1].url);
+    expect(`${opened.origin}${opened.pathname}`).toBe(TESTER_PAGE);
+    const { verifier, state } = JSON.parse(localStorage.getItem(TESTER_KEY)!);
+    expect(opened.searchParams.get("state")).toBe(state);
+    // Another build's link completes nothing here, even with this attempt's own state.
+    for (const scheme of ["artdaddy", "artdaddy-dev"]) {
+      const stray = await handleDeepLinkCallback(`${scheme}://auth/callback?code=x&state=${state}`);
+      expect(stray.ok, scheme).toBe(false);
+    }
+    expect(fetchMock, "a code or a verifier went somewhere").not.toHaveBeenCalled();
+    const result = await handleDeepLinkCallback(
+      `artdaddy-test://auth/callback?code=tester-code&state=${state}`,
+    );
+    expect(result).toEqual({ ok: true });
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({
+      code: "tester-code",
+      code_verifier: verifier,
+    });
+    expect(getAccessToken()).toBe("at1");
+    expect(localStorage.getItem(TESTER_KEY), "a used attempt stays").toBeNull();
+    expect(localStorage.getItem(SHIPPED_KEY), "the installed app's attempt changed").toBe(saved);
+    expect(localStorage.getItem(DEV_KEY), "the dev build's attempt changed").toBe(devs);
+  });
+
   it.each([
     ["the shipped app", { production: true }],
     ["a shell that says nothing", undefined],

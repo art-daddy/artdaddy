@@ -15,6 +15,8 @@ pub const SHIPPED_PRODUCT_NAME: &str = "artdaddy";
 /// app's. The Windows installer closes every running process of that name before it installs.
 pub const SHIPPED_MAIN_BINARY: &str = "artdaddy";
 pub const SHIPPED_LINK_SCHEME: &str = "artdaddy";
+/// The testers' app's identifier (build_profile.rs; src-tauri/tauri.tester.conf.json).
+pub const TESTER_IDENTIFIER: &str = "com.artdaddy.tester";
 
 /// Tauri's merge of a config patch (tauri.<platform>.conf.json, then `--config`, which reaches cargo as TAURI_CONFIG):
 /// RFC 7396, objects merge key by key, null removes, anything else replaces.
@@ -98,13 +100,29 @@ pub fn product_name_mismatch(config: &Value, cargo_bin: &str) -> Option<String> 
   })
 }
 
+/// The testers' app is installed beside the shipped one, from a release build, so it carries none of the shipped app's
+/// names, or it is not compiled: with one of them its installer would install over the shipped app, close it or take its
+/// sign-in link.
+pub fn tester_with_shipped_names(config: &Value, cargo_bin: &str) -> Option<String> {
+  let id = config["identifier"].as_str()?;
+  let names = shipped_names(config, cargo_bin);
+  (same(id, TESTER_IDENTIFIER) && !names.is_empty()).then(|| {
+    format!(
+      "this build of the testers' app ({id:?}) would carry the shipped app's names ({}). Make it with the whole tester \
+       overlay: npx tauri build --config src-tauri/tauri.tester.conf.json",
+      names.join(", ")
+    )
+  })
+}
+
 /// Why a build must not be compiled, or None. In any profile, one whose product name is not the shipped app's under the
-/// shipped identifier ([`product_name_mismatch`]). And a debug build serving its own page with any of the shipped app's
-/// names: `profile` is cargo's PROFILE and `tauri_dev` is tauri's `dev` (DEP_TAURI_DEV), and `"debug"` with `"false"`
-/// is what only `tauri build --debug` makes. `tauri dev` and a plain `cargo build` load their page from the dev server
-/// and make no installer; a release build is the release.
+/// shipped identifier ([`product_name_mismatch`]), and the testers' app with any of the shipped app's names
+/// ([`tester_with_shipped_names`]). And a debug build serving its own page with any of the shipped app's names:
+/// `profile` is cargo's PROFILE and `tauri_dev` is tauri's `dev` (DEP_TAURI_DEV), and `"debug"` with `"false"` is what
+/// only `tauri build --debug` makes. `tauri dev` and a plain `cargo build` load their page from the dev server and make
+/// no installer; a release build is the release.
 pub fn refusal(profile: &str, tauri_dev: &str, config: &Value, cargo_bin: &str) -> Option<String> {
-  if let Some(why) = product_name_mismatch(config, cargo_bin) {
+  if let Some(why) = product_name_mismatch(config, cargo_bin).or_else(|| tester_with_shipped_names(config, cargo_bin)) {
     return Some(why);
   }
   if profile != "debug" || tauri_dev != "false" {
@@ -176,6 +194,47 @@ mod tests {
       assert_eq!(config["bundle"]["externalBin"], release["bundle"]["externalBin"], "{platform}");
       assert_eq!(config["bundle"]["resources"], release["bundle"]["resources"], "{platform}");
       assert_eq!(config["plugins"]["updater"], release["plugins"]["updater"], "{platform}");
+    }
+  }
+
+  #[test]
+  fn a_bundle_made_with_the_tester_overlay_carries_none_of_the_shipped_names_and_no_update_feed() {
+    for platform in PLATFORMS {
+      let config = bundled(platform, &[file("tauri.tester.conf.json")]);
+      assert_eq!(config["identifier"], TESTER_IDENTIFIER, "{platform}");
+      assert_eq!(shipped_names(&config, "artdaddy"), Vec::<String>::new(), "{platform}");
+      assert_eq!(config["bundle"]["createUpdaterArtifacts"], false, "{platform}: a tester bundle is never update-signed");
+      assert_eq!(config["plugins"]["updater"]["endpoints"], json!([]), "{platform}: it has a feed to ask");
+      for (profile, dev) in [("release", "false"), ("release", "true"), ("debug", "false"), ("debug", "true")] {
+        assert_eq!(refusal(profile, dev, &config, "artdaddy"), None, "{platform} {profile} {dev}");
+      }
+      // Everything else is the release's, the window's title aside.
+      let release = bundled(platform, &[]);
+      for kept in ["version", "build"] {
+        assert_eq!(config[kept], release[kept], "{platform}: the overlay changed {kept}");
+      }
+      let mut window = config["app"]["windows"][0].clone();
+      assert_eq!(window["title"], "ArtDaddy Test", "{platform}");
+      window["title"] = release["app"]["windows"][0]["title"].clone();
+      assert_eq!(json!([window]), release["app"]["windows"], "{platform}: the overlay changed the window");
+      assert_eq!(config["app"]["security"], release["app"]["security"], "{platform}");
+      for kept in ["externalBin", "resources", "targets", "icon"] {
+        assert_eq!(config["bundle"][kept], release["bundle"][kept], "{platform}: the overlay changed {kept}");
+      }
+    }
+  }
+
+  #[test]
+  fn the_testers_app_is_never_compiled_with_a_shipped_name() {
+    // Each of these installers would install over the shipped app, close it or take its sign-in link.
+    for (left_out, expected) in [("productName", "product name"), ("mainBinaryName", "main binary"), ("plugins", "artdaddy://")] {
+      let mut overlay = file("tauri.tester.conf.json");
+      overlay.as_object_mut().unwrap().remove(left_out).unwrap_or_else(|| panic!("the overlay has no {left_out}"));
+      for (profile, dev) in [("release", "false"), ("debug", "false"), ("debug", "true")] {
+        let why = refusal(profile, dev, &bundled("windows", &[overlay.clone()]), "artdaddy")
+          .unwrap_or_else(|| panic!("compiled without {left_out} ({profile}, tauri dev {dev})"));
+        assert!(why.contains(expected), "{left_out}: {why}");
+      }
     }
   }
 
