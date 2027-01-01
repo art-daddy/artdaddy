@@ -132,7 +132,8 @@ export function isMutationRejected(e: unknown): boolean {
 // ProjectStoreAccess captures the value live at its construction; a commit whose store's
 // captured generation is stale (the project was CLOSED — and a fresh session begun — since) is
 // abandoned at the write boundary. This is the mandatory, centralized "did the user leave?"
-// guard: it reaches every mutation, undo, and redo (they all commit through saveTimeline),
+// guard: it reaches every mutation, undo, and redo (each commits through the engine's
+// runTimelineCommit, which checks it before the edit and not only before the save),
 // never an opt-in each caller must remember. A checkpoint RESTORE does NOT end the session (it
 // stays the same editing session, a new branch), only a close/switch does — so a restore-queued
 // edit still commits (close != restore). Mirrors other NLEs' coordinator beginClosing/waitUntilIdle

@@ -26,7 +26,7 @@ import {
   reviveProjectDir,
 } from "./store";
 import { runProjectMutation, withProjectLock } from "./coordinator";
-import type { MutationOrigin } from "../project/MutationGate";
+import { ProjectClosingError, type MutationOrigin } from "../project/MutationGate";
 import { releaseCopiedWork } from "../project/copiedWork";
 import { openDocumentByDir } from "../project/openDocuments";
 import { isSafeProjectId } from "./dataRoot";
@@ -955,20 +955,14 @@ export async function setProjectSettingsTool(
   if (!(w > 0 && h > 0)) return applied;
 
   try {
-    await (
-      await regOf(ctx)
-    ).updateProject(
-      await currentPid(ctx),
-      (fresh) => ({
-        ...fresh,
-        settings: {
-          ...(fresh.settings as Result | undefined),
-          canvas: { width: w, height: h, fps: f },
-        },
-        modifiedAt: nowIso(),
-      }),
-      { origin: ctx.origin, signal: ctx.signal },
-    );
+    await updateOpenProject(ctx, (fresh) => ({
+      ...fresh,
+      settings: {
+        ...(fresh.settings as Result | undefined),
+        canvas: { width: w, height: h, fps: f },
+      },
+      modifiedAt: nowIso(),
+    }));
   } catch (e) {
     return {
       ...applied,
@@ -981,6 +975,23 @@ export async function setProjectSettingsTool(
     };
   }
   return applied;
+}
+
+/** Change the project.json of the project `ctx` is for, while that project is open: a change begun before it was closed is refused,
+ *  also when its folder is open again by now. */
+async function updateOpenProject(
+  ctx: ClientToolContext,
+  mutate: (pj: Result) => Result,
+): Promise<Result> {
+  const registry = await regOf(ctx);
+  return registry.updateProject(
+    await currentPid(ctx),
+    (fresh) => {
+      if (!ctx.store.sessionLive()) throw new ProjectClosingError("the project was closed");
+      return mutate(fresh);
+    },
+    { origin: ctx.origin, signal: ctx.signal },
+  );
 }
 
 /** The open project's project.json as it is saved, or null when it cannot be read. A look and nothing more: the readers that
@@ -1012,9 +1023,9 @@ export async function saveCanvasAsked(ctx: ClientToolContext, round: number): Pr
   answeredHere.set(ctx.store, round);
   // A project.json that cannot be read is left as it is: written over, the project would lose its name and its id for a question.
   if (!(await projectAsSaved(ctx))) return;
-  const registry = await regOf(ctx);
-  await registry.updateProject(await currentPid(ctx), (fresh) => {
-    if (Object.keys(fresh).length === 0) throw new Error("project.json could not be read");
+  await updateOpenProject(ctx, (fresh) => {
+    if (Object.keys(fresh).length === 0)
+      throw new Error("the project's own file could not be read");
     return markAsked(fresh, round);
   });
 }

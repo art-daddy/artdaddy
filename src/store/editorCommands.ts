@@ -241,14 +241,12 @@ export function makeEditorCommands(
     sources: readonly string[],
   ): Promise<boolean> => {
     const doc = openDocumentByDir(ctx.store.projectDir);
-    // Only an open project can put a question up: nothing would take the box away with any other.
-    if (!doc) {
-      await prepareCanvas(ctx, sources);
-      return true;
-    }
+    // Without an open project there is nobody to ask, and one that was closed takes no edit any more: the clip is refused as well.
+    if (!doc) return true;
     const settle = async (closed: AbortSignal): Promise<boolean> => {
+      const drop = { ...ctx, signal: closed };
       const { told } = await prepareCanvas(
-        ctx,
+        drop,
         sources,
         (message, difference) => confirmCanvasChange(message, difference, closed),
         useCanvasSetting.getState().setting,

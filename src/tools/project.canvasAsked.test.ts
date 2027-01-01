@@ -82,16 +82,32 @@ describe("that a project was asked", () => {
     expect(await canvasAskedRound(open())).toBe(7);
   });
 
-  it("is not lost to another change saved in the same moment, nor the other way round", async () => {
-    const { open, read } = computer();
-    const ctx = open();
-    await Promise.all([
-      saveCanvasAsked(ctx, 7),
-      renameProjectTool({ name: "Summer" }, ctx),
-      saveCanvasAsked(ctx, 8),
-    ]);
-    expect(await read()).toMatchObject({ name: "Summer", canvas_question: { round: 8 } });
-  });
+  it.each(["the answer", "the new name"])(
+    "is not lost to another change saved in the same moment, nor the other way round: %s first",
+    async (which) => {
+      const answer = (ctx: ClientToolContext) => saveCanvasAsked(ctx, 7);
+      const rename = (ctx: ClientToolContext) => renameProjectTool({ name: "Summer" }, ctx);
+      const [first, second] = which === "the answer" ? [answer, rename] : [rename, answer];
+      // The second one starts a step later each time, until the first is through before it starts: every way the two can overlap.
+      let together = true;
+      for (let steps = 0; together && steps < 1000; steps++) {
+        const { open, read } = computer();
+        const ctx = open();
+        let through = false;
+        const started = first(ctx).then(() => {
+          through = true;
+        });
+        for (let i = 0; i < steps; i++) await Promise.resolve();
+        together = !through;
+        await Promise.all([started, second(ctx)]);
+        expect(await read(), `started ${steps} steps later`).toMatchObject({
+          name: "Summer",
+          canvas_question: { round: 7 },
+        });
+      }
+      expect(together).toBe(false);
+    },
+  );
 
   it("goes with the project to another folder or another computer, in a copy or a packed project", async () => {
     const here = computer();

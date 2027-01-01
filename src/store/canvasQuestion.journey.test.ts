@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ProjectDisk } from "../test/projectDisk";
 import { makeRunner, registerTestDocument, resetTestDocuments } from "../test/timelineKit";
 import type { ClientToolContext } from "../tools/context";
+import { beginProjectClose } from "../tools/coordinator";
 import { ProjectStoreAccess } from "../tools/store";
 import { clearClipShapeCache } from "../timeline/canvasAuto";
 import type { CanvasChoice } from "../timeline/canvasQuestion";
@@ -29,7 +30,7 @@ import { makeEditorCommands } from "./editorCommands";
 import { useProjectNotice } from "./projectNotice";
 
 interface File {
-  kind: "video" | "image";
+  kind: "video" | "image" | "audio";
   w: number;
   h: number;
   fps: number;
@@ -43,13 +44,19 @@ const FILES: Record<string, File> = {
   "port.jpg": { kind: "image", w: 1080, h: 1920, fps: 25 },
   "square.jpg": { kind: "image", w: 1200, h: 1200, fps: 25 },
 };
-const fileOf = (path: string): File => FILES[path.split("/").pop() ?? ""];
+/** The one file here that no video lane takes. */
+const SONG: File = { kind: "audio", w: 0, h: 0, fps: 0 };
+const fileOf = (path: string): File | undefined => {
+  const name = path.split("/").pop() ?? "";
+  return name === "song.mp3" ? SONG : FILES[name];
+};
 
-/** ffprobe and ffmpeg, for those files. */
+/** ffprobe and ffmpeg, for those files. Any other file is not there. */
 const runner = makeRunner((program, args) => {
   const ok = (stdout: string) => ({ code: 0, stdout, stderr: "" });
   if (program !== "ffprobe") return ok("");
   const f = fileOf(args[args.length - 1]);
+  if (!f) return { code: 1, stdout: "", stderr: "No such file or directory" };
   const rate = `${f.fps}/1`;
   if (args.includes("-show_streams"))
     return ok(
@@ -83,6 +90,13 @@ interface Answer {
 }
 const KEEP: Answer = { change: false };
 const CHANGE: Answer = { change: true };
+
+/** A moment in a drop that takes time: a file is measured, or something is read from the project's folder. */
+type Moment = "the size" | "the length" | "timeline.json" | "project.json";
+const MEASURES: Partial<Record<Moment, (args: readonly string[]) => boolean>> = {
+  "the size": (args) => args.includes("-show_streams"),
+  "the length": (args) => args.some((a) => a.includes("format=duration")),
+};
 
 const DATA = "C:/data/ArtDaddy";
 
@@ -143,7 +157,10 @@ class Desk {
     say("timeline.json", {
       units: "frames",
       canvas,
-      tracks: [{ id: "v1", kind: "video", z: 1, clips: [] }],
+      tracks: [
+        { id: "v1", kind: "video", z: 1, clips: [] },
+        { id: "a1", kind: "audio", z: 0, clips: [] },
+      ],
       ...(how === "Auto" ? { canvas_auto: true } : {}),
     });
     await this.open(this.made.length - 1);
@@ -170,6 +187,7 @@ class Desk {
   async close(): Promise<void> {
     if (!this.doc) return;
     expect(await this.doc.close()).toEqual({ ok: true });
+    await beginProjectClose(this.dir());
     this.state.store = null;
     this.state.timeline = null;
     this.doc = null;
@@ -177,6 +195,44 @@ class Desk {
   }
   async reopen(): Promise<void> {
     await this.open(this.at);
+  }
+  /** The person leaves the project, it cannot be saved, and they choose to keep editing. */
+  async failToClose(): Promise<void> {
+    const doc = this.doc!;
+    vi.spyOn(doc.autosave, "flush").mockRejectedValueOnce(new Error("the disk is full"));
+    expect(await doc.close()).toEqual({ ok: false });
+    doc.cancelClose();
+  }
+
+  /** The app stands still the next time it comes to `moment`: `there` settles when it has, and `go` lets it go on. */
+  hold(moment: Moment): { there: Promise<void>; go: () => void } {
+    let arrive = (): void => {};
+    let go = (): void => {};
+    const there = new Promise<void>((resolve) => (arrive = resolve));
+    const gone = new Promise<void>((resolve) => (go = resolve));
+    let passed = false;
+    const stop = async (here: boolean): Promise<void> => {
+      if (!here || passed) return;
+      passed = true;
+      arrive();
+      await gone;
+    };
+    const measures = MEASURES[moment];
+    if (measures)
+      this.runner = {
+        run: async (program, args) => {
+          await stop(measures(args));
+          return runner.run(program, args);
+        },
+      };
+    else {
+      const read = this.disk.readTextFile.bind(this.disk);
+      this.disk.readTextFile = async (path) => {
+        await stop(path.endsWith(`/${moment}`));
+        return read(path);
+      };
+    }
+    return { there, go };
   }
 
   private async refresh(): Promise<void> {
@@ -271,6 +327,44 @@ class Desk {
 }
 
 const pick = (choice: CanvasChoice) => useCanvasSetting.getState().pick(choice);
+
+/** The two ways a person puts media on a lane of the open project. */
+const DOORS: Array<[string, (sources: string[], lane: string) => Promise<void>]> = [
+  ["dragged from the library", (sources, lane) => desk.person.addClip(sources[0], lane, 0)],
+  ["dropped as files", (sources, lane) => desk.person.addClips(sources, lane, 0)],
+];
+/** The open project, whole: its timeline, and its project.json as it is saved. */
+const projectNow = async () => ({
+  timeline: await loadTimeline(desk.store),
+  saved: await desk.savedText(),
+});
+/** The question, once it is up. */
+const questionUp = () =>
+  vi.waitFor(() => {
+    const { open } = useCanvasQuestion.getState();
+    expect(open).not.toBeNull();
+    return open!;
+  });
+
+/** `drop` comes to nothing: nobody is asked, the project is as it was, and the person is told nothing but `refusal`. */
+async function expectNothing(
+  label: string,
+  drop: () => Promise<unknown>,
+  refusal: unknown = null,
+): Promise<void> {
+  const before = await projectNow();
+  const asked: string[] = [];
+  const off = useCanvasQuestion.subscribe(({ open }) => open && asked.push(open.title));
+  const removeBox = mountCanvasQuestionBox();
+  await drop();
+  removeBox();
+  off();
+  const { message, passing } = useProjectNotice.getState();
+  expect
+    .soft({ asked, message, passing, ...(await projectNow()) }, label)
+    .toEqual({ asked: [], message: refusal, passing: null, ...before });
+  useProjectNotice.getState().clear();
+}
 
 let desk: Desk;
 function fresh(): Desk {
@@ -514,6 +608,88 @@ describe("a project that is not as it was when the question is answered", () => 
     desk.answersByItself = true;
     await desk.clear();
     expect(await desk.place("wide.mp4")).toEqual({ asked: 0, told: null, now: PORTRAIT });
+  });
+});
+
+describe("a project that was closed before a drop on it was finished", () => {
+  // What the drop was about to do, the project, the setting, what is dropped, the answer, and the moment the project is closed in:
+  // the first such moment of the drop, or the first one after the answer.
+  it.each<[string, "chosen" | "Auto", CanvasChoice, string, Answer | null, Moment]>([
+    ["change it, as the setting says", "chosen", "change", "wide.mp4", null, "the size"],
+    ["change it for a picture", "Auto", "change", "land.jpg", null, "the size"],
+    ["give it its first video's shape", "Auto", "ask", "wide.mp4", null, "the size"],
+    ["end Auto for a video that fits", "Auto", "ask", "tall.mp4", null, "the size"],
+    ["change it after a yes", "chosen", "ask", "wide.mp4", CHANGE, "timeline.json"],
+    ["save the shape a yes gave it", "chosen", "ask", "wide.mp4", CHANGE, "project.json"],
+    ["note that it was asked", "chosen", "ask", "wide.mp4", KEEP, "project.json"],
+  ])("does not %s when it is open again", async (_what, how, choice, source, answer, moment) => {
+    pick(choice);
+    await desk.create(PORTRAIT, how);
+    desk.answersByItself = false;
+    const removeBox = mountCanvasQuestionBox();
+    let held = answer ? null : desk.hold(moment);
+    const dropped = desk.person.addClips([source], "v1", 0);
+    if (answer) {
+      const { id } = await questionUp();
+      held = desk.hold(moment);
+      answerCanvasQuestion(id, answer.change, false);
+    }
+    await held!.there;
+    await desk.reopen();
+    await expectNothing("open again", async () => {
+      held!.go();
+      await dropped;
+    });
+    removeBox();
+  });
+
+  it.each(DOORS)("does not get the clip when it is open again: %s", async (_door, drop) => {
+    await desk.create(PORTRAIT);
+    await desk.place("tall.mp4");
+    const held = desk.hold("the length");
+    const dropped = drop(["uhd.mp4"], "v1");
+    await held.there;
+    await desk.reopen();
+    await expectNothing("open again", async () => {
+      held.go();
+      await dropped;
+    });
+  });
+
+  it.each<[string, "chosen" | "Auto", CanvasChoice]>([
+    ["does not change", "chosen", "change"],
+    ["does not take its first video's shape", "Auto", "ask"],
+  ])(
+    "%s either when it could not be saved and the person keeps editing it",
+    async (_what, how, choice) => {
+      pick(choice);
+      await desk.create(PORTRAIT, how);
+      const held = desk.hold("the size");
+      const dropped = desk.person.addClip("wide.mp4", "v1", 0);
+      await held.there;
+      await desk.failToClose();
+      await expectNothing("still open", async () => {
+        held.go();
+        await dropped;
+      });
+    },
+  );
+
+  it("and is not written to when it stays closed", async () => {
+    await desk.create(PORTRAIT);
+    desk.answersByItself = false;
+    const removeBox = mountCanvasQuestionBox();
+    const dropped = desk.person.addClip("wide.mp4", "v1", 0);
+    const { id } = await questionUp();
+    const held = desk.hold("project.json");
+    answerCanvasQuestion(id, false, false);
+    await held.there;
+    await desk.close();
+    const closed = await desk.savedText();
+    held.go();
+    await dropped;
+    removeBox();
+    expect(await desk.savedText()).toBe(closed);
   });
 });
 
