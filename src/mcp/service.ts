@@ -4,12 +4,17 @@
 // external agent can connect without the user first hunting for a setting. It binds to loopback
 // only, so "on by default" does not expose anything to the network.
 import { platform } from "../platform";
+import { shellSaysTesterBuild } from "../platform/buildProfile";
 import { reportMcpEvent } from "../api/appEvents";
 import { captureError } from "../observability/sentry";
 import { startMcpBridge } from "./bridge";
 import { useMcpConnections } from "./connections";
 
 export const MCP_PORT = 19787;
+/** The testers' app is open beside the shipped one, and a port has room for one of them. */
+const TESTER_MCP_PORT = 19789;
+/** The port this build's server is on. */
+export const mcpPort = (): number => (shellSaysTesterBuild() ? TESTER_MCP_PORT : MCP_PORT);
 /** How long a start keeps asking for the port while something else holds it. The usual holder is the copy of the app
  *  this one replaced (a relaunch, an update), which is still closing: waiting turns an error the person had to fix by
  *  hand into a start that simply works. A start never waits longer than this. */
@@ -51,12 +56,12 @@ async function core() {
 }
 
 export async function mcpStatus(): Promise<McpStatus> {
-  if (platform.name !== "tauri") return { running: false, port: MCP_PORT };
+  if (platform.name !== "tauri") return { running: false, port: mcpPort() };
   try {
     const invoke = await core();
     return await invoke<McpStatus>("mcp_status");
   } catch {
-    return { running: false, port: MCP_PORT };
+    return { running: false, port: mcpPort() };
   }
 }
 
@@ -133,7 +138,7 @@ async function findPortHolder(
   invoke: Awaited<ReturnType<typeof core>>,
 ): Promise<PortHolder | null> {
   try {
-    return readPortHolder(await invoke<unknown>("mcp_port_holder", { port: MCP_PORT }));
+    return readPortHolder(await invoke<unknown>("mcp_port_holder", { port: mcpPort() }));
   } catch {
     return null; // only an explanation is lost
   }
@@ -190,7 +195,7 @@ async function bindWhenFree({
     if (generation !== stops) throw new McpStartCancelled();
     let status: McpStatus | undefined;
     try {
-      status = await invoke<McpStatus>("mcp_start", { port: MCP_PORT });
+      status = await invoke<McpStatus>("mcp_start", { port: mcpPort() });
     } catch (e) {
       // Only a taken port is worth waiting for: anything else will not get better by asking again.
       if (classifyBindError(e) !== "in_use") throw e;
@@ -211,7 +216,7 @@ async function bindWhenFree({
 }
 
 export function startMcpServer(options: StartOptions = {}): Promise<McpStatus> {
-  if (platform.name !== "tauri") return Promise.resolve({ running: false, port: MCP_PORT });
+  if (platform.name !== "tauri") return Promise.resolve({ running: false, port: mcpPort() });
   // One start at a time: a second caller (the panel, while the boot hook is still waiting for the port) joins it instead
   // of running a second series of attempts on the same socket.
   if (starting) return starting;
@@ -237,7 +242,7 @@ export function startMcpServer(options: StartOptions = {}): Promise<McpStatus> {
 }
 
 export async function stopMcpServer(): Promise<McpStatus> {
-  if (platform.name !== "tauri") return { running: false, port: MCP_PORT };
+  if (platform.name !== "tauri") return { running: false, port: mcpPort() };
   // A start still waiting for the port is cancelled, and the next start is a new one rather than a join to it.
   stops += 1;
   starting = null;
@@ -268,7 +273,7 @@ export function clearMcpLastError(): void {
 }
 
 function portTakenMessage(holder: PortHolder | null): string {
-  const taken = `Port ${MCP_PORT} is in use`;
+  const taken = `Port ${mcpPort()} is in use`;
   switch (holder?.holder) {
     case "artdaddy":
       return (
@@ -281,7 +286,7 @@ function portTakenMessage(holder: PortHolder | null): string {
         `Close it and switch this back on.`
       );
     case "none":
-      return `Port ${MCP_PORT} was busy a moment ago and looks free now. Switch this back on.`;
+      return `Port ${mcpPort()} was busy a moment ago and looks free now. Switch this back on.`;
     default:
       return `${taken} by another copy of this app or another program. Close it and switch this back on.`;
   }
@@ -298,7 +303,7 @@ export function explainMcpError(e: unknown): string {
       return portTakenMessage(e instanceof McpPortTakenError ? e.holder : null);
     case "reserved":
       return (
-        `Windows has set port ${MCP_PORT} aside for something else (it does this for virtual machines and ` +
+        `Windows has set port ${mcpPort()} aside for something else (it does this for virtual machines and ` +
         `containers). Restarting the computer usually frees it.`
       );
     default:

@@ -133,6 +133,23 @@ describe("MCP setup pane", () => {
     render(<McpPanel />);
     expect(screen.getByText(/Turn this on before adding the server/i)).toBeInTheDocument();
   });
+
+  it("hands out the testers' app's own name and port in that app, and not the Claude Desktop connector, which reaches the shipped one", async () => {
+    vi.resetModules();
+    vi.stubGlobal("__ARTDADDY_BUILD__", { production: false, tester: true });
+    const { default: TestersPanel } = await import("./McpPanel");
+    const { mcpPort } = await import("../mcp/service");
+    render(<TestersPanel />);
+    expect(await screen.findByText(`127.0.0.1:${mcpPort()}`)).toBeInTheDocument();
+    const blocks = codeBlocks();
+    expect(blocks.length).toBeGreaterThan(0);
+    for (const code of blocks) {
+      expect(code).toContain(`127.0.0.1:${mcpPort()}/mcp`);
+      expect(code).toContain("artdaddy-test");
+      expect(code).not.toContain(String(MCP_PORT));
+    }
+    expect(screen.queryByText("Claude Desktop")).not.toBeInTheDocument();
+  });
 });
 
 // What the person does here is recorded as which switch they used and which agent they set up: the program's

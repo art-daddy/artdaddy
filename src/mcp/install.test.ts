@@ -17,7 +17,7 @@ import {
   vscodeInstallUrl,
 } from "./install";
 import { BRAND } from "../brand";
-import { MCP_PORT } from "./service";
+import { MCP_PORT, mcpPort } from "./service";
 
 const invoke = vi.hoisted(() => vi.fn());
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
@@ -32,6 +32,51 @@ const cursorPayload = () => {
   return JSON.parse(atob(config));
 };
 const vscodePayload = (url: string) => JSON.parse(decodeURIComponent(url.split("?")[1]));
+
+// Two installed apps can be open at once: one port would leave the second without a door, and one name would make each
+// one's setup replace the other's in every agent's own file.
+describe("the testers' app beside the shipped one", () => {
+  const setups = () => [
+    cursorInstallUrl(),
+    cursorConfigJson(),
+    claudeCodeCommand(),
+    codexCommand(),
+    copilotCliCommand(),
+    copilotCliConfigJson(),
+    vscodeConfigJson(),
+    vscodeInstallUrl(),
+    antigravityConfigJson(),
+  ];
+  /** A setup as its program reads it: a link's encodings undone, Cursor's base64 among them. */
+  const readable = (setup: string) =>
+    decodeURIComponent(setup).replace(/(?<=&config=).*$/, (config) => atob(config));
+
+  it("has a port and a name of its own in every setup it hands out", () => {
+    const shipped = setups().map(readable);
+    vi.stubGlobal("__ARTDADDY_BUILD__", { production: false, tester: true });
+    expect(mcpPort()).not.toBe(MCP_PORT);
+    setups().forEach((setup, i) => {
+      const theirs = readable(setup);
+      expect(theirs).toContain(`http://127.0.0.1:${mcpPort()}/mcp`);
+      expect(theirs).not.toContain(String(MCP_PORT));
+      // The same setup under the other name, at the other address, and nothing else.
+      expect(
+        theirs
+          .replaceAll(String(mcpPort()), String(MCP_PORT))
+          .replaceAll("artdaddy-test", "artdaddy"),
+      ).toBe(shipped[i]);
+      expect(theirs).toMatch(/\bartdaddy-test\b/);
+    });
+  });
+
+  it("leaves every other build the port and the name it had", () => {
+    for (const shell of [{ production: true }, { production: false }, undefined]) {
+      vi.stubGlobal("__ARTDADDY_BUILD__", shell);
+      expect(mcpPort()).toBe(19787);
+      expect(codexCommand()).toBe("codex mcp add artdaddy --url http://127.0.0.1:19787/mcp");
+    }
+  });
+});
 
 describe("MCP install links", () => {
   it("hands Cursor the inner server object, and the name separately", () => {

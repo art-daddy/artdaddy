@@ -257,3 +257,23 @@ it.each(["required", "unverified"] as const)(
     }
   },
 );
+
+// The update feed offers the shipped app, which would take the testers' app's place.
+it("offers a refused testers' app no update, and says to install the newest test build", () => {
+  const refused = () => {
+    useCompatibility.setState({ status: "required" });
+    return render(
+      <CompatibilityGate>
+        <p>Editing surface</p>
+      </CompatibilityGate>,
+    );
+  };
+  const shipped = refused();
+  expect(screen.getByRole("button", { name: "Update" })).toBeInTheDocument();
+  shipped.unmount();
+  vi.stubGlobal("__ARTDADDY_BUILD__", { production: false, tester: true });
+  refused();
+  expect(screen.queryByRole("button", { name: "Update" })).not.toBeInTheDocument();
+  expect(screen.getByText(/install the newest test build/i)).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Quit" })).toBeEnabled();
+});
