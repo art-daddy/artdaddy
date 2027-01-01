@@ -33,7 +33,7 @@ import {
   setTrackTool,
   setTracksTool,
 } from "../timeline/ops";
-import { addClipsTool, resolveAddSpecs } from "../timeline/placement";
+import { placeEntries, resolveAddSpecs, wouldLand } from "../timeline/placement";
 import {
   duplicateClipsToPositions,
   moveClips,
@@ -233,12 +233,14 @@ export function makeEditorCommands(
   const tell = (store: ProjectStoreAccess, message: string): void => {
     if (get().store === store) useProjectNotice.getState().notify(message);
   };
-  /** Settle the project's shape and rate before anything a person places is counted in frames: the first video clip may change them,
-   *  and media that does not fit puts a question to the person, or is settled by their setting. All of it is one job of the open
-   *  project, so closing the project takes the question away. False when the project closed meanwhile: nothing is placed on it then. */
+  /** Settle the project's shape and rate before anything a person places on `trackId` is counted in frames: the first video clip may
+   *  change them, and media that does not fit puts a question to the person, or is settled by their setting. What cannot land on that
+   *  lane does none of it. All of it is one job of the open project, so closing the project takes the question away. False when the
+   *  project closed meanwhile: nothing is placed on it then. */
   const settleCanvas = async (
     ctx: ClientToolContext,
     sources: readonly string[],
+    trackId: string | undefined,
   ): Promise<boolean> => {
     const doc = openDocumentByDir(ctx.store.projectDir);
     // Without an open project there is nobody to ask, and one that was closed takes no edit any more: the clip is refused as well.
@@ -250,6 +252,7 @@ export function makeEditorCommands(
         sources,
         (message, difference) => confirmCanvasChange(message, difference, closed),
         useCanvasSetting.getState().setting,
+        () => wouldLand(drop, sources, trackId),
       );
       if (closed.aborted) return false;
       if (told) useProjectNotice.getState().notifyPassing(told);
@@ -530,29 +533,24 @@ export function makeEditorCommands(
       const { store, timeline } = get();
       if (!store || !timeline) return;
       const runner = await getRunner();
-      if (!(await settleCanvas({ store, runner }, [source]))) return;
+      if (!(await settleCanvas({ store, runner }, [source], trackId))) return;
       const fps = canvasFps(await loadTimeline(store).catch(() => timeline));
       const abs = (await store.resolveRef(source)) ?? source;
       const dur = await probeDurationFrames(runner, abs, fps);
       const at = placedFrame(atFrame, timeline, fps);
-      await addClipsTool(
-        {
-          entries: [
-            { media_ref: source, track_id: trackId, timeline_in: at, timeline_out: at + dur },
-          ],
-        },
-        // The awaits above (runner warm-up, ref resolve, ffprobe) can span a project switch; the
-        // session-liveness guard in saveTimeline abandons the write if the user navigated away
-        // (the store captured its session at load), so the clip never lands in the project they left.
-        { store, runner },
-      );
+      // The awaits above (runner warm-up, ref resolve, ffprobe) can span a project switch. The store took
+      // the project's session when it was made, so the engine refuses an edit for a project the user has
+      // left (runTimelineCommit), and the clip never lands in it.
+      await placeEntries({ store, runner }, [
+        { media_ref: source, track_id: trackId, timeline_in: at, timeline_out: at + dur },
+      ]);
     },
     addClips: async (sources, trackId, atFrame) => {
       const { store, timeline } = get();
       if (!store || !timeline || !sources.length) return;
       const runner = await getRunner();
       const ctx = { store, runner };
-      if (!(await settleCanvas(ctx, sources))) return;
+      if (!(await settleCanvas(ctx, sources, trackId))) return;
       const fps = canvasFps(await loadTimeline(store).catch(() => timeline));
       const at = placedFrame(atFrame, timeline, fps);
       // Probe every file BEFORE taking the lease: `runGesture` holds it for the whole intent, and

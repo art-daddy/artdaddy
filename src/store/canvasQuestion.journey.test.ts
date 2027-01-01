@@ -693,6 +693,79 @@ describe("a project that was closed before a drop on it was finished", () => {
   });
 });
 
+describe("a clip that cannot land", () => {
+  const LANES = [
+    ["an audio lane", "a1"],
+    ["a locked lane", "v1"],
+  ];
+  it.each(
+    DOORS.flatMap(([door, drop]) => LANES.map(([name, id]) => [door, name, id, drop] as const)),
+  )(
+    "%s, onto %s: nothing is asked, changed, noted or said, whatever the setting and the project",
+    async (_door, _lane, lane, drop) => {
+      for (const choice of ["ask", "change", "keep"] as const)
+        for (const [how, source] of [
+          ["chosen", "wide.mp4"],
+          ["Auto", "wide.mp4"],
+          ["Auto", "tall.mp4"],
+          ["Auto", "land.jpg"],
+        ] as const) {
+          pick(choice);
+          await desk.create(PORTRAIT, how);
+          if (lane === "v1") await desk.person.setTrack("v1", { locked: true });
+          desk.answer = CHANGE;
+          await expectNothing(`${choice}, ${how}, ${source}`, () => drop([source], lane));
+        }
+    },
+  );
+
+  it("one file in a drop that has no place there is enough: none lands, and only its own refusal is said", async () => {
+    await desk.create(PORTRAIT);
+    await expectNothing("a song", () => desk.person.addClips(["wide.mp4", "song.mp3"], "v1", 0));
+    await expectNothing(
+      "a file that is gone",
+      () => desk.person.addClips(["wide.mp4", "gone.mp4"], "v1", 0),
+      expect.stringMatching(/^Couldn't add those 2 files to the timeline: .*gone\.mp4/),
+    );
+  });
+
+  it.each([
+    ["clip", "chosen", "wide.mp4"],
+    ["picture", "Auto", "land.jpg"],
+  ] as const)(
+    "a lane that is locked while the %s is being measured is a locked lane",
+    async (_what, how, source) => {
+      await desk.create(PORTRAIT, how);
+      const held = desk.hold("the size");
+      const dropped = desk.person.addClip(source, "v1", 0);
+      await held.there;
+      await desk.person.setTrack("v1", { locked: true });
+      await expectNothing("locked", async () => {
+        held.go();
+        await dropped;
+      });
+    },
+  );
+
+  it("nor after a yes, when the assistant locked the lane meanwhile; the next clip that can land asks again", async () => {
+    await desk.create(PORTRAIT);
+    desk.answersByItself = false;
+    const removeBox = mountCanvasQuestionBox();
+    const dropped = desk.person.addClip("wide.mp4", "v1", 0);
+    const { id } = await questionUp();
+    await desk.person.setTrack("v1", { locked: true });
+    await expectNothing("locked", async () => {
+      answerCanvasQuestion(id, true, false);
+      await dropped;
+    });
+    removeBox();
+    await desk.person.setTrack("v1", { locked: false });
+    desk.answersByItself = true;
+    desk.answer = CHANGE;
+    expect(await desk.place("wide.mp4")).toEqual({ asked: 1, told: null, now: WIDE });
+  });
+});
+
 describe("a project whose project.json cannot be read", () => {
   it("is asked as if it never was, once until it closes, and the file is left as it is", async () => {
     await desk.create(PORTRAIT);

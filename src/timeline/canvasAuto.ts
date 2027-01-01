@@ -9,7 +9,8 @@
 //   - the person is asked ("Keep Current" / "Change to Match") by whoever called, through `ask`, once per project
 //     and not at all while their setting answers for them (timeline/canvasQuestion.ts has that rule);
 //   - the agent gets a note in the tool result and is told to ask the person. It never changes the canvas.
-// A timeline that already has clips is never asked about and never changed.
+// A timeline that already has clips is never asked about and never changed, and neither is a project for clips that
+// would not land where the person put them (a video on an audio lane, a locked lane): those are only refused.
 //
 // PICTURES first (UJ-087, owner's answer of 13 Nov, Q2 = B): a batch with no video in it, placed on the empty timeline
 // of an Auto project, does NOT take the canvas (a logo or a screenshot placed first must not set the shape by itself),
@@ -283,6 +284,14 @@ export interface CanvasPrep {
  *  answered, because it could not be shown or its project closed: nothing is changed, and the project does not count as asked. */
 type AskPerson = (message: string, difference: CanvasDifference) => Promise<boolean>;
 
+/** What a placement brings along besides its clips: how to ask the person, the setting that answers in their place, and whether the
+ *  clips would land where they were put. */
+interface Placing {
+  ask: AskPerson | undefined;
+  setting: CanvasSetting;
+  lands: () => Promise<boolean>;
+}
+
 /** One way to make the project fit what is placed on it, and the words for it. */
 interface CanvasOffer {
   question: string;
@@ -368,15 +377,13 @@ async function picturesFirst(
   tl: Timeline,
   refs: readonly string[],
   agent: boolean,
-  ask: AskPerson | undefined,
-  setting: CanvasSetting,
+  placing: Placing,
 ): Promise<CanvasPrep> {
   // A disable-only server switch: off is the app as it was, no question and no note.
   if (!exportFlag("canvas_ask_stills")) return {};
-  // With no way to reach the person (a direct call, the second pass of a drag that already asked) there is nothing to measure, and nothing either
-  // when the answer is already known.
-  if (!agent && !ask) return {};
-  if (!agent && (await stepFor(ctx, setting, true, false)) === "leave") return {};
+  // With no way to reach the person (a direct call) there is nothing to measure, and nothing either when the answer is already known.
+  if (!agent && !placing.ask) return {};
+  if (!agent && (await stepFor(ctx, placing.setting, true, false)) === "leave") return {};
   const sample = await pictureShapes(ctx, refs);
   if (sample.videoPending) return {};
   const winner = majorityShape(sample.shapes);
@@ -391,7 +398,7 @@ async function picturesFirst(
         ? "all"
         : "most";
   if (agent) return { note: agentPicturesNote(tl.canvas, winner.shape, target, how) };
-  return askThenApply(ctx, tl, ask, setting, {
+  return askThenApply(ctx, tl, placing, {
     question: picturesQuestion(tl.canvas, winner.shape, target, how),
     difference: {
       width: target[0],
@@ -422,13 +429,13 @@ async function stepFor(
 /** Put the person's question, or go by the setting that answers it, and change the canvas on a yes if the project is still as it was when the clips were measured.
  *  The dialog is modal for the person but not for the agent, which can place clips, or change the canvas itself, while it is open (and while the pictures are being measured
  *  before it opens); applying an answer to a project that moved on would reshape clips the person never saw the question about. So the timeline is read again before the
- *  question and again after the answer: any clip now on it, a different canvas, or (`needsAuto`) a project that is no longer Auto, and nothing is asked or changed. The write is
- *  a separate step after the second read: a change that lands in the instant between them is not caught. */
+ *  question and again after the answer: any clip now on it, a different canvas, or (`needsAuto`) a project that is no longer Auto, and nothing is asked or changed. The same two
+ *  times it is asked whether the clips would still land, because the agent can lock their lane meanwhile. The write is a separate step after the second read: a change that
+ *  lands in the instant between them is not caught. */
 async function askThenApply(
   ctx: ClientToolContext,
   tl: Timeline,
-  ask: AskPerson | undefined,
-  setting: CanvasSetting,
+  { ask, setting, lands }: Placing,
   offer: CanvasOffer,
 ): Promise<CanvasPrep> {
   const unchanged = async (): Promise<boolean> => {
@@ -444,11 +451,12 @@ async function askThenApply(
   // One question at a time in a project: a clip that arrives while the box is up waits here for the answer, and then finds the project asked.
   return withProjectLock(joinPath(ctx.store.projectDir, "canvas-question"), async () => {
     const step = await stepFor(ctx, setting, tl.canvas_auto === true, !offer.difference.subject);
-    if (!ask || step === "leave" || !(await unchanged())) return {};
+    if (!ask || step === "leave" || !(await lands()) || !(await unchanged())) return {};
     if (step === "change")
       return (await applyCanvas(ctx, offer.args)) ? { told: changedLine(offer) } : {};
     const change = await ask(offer.question, offer.difference);
-    // An answer that could not be carried out is not kept: the next clip asks again. One given after the project moved on is: it was asked.
+    // A yes that cannot be carried out is not kept: the next clip asks again. One given after the project moved on is: it was asked.
+    if (change && !(await lands())) return {};
     if (change && (await unchanged()) && !(await applyCanvas(ctx, offer.args))) return {};
     const { saveCanvasAsked } = await projectTools();
     await saveCanvasAsked(ctx, setting.since);
@@ -459,22 +467,27 @@ async function askThenApply(
 /** Settle the canvas before clips are placed. Never throws. See the top of the file for the rules.
  *
  *  `ask` is the person's question and `setting` what this computer answers in its place. Without `ask` nobody is reached, and a canvas
- *  that does not fit is left as it is. */
+ *  that does not fit is left as it is. `lands` says whether the clips would land where the person put them: a placement that is going to be
+ *  refused settles nothing. */
 export async function prepareCanvas(
   ctx: ClientToolContext,
   refs: readonly string[],
   ask?: AskPerson,
   setting: CanvasSetting = ASK_ME,
+  lands: () => Promise<boolean> = async () => true,
 ): Promise<CanvasPrep> {
   try {
     const agent = isAgentCall(ctx);
+    const placing = { ask, setting, lands };
     const tl = await loadTimeline(ctx.store);
     if (hasClips(tl)) return {};
     const auto = tl.canvas_auto === true;
     const shape = await firstVideo(ctx, refs);
+    // After the measuring, which can take long: a lane can be locked meanwhile.
+    if (!(await lands())) return {};
     // No video in the batch: on an Auto project the pictures' shape is asked about (the person) or reported (the agent), and the
     // canvas is never taken from them (UJ-087); anywhere else nothing happens, as before.
-    if (!shape) return auto ? await picturesFirst(ctx, tl, refs, agent, ask, setting) : {};
+    if (!shape) return auto ? await picturesFirst(ctx, tl, refs, agent, placing) : {};
     const d = canvasDifference(tl.canvas, shape);
     if (!d) {
       // Nothing to change, but the canvas now matches the first clip: the choice has been made.
@@ -492,7 +505,7 @@ export async function prepareCanvas(
       await applyCanvas(ctx, args);
       return {};
     }
-    return await askThenApply(ctx, tl, ask, setting, {
+    return await askThenApply(ctx, tl, placing, {
       question: mismatchQuestion(tl.canvas, d),
       difference: d,
       args,

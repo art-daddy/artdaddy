@@ -29,7 +29,7 @@ const setClipPropertiesTool = vi.fn(async (_a: unknown, _c: unknown) => ({ ok: t
 vi.mock("../timeline/edit", () => edit);
 vi.mock("../timeline/ops", () => ops);
 vi.mock("../timeline/placement", () => ({
-  addClipsTool: (a: unknown, c: unknown) => addClipsTool(a, c),
+  placeEntries: (c: unknown, entries: unknown) => addClipsTool({ entries }, c),
 }));
 vi.mock("../timeline/props", () => ({
   setClipPropertiesTool: (a: unknown, c: unknown) => setClipPropertiesTool(a, c),

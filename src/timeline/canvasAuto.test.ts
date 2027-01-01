@@ -1092,7 +1092,7 @@ describe("the person's editor commands", () => {
     it("a library drag of ONE picture asks the same question once, for the picture, not twice", async () => {
       const asked = answeringTitled(false);
       const { cmds } = await commands({ auto: true });
-      await cmds.addClip("photo43.jpg", "v1", 0); // addClip asks, then calls addClipsTool, which must neither ask nor say anything again
+      await cmds.addClip("photo43.jpg", "v1", 0);
       expect(asked).toHaveLength(1);
       expect(asked[0].message).toMatch(
         /^The picture you are adding is landscape, and this project is 1080x1920/,
@@ -1149,8 +1149,10 @@ describe("the person's editor commands", () => {
 
     it("audio in the batch is ignored, and an unreadable picture shrinks the sample without deciding it", async () => {
       const asked = answeringTitled(false);
-      const { cmds } = await commands({ auto: true });
-      await cmds.addClips(["song.mp3", "broken.jpg", "land1.jpg", "song.mp3"], "v1", 0);
+      const { store, cmds } = await commands({ auto: true });
+      // No lane is named, so each goes to a lane of its own kind: on one lane a song and a picture are refused together.
+      await cmds.addClips(["song.mp3", "broken.jpg", "land1.jpg", "song.mp3"], undefined, 0);
+      expect(await placed(store)).toHaveLength(4);
       expect(asked).toHaveLength(1);
       expect(asked[0].message).toMatch(/^Most of the pictures you are adding are landscape,/); // two pictures, one unreadable: the sentence does not say "the picture"
     });
