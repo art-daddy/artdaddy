@@ -213,6 +213,32 @@ describe("starting while something else still holds the port", () => {
   });
 });
 
+// Both apps can be open at once, and the links each hands out name its own port (install.test.ts).
+describe("the port each app opens", () => {
+  it.each([
+    ["the public app", { production: true }, 19787],
+    ["the testers' app", { production: false, tester: true }, 19789],
+  ])("%s asks for its own, and for who holds that one", async (_app, build, own) => {
+    vi.stubGlobal("__ARTDADDY_BUILD__", build);
+    const { startMcpServer } = await load();
+    const asked = new Set<number>();
+    let held = true;
+    // The desktop side opens the port it is asked for, whichever that is.
+    script = (cmd, args) => {
+      if (cmd === "mcp_set_instructions") return undefined;
+      const { port } = args as { port: number };
+      asked.add(port);
+      if (cmd === "mcp_port_holder") return { holder: "other" };
+      return held ? Promise.reject(TAKEN) : { running: true, port };
+    };
+
+    await expect(startMcpServer({ clock })).rejects.toThrow();
+    held = false;
+    await expect(startMcpServer({ clock })).resolves.toEqual({ running: true, port: own });
+    expect([...asked]).toEqual([own]);
+  });
+});
+
 describe("switching the server off while a start is still waiting", () => {
   it("ends the wait, and no start reaches the server after the stop", async () => {
     const { startMcpServer, stopMcpServer, McpStartCancelled, mcpLastError } = await load();

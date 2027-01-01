@@ -93,7 +93,8 @@ which ships with Windows 11.
 
 ### Linux release
 
-Run the **Linux build** workflow to produce an x86_64 AppImage and `.deb` on Ubuntu 22.04.
+Run the **Linux build** workflow to produce an x86_64 AppImage and `.deb` on Ubuntu 22.04. With
+`tester: true` it builds the testers' app, ArtDaddy Test, as an AppImage alone.
 A normal dispatch builds and verifies Actions artifacts. `publish: true` attaches stable-name
 Linux assets to the existing release for the current version; publish Windows first so that
 release already exists. Enable `enable_auto_update` only when the existing updater private key

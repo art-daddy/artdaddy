@@ -630,6 +630,7 @@ jobs:
           fi
 
       - name: Say plainly what this is not
+        if: ${{ !inputs.tester }}
         run: |
           if [ -n "${{ secrets.APPLE_SIGNING_IDENTITY }}" ]; then
             echo "::notice::Apple-signed. Gatekeeper should accept a double-click."
@@ -641,3 +642,10 @@ jobs:
           fi
           echo "::warning::A published update is NOT live until latest.json advertises it."
           echo "::warning::Uploading the .app.tar.gz here does nothing on its own."
+
+      # Signed ad hoc whatever Apple identity the repository holds: the testers' build above is given none.
+      - name: Say how the testers' app is opened
+        if: inputs.tester
+        run: |
+          echo "::warning::NOT signed by Apple, only ad hoc: macOS refuses the first double-click."
+          echo "::warning::Then open it with System Settings > Privacy & Security > Open Anyway."
