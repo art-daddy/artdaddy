@@ -4,6 +4,7 @@
 import type { Locator } from "@playwright/test";
 
 import { canvasBox } from "../../lib/canvasQuestion.mjs";
+import { nextControlKey } from "../../lib/keys";
 import {
   clipsOf,
   expect,
@@ -229,7 +230,9 @@ test.describe("timeline: a clip that does not fit the project", () => {
 
   test("with the keyboard alone: Tab stays in the box, Space ticks, Enter answers, and the focus goes back", async ({
     tl,
+    browserName,
   }) => {
+    const next = nextControlKey(browserName);
     await tl.start(["bars_2s.mp4"], { aspect: "9:16" });
     await tl.qa.composer.fill("half a sentence");
     const placing = tl.place({ media: "bars_2s.mp4", track: "v1", at: 10 });
@@ -246,7 +249,7 @@ test.describe("timeline: a clip that does not fit the project", () => {
     const round: number[] = [];
     for (let i = 0; i < 4; i++) {
       round.push(await focused());
-      await tl.press("Tab");
+      await tl.press(next);
     }
     expect([...round.slice(0, 3)].sort(), "each control once, and nothing behind the box").toEqual([
       0, 1, 2,
@@ -255,7 +258,7 @@ test.describe("timeline: a clip that does not fit the project", () => {
 
     const tabTo = async (stop: Locator): Promise<void> => {
       for (let i = 0; i < 3 && !(await stop.evaluate((el) => el === document.activeElement)); i++)
-        await tl.press("Tab");
+        await tl.press(next);
       await expect(stop).toBeFocused();
     };
     await tabTo(tick(tl));

@@ -1049,5 +1049,10 @@ describe("what the app did by itself", () => {
     say(AGAIN);
     act(() => useProjectNotice.getState().clear()); // what opening another project does
     expect(screen.queryByText(AGAIN)).toBeNull();
+    // The next project's line has its whole time: the one that was taken away does not end it early.
+    wait(3000);
+    say(DID);
+    wait(3000);
+    expect(screen.getByText(DID)).toBeInTheDocument();
   });
 });

@@ -28,5 +28,8 @@ export const useProjectNotice = create<ProjectNotice>((set) => ({
     passingTimer = setTimeout(() => set({ passing: null }), PASSING_MS);
     set({ passing });
   },
-  clear: () => set({ message: null, passing: null }),
+  clear: () => {
+    clearTimeout(passingTimer);
+    set({ message: null, passing: null });
+  },
 }));
