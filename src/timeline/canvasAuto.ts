@@ -2,8 +2,8 @@
 //
 // A project made with "Auto" starts at the default canvas and carries `canvas_auto: true` on its timeline,
 // meaning nobody has chosen a canvas yet. The first VIDEO clip placed on its empty timeline sets the canvas to
-// its own size (and, for the person, its frame rate), silently. Any explicit canvas change clears the flag
-// (setCanvasTool), so a canvas somebody chose is never taken from them.
+// its own size (and, for the person, its frame rate), silently and whatever was asked about pictures before it.
+// Any explicit canvas change clears the flag (setCanvasTool), so a canvas somebody chose is never taken from them.
 //
 // Once the canvas is chosen, a clip placed on an EMPTY timeline that does not match it is not adopted:
 //   - the person is asked ("Keep Current" / "Change to Match") by whoever called, through `ask`, once per project

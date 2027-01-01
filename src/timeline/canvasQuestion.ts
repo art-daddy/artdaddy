@@ -85,11 +85,9 @@ export function canvasStep(now: {
   const { choice, asked, auto, video } = now;
   // Pictures adapt to a shape somebody chose.
   if (!video && !auto) return "leave";
-  // An Auto project takes its first video's shape and nothing is lost by it, so nobody is asked and nothing is said...
-  const follows = auto && video;
-  if (choice === "change") return follows ? "follow" : "change";
-  // ...except when it was asked about pictures before: that answer stands, whatever comes next.
-  if (asked) return "leave";
-  if (follows) return "follow";
-  return choice === "keep" ? "leave" : "ask";
+  // Nobody has chosen an Auto project's shape, so its first video gives it one. That takes nothing from anybody and is no question:
+  // neither the setting nor an answer given before, which was about pictures, stops it.
+  if (auto && video) return "follow";
+  if (choice === "change") return "change";
+  return asked || choice === "keep" ? "leave" : "ask";
 }

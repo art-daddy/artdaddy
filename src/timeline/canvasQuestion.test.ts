@@ -32,8 +32,9 @@ describe("what a placement does to a project it does not fit", () => {
     ["ask", no, no, YES, "ask"],
     ["ask", no, YES, no, "ask"],
     ["ask", no, no, no, "leave"], // pictures adapt to a shape somebody chose
-    // "Ask me", already asked: nothing is asked and the shape is left alone, whatever comes.
-    ["ask", YES, YES, YES, "leave"],
+    // "Ask me", already asked: nothing is asked and the shape is left alone, except that an Auto project always follows its first
+    // video: that takes nobody's choice away, so it is no question, and an answer about pictures does not stop it.
+    ["ask", YES, YES, YES, "follow"],
     ["ask", YES, no, YES, "leave"],
     ["ask", YES, YES, no, "leave"],
     ["ask", YES, no, no, "leave"],
@@ -46,12 +47,12 @@ describe("what a placement does to a project it does not fit", () => {
     ["change", YES, no, YES, "change"],
     ["change", YES, YES, no, "change"],
     ["change", YES, no, no, "leave"],
-    // "Keep the project".
-    ["keep", no, YES, YES, "follow"], // nothing is asked about a first video, so there is no answer to keep to
+    // "Keep the project": where the question would have come, asked before or not.
+    ["keep", no, YES, YES, "follow"],
     ["keep", no, no, YES, "leave"],
     ["keep", no, YES, no, "leave"],
     ["keep", no, no, no, "leave"],
-    ["keep", YES, YES, YES, "leave"],
+    ["keep", YES, YES, YES, "follow"],
     ["keep", YES, no, YES, "leave"],
     ["keep", YES, YES, no, "leave"],
     ["keep", YES, no, no, "leave"],

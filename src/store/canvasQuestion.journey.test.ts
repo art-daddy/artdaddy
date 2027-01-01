@@ -326,14 +326,16 @@ describe("the question comes once in a project", () => {
     expect(await desk.place("wide.mp4")).toEqual({ asked: 0, told: null, now: PORTRAIT });
   });
 
-  it("pictures and clips share the one question, and an Auto project then keeps its shape for a clip too", async () => {
+  it("pictures and clips share the one question; an Auto project still follows its first clip after it, silently, and is then a shape somebody chose", async () => {
     await desk.create(PORTRAIT, "Auto");
     expect(await desk.place("land.jpg")).toEqual({ asked: 1, told: null, now: PORTRAIT });
     await desk.clear();
     expect(await desk.place("square.jpg")).toEqual({ asked: 0, told: null, now: PORTRAIT });
     await desk.clear();
     await desk.reopen();
-    expect(await desk.place("wide.mp4")).toEqual({ asked: 0, told: null, now: PORTRAIT });
+    expect(await desk.place("wide.mp4")).toEqual({ asked: 0, told: null, now: WIDE });
+    await desk.clear();
+    expect(await desk.place("tall.mp4")).toEqual({ asked: 0, told: null, now: WIDE });
   });
 
   it("another project is asked on its own", async () => {
@@ -669,9 +671,7 @@ describe("whatever a person does, in any order", () => {
 
             const asked = due && choice === "ask" && !settled && step.answer !== null;
             const changed =
-              (asked && step.answer?.change === true) ||
-              (due && choice === "change") ||
-              (follows && (choice === "change" || !settled));
+              (asked && step.answer?.change === true) || (due && choice === "change") || follows;
             expect(out, label).toEqual({
               asked: asked ? 1 : 0,
               told:

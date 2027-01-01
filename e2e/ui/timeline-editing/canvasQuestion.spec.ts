@@ -115,7 +115,7 @@ test.describe("timeline: a clip that does not fit the project", () => {
     await button(tl, "Change to Match").click();
     const clip = await landed(tl, 40, THE_CLIPS);
     expect(clip.timeline_out, "the whole clip, where it was dropped").toBe(100);
-    await expect(told(tl), "the person has just said so themselves").toHaveCount(0);
+    expect(await told(tl).count(), "the person has just said so themselves").toBe(0);
 
     await tl.press("Mod+z");
     const undone = await tl.saved((d) => clipsOf(d).length === 0, "Undo takes the clip off");
@@ -208,7 +208,7 @@ test.describe("timeline: a clip that does not fit the project", () => {
     await landed(tl, 50, THE_CLIPS);
   });
 
-  test("pictures on an Auto project are asked about once, and a video after them asks nothing more", async ({
+  test("pictures on an Auto project are asked about once, and its first video gives it its shape all the same", async ({
     tl,
   }) => {
     await tl.start(["card.png", "bars_2s.mp4"]);
@@ -223,7 +223,8 @@ test.describe("timeline: a clip that does not fit the project", () => {
     await takeOff(tl);
 
     await drop(tl, "bars_2s.mp4", 30);
-    await landed(tl, 30, TALL);
+    await landed(tl, 30, THE_CLIPS);
+    expect(await told(tl).count(), "nobody had chosen a shape that could be lost").toBe(0);
   });
 
   test("with the keyboard alone: Tab stays in the box, Space ticks, Enter answers, and the focus goes back", async ({
