@@ -42,10 +42,10 @@ jobs:
       # What the app's own files are called once it is installed (src-tauri/tauri.tester.conf.json has the testers' names).
       APP_FILE_NAME: ${{ inputs.tester && 'artdaddy-test' || 'artdaddy' }}
     steps:
-      - name: A testers' build is never published and never an update
-        if: inputs.tester && (inputs.publish || inputs.enable_auto_update)
+      - name: A testers' build is never published, never an update and always a new one
+        if: inputs.tester && (inputs.publish || inputs.enable_auto_update || inputs.artifact_run_id != '')
         run: |
-          echo "::error::tester cannot be combined with publish or enable_auto_update: turn both off"
+          echo "::error::tester cannot be combined with publish, enable_auto_update or artifact_run_id: their app is never a release or an update, and artifact_run_id checks an installer of the public app"
           exit 1
 
       - uses: actions/checkout@v4
@@ -282,10 +282,10 @@ jobs:
     if: inputs.artifact_run_id != '' && !inputs.publish
     runs-on: windows-latest
     steps:
-      - name: A testers' build is never published and never an update
-        if: inputs.tester && (inputs.publish || inputs.enable_auto_update)
+      - name: A testers' build is never published, never an update and always a new one
+        if: inputs.tester && (inputs.publish || inputs.enable_auto_update || inputs.artifact_run_id != '')
         run: |
-          echo "::error::tester cannot be combined with publish or enable_auto_update: turn both off"
+          echo "::error::tester cannot be combined with publish, enable_auto_update or artifact_run_id: their app is never a release or an update, and artifact_run_id checks an installer of the public app"
           exit 1
 
       - uses: actions/checkout@v4
