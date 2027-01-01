@@ -374,7 +374,6 @@ async function pictureShapes(
 /** The pictures-first rule (see the top of the file). The person is asked; the agent is told; nothing else ever happens to the canvas here. */
 async function picturesFirst(
   ctx: ClientToolContext,
-  tl: Timeline,
   refs: readonly string[],
   agent: boolean,
   placing: Placing,
@@ -385,6 +384,9 @@ async function picturesFirst(
   if (!agent && !placing.ask) return {};
   if (!agent && (await stepFor(ctx, placing.setting, true, false)) === "leave") return {};
   const sample = await pictureShapes(ctx, refs);
+  // Read after the measuring, as in prepareCanvas: a canvas somebody chose meanwhile is not asked about pictures.
+  const tl = await loadTimeline(ctx.store);
+  if (hasClips(tl) || tl.canvas_auto !== true) return {};
   if (sample.videoPending) return {};
   const winner = majorityShape(sample.shapes);
   if (!winner) return {};
@@ -479,15 +481,17 @@ export async function prepareCanvas(
   try {
     const agent = isAgentCall(ctx);
     const placing = { ask, setting, lands };
+    if (hasClips(await loadTimeline(ctx.store))) return {}; // so there is nothing to measure
+    const shape = await firstVideo(ctx, refs);
+    if (!(await lands())) return {};
+    // The measuring can take long, and the project moves on under it: a size is picked, a clip is placed. So it is read again, and
+    // everything below is decided on that reading, as if the clips had been dropped now.
     const tl = await loadTimeline(ctx.store);
     if (hasClips(tl)) return {};
     const auto = tl.canvas_auto === true;
-    const shape = await firstVideo(ctx, refs);
-    // After the measuring, which can take long: a lane can be locked meanwhile.
-    if (!(await lands())) return {};
     // No video in the batch: on an Auto project the pictures' shape is asked about (the person) or reported (the agent), and the
     // canvas is never taken from them (UJ-087); anywhere else nothing happens, as before.
-    if (!shape) return auto ? await picturesFirst(ctx, tl, refs, agent, placing) : {};
+    if (!shape) return auto ? await picturesFirst(ctx, refs, agent, placing) : {};
     const d = canvasDifference(tl.canvas, shape);
     if (!d) {
       // Nothing to change, but the canvas now matches the first clip: the choice has been made.

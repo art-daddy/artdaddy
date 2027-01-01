@@ -130,6 +130,11 @@ class Desk {
   /** False: the box stays up until the test does something about it. */
   answersByItself = true;
 
+  constructor() {
+    // The files are on this computer, so what the app has once read of one it knows.
+    for (const name of Object.keys(FILES)) this.disk.put(name, name);
+  }
+
   get id(): string {
     return this.made[this.at];
   }
@@ -139,6 +144,11 @@ class Desk {
   get store(): ProjectStoreAccess {
     if (!this.state.store) throw new Error("no project is open");
     return this.state.store;
+  }
+  /** The assistant, at work in the open project. */
+  get assistant(): ClientToolContext {
+    const ctx = { store: this.store, runner: this.runner, origin: { executionId: "turn-1" } };
+    return ctx as unknown as ClientToolContext;
   }
   private at = -1;
 
@@ -204,8 +214,9 @@ class Desk {
     doc.cancelClose();
   }
 
-  /** The app stands still the next time it comes to `moment`: `there` settles when it has, and `go` lets it go on. */
-  hold(moment: Moment): { there: Promise<void>; go: () => void } {
+  /** The app stands still the next time it comes to `moment`, or the `moment`th time it reads a file: `there` settles when it has,
+   *  and `go` lets it go on. */
+  hold(moment: Moment | number): { there: Promise<void>; go: () => void } {
     let arrive = (): void => {};
     let go = (): void => {};
     const there = new Promise<void>((resolve) => (arrive = resolve));
@@ -217,7 +228,8 @@ class Desk {
       arrive();
       await gone;
     };
-    const measures = MEASURES[moment];
+    let reads = 0;
+    const measures = typeof moment === "number" ? () => ++reads === moment : MEASURES[moment];
     if (measures)
       this.runner = {
         run: async (program, args) => {
@@ -263,13 +275,10 @@ class Desk {
     now: Canvas;
     note: unknown;
   }> {
-    const ctx = { store: this.store, runner, origin: { executionId: "turn-1" } };
     let note: unknown;
     const seen = await this.placing(1, async (end) => {
-      const r = await addClipsTool(
-        { entries: [{ media_ref: source, timeline_in: end }] },
-        ctx as unknown as ClientToolContext,
-      );
+      const entries = [{ media_ref: source, timeline_in: end }];
+      const r = await addClipsTool({ entries }, this.assistant);
       expect(r.ok, JSON.stringify(r)).toBe(true);
       note = (r as { canvas_note?: unknown }).canvas_note;
     });
@@ -372,11 +381,15 @@ function fresh(): Desk {
   useProjectNotice.getState().clear();
   return new Desk();
 }
-beforeEach(() => {
+/** Nothing has been read of any file yet. */
+function forgetFiles(): void {
   clearClipShapeCache();
   clearDurationCache();
   clearHasAudioCache();
   clearHasVideoCache();
+}
+beforeEach(() => {
+  forgetFiles();
   desk = fresh();
 });
 afterEach(async () => {
@@ -763,6 +776,116 @@ describe("a clip that cannot land", () => {
     desk.answersByItself = true;
     desk.answer = CHANGE;
     expect(await desk.place("wide.mp4")).toEqual({ asked: 1, told: null, now: WIDE });
+  });
+});
+
+describe("a project that changes while the files of a drop are still being read", () => {
+  type Place = (sources: string[], lane: string) => Promise<unknown>;
+  const byAssistant: Place = async (sources) => {
+    const entries = sources.map((media_ref) => ({ media_ref, timeline_in: 900 }));
+    return (await addClipsTool({ entries }, desk.assistant)).canvas_note;
+  };
+  const MEANWHILE: Array<[string, () => Promise<unknown>]> = [
+    [
+      "the person picks a size",
+      () => desk.person.setCanvas({ width: 1440, height: 1080, fps: 60 }),
+    ],
+    ["the lane is locked", () => desk.person.setTrack("v1", { locked: true })],
+    ["the lane is unlocked", () => desk.person.setTrack("v1", { locked: false })],
+    ["the assistant places a clip", () => byAssistant(["tall.mp4"], "v1")],
+    // Unlike a video it leaves an Auto project Auto.
+    ["the assistant places a picture", () => byAssistant(["land.jpg"], "v1")],
+  ];
+  /** The project, the setting, the person's answer, and what is dropped. */
+  type Drop = ["chosen" | "Auto", CanvasChoice, Answer, string[]];
+  const DROPS: Drop[] = [
+    ["Auto", "ask", KEEP, ["wide.mp4", "uhd.mp4"]],
+    ["Auto", "change", KEEP, ["tall.mp4", "wide.mp4"]],
+    ["Auto", "ask", CHANGE, ["land.jpg"]],
+    ["chosen", "change", KEEP, ["wide.mp4", "uhd.mp4"]],
+    ["chosen", "ask", CHANGE, ["wide.mp4"]],
+    ["chosen", "ask", KEEP, ["wide.mp4"]],
+  ];
+
+  /** What `drop` leaves in a new project and with the person when `what` happens once the app comes to `at`, or before the drop when
+   *  there is no `at`. Null when the app never came to it. */
+  async function outcome(
+    place: Place,
+    [how, choice, answer, sources]: Drop,
+    [name, what]: (typeof MEANWHILE)[number],
+    at?: Moment | number,
+  ) {
+    await desk.leave();
+    desk = fresh();
+    forgetFiles();
+    useCanvasSetting.setState({ setting: { choice, since: 0 } });
+    desk.answer = answer;
+    await desk.create(PORTRAIT, how);
+    if (name === "the lane is unlocked") await desk.person.setTrack("v1", { locked: true });
+    const asked: string[] = [];
+    const off = useCanvasQuestion.subscribe(({ open }) => open && asked.push(open.message));
+    const removeBox = mountCanvasQuestionBox();
+    if (!at) await what();
+    const held = at ? desk.hold(at) : null;
+    const placed = place(sources, "v1");
+    const came =
+      held && (await Promise.race([held.there.then(() => true), placed.then(() => false)]));
+    if (came) await what();
+    held?.go();
+    const note = await placed;
+    removeBox();
+    off();
+    if (held && !came) return null;
+    const { canvas, canvas_auto, tracks } = await loadTimeline(desk.store);
+    const { settings, canvas_question } = await desk.saved();
+    const { message, passing } = useProjectNotice.getState();
+    return {
+      told: { asked, note, message, passing },
+      project: { canvas, canvas_auto, settings, canvas_question },
+      clips: tracks.flatMap((t) =>
+        (t.clips ?? []).map((c) => [t.id, c.timeline_in, c.timeline_out]),
+      ),
+    };
+  }
+
+  it.each(
+    DOORS.flatMap(([door, drop]) => MEANWHILE.map((what) => [door, what[0], drop, what] as const)),
+  )(
+    "%s: %s, and the drop goes as if that had come first, whichever reading it comes in",
+    async (door, name, drop, what) => {
+      for (const one of DROPS) {
+        const first = await outcome(drop, one, what);
+        const own = door === "dropped as files" ? one[3].length : 1;
+        const others = name.startsWith("the assistant places") ? 1 : 0;
+        expect(first!.clips, JSON.stringify(one)).toHaveLength(
+          name === "the lane is locked" ? 0 : own + others,
+        );
+        let readings = 0;
+        for (;;) {
+          const now = await outcome(drop, one, what, readings + 1);
+          if (!now) break;
+          readings++;
+          expect.soft(now, `${JSON.stringify(one)}: reading ${readings}`).toEqual(first);
+        }
+        expect(readings).toBeGreaterThan(0);
+      }
+    },
+  );
+
+  it("the assistant's own clip: the person picks a size, which stays, and the assistant is told so", async () => {
+    for (const [source, seconds] of [
+      ["wide.mp4", 10],
+      ["tall.mp4", 10],
+      ["land.jpg", 5],
+    ] as const) {
+      const one: Drop = ["Auto", "ask", KEEP, [source]];
+      const first = await outcome(byAssistant, one, MEANWHILE[0]);
+      expect(first, source).toMatchObject({
+        project: { canvas: { width: 1440, height: 1080, fps: 60 } },
+        clips: [["v1", 900, 900 + 60 * seconds]],
+      });
+      expect.soft(await outcome(byAssistant, one, MEANWHILE[0], "the size"), source).toEqual(first);
+    }
   });
 });
 

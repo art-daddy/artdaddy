@@ -64,19 +64,29 @@ function editCtx(store: ProjectStoreAccess): ClientToolContext {
   return { store, runner: NO_RUNNER };
 }
 
-async function probeDurationFrames(
-  runner: CommandRunner,
-  absSource: string,
-  fps: number,
-): Promise<number> {
-  try {
-    const r = await runner.run("ffprobe", lengthArgs(absSource));
-    const sec = lengthSeconds(absSource, r.stdout ?? "");
-    if (r.code === 0 && sec > 0) return Math.max(1, Math.round(sec * fps));
-  } catch {
-    /* probe failure -> default */
-  }
-  return Math.round(5 * fps); // stills / unprobeable default to 5s
+/** How long each of `sources` lasts, in seconds: 0 for one without a length (a still) and one that cannot be read. At most four
+ *  are read at once, and none any more once the call is off. */
+async function readLengths(ctx: ClientToolContext, sources: readonly string[]): Promise<number[]> {
+  const seconds = sources.map(() => 0);
+  let next = 0;
+  const worker = async (): Promise<void> => {
+    for (let i = next++; i < sources.length && !ctx.signal?.aborted; i = next++) {
+      try {
+        const abs = (await ctx.store.resolveRef(sources[i])) ?? sources[i];
+        const r = await ctx.runner.run("ffprobe", lengthArgs(abs));
+        if (r.code === 0) seconds[i] = lengthSeconds(abs, r.stdout ?? "");
+      } catch {
+        /* probe failure -> default */
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(4, sources.length) }, worker));
+  return seconds;
+}
+
+/** A length of `seconds` in frames; stills / unprobeable default to 5s. */
+function lengthFrames(seconds: number, fps: number): number {
+  return seconds > 0 ? Math.max(1, Math.round(seconds * fps)) : Math.round(5 * fps);
 }
 
 /** Where a clip goes, in frames of the canvas as it is NOW. `atFrame` was counted by the caller in the frames of
@@ -235,30 +245,34 @@ export function makeEditorCommands(
   };
   /** Settle the project's shape and rate before anything a person places on `trackId` is counted in frames: the first video clip may
    *  change them, and media that does not fit puts a question to the person, or is settled by their setting. What cannot land on that
-   *  lane does none of it. All of it is one job of the open project, so closing the project takes the question away. False when the
-   *  project closed meanwhile: nothing is placed on it then. */
+   *  lane does none of it. All of it is one job of the open project, so closing the project takes the question away.
+   *
+   *  Gives the length of each source in seconds, read before the shape is settled: after it nothing is left to read, so what is placed
+   *  lands on the project the shape was settled for. Null when the project closed meanwhile: nothing is placed on it then. */
   const settleCanvas = async (
     ctx: ClientToolContext,
     sources: readonly string[],
     trackId: string | undefined,
-  ): Promise<boolean> => {
+  ): Promise<number[] | null> => {
     const doc = openDocumentByDir(ctx.store.projectDir);
     // Without an open project there is nobody to ask, and one that was closed takes no edit any more: the clip is refused as well.
-    if (!doc) return true;
-    const settle = async (closed: AbortSignal): Promise<boolean> => {
+    if (!doc) return readLengths(ctx, sources);
+    const settle = async (closed: AbortSignal): Promise<number[] | null> => {
       const drop = { ...ctx, signal: closed };
+      const lengths = readLengths(drop, sources);
       const { told } = await prepareCanvas(
         drop,
         sources,
         (message, difference) => confirmCanvasChange(message, difference, closed),
         useCanvasSetting.getState().setting,
-        () => wouldLand(drop, sources, trackId),
+        () => lengths.then(() => wouldLand(drop, sources, trackId)),
       );
-      if (closed.aborted) return false;
+      const read = await lengths;
+      if (closed.aborted) return null;
       if (told) useProjectNotice.getState().notifyPassing(told);
-      return true;
+      return read;
     };
-    return doc.jobs.run({ kind: "canvas.settle" }, settle).catch(() => false);
+    return doc.jobs.run({ kind: "canvas.settle" }, settle).catch(() => null);
   };
   /** A hand delete that was refused says why in the project's notice bar, while that project is still the open one,
    *  instead of doing nothing on screen (art-daddy/backlog#748). True when it was refused. */
@@ -533,16 +547,20 @@ export function makeEditorCommands(
       const { store, timeline } = get();
       if (!store || !timeline) return;
       const runner = await getRunner();
-      if (!(await settleCanvas({ store, runner }, [source], trackId))) return;
+      const lengths = await settleCanvas({ store, runner }, [source], trackId);
+      if (!lengths) return;
       const fps = canvasFps(await loadTimeline(store).catch(() => timeline));
-      const abs = (await store.resolveRef(source)) ?? source;
-      const dur = await probeDurationFrames(runner, abs, fps);
       const at = placedFrame(atFrame, timeline, fps);
       // The awaits above (runner warm-up, ref resolve, ffprobe) can span a project switch. The store took
       // the project's session when it was made, so the engine refuses an edit for a project the user has
       // left (runTimelineCommit), and the clip never lands in it.
       await placeEntries({ store, runner }, [
-        { media_ref: source, track_id: trackId, timeline_in: at, timeline_out: at + dur },
+        {
+          media_ref: source,
+          track_id: trackId,
+          timeline_in: at,
+          timeline_out: at + lengthFrames(lengths[0], fps),
+        },
       ]);
     },
     addClips: async (sources, trackId, atFrame) => {
@@ -550,24 +568,17 @@ export function makeEditorCommands(
       if (!store || !timeline || !sources.length) return;
       const runner = await getRunner();
       const ctx = { store, runner };
-      if (!(await settleCanvas(ctx, sources, trackId))) return;
-      const fps = canvasFps(await loadTimeline(store).catch(() => timeline));
-      const at = placedFrame(atFrame, timeline, fps);
-      // Probe every file BEFORE taking the lease: `runGesture` holds it for the whole intent, and
+      // Every file is read in here, BEFORE taking the lease: `runGesture` holds it for the whole intent, and
       // holding it across N ffprobes would stall every other edit in the app.
-      let cursor = at;
-      const entries: Array<Record<string, unknown>> = [];
-      for (const source of sources) {
-        const abs = (await store.resolveRef(source)) ?? source;
-        const dur = await probeDurationFrames(runner, abs, fps);
-        entries.push({
-          media_ref: source,
-          track_id: trackId,
-          timeline_in: cursor,
-          timeline_out: cursor + dur,
-        });
-        cursor += dur;
-      }
+      const lengths = await settleCanvas(ctx, sources, trackId);
+      if (!lengths) return;
+      const fps = canvasFps(await loadTimeline(store).catch(() => timeline));
+      let cursor = placedFrame(atFrame, timeline, fps);
+      const entries = sources.map((source, i) => {
+        const timeline_in = cursor;
+        cursor += lengthFrames(lengths[i], fps);
+        return { media_ref: source, track_id: trackId, timeline_in, timeline_out: cursor };
+      });
       let specs;
       try {
         specs = await resolveAddSpecs(ctx, entries);
