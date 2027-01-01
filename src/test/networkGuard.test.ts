@@ -160,11 +160,11 @@ describe("which requests count as production", () => {
 
   it("names every production host the build ships", () => {
     // Every address config.ts writes as a string, whatever its domain: a host the guard does not know is one a test
-    // can reach.
+    // can reach. Not a name that ends in .invalid: RFC 2606 keeps those for names no computer has.
     const shipped = readFileSync(resolve(process.cwd(), "src/api/config.ts"), "utf8");
-    const hosts = [...shipped.matchAll(/["'`]https:\/\/([a-z0-9.-]+)/gi)].map((match) =>
-      match[1].toLowerCase(),
-    );
+    const hosts = [...shipped.matchAll(/["'`]https:\/\/([a-z0-9.-]+)/gi)]
+      .map((match) => match[1].toLowerCase())
+      .filter((host) => !host.endsWith(".invalid"));
     expect(hosts.length).toBeGreaterThan(0);
     for (const host of hosts)
       expect(PRODUCTION_HOSTS.has(host), `${host} is not guarded`).toBe(true);

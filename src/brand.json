@@ -18,6 +18,12 @@
       "productName": "artdaddy-dev",
       "linkScheme": "artdaddy-dev"
     },
+    "testerBuild": {
+      "bundleIdentifier": "com.artdaddy.tester",
+      "productName": "artdaddy-test",
+      "displayName": "ArtDaddy Test",
+      "linkScheme": "artdaddy-test"
+    },
     "legacyProductNames": ["akaru"],
     "sidecarPrefix": "artdaddy",
     "envPrefix": "ARTDADDY"

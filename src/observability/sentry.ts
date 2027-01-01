@@ -16,6 +16,7 @@ import {
   type Work,
 } from "../api/sessionGate";
 import { platform } from "../platform";
+import { shellSaysTesterBuild } from "../platform/buildProfile";
 import { hostInfo, hostTag, resolveHostInfo } from "../platform/host";
 import { useAuth } from "../store/auth";
 
@@ -184,7 +185,8 @@ export function initSentry(): boolean {
   Sentry.init({
     dsn,
     release: import.meta.env.VITE_ARTDADDY_RELEASE || __ARTDADDY_RELEASE__,
-    environment: import.meta.env.VITE_ARTDADDY_ENV || "alpha",
+    // The testers' app reports as the testers', whatever it was built with: its errors are never the shipped app's.
+    environment: shellSaysTesterBuild() ? "tester" : import.meta.env.VITE_ARTDADDY_ENV || "alpha",
     sendDefaultPii: false,
     tracesSampleRate: 0, // errors only
     // HTTP only (see beforeBreadcrumb): enough to see what the app asked for and what came

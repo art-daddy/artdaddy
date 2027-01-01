@@ -448,6 +448,50 @@ describe("the app's names have one source of truth", () => {
     expect(Object.keys(overlay.plugins)).toEqual(["deep-link"]);
   });
 
+  // The testers' app is the release under names of its own, installed beside it (src-tauri/tauri.tester.conf.json).
+  const TESTER_OVERLAY = "src-tauri/tauri.tester.conf.json";
+
+  it("the testers' app is the release with its own names, and is offered no update", () => {
+    const overlay = readJson(TESTER_OVERLAY);
+    const shipped = readJson("src-tauri/tauri.conf.json");
+    const tester = IDENTITY.testerBuild;
+    expect(overlay.identifier).toBe(tester.bundleIdentifier);
+    expect(overlay.productName).toBe(tester.productName);
+    expect(overlay.mainBinaryName).toBe(tester.productName);
+    expect(schemesOf(overlay)).toEqual([tester.linkScheme]);
+    // An overlay replaces a list whole, so its window is a copy: the release's in everything but the title.
+    expect(overlay.app).toEqual({
+      windows: shipped.app.windows.map((w: any) => ({ ...w, title: tester.displayName })),
+    });
+    expect(overlay.bundle).toEqual({ createUpdaterArtifacts: false });
+    expect(overlay.plugins.updater).toEqual({ endpoints: [] });
+    expect(Object.keys(overlay.plugins).sort()).toEqual(["deep-link", "updater"]);
+    expect(Object.keys(overlay).sort()).toEqual(
+      ["app", "bundle", "identifier", "mainBinaryName", "plugins", "productName"].sort(),
+    );
+    // No other app of ours on the computer answers to one of these names.
+    const names = (app: {
+      bundleIdentifier: string;
+      productName: string;
+      linkScheme: string;
+    }): string[] =>
+      [app.bundleIdentifier, app.productName, app.linkScheme].map((n) => n.toLowerCase());
+    const others = [
+      ...names({ ...IDENTITY, productName: BRAND.productName }),
+      ...names(IDENTITY.devBuild),
+      ...IDENTITY.legacyProductNames,
+      BRAND.mcpServerName,
+    ];
+    for (const name of names(tester)) expect(others, name).not.toContain(name);
+    // The desktop side and the page know it by the same names.
+    const rs = read("src-tauri/src/build_profile.rs") + read("src-tauri/src/bundle_identity.rs");
+    expect(rs).toContain(`pub const TESTER_IDENTIFIER: &str = "${tester.bundleIdentifier}";`);
+    expect(rs).toContain(`pub const TESTER_LINK_SCHEME: &str = "${tester.linkScheme}";`);
+    expect(read("src/api/desktopAuth.ts")).toContain(
+      `link: "${tester.linkScheme}://auth/callback",`,
+    );
+  });
+
   /** Every `tauri build` this repository runs or tells someone to run: in a workflow, a script, a package script or a
    *  document, with its continuation lines joined. A mention in prose ("what `tauri build` bundles") is not one. */
   const tauriBuilds = async (): Promise<{ file: string; section: string; command: string }[]> => {
@@ -514,9 +558,19 @@ describe("the app's names have one source of truth", () => {
   });
 
   it(
-    "every bundle this repository builds is the release, or is made with the dev overlay",
+    "every bundle this repository builds is the release, the testers' app, or is made with the dev overlay",
     async () => {
-      const builds = await tauriBuilds();
+      const all = await tauriBuilds();
+      const testers = all.filter((b) =>
+        b.command.includes("--config src-tauri/tauri.tester.conf.json"),
+      );
+      // Made by the release workflows alone, when they are started for it (scripts/ci/testerBuild.test.mjs).
+      expect(testers.map((b) => b.file).sort()).toEqual([
+        ".github/workflows/linux-release.yml",
+        ".github/workflows/macos-release.yml",
+        ".github/workflows/windows-release.yml",
+      ]);
+      const builds = all.filter((b) => !testers.includes(b));
       const release = (b: { file: string; section: string }) =>
         [
           ".github/workflows/windows-release.yml",

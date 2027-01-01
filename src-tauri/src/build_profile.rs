@@ -24,6 +24,10 @@
 //! three, or it is a test build: `tauri dev` (also with `--release`), `tauri build --debug`, the QA lanes' `cargo build`
 //! under their own identifiers, and a release build under any other identifier. No variable picks production, and a
 //! production build runs with its config exactly as it was compiled.
+//!
+//! One test build is installed on other people's computers: the testers' app, known by [`TESTER_IDENTIFIER`] however it
+//! is built. Its places are a test build's; its sign-in link, its sign-in page and its lack of an update feed are its
+//! own ([`Kind::Tester`]), so nothing it does reaches the shipped app, its sign-in page or its releases.
 
 use std::path::{Path, PathBuf};
 
@@ -37,6 +41,13 @@ pub const DEV_LINK_SCHEME: &str = "artdaddy-dev";
 /// The page the shipped app's browser sign-in opens. It hands every code to [`SHIPPED_LINK_SCHEME`], so a test build
 /// never opens it: the code would go to the installed app.
 pub const SHIPPED_SIGN_IN_PAGE: &str = "https://artdaddy.app/auth?";
+/// The testers' app's identifier (`identity.testerBuild` in src/brand.json; src-tauri/tauri.tester.conf.json builds it):
+/// an installed app of its own beside the shipped one, which talks to a server of its own.
+pub const TESTER_IDENTIFIER: &str = "com.artdaddy.tester";
+/// The testers' app's sign-in link scheme (`identity.testerBuild.linkScheme`). No other build registers it.
+pub const TESTER_LINK_SCHEME: &str = "artdaddy-test";
+/// The page the testers' app signs in on, and the only origin it opens. It hands every code to [`TESTER_LINK_SCHEME`].
+pub const TESTER_SIGN_IN_PAGE: &str = "https://artdaddytesters.z29.web.core.windows.net/";
 /// A test build run by a lane writes its sign-in page's address to this file instead of opening the system browser,
 /// so a run never opens a page in the owner's browser; the lane plays the browser. A production build never reads it.
 pub const TEST_SIGN_IN_PAGE_FILE: &str = "ARTDADDY_TEST_SIGN_IN_PAGE_FILE";
@@ -58,13 +69,28 @@ pub const KEYCHAIN_SERVICE: &str = "com.artdaddy.app";
 pub const TEST_KEYCHAIN_SUFFIX: &str = ".test-build";
 /// Under the app's config folder, where a test build keeps a sign-in saved to a file (Linux with no credential store).
 const TEST_TOKEN_FOLDER: &str = "test-build";
-/// The script the page gets before any of its own, `{production}` standing for `true` or `false`. The page reads it in
-/// src/platform/buildProfile.ts, whose test runs this very text. A property the page cannot reassign.
+/// The script the page gets before any of its own, `{production}` standing for `true` or `false`, and in the testers' app
+/// for [`TESTER_ANSWER`]. The page reads it in src/platform/buildProfile.ts, whose test runs this very text. A property
+/// the page cannot reassign.
 const PAGE_SCRIPT: &str =
   r#"try { Object.defineProperty(window, "__ARTDADDY_BUILD__", { value: Object.freeze({ production: {production} }) }); } catch (_) {}"#;
 
+/// What the testers' app's page is told: a test build, and which one.
+const TESTER_ANSWER: &str = "false, tester: true";
+
 /// Whether this binary is built the way `tauri build` builds the shipped app, its identifier aside.
 pub const PRODUCTION_BUILD: bool = !cfg!(debug_assertions) && !tauri::is_dev();
+
+/// Which build this is. Only the first gets the shipped app's places; the other two are test builds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+  /// A production build of the shipped app.
+  Shipped,
+  /// The testers' app, in every build of it.
+  Tester,
+  /// Every other build: a dev build, a QA lane's.
+  Developer,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Profile {
@@ -74,19 +100,19 @@ pub struct Profile {
   pub legacy_data_folders: &'static [&'static str],
   /// The OS credential store's service for the saved sign-in.
   pub keychain_service: String,
-  production: bool,
+  kind: Kind,
 }
 
 impl Profile {
   pub fn is_production(&self) -> bool {
-    self.production
+    self.kind == Kind::Shipped
   }
 
   /// The folder whose `auth/refresh-token` holds a sign-in saved to a file (Linux with no credential store), given the
   /// app's config folder. The shipped app keeps it where it always has; every test build keeps its own one level down.
   #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
   pub fn token_folder(&self, config_dir: PathBuf) -> PathBuf {
-    if self.production {
+    if self.is_production() {
       config_dir
     } else {
       config_dir.join(TEST_TOKEN_FOLDER)
@@ -96,27 +122,50 @@ impl Profile {
   /// The browser sidecar's profile folder to hand it (`ARTDADDY_BROWSER_PROFILE_DIR`), given the OS data folder; None
   /// leaves the sidecar's own default, the shipped app's, which on macOS and Linux sits inside its data folder.
   pub fn browser_profiles(&self, data_dir: &Path) -> Option<PathBuf> {
-    (!self.production).then(|| data_dir.join(self.data_folder).join("browser-profiles"))
+    (!self.is_production()).then(|| data_dir.join(self.data_folder).join("browser-profiles"))
+  }
+
+  /// The link scheme of this build's browser sign-in.
+  fn link_scheme(&self) -> &'static str {
+    match self.kind {
+      Kind::Shipped => SHIPPED_LINK_SCHEME,
+      Kind::Tester => TESTER_LINK_SCHEME,
+      Kind::Developer => DEV_LINK_SCHEME,
+    }
   }
 
   /// The link that brings this build's browser sign-in back: the one src/api/desktopAuth.ts takes, whatever other schemes
   /// a lane registers. What comes back through the app's own door is handed over as this link (sign_in_return.rs).
   pub fn sign_in_link(&self) -> String {
-    format!("{}://auth/callback", if self.production { SHIPPED_LINK_SCHEME } else { DEV_LINK_SCHEME })
+    format!("{}://auth/callback", self.link_scheme())
   }
 
-  /// What the page is told before it runs: whether this is the shipped app. Its default server and its browser sign-in
-  /// follow it (src/api/config.ts, src/api/desktopAuth.ts).
+  /// What the page is told before it runs: whether this is the shipped app, and whether it is the testers'. Its server
+  /// and its browser sign-in follow it (src/api/config.ts, src/api/desktopAuth.ts).
   pub fn page_script(&self) -> String {
-    PAGE_SCRIPT.replace("{production}", if self.production { "true" } else { "false" })
+    let answer = match self.kind {
+      Kind::Shipped => "true",
+      Kind::Tester => TESTER_ANSWER,
+      Kind::Developer => "false",
+    };
+    PAGE_SCRIPT.replace("{production}", answer)
+  }
+
+  /// Whether this build may ask the update feed. The feed offers the shipped app, which an update would put in the place
+  /// of the testers' app, so that one never asks: a newer one is installed by hand.
+  pub fn takes_updates(&self) -> bool {
+    self.kind != Kind::Tester
   }
 
   /// Whether this build may open `url` for its browser sign-in. The shipped app: only its sign-in page on artdaddy.app,
-  /// exactly as before. A test build: only a page on this computer (a stand-in's), never the shipped app's page, whose
-  /// code goes to the installed app's link. No page on artdaddy.app hands a code to [`DEV_LINK_SCHEME`] yet.
+  /// exactly as before. The testers' app: only a page on [`TESTER_SIGN_IN_PAGE`]'s origin. Any other test build: only a
+  /// page on this computer (a stand-in's), never the shipped app's page, whose code goes to the installed app's link. No
+  /// page on artdaddy.app hands a code to [`DEV_LINK_SCHEME`] yet.
   pub fn may_open_sign_in_page(&self, url: &str) -> bool {
-    if self.production {
-      return url.starts_with(SHIPPED_SIGN_IN_PAGE);
+    match self.kind {
+      Kind::Shipped => return url.starts_with(SHIPPED_SIGN_IN_PAGE),
+      Kind::Tester => return is_on_origin_of(TESTER_SIGN_IN_PAGE, url),
+      Kind::Developer => {}
     }
     if url.starts_with(SHIPPED_SIGN_IN_PAGE) {
       return false;
@@ -136,6 +185,17 @@ impl Profile {
   }
 }
 
+/// Whether `url` really is a page on `page`'s origin: both parsed, never compared as text, since
+/// `https://page.example.evil.example/` and `https://page.example@evil.example/` begin like `https://page.example`. An
+/// address that names a user, or that the parser had to rewrite (a backslash, a space, a tab), is refused too, so the
+/// browser it is handed to cannot read another host in it.
+fn is_on_origin_of(page: &str, url: &str) -> bool {
+  let (Ok(page), Ok(parsed)) = (tauri::Url::parse(page), tauri::Url::parse(url)) else {
+    return false;
+  };
+  parsed.origin() == page.origin() && parsed.username().is_empty() && parsed.password().is_none() && parsed.as_str() == url
+}
+
 /// The places a build under `identifier` may use. `production_build` is [`PRODUCTION_BUILD`] in the app; it is an
 /// argument so every kind of build can be checked from one test binary.
 pub fn resolve(identifier: &str, production_build: bool) -> Profile {
@@ -144,14 +204,14 @@ pub fn resolve(identifier: &str, production_build: bool) -> Profile {
       data_folder: DATA_FOLDER,
       legacy_data_folders: LEGACY_DATA_FOLDERS,
       keychain_service: KEYCHAIN_SERVICE.to_string(),
-      production: true,
+      kind: Kind::Shipped,
     };
   }
   Profile {
     data_folder: TEST_DATA_FOLDER,
     legacy_data_folders: &[],
     keychain_service: format!("{identifier}{TEST_KEYCHAIN_SUFFIX}"),
-    production: false,
+    kind: if identifier == TESTER_IDENTIFIER { Kind::Tester } else { Kind::Developer },
   }
 }
 
@@ -168,8 +228,9 @@ pub fn isolate(config: &mut tauri::Config, production_build: bool) -> Profile {
       window.data_store_identifier.get_or_insert(TEST_WEB_STORE);
     }
   }
-  swap_shipped_link(&mut config.plugins);
-  resolve(&config.identifier, production_build)
+  let profile = resolve(&config.identifier, production_build);
+  swap_shipped_link(&mut config.plugins, profile.link_scheme());
+  profile
 }
 
 /// Whether a folder named `identifier` could be one of the shipped app's: the shipped identifier as an OS that ignores
@@ -182,11 +243,11 @@ fn could_name_shipped_folders(identifier: &str) -> bool {
   !plain || identifier.trim_end_matches(['.', ' ']).eq_ignore_ascii_case(SHIPPED_IDENTIFIER)
 }
 
-/// Puts the dev link in place of the shipped sign-in link scheme in the deep-link plugin's desktop schemes. A test build
-/// then registers no handler for the shipped link (a Windows debug build and every Linux build register their schemes at
-/// start) and takes no link of it from its command line; a dev build of the shipped config registers and takes
+/// Puts the build's `own` link in place of the shipped sign-in link scheme in the deep-link plugin's desktop schemes. A
+/// test build then registers no handler for the shipped link (a Windows debug build and every Linux build register their
+/// schemes at start) and takes no link of it from its command line; a dev build of the shipped config registers and takes
 /// [`DEV_LINK_SCHEME`] instead, its own browser sign-in's. Any other scheme (a lane's own) stays.
-fn swap_shipped_link(plugins: &mut tauri::utils::config::PluginConfig) {
+fn swap_shipped_link(plugins: &mut tauri::utils::config::PluginConfig, own: &str) {
   let Some(desktop) = plugins.0.get_mut("deep-link").and_then(|deep_link| deep_link.get_mut("desktop")) else {
     return;
   };
@@ -199,7 +260,7 @@ fn swap_shipped_link(plugins: &mut tauri::utils::config::PluginConfig) {
       let mut kept: Vec<serde_json::Value> = Vec::new();
       for scheme in schemes.drain(..) {
         let shipped = scheme.as_str().is_some_and(|s| s.trim().eq_ignore_ascii_case(SHIPPED_LINK_SCHEME));
-        let scheme = if shipped { serde_json::Value::from(DEV_LINK_SCHEME) } else { scheme };
+        let scheme = if shipped { serde_json::Value::from(own) } else { scheme };
         if !kept.contains(&scheme) {
           kept.push(scheme);
         }
@@ -577,7 +638,95 @@ mod tests {
     assert_eq!(link_schemes(&overlay), [DEV_LINK_SCHEME]);
   }
 
+  /// The config the testers' app is made from: tauri.conf.json with tauri.tester.conf.json over it.
+  fn tester_config() -> Value {
+    let mut config = shipped_config();
+    let overlay: Value = serde_json::from_str(include_str!("../tauri.tester.conf.json")).expect("the overlay parses");
+    crate::bundle_identity::merge(&mut config, &overlay);
+    config
+  }
+
+  #[test]
+  fn the_testers_app_is_a_test_build_with_a_link_of_its_own_and_no_update_feed() {
+    let compiled = tester_config();
+    for production_build in [false, true] {
+      let (running, profile) = run_with(&compiled, production_build);
+      assert_eq!(running, as_tauri_writes_it(&compiled), "it runs with its config as compiled");
+      assert_eq!(running["identifier"], "com.artdaddy.tester");
+      assert_eq!(link_schemes(&running), ["artdaddy-test"]);
+      // A test build's places, its own sign-in among them.
+      assert_test_build("the testers' app", &profile);
+      assert_eq!(profile.data_folder, "ArtDaddy-test");
+      assert_eq!(profile.keychain_service, "com.artdaddy.tester.test-build");
+      assert_eq!(profile.sign_in_link(), "artdaddy-test://auth/callback");
+      assert_eq!(profile.page_script(), PAGE_SCRIPT.replace("{production}", "false, tester: true"));
+      assert!(!profile.takes_updates(), "the feed offers the shipped app, which would take its place");
+      // A config that still named the shipped link would take the testers' link for it, never the developers'.
+      let (running, _) = run_with(&config_with(TESTER_IDENTIFIER, json!({ "schemes": ["artdaddy"] })), production_build);
+      assert_eq!(link_schemes(&running), ["artdaddy-test"]);
+    }
+    // No other build is the testers' app, and every other build asks the feed as it did.
+    for (identifier, production_build) in [
+      (SHIPPED_IDENTIFIER, true),
+      (SHIPPED_IDENTIFIER, false),
+      ("com.artdaddy.dev", true),
+      ("com.artdaddy.qa.export", true),
+      ("com.artdaddy.tester2", true),
+    ] {
+      let other = resolve(identifier, production_build);
+      assert!(other.takes_updates(), "{identifier}");
+      assert!(!other.page_script().contains("tester"), "{identifier}");
+      assert_ne!(other.sign_in_link(), "artdaddy-test://auth/callback", "{identifier}");
+    }
+  }
+
   // ---- The browser sign-in page a build may open (`open_desktop_auth`) ----
+
+  #[test]
+  fn the_testers_app_opens_only_the_page_that_is_really_on_its_own_origin() {
+    for production_build in [false, true] {
+      let tester = resolve(TESTER_IDENTIFIER, production_build);
+      for url in [
+        "https://artdaddytesters.z29.web.core.windows.net/",
+        "https://artdaddytesters.z29.web.core.windows.net/?code_challenge=x&code_challenge_method=S256&state=y&attempt=z",
+      ] {
+        assert!(tester.may_open_sign_in_page(url), "refused {url}");
+      }
+      for url in [
+        // Another host that begins, or reads, like it.
+        "https://artdaddytesters.z29.web.core.windows.net.evil.example/?state=y",
+        "https://artdaddytesters.z29.web.core.windows.net@evil.example/?state=y",
+        "https://artdaddytesters.z29.web.core.windows.net:x@evil.example/",
+        "https://evil.example/https://artdaddytesters.z29.web.core.windows.net/",
+        "https://evil.example/?u=https://artdaddytesters.z29.web.core.windows.net/",
+        "https://evil.example#https://artdaddytesters.z29.web.core.windows.net/",
+        "https://z29.web.core.windows.net/",
+        "https://other.z29.web.core.windows.net/",
+        "https://x.artdaddytesters.z29.web.core.windows.net/",
+        // The right host written so that another program could read another one.
+        "https://artdaddytesters.z29.web.core.windows.net\\@evil.example/",
+        "https://artdaddytesters.z29.web.core.windows.net\\.evil.example/",
+        "https://evil.example@artdaddytesters.z29.web.core.windows.net/",
+        "https:\\\\artdaddytesters.z29.web.core.windows.net/",
+        "https://artdaddytesters.z29.web.core.windows.net/\n--flag",
+        " https://artdaddytesters.z29.web.core.windows.net/",
+        // Another scheme or port is another origin.
+        "http://artdaddytesters.z29.web.core.windows.net/?state=y",
+        "https://artdaddytesters.z29.web.core.windows.net:8443/",
+        "ftp://artdaddytesters.z29.web.core.windows.net/",
+        // The other builds' pages, and no page at all.
+        "https://artdaddy.app/auth?code_challenge=x&state=y",
+        "http://127.0.0.1:8790/auth?state=y",
+        "http://localhost:5173/auth?state=y",
+        "artdaddy-test://auth/callback?code=x&state=y",
+        "file:///C:/Windows/System32/calc.exe",
+        "javascript:alert(1)",
+        "",
+      ] {
+        assert!(!tester.may_open_sign_in_page(url), "opened {url:?}");
+      }
+    }
+  }
 
   #[test]
   fn a_sign_in_comes_back_as_the_builds_own_link_never_as_the_other_ones() {
@@ -597,6 +746,7 @@ mod tests {
       "http://artdaddy.app/auth?state=y",
       "http://127.0.0.1:8790/auth?state=y",
       "http://localhost:5173/auth?state=y",
+      "https://artdaddytesters.z29.web.core.windows.net/?state=y",
       "artdaddy-dev://auth/callback?code=x",
     ] {
       assert!(!shipped.may_open_sign_in_page(url), "the shipped app opened {url}");
@@ -620,6 +770,7 @@ mod tests {
         "https://artdaddy.app/auth?code_challenge=x&state=y",
         "https://artdaddy.app/auth?",
         // Not this computer, or not a web page.
+        "https://artdaddytesters.z29.web.core.windows.net/?state=y",
         "https://example.com/auth?state=y",
         "http://127.0.0.1.example.com/auth",
         "http://localhost.example.com/auth",

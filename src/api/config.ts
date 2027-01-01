@@ -3,7 +3,7 @@
 // and its server may move between alpha builds. The stored override wins and is read
 // at call time — never captured at import — so a change takes effect on the next
 // request without a rebuild.
-import { shellSaysProduction } from "../platform/buildProfile";
+import { shellSaysProduction, shellSaysTesterBuild } from "../platform/buildProfile";
 
 const STORAGE_KEY = "artdaddy.api_base";
 
@@ -39,8 +39,35 @@ const LOCAL_API = "http://127.0.0.1:8000";
 // with no shell at all. So no build reaches production because nobody set a variable (art-daddy/backlog#442). The unit
 // tests name a server of their own (vitest.config.ts).
 const SHIPPED_APP = import.meta.env.MODE === "production" && shellSaysProduction();
+const NAMED_BY_THE_BUILD: string =
+  import.meta.env.VITE_API_BASE_URL ?? (SHIPPED_APP ? PRODUCTION_API : LOCAL_API);
+
+/** The testers' app talks to the one server it was built for: nothing typed or stored moves it. */
+export function serverIsFixed(): boolean {
+  return shellSaysTesterBuild();
+}
+
+function hostOf(url: string): string | undefined {
+  try {
+    return new URL(url).hostname.replace(/\.$/, "");
+  } catch {
+    return undefined;
+  }
+}
+
+/** Whether an address is the production server's, by host: the case, the port and the path around the name change
+ *  nothing about who answers. */
+function isProduction(url: string): boolean {
+  const host = hostOf(url);
+  return [PRODUCTION_API, ...EARLIER_PRODUCTION_APIS].some((known) => hostOf(known) === host);
+}
+
+/** An address no computer has (`.invalid` is reserved for that). A testers' app built for the production server by
+ *  mistake reaches nothing with it. Not the local address: the macOS release refuses a page that carries that one. */
+const NO_SERVER = "https://no-server.invalid";
+
 const BUILD_DEFAULT = normalize(
-  import.meta.env.VITE_API_BASE_URL ?? (SHIPPED_APP ? PRODUCTION_API : LOCAL_API),
+  serverIsFixed() && isProduction(NAMED_BY_THE_BUILD) ? NO_SERVER : NAMED_BY_THE_BUILD,
 );
 
 function readStored(): string | null {
@@ -52,7 +79,7 @@ function readStored(): string | null {
   }
 }
 
-let override: string | null = readStored();
+let override: string | null = serverIsFixed() ? null : readStored();
 const listeners = new Set<(base: string) => void>();
 
 /** The backend origin for the NEXT request. Call it per request — do not cache it. */
@@ -100,6 +127,7 @@ export function validateApiBase(url: string): string | null {
  *  Notifies subscribers so state minted by the OLD server can be discarded. */
 export function setApiBase(url: string | null): void {
   if (url !== null) {
+    if (serverIsFixed()) throw new Error("This test build keeps to the server it was built for.");
     const problem = validateApiBase(url);
     if (problem) throw new Error(problem);
   }

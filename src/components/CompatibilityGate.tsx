@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { platform } from "../platform";
+import { shellSaysTesterBuild } from "../platform/buildProfile";
 import { saveOpenProjects } from "../project/saveOpenProjects";
 import { authBypassed, useAuth } from "../store/auth";
 import { useCloseCoordinator } from "../store/closeCoordinator";
@@ -116,7 +117,9 @@ export default function CompatibilityGate({ children }: { children: ReactNode })
           </h1>
           <p className="for-person max-w-md text-center">
             {required
-              ? "This build can no longer be used. Update ArtDaddy to continue."
+              ? shellSaysTesterBuild()
+                ? "This test build can no longer be used. Install the newest test build to continue."
+                : "This build can no longer be used. Update ArtDaddy to continue."
               : status === "checking"
                 ? "Checking this build with the service."
                 : "This build has not been verified. Connect and retry before continuing."}
@@ -128,7 +131,8 @@ export default function CompatibilityGate({ children }: { children: ReactNode })
           )}
           {waking ? <WakingLine line={waking} className="-mt-2" /> : null}
           <div className="flex flex-wrap justify-center gap-3">
-            {required && (
+            {/* The testers' app is not in the update feed: what the feed offers is the shipped app. */}
+            {required && !shellSaysTesterBuild() && (
               <button
                 className="rounded border border-accent px-4 py-2 disabled:opacity-50"
                 disabled={busy}

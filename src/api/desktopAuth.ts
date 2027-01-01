@@ -6,7 +6,7 @@
 // one-time code is handed back to this app via a deep link and traded (with PKCE) for this
 // app's OWN access/refresh tokens. This module never talks to Clerk directly.
 import { platform } from "../platform";
-import { shellSaysTestBuild } from "../platform/buildProfile";
+import { shellSaysTestBuild, shellSaysTesterBuild } from "../platform/buildProfile";
 import {
   type AuthReason,
   isAuthId,
@@ -103,7 +103,8 @@ const PENDING_TTL_MS = 10 * 60 * 1000;
  *  page on artdaddy.app, which hands its code to `artdaddy://`. A test build (its shell says so:
  *  src-tauri/src/build_profile.rs) has a route of its own and never touches the shipped one: its own link, registered
  *  only by test builds, its own saved attempt, and its own sign-in page, set when it is built (VITE_DEV_SIGN_IN_URL, a
- *  page on this computer: the shell opens no other). The page on artdaddy.app hands no code to the dev link yet. */
+ *  page on this computer: the shell opens no other). The page on artdaddy.app hands no code to the dev link yet. The
+ *  testers' app is a test build with a third link, and its page, set the same way, is the testers' own sign-in page. */
 type SignInRoute = { page: string | undefined; link: string; pendingKey: string };
 const SHIPPED_ROUTE: SignInRoute = {
   page: DESKTOP_AUTH_URL,
@@ -115,7 +116,15 @@ const DEV_ROUTE: SignInRoute = {
   link: "artdaddy-dev://auth/callback",
   pendingKey: "artdaddy-dev.desktop_auth_pending",
 };
-const signInRoute = (): SignInRoute => (shellSaysTestBuild() ? DEV_ROUTE : SHIPPED_ROUTE);
+const TESTER_ROUTE: SignInRoute = {
+  page: import.meta.env.VITE_DEV_SIGN_IN_URL || undefined,
+  link: "artdaddy-test://auth/callback",
+  pendingKey: "artdaddy-test.desktop_auth_pending",
+};
+const signInRoute = (): SignInRoute => {
+  if (shellSaysTesterBuild()) return TESTER_ROUTE;
+  return shellSaysTestBuild() ? DEV_ROUTE : SHIPPED_ROUTE;
+};
 
 /** `attempt` names this try in what is reported about it (api/authEvents.ts). It is random, not derived from the
  *  state or the verifier, and a record saved by an app that predates it has none. */

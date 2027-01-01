@@ -4,7 +4,13 @@
 import { useEffect, useRef, useState } from "react";
 import { useLocation } from "react-router-dom";
 
-import { apiBase, defaultApiBase, isApiBaseOverridden, setApiBase } from "../api/config";
+import {
+  apiBase,
+  defaultApiBase,
+  isApiBaseOverridden,
+  serverIsFixed,
+  setApiBase,
+} from "../api/config";
 import { exportFlag } from "../api/exportFlags";
 import { workNow } from "../api/sessionGate";
 import { BRAND, PACKAGE_EXT } from "../brand";
@@ -924,56 +930,58 @@ function AboutDialog({ onClose }: { onClose: () => void }) {
       >
         Open-source licenses
       </button>
-      <div className="mt-4 border-t border-neutral-800 pt-3">
-        <button
-          type="button"
-          onClick={() => setShowServer((v) => !v)}
-          className="flex w-full items-center justify-between text-xs text-neutral-500 hover:text-neutral-300"
-        >
-          <span>Server</span>
-          <span className="truncate pl-2 text-neutral-600">
-            {isApiBaseOverridden() ? apiBase() : "default"}
-          </span>
-        </button>
-        {showServer && (
-          <div className="mt-2">
-            <input
-              type="url"
-              value={server}
-              onChange={(e) => setServer(e.target.value)}
-              spellCheck={false}
-              placeholder="https://your-server.example.com"
-              aria-label="Server address"
-              className="w-full rounded-md border border-neutral-700 bg-neutral-950 px-3 py-2 text-sm text-neutral-100 outline-none focus:border-accent"
-            />
-            <div className="mt-2 flex gap-2">
-              <button
-                type="button"
-                onClick={saveServer}
-                className="rounded-md border border-neutral-700 px-3 py-1.5 text-xs text-neutral-200 hover:border-neutral-500"
-              >
-                Use this server
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setApiBase(null);
-                  setServer(apiBase());
-                  setServerNotice(`Back to the default server (${apiBase()}).`);
-                }}
-                className="rounded-md px-3 py-1.5 text-xs text-neutral-500 hover:text-neutral-300"
-              >
-                Reset
-              </button>
+      {!serverIsFixed() && (
+        <div className="mt-4 border-t border-neutral-800 pt-3">
+          <button
+            type="button"
+            onClick={() => setShowServer((v) => !v)}
+            className="flex w-full items-center justify-between text-xs text-neutral-500 hover:text-neutral-300"
+          >
+            <span>Server</span>
+            <span className="truncate pl-2 text-neutral-600">
+              {isApiBaseOverridden() ? apiBase() : "default"}
+            </span>
+          </button>
+          {showServer && (
+            <div className="mt-2">
+              <input
+                type="url"
+                value={server}
+                onChange={(e) => setServer(e.target.value)}
+                spellCheck={false}
+                placeholder="https://your-server.example.com"
+                aria-label="Server address"
+                className="w-full rounded-md border border-neutral-700 bg-neutral-950 px-3 py-2 text-sm text-neutral-100 outline-none focus:border-accent"
+              />
+              <div className="mt-2 flex gap-2">
+                <button
+                  type="button"
+                  onClick={saveServer}
+                  className="rounded-md border border-neutral-700 px-3 py-1.5 text-xs text-neutral-200 hover:border-neutral-500"
+                >
+                  Use this server
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setApiBase(null);
+                    setServer(apiBase());
+                    setServerNotice(`Back to the default server (${apiBase()}).`);
+                  }}
+                  className="rounded-md px-3 py-1.5 text-xs text-neutral-500 hover:text-neutral-300"
+                >
+                  Reset
+                </button>
+              </div>
+              {serverError && <p className="mt-2 text-xs text-red-400">{serverError}</p>}
+              {serverNotice && <p className="mt-2 text-xs text-emerald-400">{serverNotice}</p>}
+              <p className="mt-2 text-xs text-neutral-600">
+                Changing this signs you out — your login belongs to one server.
+              </p>
             </div>
-            {serverError && <p className="mt-2 text-xs text-red-400">{serverError}</p>}
-            {serverNotice && <p className="mt-2 text-xs text-emerald-400">{serverNotice}</p>}
-            <p className="mt-2 text-xs text-neutral-600">
-              Changing this signs you out — your login belongs to one server.
-            </p>
-          </div>
-        )}
-      </div>
+          )}
+        </div>
+      )}
       <div className="mt-4 flex justify-end">
         <Button variant="primary" onClick={onClose}>
           Close

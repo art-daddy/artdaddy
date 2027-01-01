@@ -194,6 +194,85 @@ describe("the server a build talks to by default", () => {
   });
 });
 
+// The testers' app talks to the one server its build names: nothing typed, stored or left out of its build sends a request
+// to the production server, under either of its names.
+describe("the testers' app keeps to its own server", () => {
+  const THEIRS = "https://testers.example.com";
+  const PRODUCTION = ["https://api.artdaddy.app", "https://API.artdaddy.app:443/"];
+  const EARLIER = "https://akaru-server.ambitioustree-4d826744.centralindia.azurecontainerapps.io";
+
+  beforeEach(() => {
+    localStorage.clear();
+    vi.resetModules();
+    vi.stubEnv("MODE", "production");
+    vi.stubGlobal("__ARTDADDY_BUILD__", { production: false, tester: true });
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    localStorage.clear();
+  });
+
+  /** Where a real request of a tester build that names `configured` goes. */
+  async function requestGoesTo(configured: string | undefined): Promise<string> {
+    vi.resetModules();
+    vi.stubEnv("VITE_API_BASE_URL", configured);
+    const sent: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        sent.push(url);
+        return new Response('{"ok":true}', { status: 200 });
+      }),
+    );
+    const { api } = await import("./client");
+    await api.health();
+    expect(sent).toHaveLength(1);
+    return sent[0];
+  }
+
+  it("asks the server its build names, whatever address the page has stored", async () => {
+    for (const stored of [...PRODUCTION, EARLIER, "https://elsewhere.example.com"]) {
+      localStorage.setItem("artdaddy.api_base", stored);
+      expect(await requestGoesTo(THEIRS), stored).toBe(`${THEIRS}/health`);
+    }
+  });
+
+  it("takes no other address while it runs, and says so", async () => {
+    vi.stubEnv("VITE_API_BASE_URL", THEIRS);
+    const { apiBase, isApiBaseOverridden, serverIsFixed, setApiBase } = await import("./config");
+    expect(serverIsFixed()).toBe(true);
+    for (const typed of [...PRODUCTION, EARLIER, "https://elsewhere.example.com"]) {
+      expect(() => setApiBase(typed), typed).toThrow(/test build/);
+      expect(apiBase()).toBe(THEIRS);
+    }
+    setApiBase(null);
+    expect(apiBase()).toBe(THEIRS);
+    expect(isApiBaseOverridden()).toBe(false);
+    expect(localStorage.getItem("artdaddy.api_base")).toBeNull();
+  });
+
+  it("reaches no server when its build names production by mistake, and the local one when it names none", async () => {
+    for (const configured of [...PRODUCTION, `${EARLIER}/`]) {
+      // No computer can have a name that ends in `.invalid`.
+      expect(new URL(await requestGoesTo(configured)).hostname, configured).toMatch(/\.invalid$/);
+    }
+    expect(await requestGoesTo(undefined)).toBe("http://127.0.0.1:8000/health");
+  });
+
+  it("is the testers' app alone that keeps to one server", async () => {
+    for (const shell of [{ production: true }, { production: false }, undefined]) {
+      vi.resetModules();
+      localStorage.clear();
+      vi.stubGlobal("__ARTDADDY_BUILD__", shell);
+      vi.stubEnv("VITE_API_BASE_URL", THEIRS);
+      const { apiBase, serverIsFixed, setApiBase } = await import("./config");
+      expect(serverIsFixed()).toBe(false);
+      setApiBase("https://elsewhere.example.com");
+      expect(apiBase(), JSON.stringify(shell)).toBe("https://elsewhere.example.com");
+    }
+  });
+});
+
 // The production server answers to two names until it moves (src/api/config.ts), and what an earlier app recorded against
 // the earlier one is the same server's.
 describe("which addresses are one server", () => {

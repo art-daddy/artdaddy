@@ -1,4 +1,4 @@
-# Build and optionally publish the x86_64 Linux AppImage and Debian package.
+# Build and optionally publish the x86_64 Linux AppImage and Debian package (for testers, the AppImage alone).
 #
 # Ubuntu 22.04 is the compatibility floor: AppImages inherit the build host's glibc floor, so
 # moving this to ubuntu-latest would silently stop the app running on older supported systems.
@@ -17,6 +17,10 @@ on:
         default: false
       enable_auto_update:
         description: "Sign the AppImage for auto-update (requires the existing updater key secret)"
+        type: boolean
+        default: false
+      tester:
+        description: "Build the testers' app instead (ArtDaddy Test, the AppImage alone: names and a server of its own, never published, never an update). Turn enable_auto_update off with it"
         type: boolean
         default: false
       release_tag:
@@ -51,6 +55,12 @@ jobs:
       VITE_API_BASE_URL: http://127.0.0.1:9
       VITE_SENTRY_DSN: ""
     steps:
+      - name: A testers' build is never published, never an update and always a new one
+        if: inputs.tester && (inputs.publish || inputs.enable_auto_update || inputs.checks_only || inputs.artifact_run_id != '')
+        run: |
+          echo "::error::tester cannot be combined with publish, enable_auto_update, checks_only or artifact_run_id: their app is never a release or an update, and the last two check a build of the public app"
+          exit 1
+
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
@@ -144,12 +154,27 @@ jobs:
       # See macos-release.yml: without this the build ships with error reporting off.
       VITE_SENTRY_DSN: ${{ secrets.VITE_SENTRY_DSN }}
     steps:
+      - name: A testers' build is never published, never an update and always a new one
+        if: inputs.tester && (inputs.publish || inputs.enable_auto_update || inputs.checks_only || inputs.artifact_run_id != '')
+        run: |
+          echo "::error::tester cannot be combined with publish, enable_auto_update, checks_only or artifact_run_id: their app is never a release or an update, and the last two check a build of the public app"
+          exit 1
+
       - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4
         with:
           node-version: 20
           cache: npm
+
+      # The testers' app is built for a server of its own. The second step reads back what the first one set: the
+      # address above is the public one, and a build that kept it must stop here and not after an hour.
+      - name: Take the testers' addresses
+        if: inputs.tester
+        run: node scripts/ci/testerBuild.mjs env
+      - name: The testers' addresses must be in force
+        if: inputs.tester
+        run: node scripts/ci/testerBuild.mjs require
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -268,6 +293,7 @@ jobs:
         run: npx vitest run --config vitest.smoke.config.ts --maxWorkers=2
 
       - name: Build AppImage and Debian package
+        if: ${{ !inputs.tester }}
         env:
           SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           SIGNING_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
@@ -291,6 +317,18 @@ jobs:
               --config '{"bundle":{"createUpdaterArtifacts":false}}'
           fi
 
+      # The same app under the testers' names, without the updater key: no installed app may take it for an update. No
+      # Debian package: its helper programs would be the public package's own files in /usr/bin, and Debian refuses the
+      # second package that brings them. An AppImage installs nothing.
+      - name: Build the testers' AppImage
+        if: inputs.tester
+        env:
+          # As for the release above.
+          NODE_OPTIONS: --max-old-space-size=4096
+        run: |
+          rm -rf dist
+          npx tauri build --bundles appimage --config src-tauri/tauri.tester.conf.json
+
       # "The workflow sets the variable" is not evidence the bundle received it — mac shipped
       # with error reporting silently off for every release up to 0.13.1 and nothing failed.
       # dist/ is what tauri just embedded, so assert against that.
@@ -309,7 +347,14 @@ jobs:
           }
           echo "  api base + sentry baked in (project $dsn_id)"
 
+      # The public server's address is in every page, as a name other addresses are compared with, so finding it proves
+      # nothing. scripts/ci/testerBuild.mjs says how an address in use is told from that.
+      - name: The testers' page must use the testers' server
+        if: inputs.tester
+        run: node scripts/ci/testerBuild.mjs page dist/assets
+
       - name: Verify and launch what users receive
+        if: ${{ !inputs.tester }}
         id: artifact
         run: |
           APPIMAGE="$(find src-tauri/target/release/bundle/appimage -maxdepth 1 -type f -name '*.AppImage' | head -n1)"
@@ -406,6 +451,68 @@ jobs:
           echo "appimage=$APPIMAGE" >> "$GITHUB_OUTPUT"
           echo "deb=$DEB" >> "$GITHUB_OUTPUT"
 
+      # The step above without the Debian package: every check of the AppImage, in the same words, which
+      # scripts/ci/testerBuild.test.mjs holds the two to.
+      - name: Verify and launch the testers' AppImage
+        if: inputs.tester
+        id: tester_artifact
+        run: |
+          APPIMAGE="$(find src-tauri/target/release/bundle/appimage -maxdepth 1 -type f -name '*.AppImage' | head -n1)"
+          test -n "$APPIMAGE" && test -s "$APPIMAGE" || { echo "::error::no AppImage"; exit 1; }
+          chmod +x "$APPIMAGE"
+          rm -rf squashfs-root
+          "$APPIMAGE" --appimage-extract >/dev/null
+          SIDECARS="$(node -p "require('./src-tauri/tauri.conf.json').bundle.externalBin.map(b=>b.split('/').pop()).join(' ')")"
+          test -n "$SIDECARS" || { echo "::error::could not read externalBin from tauri.conf.json"; exit 1; }
+          for name in $SIDECARS; do
+            FOUND="$(find squashfs-root -type f -name "$name" | head -n1)"
+            test -n "$FOUND" || { echo "::error::$name is missing from the AppImage"; exit 1; }
+            test -x "$FOUND" || { echo "::error::$name is not executable in the AppImage"; exit 1; }
+          done
+          SCRIPT="$(find squashfs-root -type f -path '*/resources/artdaddy-browser.mjs' | head -n1)"
+          NODE="$(find squashfs-root -type f -name artdaddy-browser | head -n1)"
+          test -n "$SCRIPT" || { echo "::error::browser script is missing"; exit 1; }
+          VF="$(node --input-type=module -e "import { voiceFilterPin } from './scripts/sidecarStaging.mjs'; import { readFileSync } from 'node:fs'; const p = voiceFilterPin(readFileSync('src/tools/speechVoiceFilter.ts', 'utf8')); console.log(p.resource, p.sha256);")"
+          VF_PATH="${VF%% *}"; VF_SHA="${VF##* }"
+          SHIPPED_VF="$(find squashfs-root -type f -path "*/$VF_PATH" | head -n1)"
+          test -n "$SHIPPED_VF" || { echo "::error::the voice filter's model $VF_PATH is missing from the AppImage"; exit 1; }
+          test "$(sha256sum "$SHIPPED_VF" | cut -d' ' -f1)" = "$VF_SHA" || {
+            echo "::error::the AppImage's $VF_PATH is not the pinned file"
+            exit 1
+          }
+          echo "voice filter model shipped: $SHIPPED_VF"
+          for root in squashfs-root; do
+            INDEX="$(find "$root" -type f -path '*/resources/licences/index.json' | head -n1)"
+            test -n "$INDEX" || { echo "::error::no license list in $root"; exit 1; }
+            node scripts/licences.mjs --verify "${INDEX%/resources/licences/index.json}"
+          done
+          if [ -d squashfs-root/usr/lib ]; then
+            find squashfs-root/usr/lib -maxdepth 3 -type f -name '*.so*' -printf '%f\n' | sort -u | while read -r lib; do
+              PKG="$(dpkg -S "*/$lib" 2>/dev/null | head -n1 | cut -d: -f1 || true)"
+              if [ -n "$PKG" ] && [ ! -f "squashfs-root/usr/share/doc/$PKG/copyright" ]; then
+                echo "::warning::$lib (package $PKG) is in the AppImage without its copyright file"
+              fi
+            done
+          fi
+          BROWSER_RESULT="$("$NODE" "$SCRIPT" page --url https://example.com)"
+          RESULT="$BROWSER_RESULT" node -e '
+            const r = JSON.parse(process.env.RESULT);
+            if (!r.ok || !/example domain/i.test(r.title || "")) process.exit(1);
+            console.log(`bundled browser fetched: ${r.title}`);
+          '
+          set +e
+          APPIMAGE_EXTRACT_AND_RUN=1 xvfb-run -a timeout 20s "$APPIMAGE" \
+            >/tmp/artdaddy-linux.out 2>/tmp/artdaddy-linux.err
+          STATUS=$?
+          set -e
+          if [ "$STATUS" -ne 124 ]; then
+            echo "::error::AppImage exited during its 20 second launch gate (status $STATUS)"
+            sed -n '1,80p' /tmp/artdaddy-linux.err
+            exit 1
+          fi
+          echo "AppImage stayed alive for 20 seconds."
+          echo "appimage=$APPIMAGE" >> "$GITHUB_OUTPUT"
+
       # A .sig that exists proves only that the signer ran. Every installed app accepts an update only if its
       # signature verifies against the public key compiled into it (tauri.conf.json): one made with any other key
       # leaves every user where they are, silently. So check that, on the very AppImage that is uploaded.
@@ -420,6 +527,7 @@ jobs:
           }
 
       - uses: actions/upload-artifact@v4
+        if: ${{ !inputs.tester }}
         continue-on-error: true
         with:
           name: artdaddy-linux-x86_64
@@ -428,6 +536,17 @@ jobs:
             ${{ steps.artifact.outputs.deb }}
             ${{ steps.artifact.outputs.appimage }}.sig
           if-no-files-found: warn
+
+      # To hand out, not to keep: an installer for testers is never a release.
+      - name: Keep the testers' installer for a day
+        if: inputs.tester
+        uses: actions/upload-artifact@v4
+        with:
+          name: artdaddy-test-linux-x86_64
+          path: |
+            ${{ steps.tester_artifact.outputs.appimage }}
+          retention-days: 1
+          if-no-files-found: error
 
       # A draft release is the safe way to build one: nothing is public until it is published. So the
       # upload is verified on the release itself (size and SHA-256 as GitHub holds them), and the public
