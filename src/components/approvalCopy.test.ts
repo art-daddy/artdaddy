@@ -79,7 +79,7 @@ describe("a delete names what goes, as the library shows it", () => {
   });
 
   it("says what the call says of a file the library does not know", () => {
-    expect(named({ id: "media_3" })).toBe("media_3");
+    for (const id of ["media_3", "toString"]) expect(named({ id })).toBe(id);
   });
 
   it("names nothing when the call does not say which file", () => {

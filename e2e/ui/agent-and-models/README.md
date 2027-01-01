@@ -111,9 +111,15 @@ covers part of the box, Send included, so close what you open (`closeEffortPanel
 `lib/askCard.ts` judges the Allow or Deny card as it is drawn (the boxes of its lines of text, and
 what a click would reach), never by class names. `takeRoom(qa, room)` gives the window and the chat a
 size a person can give them (`ROOMS`), and `wrongWith(qa, { prices })` says in words what is wrong
-with the cards there. `callsThatAsk` reads the app's own rule, so a tool that starts to ask is
+with the cards there. Where the room holds no whole card (the smallest window with a large text and
+a long draft), `cramped: true` asks for the two things that must still be whole: the first card's
+buttons and the text box. `callsThatAsk` reads the app's own rule, so a tool that starts to ask is
 measured by `approvalCard.spec.ts` as it is; give it a call in that file's `LONGEST` when its card
 can say more than one long text.
+
+Two presses of the mouse within half a second are one gesture to the card
+(`src/components/answerShield.ts`) and answer one of several that wait. A test that answers them
+quickly one after the other presses Enter on the button, as a person with the keyboard does.
 
 ## Wait for events, never for a time
 

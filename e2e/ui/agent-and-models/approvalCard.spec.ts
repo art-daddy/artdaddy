@@ -18,6 +18,10 @@ const QUESTION =
 const ADDRESS = `https://video.example.org/watch?id=${"aB3dE5gH7j".repeat(10)}`.slice(0, 120);
 const LEAVE_OUT = "text, watermark, blurry faces";
 const SENTENCE = "I'll take care of that now, as you asked, and tell you when it is done.";
+/** Ten characters, the most that a price of a thousandth of a credit or more is written with (src/api/usage.ts, formatCredits). */
+const LONGEST_PRICE = 0.00888888;
+/** The height of a line of the card's small text, in pixels: this much above the buttons looks like something missing. */
+const EMPTY_LINE = 16;
 
 /** The longest a card gets: every setting a picture or a video can name. The other tools are asked with a long text. */
 const LONGEST: Record<string, Record<string, unknown>> = {
@@ -76,11 +80,16 @@ async function attachAs(qa: AgentRig, name: string, file = "still.png"): Promise
 const deny = (qa: AgentRig) => qa.pane.getByRole("button", { name: "Deny", exact: true });
 const prices = (qa: AgentRig) => qa.pane.getByText(/^(Up to|About) [\d.]+ credits?/);
 
-/** Ask with each of `rounds` in turn, do `look` at the cards of each, and deny them all. */
+/** A larger text, which every size on the page follows. */
+const enlarge = (qa: AgentRig, percent: number) =>
+  qa.page.addStyleTag({ content: `html { font-size: ${percent}% }` });
+
+/** Ask with each of `rounds` in turn and do `look` at the cards of each, which says how many of them it answered. The rest are
+ *  denied with the keyboard: with the mouse, answers this close together are one gesture. */
 async function ask(
   qa: AgentRig,
   rounds: Call[][],
-  look: (calls: Call[], round: number) => Promise<void>,
+  look: (calls: Call[], round: number) => Promise<number | void>,
 ): Promise<void> {
   qa.server.script(...rounds.map((calls) => callTools(calls, SENTENCE)), plainText("Left it all."));
   const left = (answers: number) =>
@@ -89,19 +98,19 @@ async function ask(
   for (const [i, calls] of rounds.entries()) {
     await left(rounds.length - i);
     await expect(deny(qa)).toHaveCount(calls.length, { timeout: 15_000 });
-    await look(calls, i);
-    for (const _ of calls) await deny(qa).first().click();
+    const answered = (await look(calls, i)) ?? 0;
+    for (const _ of calls.slice(answered)) await deny(qa).first().press("Enter");
   }
   await left(0);
   await qa.idle();
 }
 
 /** What is wrong with the cards of each round in each of `rooms`, one line for each round and room with something wrong.
- *  `draft`: what stands in the text box meanwhile. */
+ *  `draft`: what stands in the text box meanwhile. `cramped`: the rooms hold no whole card (lib/askCard.ts). */
 async function faults(
   qa: AgentRig,
   rounds: Call[][],
-  { rooms = ROOMS, draft = "" }: { rooms?: Room[]; draft?: string } = {},
+  { rooms = ROOMS, draft = "", cramped = false } = {},
 ): Promise<string[]> {
   const wrong: string[] = [];
   await ask(qa, rounds, async (calls) => {
@@ -114,7 +123,7 @@ async function faults(
         await qa.composer.clear();
         await qa.composer.fill(draft);
       }
-      const found = await wrongWith(qa, { prices: expected });
+      const found = await wrongWith(qa, { prices: expected, cramped });
       if (found.length)
         wrong.push(`${room.name}, ${calls.map((c) => c.name).join(" + ")}: ${found.join("; ")}`);
     }
@@ -142,34 +151,42 @@ test.describe("the card that asks", () => {
     expect(await faults(qa, [...rounds, [remove([id, id, id, id])]])).toEqual([]);
   });
 
-  test("so can several that wait together, and one beside a long message", async ({ qa }) => {
-    const id = await attachAs(qa, LONG_NAME);
-    const all = [call("generate_image"), call("video_ask"), remove(id)];
-    expect(await faults(qa, [all])).toEqual([]);
-    const rounds = all.map((one) => [one]);
-    expect(await faults(qa, rounds, { draft: QUESTION })).toEqual([]);
-  });
+  // A tenth larger, so that a card never just fits: the letters of a Linux desktop are wider than those of Windows.
+  for (const [percent, size] of [
+    [100, ""],
+    [110, ", and with the text a tenth larger"],
+  ] as const)
+    test(`so can several that wait together, and one beside a long message${size}`, async ({
+      qa,
+    }) => {
+      const id = await attachAs(qa, LONG_NAME);
+      await enlarge(qa, percent);
+      const all = [call("generate_image"), call("video_ask"), remove(id)];
+      expect(await faults(qa, [all])).toEqual([]);
+      const rounds = [all, ...all.map((one) => [one])];
+      expect(await faults(qa, rounds, { draft: QUESTION })).toEqual([]);
+    });
 
   test("so they can with the text half as large again", async ({ qa }) => {
     const id = await attachAs(qa, LONG_NAME);
-    // What a larger text does to a page: every size here follows that of the page. The smallest window has no room left
-    // then, for the text box either.
-    await qa.page.addStyleTag({ content: "html { font-size: 150% }" });
-    const rooms = ROOMS.filter((room) => room.window.width > 900);
+    await enlarge(qa, 150);
     const all = [call("generate_image"), call("video_ask"), remove(id)];
-    expect(await faults(qa, [...all.map((one) => [one]), all], { rooms })).toEqual([]);
+    const rounds = [...all.map((one) => [one]), all];
+    const small = ROOMS.filter((room) => room.window.width === 900);
+    const rooms = ROOMS.filter((room) => !small.includes(room));
+    expect(await faults(qa, rounds, { rooms })).toEqual([]);
+    // The smallest window has no room for a whole card then. The buttons and the text box win what there is.
+    expect(await faults(qa, rounds, { rooms: small, draft: QUESTION, cramped: true })).toEqual([]);
   });
 
-  test("the buttons stay where they are when the price arrives", async ({ qa }) => {
-    const quote = qa.server.aiAnswer;
-    qa.server.aiAnswer = (name, body) =>
-      name === "generate_video/quote"
-        ? quote(name, body)
-        : { status: 200, body: { priced: true, credits: 5 } };
+  test("the buttons stay where they are when the price arrives, and when none does", async ({
+    qa,
+  }) => {
     let come = () => {};
-    let price = Promise.resolve();
+    let answer = Promise.resolve();
+    const hold = () => (answer = new Promise((resolve) => (come = resolve)));
     await qa.page.route("**/ai/*/quote", async (route) => {
-      await price;
+      await answer;
       await route.fallback();
     });
     const places = () =>
@@ -178,26 +195,99 @@ test.describe("the card that asks", () => {
         .evaluateAll((buttons) =>
           buttons.map((b) => [b.getBoundingClientRect().left, b.getBoundingClientRect().top]),
         );
+    /** The most empty space between the last words of a card and its buttons; none when they stand beside them. */
+    const hole = () =>
+      deny(qa).evaluateAll((buttons) =>
+        Math.max(
+          ...buttons.map((b) => {
+            let card: Element = b;
+            while (!/wants to:/.test(card.textContent ?? "")) card = card.parentElement!;
+            const words = [...card.querySelectorAll("p")].filter((p) => p.textContent?.trim());
+            const end = Math.max(...words.map((p) => p.getBoundingClientRect().bottom));
+            return Math.round(b.getBoundingClientRect().top - end);
+          }),
+        ),
+      );
     const all = ["generate_image", "generate_video", "generate_music"].map(call);
-    const rounds = ROOMS.flatMap((room) => [
-      { room, calls: all.slice(0, 1) },
-      { room, calls: all },
-    ]);
-    const hold = () => (price = new Promise((resolve) => (come = resolve)));
+    // In the first of these the longest price takes a line more than most.
+    const rooms: Room[] = [
+      { name: "1440 window", window: { width: 1440, height: 900 }, chat: "usual" },
+      ...ROOMS,
+    ];
+    const rounds = rooms.flatMap((room) =>
+      [all.slice(0, 1), all].flatMap((calls) => [
+        { room, calls, priced: true },
+        { room, calls, priced: false },
+      ]),
+    );
+    const wrong: string[] = [];
     hold();
     await ask(
       qa,
       rounds.map(({ calls }) => calls),
       async (calls, i) => {
-        await takeRoom(qa, rounds[i].room);
+        const { room, priced } = rounds[i];
+        const at = `${room.name}, ${calls.length} waiting, ${priced ? "a price" : "none"}`;
+        qa.server.aiAnswer = () => ({ status: 200, body: { priced, credits: LONGEST_PRICE } });
+        await takeRoom(qa, room);
         await expect(prices(qa)).toHaveCount(0);
-        const before = await places();
+        const before = JSON.stringify(await places());
+        const asked = qa.server.requests("/ai/").length;
         come();
-        await expect(prices(qa)).toHaveCount(calls.length);
-        expect(await places(), `${rounds[i].room.name}, ${calls.length} waiting`).toEqual(before);
+        await expect.poll(() => qa.server.requests("/ai/").length - asked).toBe(calls.length);
         hold();
+        await expect(prices(qa)).toHaveCount(priced ? calls.length : 0);
+        if (!priced) {
+          const closes = expect.poll(hole, { timeout: 2_000 }).toBeLessThan(EMPTY_LINE);
+          await closes.catch(async () => wrong.push(`${at}: a hole of ${await hole()} px`));
+        }
+        if (JSON.stringify(await places()) !== before) wrong.push(`${at}: the buttons moved`);
       },
     );
+    expect(wrong).toEqual([]);
+  });
+
+  // The card that is answered goes, and another can slide to where the pointer is: the one under it when the cards fill their
+  // room, the one above it when they do not.
+  test("a double-click answers one card, and the next press the next", async ({ qa }) => {
+    const looks = (prompt: string): Call => ({
+      name: "video_ask",
+      arguments: { media_ref: "media_gone", prompt },
+    });
+    const [tall, low] = [looks(QUESTION), looks("Who speaks first?")];
+    const rounds = ROOMS.slice(1, 3).flatMap((room) =>
+      [
+        [tall, tall],
+        [tall, low],
+        [low, tall],
+      ].flatMap((calls) => [0, 1].map((pressed) => ({ room, calls, pressed }))),
+    );
+    const wrong: string[] = [];
+    await ask(
+      qa,
+      rounds.map(({ calls }) => calls),
+      async (calls, i) => {
+        const { room, pressed } = rounds[i];
+        await takeRoom(qa, room);
+        const name = Math.floor(i / 2) % 2 ? "Deny" : "Allow";
+        const button = qa.pane.getByRole("button", { name, exact: true });
+        await button.nth(pressed).scrollIntoViewIfNeeded();
+        const box = (await button.nth(pressed).boundingBox())!;
+        // Its two presses begin 120 ms apart.
+        await qa.page.mouse.dblclick(box.x + box.width / 2, box.y + box.height / 2, { delay: 60 });
+        const left = await button.count();
+        if (left !== 1) {
+          const heights = calls.map((c) => (c === tall ? "tall" : "low")).join(" over ");
+          wrong.push(`${room.name}, ${heights}, ${name} on card ${pressed + 1}: ${left} left`);
+          return calls.length - left;
+        }
+        await qa.page.waitForTimeout(700); // a press of its own, not the rest of the gesture
+        await button.click();
+        await expect(button).toHaveCount(0);
+        return calls.length;
+      },
+    );
+    expect(wrong).toEqual([]);
   });
 
   test("a delete says which file, not what the assistant said", async ({ qa }) => {

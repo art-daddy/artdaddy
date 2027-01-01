@@ -58,7 +58,7 @@ function deletedOf(args: Record<string, unknown>, names: Record<string, string>)
     .flat()
     .map((id) => String(id ?? "").trim())
     .filter(Boolean)
-    .map((id) => names[id] || id);
+    .map((id) => (Object.hasOwn(names, id) && names[id]) || id);
   return files.length > 1 ? `${files.length} items: ${files.join(", ")}` : (files[0] ?? "");
 }
 

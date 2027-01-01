@@ -81,9 +81,13 @@ export async function callsThatAsk(page: Page, words: string): Promise<Call[]> {
 
 /** Everything wrong with the cards on the screen, one line each; empty when a person would find nothing. `prices` is how many of
  *  them have one. A card is brought into sight first (several can wait, one under another), then judged as it stands and with
- *  its text scrolled to the end. */
-export async function wrongWith(qa: AgentRig, expects: { prices: number }): Promise<string[]> {
-  return qa.pane.evaluate((pane, { prices }) => {
+ *  its text scrolled to the end. `cramped`: in a room that cannot hold a whole card, so only what must be there even then is
+ *  judged, without a scroll: both buttons of the first card, and the text box. */
+export async function wrongWith(
+  qa: AgentRig,
+  expects: { prices: number; cramped?: boolean },
+): Promise<string[]> {
+  return qa.pane.evaluate((pane, { prices, cramped }) => {
     interface Box {
       left: number;
       top: number;
@@ -157,6 +161,15 @@ export async function wrongWith(qa: AgentRig, expects: { prices: number }): Prom
 
     const isPrice = (p: HTMLElement) => /^(Up to|About) [\d.]+ credits?/.test(p.innerText);
 
+    const allToPress = (card: Element) => {
+      for (const b of card.querySelectorAll("button")) {
+        const name = short(b.textContent ?? "");
+        if (!whole(b, boxOf(b))) wrong.add(`${name} is not all there to press`);
+      }
+      const typing = pane.querySelector("textarea");
+      if (!typing || !whole(typing, boxOf(typing))) wrong.add("the text box is not all in sight");
+    };
+
     const judge = (card: Element) => {
       const frame = boxOf(card);
       const buttons = [...card.querySelectorAll("button")];
@@ -181,7 +194,6 @@ export async function wrongWith(qa: AgentRig, expects: { prices: number }): Prom
         const name = short(b.textContent ?? "");
         const box = boxOf(b);
         if (!within(box, frame)) wrong.add(`${name} runs out of the card`);
-        if (!whole(b, box)) wrong.add(`${name} is not all there to press`);
         for (const line of lines)
           if (b.contains(line.of) && !within(line.box, box))
             wrong.add(`the word on ${name} runs out of it`);
@@ -209,8 +221,7 @@ export async function wrongWith(qa: AgentRig, expects: { prices: number }): Prom
       for (const p of priced)
         for (const { of, box } of lines)
           if (of === p && !whole(p, box)) wrong.add("the price is not all in sight");
-      const typing = pane.querySelector("textarea");
-      if (!typing || !whole(typing, boxOf(typing))) wrong.add("the text box is not all in sight");
+      allToPress(card);
       return [...buttons, ...priced].map((el) => boxOf(el));
     };
 
@@ -225,6 +236,10 @@ export async function wrongWith(qa: AgentRig, expects: { prices: number }): Prom
     if (!cards.length) wrong.add("no card");
     const shown = cards.flatMap((card) => [...card.querySelectorAll("p")].filter(isPrice)).length;
     if (shown !== prices) wrong.add(`${shown} of ${prices} prices`);
+    if (cramped) {
+      if (cards.length) allToPress(cards[0]);
+      return [...wrong];
+    }
     for (const card of cards) {
       if (cards.length > 1) card.scrollIntoView({ block: "nearest" });
       const before = judge(card);

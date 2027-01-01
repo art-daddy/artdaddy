@@ -40,6 +40,7 @@ function bar(p: PendingApproval, onApprove = vi.fn(), onDeny = vi.fn()) {
 const settle = () => act(async () => {});
 
 beforeEach(() => {
+  useEditor.setState({ mediaNames: {} });
   quoteHold.mockReset().mockResolvedValue({ credits: 96 });
   Object.assign(usage, { metered: true, used: 30, limit: 150, remaining: 120, over: false });
 });
