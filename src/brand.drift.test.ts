@@ -558,9 +558,19 @@ describe("the app's names have one source of truth", () => {
   });
 
   it(
-    "every bundle this repository builds is the release, or is made with the dev overlay",
+    "every bundle this repository builds is the release, the testers' app, or is made with the dev overlay",
     async () => {
-      const builds = await tauriBuilds();
+      const all = await tauriBuilds();
+      const testers = all.filter((b) =>
+        b.command.includes("--config src-tauri/tauri.tester.conf.json"),
+      );
+      // Made by the release workflows alone, when they are started for it (scripts/ci/testerBuild.test.mjs).
+      expect(testers.map((b) => b.file).sort()).toEqual([
+        ".github/workflows/linux-release.yml",
+        ".github/workflows/macos-release.yml",
+        ".github/workflows/windows-release.yml",
+      ]);
+      const builds = all.filter((b) => !testers.includes(b));
       const release = (b: { file: string; section: string }) =>
         [
           ".github/workflows/windows-release.yml",
