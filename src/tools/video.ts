@@ -9,7 +9,7 @@ import { missingClipMessage } from "../contract/params";
 import { encodeVideoForGemini } from "./geminiEncode";
 import { probePath } from "./media";
 import { stillPicture } from "../media/stillPicture";
-import { unresolvedRef, type PendingStatus } from "./refState";
+import { unresolvedReadReply } from "./refState";
 import type { ClientToolRegistry } from "./registry";
 import { MAX_HEAP_READ_BYTES } from "./store";
 import { videoEdgeFor } from "./videoEdge";
@@ -72,8 +72,8 @@ async function resolveVideoSource(
   clip?: Clip;
   fps?: number;
   error?: string;
-  /** Set only for an MCP caller whose ref is still being generated. */
-  pending?: Partial<PendingStatus>;
+  /** The whole answer for a ref with no file (refState.ts `unresolvedReadReply`). */
+  reply?: Result;
 }> {
   if (mediaRef && isUrl(mediaRef)) {
     return {
@@ -122,14 +122,14 @@ async function resolveVideoSource(
   const resolved = fromClip
     ? await ctx.store.resolveRef(ref)
     : await ctx.store.resolveMediaRef(ref);
-  if (!resolved) {
-    const { error, ...pending } = await unresolvedRef(
-      ctx,
-      ref,
-      `local file not found: ${ref}. Pass a library asset id (media_...), a library filename, or a project-relative path. To probe a URL, call \`download_video\` first, then pass the local path it returns.`,
-    );
-    return { error, pending };
-  }
+  if (!resolved)
+    return {
+      reply: await unresolvedReadReply(
+        ctx,
+        ref,
+        `local file not found: ${ref}. Pass a library asset id (media_...), a library filename, or a project-relative path. To probe a URL, call \`download_video\` first, then pass the local path it returns.`,
+      ),
+    };
   // A HEIF-family still is read as its decoded picture, as every other tool reads it.
   const picture = await stillPicture(ctx.store, ctx.runner, resolved, ctx.signal);
   if ("error" in picture) return { error: picture.error };
@@ -176,8 +176,8 @@ async function videoAsk(
   const reasoningMode = String(args.reasoning_mode ?? "off");
 
   const resolved = await resolveVideoSource(ctx, mediaRefArg, clipId, "video_ask");
-  if (resolved.error || !resolved.path)
-    return { ok: false, error: resolved.error ?? "unresolved", ...resolved.pending };
+  if (resolved.reply) return resolved.reply;
+  if (resolved.error || !resolved.path) return { ok: false, error: resolved.error ?? "unresolved" };
   const localPath = resolved.path;
 
   let duration: number | null = null;
@@ -442,8 +442,8 @@ async function videoFindMoment(
   const reasoningMode = String(args.reasoning_mode ?? "off");
 
   const resolved = await resolveVideoSource(ctx, mediaRefArg, clipId, "video_find_moment");
-  if (resolved.error || !resolved.path)
-    return { ok: false, error: resolved.error ?? "unresolved", ...resolved.pending };
+  if (resolved.reply) return resolved.reply;
+  if (resolved.error || !resolved.path) return { ok: false, error: resolved.error ?? "unresolved" };
   const localPath = resolved.path;
 
   let duration: number | null = null;

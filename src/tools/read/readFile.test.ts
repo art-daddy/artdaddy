@@ -185,6 +185,25 @@ describe("read_file: where it reads from", () => {
     expect(String(r.error)).toMatch(/inspect_media/);
   });
 
+  it("says a media ref is still generating instead of not found", async () => {
+    disk.put(
+      joinPath(DIR, "internals/library.json"),
+      JSON.stringify({
+        clips: [
+          {
+            id: "media_gen",
+            path: "library/media_gen.png",
+            kind: "image",
+            status: "generating",
+          },
+        ],
+      }),
+    );
+    const r = await read({ path: "media_gen" });
+    expect(r).toMatchObject({ ok: true, status: "generating", pending: true });
+    expect(String(r.note)).toMatch(/inspect_media/);
+  });
+
   it("refuses another binary file, and reads a text file with no extension", async () => {
     disk.put("D:/x/blob.bin", new Uint8Array([1, 0, 2, 0, 3]));
     disk.put("D:/x/README", "plain words");

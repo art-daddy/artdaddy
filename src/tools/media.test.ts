@@ -166,6 +166,30 @@ describe("parseProbe", () => {
       expect(Object.keys(video).sort()).toEqual([...documented].sort());
     });
   });
+  // ffprobe gives a single picture a made-up length: a JPEG over about 2 KB reads as `image2`, 0.04 s,
+  // and a one-frame GIF lasts its one frame's delay.
+  it("gives a single picture no length, and anything that plays its own", () => {
+    const probed = (file: string, format_name: string, frames: string[] = []) =>
+      (
+        parseProbe(
+          file,
+          JSON.stringify({
+            format: { format_name, duration: "0.040000" },
+            streams: frames.map((nb_frames) => ({ codec_type: "video", nb_frames })),
+          }),
+        ) as Any
+      ).duration_s;
+    const mp4 = "mov,mp4,m4a,3gp,3g2,mj2";
+    expect(probed("/photo.jpg", "image2")).toBeNull();
+    expect(probed("/shot.png", "png_pipe")).toBeNull();
+    expect(probed("/still.gif", "gif", ["1"])).toBeNull();
+    expect(probed("/still.avif", mp4, ["1"])).toBeNull();
+    expect(probed("/moving.gif", "gif", ["2"])).toBe(0.04);
+    // An animated AVIF holds a one-frame still beside its animation.
+    expect(probed("/moving.avif", mp4, ["1", "120"])).toBe(0.04);
+    expect(probed("/one-frame.mp4", mp4, ["1"])).toBe(0.04);
+  });
+
   it("handles audio-only and bad json", () => {
     const a = parseProbe(
       "/a.wav",

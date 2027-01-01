@@ -39,6 +39,7 @@ function harness(
     noteForRound?: LoopDeps["noteForRound"];
     settle?: LoopDeps["settle"];
     refusal?: LoopDeps["refusal"];
+    statusAnswer?: LoopDeps["statusAnswer"];
   } = {},
 ) {
   const events: { event: string; data: Record<string, unknown> }[] = [];
@@ -68,6 +69,7 @@ function harness(
     runTool,
     settle: opts.settle,
     refusal: opts.refusal,
+    statusAnswer: opts.statusAnswer,
     collectAttachments,
     emit: (event, data) => events.push({ event, data }),
     mode: () => mode,
@@ -556,6 +558,45 @@ describe("a paid call its tool would refuse is not asked about", () => {
     await h.runner.start("one");
     expect(h.events.at(-1)?.data.can_continue).toBe(true);
     expect(h.infer).toHaveBeenCalledTimes(CONTINUE_CAPS.default);
+  });
+});
+
+describe("a paid look at media not ready yet is not asked about", () => {
+  it("gets no card and no run, only its status; a look at a ready file is still asked about", async () => {
+    const status = { ok: true, status: "generating", pending: true };
+    const look = (call_id: string, media_ref: string) => ({
+      call_id,
+      name: "video_ask",
+      arguments: { media_ref },
+    });
+    const h = harness(
+      [rr({ kind: "tool_calls", pending_calls: [look("c1", "making"), look("c2", "ready")] })],
+      { statusAnswer: async (_name, args) => (args.media_ref === "making" ? status : null) },
+    );
+    await h.runner.start("look at both");
+    const asked = h.events.find((e) => e.event === "awaiting_approval")?.data.calls;
+    expect((asked as { call_id: string }[]).map((c) => c.call_id)).toEqual(["c2"]);
+    await h.runner.approve();
+    expect(h.runTool.mock.calls.map((c) => c[1])).toEqual([{ media_ref: "ready" }]);
+    const sent = (h.infer.mock.calls[1][0] as RoundInput).tool_results!;
+    expect(sent.map((r) => r.call_id)).toEqual(["c1", "c2"]);
+    expect(sent[0].result).toEqual(status);
+  });
+
+  it("an answer given without running is scrubbed of the user's folders, like a run's result", async () => {
+    const error =
+      "'broken' failed to generate: failed to write bytes to file at path: " +
+      "C:/Projects/PRIVATE_PROJECT/library/broken.mp4.tmp with error: disk full";
+    const h = harness([toolCall("video_ask", "c1", { media_ref: "broken" })], {
+      statusAnswer: async () => ({ ok: false, status: "failed", error }),
+    });
+    await h.runner.start("describe it");
+    const sent = (h.infer.mock.calls[1][0] as RoundInput).tool_results![0].result;
+    const recorded = h.events.find((e) => e.event === "tool_result")!.data;
+    for (const seen of [sent, recorded]) {
+      expect(JSON.stringify(seen)).not.toContain("PRIVATE_PROJECT");
+      expect(JSON.stringify(seen)).toContain("broken.mp4.tmp");
+    }
   });
 });
 

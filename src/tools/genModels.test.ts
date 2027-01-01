@@ -154,13 +154,22 @@ describe("modelInfo", () => {
     expect(music.map((m) => m.id)).toEqual(["lyria"]);
   });
 
-  it("says of each model that sizes a picture made from references itself that it makes one, at a size of its own", () => {
+  // With reference pictures such a model has no size to choose, and the agent asks the person before it makes anything: a
+  // listing that offered 2K for that case got the call refused after their yes (art-daddy/backlog#1213).
+  it("lists the sizes per case for each model that picks them itself from reference pictures", () => {
     const own = IMAGE_MODELS.filter((m) => m.references_own_size);
     expect(own.map((m) => m.provider)).toEqual(["mai", "mai"]);
-    for (const m of own)
-      expect(modelInfo(m).notes, m.id).toMatch(
-        /With reference pictures it makes one picture, at a shape and size of its own/,
+    for (const m of IMAGE_MODELS) {
+      const cases = modelInfo(m).sizes_by_case as Record<string, unknown> | undefined;
+      if (!m.references_own_size) {
+        expect(cases, m.id).toBeUndefined();
+        continue;
+      }
+      expect(cases?.from_text, m.id).toEqual(["1K", "2K"]);
+      expect(cases?.with_reference_images, m.id).toMatch(
+        /picks the size and shape itself and makes one picture, never 2K/,
       );
+    }
   });
 
   it("names the default aspect ratio from the open project's shape, and vertical with none open", () => {

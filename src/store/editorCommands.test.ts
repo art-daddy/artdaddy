@@ -368,7 +368,7 @@ describe("addClip duration probing", () => {
   it("a file ffprobe calls 0 s long gets the 5-second default, not a one-frame flash", async () => {
     const { cmds, runner } = harness();
     runner.run.mockImplementation(realProbe("0.000000"));
-    await cmds.addClip("still.png", "v1", 0);
+    await cmds.addClip("empty.mp4", "v1", 0);
     expect((addClipsTool.mock.calls[0][0] as Any).entries[0].timeline_out).toBe(150);
   });
 

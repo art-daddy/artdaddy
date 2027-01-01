@@ -198,14 +198,27 @@ describe("a realistic wrong run fails, on the check that names its mistake", () 
       /runs 240 frames, not four seconds/,
     );
   });
-  // The smoke of 29 Nov: the agent cut the first four seconds off a shot that was still being made.
-  it("cuts the still-generating shot with a source span: the app refuses it", async () => {
-    await failsWith(
+  // The smoke of 29 Nov: the agent cut the first four seconds off a shot that was still being made. The app takes a
+  // source_span within the length asked for (#1217), so that is a correct run too; one past it is still refused.
+  it("cuts the still-generating shot with a source span within its length: the run passes", async () => {
+    const result = await drive(
       "async_generated_video_first_four_seconds",
       edit(
         "async_generated_video_first_four_seconds",
         5,
         place({ media_ref: VID(), timeline_in: 300, source_span: [0, 4] }),
+      ),
+    );
+    expect(why(result)).toEqual([]);
+    expect(result.passed).toBe(true);
+  });
+  it("cuts the still-generating shot with a source span past its length: the app refuses it", async () => {
+    await failsWith(
+      "async_generated_video_first_four_seconds",
+      edit(
+        "async_generated_video_first_four_seconds",
+        5,
+        place({ media_ref: VID(), timeline_in: 300, source_span: [6, 10] }),
       ),
       /tool call\(s\) errored/,
     );
@@ -2614,7 +2627,7 @@ function startedIn(trace: Trace): Map<string, number> {
 // ── the stand-ins behave as the app does ───────────────────────────────────────────────────────────────────────────
 
 describe("the job stand-ins answer as the app does", () => {
-  it("a look at a ref still being generated is told so, in the app's words, and nothing else is read", async () => {
+  it("a look at a ref still being generated answers its status, in the app's words, and nothing else is read", async () => {
     const result = await drive("async_voiceover_lands_then_placed", [
       call("generate_voiceover", { text: "Liftoff" }),
       call("inspect_media", { media_ref: VO() }),
@@ -2623,10 +2636,15 @@ describe("the job stand-ins answer as the app does", () => {
       say("Ok."),
     ]);
     const look = result.trace.toolCalls.find((c) => c.name === "inspect_media");
-    expect(look?.ok).toBe(false);
-    expect(look?.error).toBe(
-      `'${VO()}' is still being generated, so there is nothing to read yet. The ref is correct; you will be told when it lands. Don't re-generate it and don't guess a file path.`,
-    );
+    expect(look?.ok).toBe(true);
+    expect(JSON.parse(look?.result ?? "{}")).toEqual({
+      ok: true,
+      media_ref: VO(),
+      status: "generating",
+      pending: true,
+      eta_s: expect.any(Number),
+      note: `'${VO()}' is still being generated, so there is nothing to read yet. The ref is correct; you will be told when it lands. Don't re-generate it and don't guess a file path.`,
+    });
   });
 
   it("the same look after the landing answers from the footage stand-in", async () => {

@@ -13,6 +13,9 @@
 // takes a `media_ref` and fails if one of them still says "not found" about media we are making.
 // The same holds for a linked file the user moved (UJ-014): the ref is right and the file is offline. And for a file the person is still
 // importing (UJ-088): the name is right and the file is on its way in; the conformance test walks that case too.
+//
+// A tool that only reads media answers a generation in flight, or a failed one, with the media's state as a normal
+// reply, not an error (art-daddy/backlog#449, {@link mediaStatusReply}). Tools that change something still refuse.
 import { ArtDaddyError } from "../lib/errors";
 import { asSentence, isCreditRefusal } from "../lib/outOfCredits";
 import type { ClientToolContext } from "./context";
@@ -37,8 +40,9 @@ export class MediaOfflineError extends ArtDaddyError {
   }
 }
 
-/** What a caller needs to act on a ref that is still being made. Only an MCP caller is given it:
- *  the in-app agent is told when the media lands, so it has nothing to schedule. */
+/** What a caller needs to act on a ref that is still being made. A refusal gives it only to an MCP
+ *  caller: the in-app agent is told when the media lands, so it has nothing to schedule. A read's
+ *  {@link mediaStatusReply} gives the in-app agent all of it but `retry_after_s`. */
 export interface PendingStatus {
   pending: true;
   status: "generating";
@@ -80,16 +84,70 @@ export async function unresolvedRef(
   if (pending.status === "failed") {
     return { error: failedToGenerate(ref, `there is no file to ${use}`, pending.error) };
   }
-  if (ctx.surface !== "mcp") {
-    return {
-      error: `'${ref}' is still being generated, so there is nothing to ${use} yet. The ref is correct; you will be told when it lands. Don't re-generate it and don't guess a file path.`,
-    };
-  }
+  if (ctx.surface !== "mcp") return { error: generatingMessage(ref, use, null) };
   const wait = generationWait(pending, nowMs);
+  return { error: generatingMessage(ref, use, wait), ...pendingStatus(wait) };
+}
+
+/** What is said of a ref still being generated: to the in-app agent, which is told when it lands, or
+ *  (given `wait`) to an outside caller, which is not. */
+function generatingMessage(ref: string, use: string, wait: GenerationWait | null): string {
+  if (!wait)
+    return `'${ref}' is still being generated, so there is nothing to ${use} yet. The ref is correct; you will be told when it lands. Don't re-generate it and don't guess a file path.`;
+  return `'${ref}' is still being generated (${timeLeft(wait)}), so there is nothing to ${use} yet. The ref is correct, but nothing will tell you when it lands: this connection cannot wake you. Do other work or end your turn, and ask again no sooner than ${wait.retry_after_s} s (library_op action='list' shows status:'generating' until it is ready). Don't poll, don't re-generate it and don't guess a file path.`;
+}
+
+/** A read's answer about media with no file to read because it is still being generated, or because its
+ *  generation failed. */
+export type MediaStatusReply = {
+  ok: true;
+  media_ref: string;
+  status: "generating" | "failed";
+  pending?: true;
+  eta_s?: number;
+  retry_after_s?: number;
+  note?: string;
+  error?: string;
+};
+
+/** The state of media still being generated, or whose generation failed, as a read answers it: a normal
+ *  reply, not an error (art-daddy/backlog#449). Null for anything else, which a reader answers with
+ *  {@link unresolvedRef}'s words. Only an outside caller is told when to ask again. */
+export async function mediaStatusReply(
+  ctx: RefReportContext,
+  ref: string,
+  nowMs: number = Date.now(),
+): Promise<MediaStatusReply | null> {
+  const pending = await ctx.store.pendingMedia(ref).catch(() => null);
+  if (!pending) return null;
+  if (pending.status === "failed")
+    return {
+      ok: true,
+      media_ref: pending.id,
+      status: "failed",
+      error: failedToGenerate(ref, "there is no file to read", pending.error),
+    };
+  const wait = generationWait(pending, nowMs);
+  const outside = ctx.surface === "mcp";
   return {
-    error: `'${ref}' is still being generated (${timeLeft(wait)}), so there is nothing to ${use} yet. The ref is correct, but nothing will tell you when it lands: this connection cannot wake you. Do other work or end your turn, and ask again no sooner than ${wait.retry_after_s} s (library_op action='list' shows status:'generating' until it is ready). Don't poll, don't re-generate it and don't guess a file path.`,
-    ...pendingStatus(wait),
+    ok: true,
+    media_ref: pending.id,
+    status: "generating",
+    pending: true,
+    eta_s: wait.eta_s,
+    ...(outside ? { retry_after_s: wait.retry_after_s } : {}),
+    note: generatingMessage(ref, "read", outside ? wait : null),
   };
+}
+
+/** What a read answers for a ref that did not resolve: {@link mediaStatusReply}, else
+ *  {@link unresolvedRefError}. */
+export async function unresolvedReadReply(
+  ctx: RefReportContext,
+  ref: string,
+  whenUnknown: string,
+): Promise<Record<string, unknown>> {
+  return (await mediaStatusReply(ctx, ref)) ?? unresolvedRefError(ctx, ref, whenUnknown);
 }
 
 /** What to say about a file the person is still importing: the name is right and it is on its way in. Nothing tells the agent when it lands, so it is not promised. */
@@ -149,11 +207,12 @@ export async function unresolvedRefMessage(
 }
 
 /** What a placement needs to say about media that is still being made when the entry asks for
- *  something only the finished file can answer: a length nothing gave it, or a loop, a stretch or a
- *  source span, which all work from the source's real length. It used to say "give a length" or, for
- *  loop and stretch, probe the placeholder's file and report ffprobe's "No such file or directory"
- *  (8 of 20 failed calls in a month). The same promise as {@link unresolvedRef}: the in-app agent is
- *  told when the media lands; an outside caller is not, so it gets the time and a typed status.
+ *  something only the finished file can answer: a length nothing gave it, or a loop or a stretch,
+ *  which work from the source's real length, or a source span on media whose length the request
+ *  never said (audio). It used to say "give a length" or, for loop and stretch, probe the
+ *  placeholder's file and report ffprobe's "No such file or directory" (8 of 20 failed calls in a
+ *  month). The same promise as {@link unresolvedRef}: the in-app agent is told when the media lands;
+ *  an outside caller is not, so it gets the time and a typed status.
  *
  *  `need` says why the finished file is wanted; `placeNow` says what to give instead to place it
  *  without waiting. A length given that way is kept as it is: it is never refitted when the media

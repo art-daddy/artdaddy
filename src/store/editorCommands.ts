@@ -14,6 +14,7 @@ import {
   unlinkClipsTool,
 } from "../timeline/edit";
 import { findClip } from "../timeline/helpers";
+import { lengthArgs, lengthSeconds } from "../media/pictureLength";
 import { prepareCanvas } from "../timeline/canvasAuto";
 import { confirmCanvasChange } from "../lib/confirm";
 import { canvasFps, frameAtSeconds } from "../timeline/frames";
@@ -67,19 +68,11 @@ async function probeDurationFrames(
   fps: number,
 ): Promise<number> {
   try {
-    const r = await runner.run("ffprobe", [
-      "-v",
-      "error",
-      "-show_entries",
-      "format=duration",
-      "-of",
-      "csv=p=0",
-      absSource,
-    ]);
-    const sec = parseFloat((r.stdout ?? "").trim());
-    if (r.code === 0 && Number.isFinite(sec) && sec > 0) return Math.max(1, Math.round(sec * fps));
+    const r = await runner.run("ffprobe", lengthArgs(absSource));
+    const sec = lengthSeconds(absSource, r.stdout ?? "");
+    if (r.code === 0 && sec > 0) return Math.max(1, Math.round(sec * fps));
   } catch {
-    /* image / probe failure -> default */
+    /* probe failure -> default */
   }
   return Math.round(5 * fps); // stills / unprobeable default to 5s
 }

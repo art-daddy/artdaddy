@@ -319,6 +319,26 @@ describe("extract_style · happy path", () => {
 });
 
 describe("extract_style · acquisition + encoding", () => {
+  it("answers a reference still being made with its status, before anything is downloaded or paid for", async () => {
+    const fs = new MockFs();
+    fs.set(
+      joinPath(DIR, "internals/library.json"),
+      JSON.stringify({
+        clips: [
+          { id: "media_wait", path: "library/media_wait.mp4", kind: "video", status: "generating" },
+        ],
+      }),
+    );
+    const runner = makeRunner(fs);
+    const r = await runTool(
+      { references: ["https://host/clip", "media_wait"], style_name: "kinetic" },
+      ctxWith(runner, fs),
+    );
+    expect(r).toMatchObject({ ok: true, status: "generating", media_ref: "media_wait" });
+    expect(runner.run).not.toHaveBeenCalled();
+    expect(proxy).not.toHaveBeenCalled();
+  });
+
   it("downloads an unresolved reference with yt-dlp", async () => {
     const fs = new MockFs();
     const runner = makeRunner(fs);

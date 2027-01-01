@@ -94,6 +94,7 @@ import { buildFeedbackBundle } from "./feedbackBundle";
 import { GENERATION_TOOLS, refusedCall, settledCall } from "../tools/genCalls";
 import { projectCanvas } from "../tools/generation";
 import { openToolHost, type ToolHost } from "../tools/host";
+import { paidReadStatus } from "../tools/paidReadStatus";
 import type { MutationOrigin } from "../project/MutationGate";
 import {
   type Turn,
@@ -1480,6 +1481,11 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         if (!GENERATION_TOOLS.has(name)) return null;
         const store = exec.host.store();
         return refusedCall(name, args, await projectCanvas(store ? { store } : null));
+      },
+      // A paid look at media not ready yet has nothing to pay for: it gets the status, and nobody is asked.
+      statusAnswer: async (name, args) => {
+        const store = exec.host.store();
+        return store ? paidReadStatus({ store, surface: "app" }, name, args) : null;
       },
       noteForRound: () =>
         !superseded() && awareness.atToolRound(docReading(exec.host.projectId))
