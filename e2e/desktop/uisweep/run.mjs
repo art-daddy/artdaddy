@@ -3,9 +3,10 @@
 //
 // Why a launcher of its own: the sweep's documented start is a developer's `npx tauri dev`, and the launchers tried
 // before this one failed (art-daddy/backlog#461): one found no Tauri IPC on the page, and in the other the sweep's first
-// scenario timed out and the connection closed for the 100 after it. That timeout was not the connection: the app asks
-// "Clip and project differ" in a native message box when a 16:9 clip is placed on the sweep's 9:16 project, nothing answered
-// it, and `addClip` waited for it. This launcher answers that one question (Keep Current) while the sweep runs.
+// scenario timed out and the connection closed for the 100 after it. That timeout was not the connection: the app asked
+// "Clip and project differ" in a native message box when a 16:9 clip was placed on the sweep's 9:16 project, nothing answered
+// it, and `addClip` waited for it. The question is a box of the app's own now, in the page, and the sweep answers it itself
+// (scripts/uisweep/lib/setup.mjs); this launcher still writes down every system box that comes up while the sweep runs.
 //
 //   python <wiki>/scripts/dispatch.py slot real-app --item <item> -- node --experimental-websocket e2e/desktop/uisweep/run.mjs [filter] [--run <folder>]
 //   ... e2e/desktop/uisweep/run.mjs --clean <an earlier run's folder> [--run <folder>]
@@ -352,12 +353,10 @@ function runSweep() {
 }
 
 /** The app's system boxes, through the attention lane's box.ps1 (UI Automation: nothing moves the pointer or takes the
- *  front). The sweep places 16:9 clips on a 9:16 project, and the app puts "Clip and project differ" to the person in a
- *  native box that the debugging port cannot see; until it is answered the placement waits and the sweep's evaluate times
- *  out. Like the person, this answers THAT question with Keep Current (the plugin's id 1001, the Cancel-labelled button) while
- *  the sweep runs. Any other box is only recorded: nothing else is pressed. */
+ *  front). The debugging port cannot see one, and whatever in the app waits for it stands still until it is answered, so the
+ *  sweep's evaluate times out. No scenario brings one up: one that comes is recorded, to say why the sweep stopped, and
+ *  nothing is pressed. */
 const BOX_SCRIPT = path.join(root, "e2e", "desktop", "attention", "box.ps1");
-const CANVAS_BOX = /(Clip|Pictures) and project differ|Change the project to match/;
 
 function boxScript(args) {
   return new Promise((resolve) => {
@@ -378,46 +377,26 @@ function boxScript(args) {
   });
 }
 
-function startBoxAnswerer(pid) {
-  const answered = [];
-  const others = [];
+function startBoxRecorder(pid) {
+  const seen = [];
   let stopping = false;
   const loop = (async () => {
     while (!stopping) {
       const listed = await boxScript(["-Kind", "list", "-ProcessId", String(pid)]);
-      for (const b of listed?.boxes ?? []) {
-        if (CANVAS_BOX.test(`${b.title}\n${b.text}`) && b.buttons.includes("Keep Current")) {
-          const r = await boxScript([
-            "-Kind",
-            "press",
-            "-ProcessId",
-            String(pid),
-            "-Hwnd",
-            String(b.hwnd),
-            "-Id",
-            "1001",
-          ]);
-          answered.push({
-            at: new Date().toISOString(),
-            title: b.title,
-            closed: r?.closed ?? false,
-          });
-        } else if (!others.some((o) => o.hwnd === b.hwnd)) {
-          others.push({
+      for (const b of listed?.boxes ?? [])
+        if (!seen.some((o) => o.hwnd === b.hwnd))
+          seen.push({
             at: new Date().toISOString(),
             hwnd: b.hwnd,
             title: b.title,
             text: b.text,
             buttons: b.buttons,
           });
-        }
-      }
-      await sleep(100);
+      await sleep(1000);
     }
   })();
   return {
-    answered,
-    others,
+    seen,
     stop: async () => {
       stopping = true;
       await loop;
@@ -581,13 +560,12 @@ async function main() {
         throw new Error(`the stand-in has stopped (${standInStopped}): the sweep is not started`);
       assertAppOwnsPort(app.cdpPort, app.pid);
       const t0 = Date.now();
-      const boxes = startBoxAnswerer(app.pid);
+      const boxes = startBoxRecorder(app.pid);
       try {
         sweep = await runSweep();
       } finally {
         await boxes.stop();
-        report.boxesAnswered = boxes.answered;
-        report.boxesNotAnswered = boxes.others;
+        report.systemBoxes = boxes.seen;
       }
       report.sweep = { ...sweep, ms: Date.now() - t0 };
       const sweepJson = path.join(root, "reports", "uisweep", "sweep.json");
