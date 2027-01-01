@@ -78,7 +78,7 @@ describe("the box that asks whether a project changes to match a clip", () => {
     expect(dialog()).toHaveAttribute("aria-modal", "true");
     expect(tick()).not.toBeChecked();
     expect(tick()).toHaveAccessibleDescription(
-      "Remembers your answer for every project. You can change it in the Inspector, under Project.",
+      "Remembers your answer for every project. To change it later, use View > Show Inspector with nothing selected.",
     );
     expect(attention.askForAttention).toHaveBeenCalledTimes(1);
   });

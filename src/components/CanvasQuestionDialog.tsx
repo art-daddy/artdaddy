@@ -134,8 +134,8 @@ function Box({ question }: { question: OpenCanvasQuestion }): JSX.Element {
           Don't ask again
         </label>
         <p id={`${ids}-remember`} className="for-person mt-1 pl-6">
-          Remembers your answer for every project. You can change it in the Inspector, under
-          Project.
+          Remembers your answer for every project. To change it later, use View &gt; Show Inspector
+          with nothing selected.
         </p>
         <div className="mt-5 flex flex-wrap items-center justify-end gap-2">
           {isMac() ? [keep, change] : [change, keep]}
