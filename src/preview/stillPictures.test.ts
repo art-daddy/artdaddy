@@ -28,7 +28,12 @@ function photos(budget = Infinity) {
             const times = admit(PHOTO);
             if (times === null) return reject(new Error("no room"));
             const close = () => (read.closed = true);
-            const bitmap = { url, width: PHOTO.w / times, height: Math.ceil(PHOTO.h / times), close };
+            const bitmap = {
+              url,
+              width: PHOTO.w / times,
+              height: Math.ceil(PHOTO.h / times),
+              close,
+            };
             resolve({ bitmap: bitmap as unknown as ImageBitmap, dims: PHOTO });
           },
           fail: () => reject(new Error("broken")),
@@ -45,7 +50,11 @@ function photos(budget = Infinity) {
       for (const key of [...held.keys()]) if (match(key)) held.delete(key);
     },
   } as unknown as PreviewRenderer;
-  const memory = new PreviewMemory(() => renderer, budget * PHOTO_BYTES, () => {});
+  const memory = new PreviewMemory(
+    () => renderer,
+    budget * PHOTO_BYTES,
+    () => {},
+  );
   const read = vi.fn();
   const failed = vi.fn();
   const pictures = new StillPictures(memory, { read, failed });

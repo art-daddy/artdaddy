@@ -370,20 +370,23 @@ describe("nothing is decoded or uploaded that there is no room for", () => {
     ["14 layers in HD", 14, HD, false, 14],
     ["3 layers in 4K", 3, UHD, false, 3],
     ["3 layers in 4K with ten bits a value", 3, UHD, true, 2],
-  ] as const)("%s within 1 GiB: each has its picture, and as many play as fit", async (_, count, size, tenBit, playing) => {
-    const stage = open(GIB);
-    const tiles = layers(count, (n) => `talk-${n}.mp4`);
-    for (const { file } of tiles) stage.films.set(file, { ...size, tenBit });
-    stage.show(project(tiles));
-    await stage.turns(300);
-    expectEveryLayer(stage, tiles, 0);
-    await stage.play(0, 1);
-    expect(stage.running.size).toBe(playing);
-    const right = expected(tiles, 1);
-    const moved = tiles.filter((_, z) => stage.shown(z)[0] === right.get(z));
-    expect(moved.length).toBe(playing);
-    expect(stage.peak).toBeLessThanOrEqual(GIB);
-  });
+  ] as const)(
+    "%s within 1 GiB: each has its picture, and as many play as fit",
+    async (_, count, size, tenBit, playing) => {
+      const stage = open(GIB);
+      const tiles = layers(count, (n) => `talk-${n}.mp4`);
+      for (const { file } of tiles) stage.films.set(file, { ...size, tenBit });
+      stage.show(project(tiles));
+      await stage.turns(300);
+      expectEveryLayer(stage, tiles, 0);
+      await stage.play(0, 1);
+      expect(stage.running.size).toBe(playing);
+      const right = expected(tiles, 1);
+      const moved = tiles.filter((_, z) => stage.shown(z)[0] === right.get(z));
+      expect(moved.length).toBe(playing);
+      expect(stage.peak).toBeLessThanOrEqual(GIB);
+    },
+  );
 
   it("a canvas that would take most of the budget is drawn smaller", async () => {
     const stage = open(GIB);

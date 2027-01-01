@@ -84,7 +84,11 @@ async function still({ frames = TIMING.pts.length, status = 200, budget = Infini
       for (const key of [...textures.keys()]) if (drop(key)) textures.delete(key);
     },
   } as unknown as PreviewRenderer;
-  const memory = new PreviewMemory(() => renderer, budget * textureBytes(SIZE), () => {});
+  const memory = new PreviewMemory(
+    () => renderer,
+    budget * textureBytes(SIZE),
+    () => {},
+  );
   const changed = vi.fn();
   const s = new AnimatedStill("gif.gif", "asset://frames.pack", TIMING, memory, changed);
   await settle();

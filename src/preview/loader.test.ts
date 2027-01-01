@@ -53,7 +53,10 @@ describe("a photo that is loaded", () => {
 
   it("whose file does not say its size is asked for as a large one, then as what it is, and is closed when that is refused", async () => {
     const { decoded, open } = photo(PHOTO, new Uint8Array(100));
-    const admit = vi.fn<(size: Size) => number | null>().mockReturnValueOnce(1).mockReturnValue(null);
+    const admit = vi
+      .fn<(size: Size) => number | null>()
+      .mockReturnValueOnce(1)
+      .mockReturnValue(null);
     await expect(loadImage("a.jpg", admit)).rejects.toThrow("no room");
     expect(admit.mock.calls).toEqual([[UNKNOWN_PICTURE], [PHOTO]]);
     expect(decoded).toEqual([PHOTO]);

@@ -10,13 +10,7 @@
 // layers play and the others keep their last picture. A layer that shows nothing of its own clip yet, as after a cut, has a turn
 // before the others, and once for a while before the largest too. While the playhead stands still they all take turns, until
 // each shows its own. No layer is ever drawn with the picture of another place: until it has its own it shows the file's poster.
-import {
-  CLOSING_TURNS,
-  decoderBytes,
-  drawnSize,
-  textureBytes,
-  type Size,
-} from "./previewBudget";
+import { CLOSING_TURNS, decoderBytes, drawnSize, textureBytes, type Size } from "./previewBudget";
 import type { PreviewMemory, Weight } from "./previewMemory";
 import type { Layer } from "./scene";
 import type { DecoderLease, VideoSource } from "./videoSource";
@@ -385,11 +379,7 @@ export class VideoPlaces {
     return this.open(film, (lease) => film.places[0].video.another(lease));
   }
 
-  private open(
-    film: Film,
-    read: (lease: DecoderLease) => VideoSource,
-    before?: Place,
-  ): Place {
+  private open(film: Film, read: (lease: DecoderLease) => VideoSource, before?: Place): Place {
     const place: Place = {
       key: before?.key ?? `${film.source}\u0000place\u0000${film.count}`,
       video: read({

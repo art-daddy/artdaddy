@@ -130,7 +130,9 @@ export class StillPictures {
     for (const one of open(this.needed)) if (this.isThere(one) && this.isCoarse(one)) yield one;
     for (const one of open(this.soon)) if (!this.isThere(one)) yield one;
     // Nobody waits for the size of a poster: one there was no room for is not tried again before it is needed.
-    const ahead = open(this.pictures.keys()).filter((one) => one.unread && !(one.poster && one.size));
+    const ahead = open(this.pictures.keys()).filter(
+      (one) => one.unread && !(one.poster && one.size),
+    );
     yield* ahead.slice(0, MAX_READS);
   }
 

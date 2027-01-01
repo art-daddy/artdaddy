@@ -186,7 +186,8 @@ export class PreviewMemory {
     const over = { caption: 0, picture: 0 };
     for (const [key, { size, kind }] of this.held)
       if (!drawn.has(key)) over[kind] += textureBytes(size);
-    for (const kind of ["caption", "picture"] as const) over[kind] -= this.budget * OFF_CANVAS[kind];
+    for (const kind of ["caption", "picture"] as const)
+      over[kind] -= this.budget * OFF_CANVAS[kind];
     const going = this.offCanvas().filter((key) => {
       const { size, kind } = this.held.get(key)!;
       if (over[kind] <= 0) return false;

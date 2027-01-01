@@ -220,7 +220,10 @@ const NEAR_S = 0.5;
 /** From now on, check on every turn that no layer shows a picture of another cut, or of a moment it has left, for longer than
  *  that. Its poster, or nothing, it may show for as long as it takes. `tiles` says what is on the timeline now. */
 export function watchLayers(on: Stage, tiles: () => Tile[]): void {
-  const seen = new Map<number, { file: string; at: number; from: number; to: number; turns: number }>();
+  const seen = new Map<
+    number,
+    { file: string; at: number; from: number; to: number; turns: number }
+  >();
   on.afterTurn = () => {
     const now = onCanvas(tiles(), on.time);
     for (const z of [...seen.keys()]) if (!now.has(z)) seen.delete(z);
@@ -228,7 +231,13 @@ export function watchLayers(on: Stage, tiles: () => Tile[]): void {
       const last = seen.get(z);
       const same = last?.file === tile.file && Math.abs(at - last.at) <= NEAR_S;
       const one = same
-        ? { ...last, at, from: Math.min(last.from, at), to: Math.max(last.to, at), turns: last.turns + 1 }
+        ? {
+            ...last,
+            at,
+            from: Math.min(last.from, at),
+            to: Math.max(last.to, at),
+            turns: last.turns + 1,
+          }
         : { file: tile.file, at, from: at, to: at, turns: 0 };
       seen.set(z, one);
       for (const { source, shows } of on.renderer?.drawn.filter((layer) => layer.z === z) ?? []) {

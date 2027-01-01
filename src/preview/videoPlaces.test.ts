@@ -29,7 +29,11 @@ afterEach(closeStage);
 
 const MOST_LAYERS = 8;
 const VIDEOS = ["a.mp4", "b.mp4", "c.mp4"];
-const PHOTOS = { "small.jpg": { w: 1600, h: 1200 }, "wide.jpg": { w: 4000, h: 3000 }, "tall.jpg": { w: 3000, h: 4000 } };
+const PHOTOS = {
+  "small.jpg": { w: 1600, h: 1200 },
+  "wide.jpg": { w: 4000, h: 3000 },
+  "tall.jpg": { w: 3000, h: 4000 },
+};
 const POSTER = { w: 1280, h: 720 };
 /** What those photos and posters take on the canvas, with the largest of them on its way there beside the rest: read in full,
  *  made half as large, and uploaded. */
@@ -39,7 +43,10 @@ const seconds = (from: number, to: number) =>
   fc.integer({ min: from * 20, max: to * 20 }).map((n) => n / 20);
 const scale = fc.constantFrom(0.2, 0.5, 1);
 const cut: fc.Arbitrary<Tile> = fc.oneof(
-  { weight: 4, arbitrary: fc.record({ file: fc.constantFrom(...VIDEOS), from: seconds(0, 2), scale }) },
+  {
+    weight: 4,
+    arbitrary: fc.record({ file: fc.constantFrom(...VIDEOS), from: seconds(0, 2), scale }),
+  },
   {
     weight: 1,
     arbitrary: fc.record({
@@ -65,7 +72,8 @@ const tiles = fc
         : [{ ...first, track }],
     ),
   );
-type Step = { seek: number; turns: number } | { play: number } | { edit: Tile[] } | { rest: number };
+type Step =
+  { seek: number; turns: number } | { play: number } | { edit: Tile[] } | { rest: number };
 const step: fc.Arbitrary<Step> = fc.oneof(
   fc.record({ seek: seconds(0, 2.9), turns: fc.integer({ min: 1, max: 12 }) }),
   fc.record({ play: seconds(0, 2.5) }),

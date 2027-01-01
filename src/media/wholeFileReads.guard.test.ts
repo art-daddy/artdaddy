@@ -73,7 +73,10 @@ const BOUNDED = new Map<string, string>([
     "fetches the frame pack our own generator wrote, never the source: packSize caps its frames " +
       "at 64 M pixels together (media/stillFrames.ts), and each frame is decoded on its own",
   ],
-  ["test/previewStage.ts", "test helper: the frames of an animated still it made itself, under 100 bytes each"],
+  [
+    "test/previewStage.ts",
+    "test helper: the frames of an animated still it made itself, under 100 bytes each",
+  ],
 ]);
 
 const READS_BYTES = /\.arrayBuffer\(\)|createImageBitmap\(/;

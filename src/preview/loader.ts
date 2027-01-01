@@ -40,7 +40,11 @@ export async function loadImage(
     const { w, h } = smaller(dims, times);
     bitmap =
       times > 1
-        ? await createImageBitmap(full, { resizeWidth: w, resizeHeight: h, resizeQuality: "medium" })
+        ? await createImageBitmap(full, {
+            resizeWidth: w,
+            resizeHeight: h,
+            resizeQuality: "medium",
+          })
         : full;
     return { bitmap, dims };
   } finally {
