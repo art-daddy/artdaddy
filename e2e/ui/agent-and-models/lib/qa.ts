@@ -270,8 +270,9 @@ export class AgentRig {
     await openApp(this.page, "/", "editor");
   }
 
-  /** File > New Project, as a person does it, then wait for the new project's assistant to be ready. */
-  async newProject(name = "sweep_qa_agent"): Promise<string> {
+  /** File > New Project, as a person does it, then wait for the new project's assistant to be ready. `aspect` is the dialog's
+   *  Aspect ("9:16"); without it the project is Auto. */
+  async newProject(name = "sweep_qa_agent", aspect?: string): Promise<string> {
     // With a project open, the app closes it before it goes to the new one. Until then the address and the enabled
     // box are the old project's, so wait for a new address and for the old box to go (art-daddy/backlog#614).
     const from = this.page.url();
@@ -282,6 +283,8 @@ export class AgentRig {
       .first()
       .click();
     await this.page.getByPlaceholder("Project name…").fill(name);
+    // The dialog's: the start screen behind it has an Aspect box of its own.
+    if (aspect) await this.page.locator('select[aria-label="Aspect"]').selectOption(aspect);
     await this.page.getByRole("button", { name: /^Create$/ }).click();
     await this.page.waitForURL((url) => /\/p\//.test(url.href) && url.href !== from, {
       timeout: 30_000,

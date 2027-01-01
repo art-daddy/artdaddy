@@ -26,12 +26,11 @@ describe("the setting for clips that don't fit", () => {
   });
 
   it("starts at Ask me when what was kept cannot be read, and lasts until the app closes when it cannot be kept", async () => {
-    vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+    // Put in its place whole: a method replaced on the real one would be stored as an item, and never called.
+    const denied = () => {
       throw new Error("denied");
-    });
-    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
-      throw new Error("quota");
-    });
+    };
+    vi.stubGlobal("localStorage", { getItem: denied, setItem: denied });
     const app = await start();
     expect(app.getState().setting.choice).toBe("ask");
     app.getState().pick("keep");

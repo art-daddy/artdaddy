@@ -32,6 +32,7 @@ import {
   wholeFps,
   type PictureShape,
 } from "./canvasAuto";
+import type { CanvasSetting } from "./canvasQuestion";
 import { doUndo, loadTimeline } from "./engine";
 import { getTimelineTool } from "./ops";
 import {
@@ -694,6 +695,18 @@ describe("asking the person", () => {
     expect(r).toEqual({});
     expect(await canvasOf(store)).toEqual({ width: 1080, height: 1920, fps: 30 });
   });
+
+  it("'Change to Match' that could not be carried out does not count as asked: the next clip asks again", async () => {
+    const { store, ctx } = await project({});
+    const q = ask(true);
+    await resetTestDocuments(); // no open project to change
+    await prepareCanvas(ctx(), ["wide.mp4"], q.fn);
+    expect(await canvasOf(store)).toEqual({ width: 1080, height: 1920, fps: 30 });
+    registerTestDocument(ACTIVE);
+    await prepareCanvas(ctx(), ["wide.mp4"], q.fn);
+    expect(q.asked).toHaveLength(2);
+    expect(await canvasOf(store)).toEqual({ width: 1920, height: 1080, fps: 24 });
+  });
 });
 
 describe("what the agent reads", () => {
@@ -1317,6 +1330,21 @@ describe("the person's editor commands", () => {
       expect(asked).toHaveLength(1);
       expect(asked[0].message).toMatch(/^The pictures you are adding are portrait,/);
       expect(asked[0].message).toContain("Change the project to 1080x1920");
+    });
+
+    it("no picture is measured when nobody can be asked or the answer is known: a big drop never waits for that", async () => {
+      const { ctx } = await project({ auto: true });
+      const counted = vi.fn(probeRunner(CLIPS).run);
+      const measured = async (reached: boolean, setting?: CanvasSetting) => {
+        counted.mockClear();
+        const keep = reached ? async () => false : undefined;
+        await prepareCanvas(ctx({ runner: { run: counted } }), LAND, keep, setting);
+        return counted.mock.calls.length > 0;
+      };
+      expect(await measured(false), "nobody to ask").toBe(false);
+      expect(await measured(true, { choice: "keep", since: 0 }), "the setting answers").toBe(false);
+      expect(await measured(true), "asked").toBe(true);
+      expect(await measured(true), "asked before").toBe(false);
     });
 
     it("what was measured is not remembered: a picture replaced at the same path is measured again, and a probe that failed once is tried again", async () => {

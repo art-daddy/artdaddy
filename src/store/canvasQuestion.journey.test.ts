@@ -98,10 +98,12 @@ class Desk {
     timeline: Awaited<ReturnType<typeof loadTimeline>> | null;
   } = { store: null, timeline: null };
   private doc: ReturnType<typeof registerTestDocument> | null = null;
+  /** ffprobe and ffmpeg, as the editor reaches them. */
+  runner = runner;
   readonly person = makeEditorCommands(
     () => this.state as never,
     vi.fn() as never,
-    () => runner,
+    () => this.runner,
   );
   private removeBox: (() => void) | null = null;
   private readonly unsubscribe = useCanvasQuestion.subscribe(({ open }) => {
@@ -400,12 +402,17 @@ describe("'Don't ask again'", () => {
       told: "Project changed to 1080x1920 at 30 fps to match the clip.",
       now: PORTRAIT,
     });
-    await desk.create(PORTRAIT, "Auto");
-    expect(await desk.place("land.jpg", "land.jpg")).toEqual({
-      asked: 0,
-      told: "Project changed to 1920x1080 at 30 fps to match the pictures.",
-      now: { ...WIDE, fps: 30 },
-    });
+    for (const [pictures, match] of [
+      [["land.jpg"], "picture"],
+      [["land.jpg", "land.jpg"], "pictures"],
+    ] as const) {
+      await desk.create(PORTRAIT, "Auto");
+      expect(await desk.place(...pictures)).toEqual({
+        asked: 0,
+        told: `Project changed to 1920x1080 at 30 fps to match the ${match}.`,
+        now: { ...WIDE, fps: 30 },
+      });
+    }
   });
 
   it("with either: an Auto project follows its first clip, silently, as before", async () => {
@@ -449,8 +456,9 @@ describe("a project that is not as it was when the question is answered", () => 
     await vi.waitFor(() => expect(useCanvasQuestion.getState().open).not.toBeNull());
     const second = desk.person.addClip("uhd.mp4", "v1", 0); // waits for the first one's answer
     const closing = desk.close();
+    const late = desk.person.addClip("uhd.mp4", "v1", 0);
     await vi.waitFor(() => expect(useCanvasQuestion.getState().open).toBeNull());
-    await Promise.all([dropped, second, closing]);
+    await Promise.all([dropped, second, late, closing]);
     box();
     expect(useCanvasQuestion.getState().open).toBeNull();
 
@@ -460,6 +468,35 @@ describe("a project that is not as it was when the question is answered", () => 
     expect(await desk.look()).toEqual({ canvas: PORTRAIT, auto: false, clips: 0 });
     expect(await desk.place("wide.mp4")).toEqual({ asked: 1, told: null, now: WIDE });
   });
+
+  it.each(["ask", "change"] as const)(
+    "closed while the clip was still being measured, with the setting at '%s': nothing is asked, said, changed or placed",
+    async (choice) => {
+      pick(choice);
+      await desk.create(PORTRAIT);
+      const box = mountCanvasQuestionBox();
+      const asked = vi.fn();
+      const off = useCanvasQuestion.subscribe(asked);
+      let closing: Promise<void> | undefined;
+      desk.runner = {
+        run: async (program, args) => {
+          closing ??= desk.close();
+          return runner.run(program, args);
+        },
+      };
+      await desk.person.addClips(["wide.mp4"], "v1", 0);
+      await closing;
+      off();
+      box();
+      expect(asked).not.toHaveBeenCalled();
+      expect(useProjectNotice.getState()).toMatchObject({ message: null, passing: null });
+
+      desk.runner = runner;
+      await desk.open(0);
+      expect(await desk.look()).toEqual({ canvas: PORTRAIT, auto: false, clips: 0 });
+      expect(await desk.saved()).not.toHaveProperty("canvas_question");
+    },
+  );
 
   it("given a clip by the assistant meanwhile: it keeps its shape, and it was asked", async () => {
     await desk.create(PORTRAIT);

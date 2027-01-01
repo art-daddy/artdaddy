@@ -488,9 +488,10 @@ export async function prepareCanvas(
       return { note: agentAdoptedNote(tl.canvas, d) };
     }
     const args = { width: d.width, height: d.height, fps: d.fps };
-    const step = await stepFor(ctx, setting, auto, true);
-    if (step === "follow") await applyCanvas(ctx, args);
-    if (step === "follow" || step === "leave") return {};
+    if ((await stepFor(ctx, setting, auto, true)) === "follow") {
+      await applyCanvas(ctx, args);
+      return {};
+    }
     return await askThenApply(ctx, tl, ask, setting, {
       question: mismatchQuestion(tl.canvas, d),
       difference: d,

@@ -234,32 +234,30 @@ export function makeEditorCommands(
     if (get().store === store) useProjectNotice.getState().notify(message);
   };
   /** Settle the project's shape and rate before anything a person places is counted in frames: the first video clip may change them,
-   *  and media that does not fit puts a question to the person, or is settled by their setting. The question is a job of the open
-   *  project, so closing the project takes it away. False when the project is no longer open: nothing is placed on it then. */
+   *  and media that does not fit puts a question to the person, or is settled by their setting. All of it is one job of the open
+   *  project, so closing the project takes the question away. False when the project closed meanwhile: nothing is placed on it then. */
   const settleCanvas = async (
     ctx: ClientToolContext,
     sources: readonly string[],
   ): Promise<boolean> => {
-    // The timeline is on screen, and takes clips, a moment before its project counts as open: no document yet, or one still opening.
-    const doc = () => openDocumentByDir(ctx.store.projectDir);
-    const isOpen = (): boolean =>
-      get().store !== null && ["opening", "open"].includes(doc()?.phase() ?? "open");
-    const { told } = await prepareCanvas(
-      ctx,
-      sources,
-      async (message, difference) => {
-        const put = (signal?: AbortSignal) => confirmCanvasChange(message, difference, signal);
-        const jobs = doc()?.jobs;
-        if (!isOpen()) throw new Error("the project closed before it was asked");
-        const change = jobs ? await jobs.run({ kind: "canvas.question" }, put) : await put();
-        if (!isOpen()) throw new Error("the project closed while it was asked");
-        return change;
-      },
-      useCanvasSetting.getState().setting,
-    );
-    const open = isOpen();
-    if (told && open) useProjectNotice.getState().notifyPassing(told);
-    return open;
+    const doc = openDocumentByDir(ctx.store.projectDir);
+    // Only an open project can put a question up: nothing would take the box away with any other.
+    if (!doc) {
+      await prepareCanvas(ctx, sources);
+      return true;
+    }
+    const settle = async (closed: AbortSignal): Promise<boolean> => {
+      const { told } = await prepareCanvas(
+        ctx,
+        sources,
+        (message, difference) => confirmCanvasChange(message, difference, closed),
+        useCanvasSetting.getState().setting,
+      );
+      if (closed.aborted) return false;
+      if (told) useProjectNotice.getState().notifyPassing(told);
+      return true;
+    };
+    return doc.jobs.run({ kind: "canvas.settle" }, settle).catch(() => false);
   };
   /** A hand delete that was refused says why in the project's notice bar, while that project is still the open one,
    *  instead of doing nothing on screen (art-daddy/backlog#748). True when it was refused. */

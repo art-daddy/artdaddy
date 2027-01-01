@@ -55,7 +55,8 @@ describe("the question on screen", () => {
 
   it("takes one answer, and only for itself", async () => {
     box();
-    const first = confirmCanvasChange("One.");
+    const project = new AbortController();
+    const first = confirmCanvasChange("One.", undefined, project.signal);
     const { id } = open()!;
     answerCanvasQuestion(id, false, false);
     answerCanvasQuestion(id, true, true);
@@ -63,6 +64,7 @@ describe("the question on screen", () => {
 
     const second = confirmCanvasChange("Two.");
     answerCanvasQuestion(id, false, true); // a late click on the first one's button
+    project.abort(); // and the first one's project closes
     expect(open()).toMatchObject({ message: "Two." });
     expect(useCanvasSetting.getState().setting.choice).toBe("ask");
     answerCanvasQuestion(open()!.id, true, false);

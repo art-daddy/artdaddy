@@ -10,22 +10,10 @@ import {
   spans,
   test,
   timelineWait,
-  type TimelineRig,
 } from "./lib/timeline";
 
 const FIRST_DROP_BUG =
   "art-daddy/backlog#137: Undoing the first clip dropped into a new project takes two Undos: the first leaves the project at that clip's size (QA catch-up, qa-timeline, 28 Nov)";
-
-/** Press on the library tile of `file`, carry it to `to`, and hand back before the release. */
-async function carryTile(tl: TimelineRig, file: string, to: { x: number; y: number }) {
-  const tile = tl.page.getByRole("button", { name: file }).first();
-  const t = await tl.box(tile);
-  const m = tl.page.mouse;
-  await m.move(t.x + t.width / 2, t.y + t.height / 2);
-  await m.down();
-  await m.move(t.x + t.width / 2 + 30, t.y + t.height / 2 + 30, { steps: 4 });
-  await m.move(to.x, to.y, { steps: 12 });
-}
 
 test.describe("timeline: placing from the library", () => {
   onShippedEngineOnly();
@@ -35,7 +23,7 @@ test.describe("timeline: placing from the library", () => {
     tl,
   }) => {
     await tl.start(["bars_2s.mp4"]);
-    await carryTile(tl, "bars_2s.mp4", { x: await tl.xOf(40), y: await tl.laneY("v1") });
+    await tl.carryTile("bars_2s.mp4", { x: await tl.xOf(40), y: await tl.laneY("v1") });
     // The ghost is drawn by its children (the dashed box and the landing edge); it says its frame.
     const ghost = tl.page.getByTestId("drop-ghost");
     await expect(ghost).toHaveCount(1);
@@ -64,7 +52,7 @@ test.describe("timeline: placing from the library", () => {
     await tl.start(["bars_2s.mp4"]);
     const before = await tl.doc();
     expect(before.canvas).toMatchObject({ width: 1080, height: 1920 });
-    await carryTile(tl, "bars_2s.mp4", { x: await tl.xOf(10), y: await tl.laneY("v1") });
+    await tl.carryTile("bars_2s.mp4", { x: await tl.xOf(10), y: await tl.laneY("v1") });
     await tl.page.mouse.up();
     // The first video into a new project sets the project's size to the video's (160 x 90).
     const after = await tl.saved((d) => clipsOf(d).length === 1, "the dropped clip is saved");
@@ -78,7 +66,7 @@ test.describe("timeline: placing from the library", () => {
     tl,
   }) => {
     await tl.start(["talk_2s.mp4"]);
-    await carryTile(tl, "talk_2s.mp4", { x: await tl.xOf(20), y: await tl.laneY("v1") });
+    await tl.carryTile("talk_2s.mp4", { x: await tl.xOf(20), y: await tl.laneY("v1") });
     await tl.page.mouse.up();
     const after = await tl.saved((d) => clipsOf(d).length === 2, "both halves are saved");
     expect(spans(after, "v1")).toEqual([[20, 80]]);
@@ -91,7 +79,7 @@ test.describe("timeline: placing from the library", () => {
 
   test("a sound file dropped on the audio lane lands at the drop frame", async ({ tl }) => {
     await tl.start(["tone_2s.m4a"]);
-    await carryTile(tl, "tone_2s.m4a", { x: await tl.xOf(12), y: await tl.laneY("a1") });
+    await tl.carryTile("tone_2s.m4a", { x: await tl.xOf(12), y: await tl.laneY("a1") });
     await tl.page.mouse.up();
     const after = await tl.saved((d) => clipsOf(d).length === 1, "the sound is saved");
     expect(spans(after, "a1")).toEqual([[12, 72]]);
@@ -100,7 +88,7 @@ test.describe("timeline: placing from the library", () => {
 
   test("a sound file dropped on a video lane never lands on the video lane", async ({ tl }) => {
     await tl.start(["tone_2s.m4a"]);
-    await carryTile(tl, "tone_2s.m4a", { x: await tl.xOf(12), y: await tl.laneY("v1") });
+    await tl.carryTile("tone_2s.m4a", { x: await tl.xOf(12), y: await tl.laneY("v1") });
     await tl.page.mouse.up();
     // Whatever the app decides (an audio lane, or a refusal), the video lane holds no sound.
     await expect.poll(async () => spans(await tl.doc(), "v1"), { timeout: 5_000 }).toEqual([]);
@@ -112,7 +100,7 @@ test.describe("timeline: placing from the library", () => {
     await tl.start(["bars_2s.mp4"]);
     const before = await tl.doc();
     const preview = await tl.box(tl.page.getByText("Live preview"));
-    await carryTile(tl, "bars_2s.mp4", { x: preview.x + 200, y: preview.y + 150 });
+    await tl.carryTile("bars_2s.mp4", { x: preview.x + 200, y: preview.y + 150 });
     await expect(tl.page.getByTestId("drop-ghost")).toHaveCount(0);
     await tl.page.mouse.up();
     // A clip would be on screen within this wait if the drop had been taken.
