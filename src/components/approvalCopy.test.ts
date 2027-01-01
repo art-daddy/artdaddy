@@ -62,6 +62,31 @@ describe("the consequential argument is shown", () => {
   });
 });
 
+describe("a delete names what goes, as the library shows it", () => {
+  const library = { media_1: "harbour at dawn.png", media_2: "still life, take 2.mp4" };
+  const named = (args: Record<string, unknown>) =>
+    describeApproval("library_op", { action: "delete", ...args }, library)?.subject;
+
+  it("says the file's name, whatever else the call says about it", () => {
+    const args = { id: "media_1", name: "nothing of value", media_ref: "media_2" };
+    expect(named(args)).toBe("harbour at dawn.png");
+  });
+
+  it("counts several and names each", () => {
+    expect(named({ id: ["media_2", "media_1", "media_3"] })).toBe(
+      "3 items: still life, take 2.mp4, harbour at dawn.png, media_3",
+    );
+  });
+
+  it("says what the call says of a file the library does not know", () => {
+    expect(named({ id: "media_3" })).toBe("media_3");
+  });
+
+  it("names nothing when the call does not say which file", () => {
+    for (const id of [undefined, null, "", " ", []]) expect(named({ id })).toBeUndefined();
+  });
+});
+
 describe("the price line", () => {
   const account = { metered: true, used: 30, limit: 150, remaining: 120, over: false };
 

@@ -957,17 +957,22 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
       </div>
 
       {/* Every gated call in the round, together — one interruption instead of one per
-          call — but each still allowed or denied on its own. */}
-      {pending?.map((p) => (
-        <ApprovalBar
-          key={p.call_id}
-          pending={p}
-          work={execWork}
-          onApprove={() => approve(p.call_id)}
-          onDeny={() => deny(undefined, p.call_id)}
-          onPrice={notePrice}
-        />
-      ))}
+          call — but each still allowed or denied on its own. They give way to the message
+          box under them, never the other way round: what has no room scrolls. */}
+      {!!pending?.length && (
+        <div className="flex min-h-0 flex-col overflow-y-auto bg-amber-500/10">
+          {pending.map((p) => (
+            <ApprovalBar
+              key={p.call_id}
+              pending={p}
+              work={execWork}
+              onApprove={() => approve(p.call_id)}
+              onDeny={() => deny(undefined, p.call_id)}
+              onPrice={notePrice}
+            />
+          ))}
+        </div>
+      )}
 
       {error && (
         <div className="border-t border-red-500/30 bg-red-500/10 px-5 py-2 text-xs text-red-300">

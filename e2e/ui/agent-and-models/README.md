@@ -106,6 +106,15 @@ credits in them). The chat's way back is a message's Restore Checkpoint,
 covers part of the box, Send included, so close what you open (`closeEffortPanel()`,
 `closeContextRing()`) before sending.
 
+## The card that asks
+
+`lib/askCard.ts` judges the Allow or Deny card as it is drawn (the boxes of its lines of text, and
+what a click would reach), never by class names. `takeRoom(qa, room)` gives the window and the chat a
+size a person can give them (`ROOMS`), and `wrongWith(qa, { prices })` says in words what is wrong
+with the cards there. `callsThatAsk` reads the app's own rule, so a tool that starts to ask is
+measured by `approvalCard.spec.ts` as it is; give it a call in that file's `LONGEST` when its card
+can say more than one long text.
+
 ## Wait for events, never for a time
 
 These tests run on Chromium and WebKit on four systems, and a pause that suits one is a red run on
