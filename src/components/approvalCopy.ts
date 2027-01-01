@@ -51,6 +51,17 @@ function subjectOf(args: Record<string, unknown>): string | undefined {
   return undefined;
 }
 
+/** What a delete removes, by the names the library knows (`names`, by id): the file, or how many and which. An id the library
+ *  does not know is shown as it is. Read from the id alone, the one argument a delete acts on. */
+function deletedOf(args: Record<string, unknown>, names: Record<string, string>): string {
+  const files = [args.id]
+    .flat()
+    .map((id) => String(id ?? "").trim())
+    .filter(Boolean)
+    .map((id) => (Object.hasOwn(names, id) && names[id]) || id);
+  return files.length > 1 ? `${files.length} items: ${files.join(", ")}` : (files[0] ?? "");
+}
+
 export function approvalReason(
   name: string,
   args: Record<string, unknown> = {},
@@ -61,15 +72,17 @@ export function approvalReason(
   return null;
 }
 
+/** `mediaNames`: what the library calls its files, by id (store/editor.ts), for a call that names one only by its id. */
 export function describeApproval(
   name: string,
   args: Record<string, unknown> = {},
+  mediaNames: Record<string, string> = {},
 ): ApprovalCopy | null {
   const reason = approvalReason(name, args);
   if (!reason) return null;
   return {
     action: ACTIONS[name] ?? name,
-    subject: subjectOf(args),
+    subject: reason === "destructive" ? deletedOf(args, mediaNames) || undefined : subjectOf(args),
     reason,
     because: BECAUSE[reason],
     approveLabel: reason === "destructive" ? "Delete" : "Allow",

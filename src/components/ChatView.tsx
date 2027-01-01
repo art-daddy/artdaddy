@@ -61,7 +61,7 @@ import {
   stripAtQuery,
   type MentionOption,
 } from "../timeline/mentionOptions";
-import ApprovalBar from "./ApprovalBar";
+import { ApprovalStack } from "./ApprovalBar";
 import ChatHistoryMenu, { ICON_BUTTON, PlusIcon } from "./ChatHistoryMenu";
 import CompactDialog from "./CompactDialog";
 import CompactingLine from "./CompactingLine";
@@ -733,7 +733,11 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
         </>
       }
     >
-      <div ref={scrollRef} className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-4">
+      {/* Its space above and below is part of what scrolls, so that in a very small window the list can give way entirely. */}
+      <div
+        ref={scrollRef}
+        className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 before:block before:h-4 after:block after:h-4"
+      >
         {visibleTurns.length === 0 && (
           <div className="pt-2">
             <p className="mb-3 text-center text-sm text-neutral-400">
@@ -956,18 +960,16 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
         )}
       </div>
 
-      {/* Every gated call in the round, together — one interruption instead of one per
-          call — but each still allowed or denied on its own. */}
-      {pending?.map((p) => (
-        <ApprovalBar
-          key={p.call_id}
-          pending={p}
+      {/* What waits for a yes has what the messages above and the message box below leave it (see the typing field). */}
+      {!!pending?.length && (
+        <ApprovalStack
+          pending={pending}
           work={execWork}
-          onApprove={() => approve(p.call_id)}
-          onDeny={() => deny(undefined, p.call_id)}
+          onApprove={approve}
+          onDeny={(callId) => deny(undefined, callId)}
           onPrice={notePrice}
         />
-      ))}
+      )}
 
       {error && (
         <div className="border-t border-red-500/30 bg-red-500/10 px-5 py-2 text-xs text-red-300">
@@ -1168,7 +1170,11 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
               }}
               placeholder="Message the editor…"
               rows={1}
-              className="block h-10 min-h-10 w-full resize-none overflow-y-hidden bg-transparent px-1.5 py-1.5 text-sm leading-5 outline-none"
+              className={cn(
+                "block h-10 min-h-10 w-full resize-none overflow-y-hidden bg-transparent px-1.5 py-1.5 text-sm leading-5 outline-none",
+                // A long draft gives way to what waits for a yes: in a small window there is no room for both.
+                !!pending?.length && "max-h-[calc(100vh-30rem)] !overflow-y-auto",
+              )}
             />
             {/* Positioned: the model list and the effort panel open above this row, as drawn. */}
             <div className="relative flex min-w-0 items-center gap-0.5">

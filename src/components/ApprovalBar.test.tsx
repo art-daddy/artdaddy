@@ -23,6 +23,7 @@ vi.mock("../api/usage", async (importOriginal) => ({
   subscribeUsage: () => () => {},
 }));
 
+import { useEditor } from "../store/editor";
 import { settledCall } from "../tools/genCalls";
 import ApprovalBar from "./ApprovalBar";
 
@@ -39,6 +40,7 @@ function bar(p: PendingApproval, onApprove = vi.fn(), onDeny = vi.fn()) {
 const settle = () => act(async () => {});
 
 beforeEach(() => {
+  useEditor.setState({ mediaNames: {} });
   quoteHold.mockReset().mockResolvedValue({ credits: 96 });
   Object.assign(usage, { metered: true, used: 30, limit: 150, remaining: 120, over: false });
 });
@@ -149,6 +151,18 @@ describe("what an Allow makes", () => {
     render(bar(pending("generate_video", VIDEO)));
     await screen.findByText(/Up to 96/);
     expect(screen.queryByText(/ · 8 s/)).not.toBeInTheDocument();
+  });
+});
+
+describe("a delete says which file", () => {
+  it("by its name in the library, as plain text, not by what the assistant said", () => {
+    const name = '<img src=x onerror=alert(1)> "final".png';
+    useEditor.setState({ mediaNames: { media_1: name } });
+    const asked = pending("library_op", { action: "delete", id: "media_1" });
+    const { container } = render(bar({ ...asked, rationale: "I'll tidy up your library." }));
+    expect(screen.getByTitle(name)).toHaveTextContent(`“${name}”`);
+    expect(container.querySelector("img")).toBeNull();
+    expect(container).not.toHaveTextContent(/tidy up|media_1/);
   });
 });
 
