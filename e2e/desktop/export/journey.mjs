@@ -255,10 +255,35 @@ export function saveAsAsync(pid, file, options = {}) {
   });
 }
 
-/** Press Export in the dialog, answer Save As with `file`, and resolve once Save is pressed (the moment the
- *  person's wait for the file begins). */
-export async function startExport(d, pid, file, { overwrite = false } = {}) {
-  await pressInDialog(d, "Export");
+/** Press Export in the dialog. Nothing is picked there for a project of 1080p or less that is thought to take five minutes
+ *  or more, and Export is off until the person picks Quality or Fast (src/timeline/exportStart.ts): then `choice` is picked
+ *  and Export pressed again. The estimate behind that can come between the look at the button and the click, so the press
+ *  counts only once the button got it. Export off for any other reason throws. */
+export async function pressExport(d, choice = "Quality") {
+  const group = `${DIALOG} [role=radiogroup][aria-label="export choice"]`;
+  for (let picked = false; ; picked = true) {
+    await d.eval(`(() => { window.__qaExportPressed = false;
+      document.addEventListener('click', (e) => {
+        if (e.target.closest?.('${DIALOG} button')?.innerText.trim() === 'Export') window.__qaExportPressed = true;
+      }, { capture: true, once: true }); })()`);
+    const off = await pressInDialog(d, "Export").then(
+      () => null,
+      (e) => e,
+    );
+    if (off && !/is disabled$/.test(off.message)) throw off;
+    const { pressed, unpicked } = await d.eval(`(() => { const g = document.querySelector('${group}');
+      return { pressed: window.__qaExportPressed, unpicked: !!g && !g.querySelector('input:checked') }; })()`);
+    if (!off && (pressed || !unpicked)) return;
+    if (picked || !unpicked) throw off ?? new Error("Export did not take the click");
+    await d.clickText(choice, { sel: `${group} label` });
+    await d.waitFor(`!!document.querySelector('${group} input:checked')`, 5000);
+  }
+}
+
+/** Press Export in the dialog (`choice`: what to pick where the dialog waits for a pick), answer Save As with `file`, and
+ *  resolve once Save is pressed (the moment the person's wait for the file begins). */
+export async function startExport(d, pid, file, { overwrite = false, choice = "Quality" } = {}) {
+  await pressExport(d, choice);
   const t0 = performance.now();
   const answer = await saveAsAsync(pid, file, { overwrite });
   // How long the person waited from Export to the Save As dialog answered (the lane answers at once): kept for the scenario's notes.

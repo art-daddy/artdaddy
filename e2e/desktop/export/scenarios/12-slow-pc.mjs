@@ -20,7 +20,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSy
 import path from "node:path";
 
 import { PAGE_ROOT, root, STAGED_EXE } from "../app.mjs";
-import { cardState, DIALOG, dialogState, fileState, openExportDialog, pressInDialog, saveAs, sleep, waitForEnd } from "../journey.mjs";
+import { cardState, DIALOG, dialogState, fileState, openExportDialog, pressExport, pressInDialog, saveAs, sleep, waitForEnd } from "../journey.mjs";
 import { mcpClient } from "../mcp.mjs";
 import { busyClip, decodesCleanly, endCardSeconds, ffmpeg, probe, sha256 } from "../media.mjs";
 import { near, outDir, projectWith } from "./01-dialog.mjs";
@@ -122,7 +122,7 @@ export async function startExport(t, label, file) {
   const name = `${label.replaceAll(" ", "-")}.mp4`;
   const out = path.join(outDir(t), name);
   await openExportDialog(t.d);
-  await pressInDialog(t.d, "Export");
+  await pressExport(t.d);
   // Two minutes: on this busy PC the Save As dialog has taken over a minute to appear.
   const answer = saveAs(t.pid, out, { timeoutMs: 120_000 });
   if (!answer.ok) throw new Error(`Save As: ${answer.reason ?? JSON.stringify(answer)}`);
