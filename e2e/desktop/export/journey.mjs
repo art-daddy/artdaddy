@@ -257,11 +257,12 @@ export function saveAsAsync(pid, file, options = {}) {
 
 /** Press Export in the dialog. Nothing is picked there for a project of 1080p or less that is thought to take five minutes
  *  or more, and Export is off until the person picks Quality or Fast (src/timeline/exportStart.ts): then `choice` is picked
- *  and Export pressed again. The estimate behind that can come between the look at the button and the click, so the press
- *  counts only once the button got it. Export off for any other reason throws. */
+ *  and Export pressed again. The estimate behind that can come between the look at the button and the click, and switch it
+ *  off or move it (its line of times makes the window taller): so the press counts only once the button got it, and is
+ *  made again otherwise. Export off for any other reason throws. */
 export async function pressExport(d, choice = "Quality") {
   const group = `${DIALOG} [role=radiogroup][aria-label="export choice"]`;
-  for (let picked = false; ; picked = true) {
+  for (let tries = 1; ; tries++) {
     await d.eval(`(() => { window.__qaExportPressed = false;
       document.addEventListener('click', (e) => {
         if (e.target.closest?.('${DIALOG} button')?.innerText.trim() === 'Export') window.__qaExportPressed = true;
@@ -273,8 +274,9 @@ export async function pressExport(d, choice = "Quality") {
     if (off && !/is disabled$/.test(off.message)) throw off;
     const { pressed, unpicked } = await d.eval(`(() => { const g = document.querySelector('${group}');
       return { pressed: window.__qaExportPressed, unpicked: !!g && !g.querySelector('input:checked') }; })()`);
-    if (!off && (pressed || !unpicked)) return;
-    if (picked || !unpicked) throw off ?? new Error("Export did not take the click");
+    if (pressed) return;
+    if (tries === 3 || (off && !unpicked)) throw off ?? new Error("Export never got the click");
+    if (!unpicked) continue;
     await d.clickText(choice, { sel: `${group} label` });
     await d.waitFor(`!!document.querySelector('${group} input:checked')`, 5000);
   }
