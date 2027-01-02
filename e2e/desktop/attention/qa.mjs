@@ -1973,6 +1973,7 @@ async function main() {
       /** The question comes up with the person away: what the app and the shell said of it, once its ask has settled. The
        *  call is out when the app asked, or found the system already asked for a wait still going. */
       const cameUp = async (label, l, t0, pageT0, away) => {
+        note(`${label}, ${away}, as it comes up: ${JSON.stringify({ ...(await focusState()), visibility: await d.eval("document.visibilityState") })}`);
         await sleep(SETTLE_MS);
         const outcomes = await outcomesSincePage(pageT0);
         const f = flashes(t0);
