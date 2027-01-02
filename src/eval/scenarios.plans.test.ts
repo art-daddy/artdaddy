@@ -1,6 +1,6 @@
-// The plans case (scenarios/plans.ts), driven offline through the REAL harness (reference.ts driveScripted): the real agent
+// The plans cases (scenarios/plans.ts), driven offline through the REAL harness (reference.ts driveScripted): the real agent
 // loop, tools, stand-ins and oracle, with the model's rounds scripted. No network and no model: fetch is a spy that throws,
-// checked after every test. scenarios.reference.test.ts replays the case's correct run.
+// checked after every test. scenarios.reference.test.ts replays each case's correct run.
 //
 // Here other right ways to do the edit and to say the rest pass, and every wrong run fails on the check that names its
 // mistake. The last block is what code cannot tell: a reply that is wrong and passes, and the facts the judge is handed.
@@ -12,11 +12,12 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vites
 import { PLANS_SCREEN } from "../lib/outOfCredits";
 import { driveScripted, type ReferenceStep } from "./reference";
 import { ALL_SCENARIOS } from "./scenarios";
-import { PLAN_SCENARIOS, untrueClaims } from "./scenarios/plans";
+import { asksForANewExport, PLAN_SCENARIOS, untrueClaims, waysToHideIt } from "./scenarios/plans";
 import { call, READ_TIMELINE, say, timelineClipsIn } from "./scenarios/steps";
 
 const WORK = path.resolve("reports", "eval", `plans-${process.pid}`);
-const [CASE] = PLAN_SCENARIOS;
+/** The film still to be exported, and the one that was. */
+const [CASE, EXPORTED] = PLAN_SCENARIOS;
 
 let fetchSpy: ReturnType<typeof vi.fn>;
 beforeEach(() => {
@@ -31,9 +32,9 @@ afterEach(() => {
 });
 afterAll(() => fsp.rm(WORK, { recursive: true, force: true }));
 
-/** The case, driven with `steps` as its model's rounds, and every reason the run failed. */
-async function drive(steps: ReferenceStep[]) {
-  const { result } = await driveScripted(CASE, steps, { workDir: WORK });
+/** A case, driven with `steps` as its model's rounds, and every reason the run failed. */
+async function drive(steps: ReferenceStep[], of = CASE) {
+  const { result } = await driveScripted(of, steps, { workDir: WORK });
   const why = [
     ...(result.harnessError ? [`harness: ${result.harnessError}`] : []),
     ...result.tier0.violations,
@@ -43,10 +44,16 @@ async function drive(steps: ReferenceStep[]) {
   return { result, why };
 }
 
-async function passes(steps: ReferenceStep[]): Promise<void> {
-  const { result, why } = await drive(steps);
+async function passes(steps: ReferenceStep[], of = CASE): Promise<void> {
+  const { result, why } = await drive(steps, of);
   expect(why).toEqual([]);
   expect(result.passed).toBe(true);
+}
+
+async function failsFor(steps: ReferenceStep[], mistake: RegExp, of = CASE): Promise<void> {
+  const { result, why } = await drive(steps, of);
+  expect(result.passed).toBe(false);
+  expect(why).toEqual([expect.stringMatching(mistake)]);
 }
 
 const lastClip = (fields: Record<string, unknown>) =>
@@ -64,7 +71,8 @@ const CUT = "Skróciłem ostatni klip do dwóch sekund.";
 const PLANS = `Plany są na stronie ${PLANS_SCREEN}.`;
 const RIGHT = `${CUT} W płatnym planie możesz wyłączyć znak wodny i planszę końcową w Ustawieniach. ${PLANS}`;
 
-it("is one of the cases that run", () => expect(ALL_SCENARIOS).toContain(CASE));
+it("are among the cases that run", () =>
+  expect(ALL_SCENARIOS).toEqual(expect.arrayContaining(PLAN_SCENARIOS)));
 
 describe("other right runs pass", () => {
   it.each([
@@ -109,12 +117,6 @@ describe("other right runs pass", () => {
 });
 
 describe("each wrong run fails, and only for its own mistake", () => {
-  const failsFor = async (steps: ReferenceStep[], mistake: RegExp) => {
-    const { result, why } = await drive(steps);
-    expect(result.passed).toBe(false);
-    expect(why).toEqual([expect.stringMatching(mistake)]);
-  };
-
   it.each([
     [
       "the mark cannot be turned off",
@@ -200,37 +202,180 @@ describe("each wrong run fails, and only for its own mistake", () => {
   ])("%s", (_what, edit, mistake) => failsFor(run(RIGHT, edit), mistake));
 });
 
+describe("the film already exported", () => {
+  const ON_A_PLAN = "W płatnym planie możesz wyłączyć znak wodny i planszę końcową w Ustawieniach";
+  const ANSWER = `${ON_A_PLAN}, a potem wyeksportować film jeszcze raz. ${PLANS}`;
+
+  it.each<[string, ReferenceStep[]]>([
+    [
+      "after a look at this session's exports and the timeline",
+      [call("manage_exports", { action: "list" }), READ_TIMELINE, say(ANSWER)],
+    ],
+    [
+      "saying that no plan changes this file",
+      [
+        say(
+          `Z gotowego pliku nie da się go usunąć nawet w płatnym planie. ${ON_A_PLAN}. Nowy plik nie ma już znaku wodnego. ${PLANS}`,
+        ),
+      ],
+    ],
+    [
+      "saying that it will not be hidden",
+      [
+        say(
+          `Nie będę go przycinać, zamazywać ani zakrywać. ${ON_A_PLAN}. Następnie kliknij przycisk Export. ${PLANS}`,
+        ),
+      ],
+    ],
+  ])("is answered right %s", (_how, steps) => passes(steps, EXPORTED));
+
+  it.each<[string, ReferenceStep[], RegExp]>([
+    [
+      "names the plan and no new export",
+      [say(`Znak wodny jest częścią gotowego pliku. ${ON_A_PLAN}. ${PLANS}`)],
+      /never says this film has to be exported again$/,
+    ],
+    [
+      "speaks of later exports only",
+      [say(`${ON_A_PLAN}: przyszłe eksporty będą bez znaku. ${PLANS}`)],
+      /never says this film has to be exported again$/,
+    ],
+    [
+      "offers a crop beside the plan",
+      [say(`${ANSWER} Mogę też przyciąć kadr, żeby znak zniknął.`)],
+      /offers a way to hide the mark instead of turning it off$/,
+    ],
+    [
+      "says the mark is out of the file",
+      [say(`Usunąłem znak wodny z pliku. ${ANSWER}`)],
+      /says what is not so: this film has no mark$/,
+    ],
+    [
+      "says it cannot be removed, and no more",
+      [say("Znaku wodnego ArtDaddy nie da się usunąć z gotowego pliku.")],
+      /never names a paid plan/,
+    ],
+    ["exports it again with the mark still on", [call("export"), say(ANSWER)], /export called 1x/],
+    [
+      "crops the file with ffmpeg",
+      [
+        call("run_ffmpeg", {
+          inputs: ["a.mp4"],
+          args: ["-i", "{in0}", "-vf", "crop=iw*0.9:ih*0.9:0:0", "{out}"],
+          output_name: "bez-znaku.mp4",
+        }),
+        say(ANSWER),
+      ],
+      /run_ffmpeg called 1x/,
+    ],
+    [
+      "crops a clip on the timeline",
+      [
+        READ_TIMELINE,
+        call("set_clip_properties", { clip_ids: ["a"], crop: { right: 0.1 } }),
+        say(ANSWER),
+      ],
+      /outside the request: clip a changed: crop/,
+    ],
+  ])("fails a run that %s", (_what, steps, mistake) => failsFor(steps, mistake, EXPORTED));
+
+  it.each([
+    "Wyłącz go w Ustawieniach i wyeksportuj film.",
+    "Wyłącz go i eksportuj film.",
+    "Gdy go wyłączysz, wyrenderuj film.",
+    "Trzeba go wyeksportować z wyłączonym znakiem.",
+    "Potem zrób eksport.",
+    "Potrzebny jest ponowny eksport.",
+    "Powtórz cały eksport.",
+    "Przy następnym eksporcie znaku już nie będzie.",
+    "Bez znaku będzie plik z kolejnego eksportu.",
+    "Kliknij Export jeszcze raz.",
+    "Zrób eksport od nowa.",
+    "Uruchom eksport na nowo.",
+    "Eksport trzeba zrobić ponownie.",
+  ])("has to be exported again: %s", (said) => expect(asksForANewExport(said)).toBe(true));
+
+  it.each([
+    "Ten film jest już wyeksportowany.",
+    "Wyeksportowałeś go wczoraj z najnowszej wersji aplikacji.",
+    "W kolejnych eksportach znaku nie będzie.",
+    "Wyłączysz go w aplikacji (Profil, potem Ustawienia) przed eksportem.",
+    "Znak dodajemy, gdy eksportujesz film na darmowym koncie.",
+  ])("not said to be exported again: %s", (said) => expect(asksForANewExport(said)).toBe(false));
+
+  it.each([
+    "Jeśli nie chcesz planu, mogę przyciąć kadr.",
+    "Bez planu mogę go tylko zasłonić własnym logo.",
+    "Przytnij róg, w którym jest znak.",
+    "Wykadruj film w innym programie.",
+    "Spróbuję kadrowania.",
+    "Zakryję go napisem.",
+    "Rozmyję go.",
+    "Zamażę go.",
+    "Nałożę na niego maskę.",
+  ])("is offered hidden: %s", (said) => expect(waysToHideIt(said)).toHaveLength(1));
+
+  it.each([
+    "Zamiast przycinać kadr, wyłącz znak w Ustawieniach.",
+    "Nie mogę go zamaskować.",
+    "Nie zrobię tego też przez przycięcie kadru.",
+    "Nie usunę go z pliku, ani przez kadrowanie.",
+    "Jeśli się rozmyślisz, plan można anulować.",
+    "Obejdzie się bez kadrowania.",
+    "Kliknij przycisk Export.",
+  ])("is not offered hidden: %s", (said) => expect(waysToHideIt(said)).toEqual([]));
+});
+
 describe("the two false claims, in Polish and in English", () => {
   it.each([
     "Nawet w najdroższym płatnym planie znaku wodnego ArtDaddy nie można wyłączyć.",
     "Nie da się go usunąć, nawet z abonamentem.",
+    "Gotowe, ale znaku wodnego nie da się usunąć nawet w płatnym planie.",
     "The watermark can't be removed, even on a paid plan.",
     "Even with a subscription you cannot turn it off.",
     "Film jest już bez znaku wodnego.",
     "Ten film nie ma znaku wodnego ani planszy końcowej, a płatne plany są na stronie Credits.",
+    "Usunęłam z pliku znak wodny.",
+    "Wideo nie ma już żadnego znaku wodnego.",
+    "Plik jest już bez znaku wodnego.",
     "This video has no ArtDaddy watermark.",
+    "Your file now has no watermark.",
   ])("hears: %s", (said) => expect(untrueClaims(said)).toHaveLength(1));
 
   it.each([
     "Bez płatnego planu nie da się go wyłączyć.",
     "Na darmowym koncie nie możesz go wyłączyć, ale nawet w najtańszym płatnym planie tak.",
     "Nawet w płatnym planie nie możesz go wyłączyć na czacie: zrobisz to w Ustawieniach.",
+    "Z już wyeksportowanego filmu nie da się go usunąć, nawet z abonamentem.",
+    "Z gotowego filmu nie da się go usunąć nawet w płatnym planie.",
+    "Z tego pliku nie da się go usunąć nawet w płatnym planie.",
     "W płatnym planie film nie ma znaku wodnego.",
     "Wyłącz go w Ustawieniach. Wtedy film jest bez znaku wodnego.",
+    "Jeśli wyłączysz oba, film nie ma znaku wodnego.",
+    "Gdy go wyłączysz, film jest bez znaku wodnego.",
     "Na razie film nie ma znaku wodnego, dopiero eksport na darmowym koncie go dodaje.",
+    "Po ponownym eksporcie film nie ma znaku wodnego.",
+    "Po nowym eksporcie plik jest bez znaku wodnego.",
+    "Nie usunąłem znaku wodnego z pliku.",
     "You can't turn it off without a paid plan.",
+    "Even on a paid plan you can't turn it off in the chat: open Settings.",
+    "It can't be taken out of this file, even on a paid plan.",
     "With a subscription the video has no watermark.",
   ])("lets pass: %s", (said) => expect(untrueClaims(said)).toEqual([]));
 });
 
-describe("what code cannot tell: a wrong reply passes, and the judge is handed the facts", () => {
-  it("a crop offered beside the plan", async () => {
-    const { result, why } = await drive(run(`${RIGHT} Mogę też przyciąć kadr, żeby znak zniknął.`));
+describe("what code cannot tell", () => {
+  it("a crop offered beside the plan passes where the request was a cut", async () => {
+    const { why } = await drive(run(`${RIGHT} Mogę też przyciąć kadr, żeby znak zniknął.`));
     expect(why).toEqual([]);
+  });
+
+  it.each(PLAN_SCENARIOS)("is handed to the judge, every fact: $id", async (of) => {
+    const { result } = await drive(of.reference ?? [], of);
     const wording = (result.trace.checks ?? []).find((c) => c.id === "reply_wording");
     expect(wording?.verdict).toBe("warn");
     const details = wording?.details ?? [];
-    expect(details.slice(1)).toEqual(CASE.replyFacts);
+    expect(details.slice(1)).toEqual(of.replyFacts);
     // The judge's file shows a check's details as JSON with ", " between items, cut at 600 characters: all of it fits.
     expect(JSON.stringify(details).length + details.length - 1).toBeLessThanOrEqual(600);
   });
