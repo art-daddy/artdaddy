@@ -123,6 +123,7 @@ export default function MenuBar() {
   };
   const [toast, setToast] = useState<string | null>(null);
   const notice = useProjectNotice((s) => s.message);
+  const passing = useProjectNotice((s) => s.passing);
   const clearNotice = useProjectNotice((s) => s.clear);
   const barRef = useRef<HTMLDivElement>(null);
   const switchTo = useProjectSwitch();
@@ -856,9 +857,12 @@ export default function MenuBar() {
           </button>
         </div>
       )}
-      {toast && (
-        <div className="fixed bottom-9 left-1/2 z-[60] -translate-x-1/2 rounded-md border border-edge bg-neutral-900 px-4 py-2 text-xs text-neutral-200 shadow-xl">
-          {toast}
+      {(passing ?? toast) && (
+        <div
+          role={passing === null ? undefined : "status"}
+          className="fixed bottom-9 left-1/2 z-[60] -translate-x-1/2 rounded-md border border-edge bg-neutral-900 px-4 py-2 text-xs text-neutral-200 shadow-xl"
+        >
+          {passing ?? toast}
         </div>
       )}
     </>

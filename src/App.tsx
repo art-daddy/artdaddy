@@ -7,6 +7,7 @@ import ProfilePage from "./components/ProfilePage";
 import SettingsPage from "./components/SettingsPage";
 import BillingNavigator from "./billing/BillingNavigator";
 import BillingPage from "./billing/BillingPage";
+import CanvasQuestionDialog from "./components/CanvasQuestionDialog";
 import CloseFailedDialog from "./components/CloseFailedDialog";
 import ExportQuestionDialog from "./components/ExportQuestionDialog";
 import MenuBar from "./components/MenuBar";
@@ -247,6 +248,7 @@ export default function App() {
             <StatusBar />
           </div>
           {billing && <BillingNavigator />}
+          <CanvasQuestionDialog />
         </CompatibilityGate>
       </KeptUnderSignIn>
       <CloseFailedDialog />

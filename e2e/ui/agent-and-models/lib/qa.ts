@@ -270,8 +270,9 @@ export class AgentRig {
     await openApp(this.page, "/", "editor");
   }
 
-  /** File > New Project, as a person does it, then wait for the new project's assistant to be ready. */
-  async newProject(name = "sweep_qa_agent"): Promise<string> {
+  /** File > New Project, as a person does it, then wait for the new project's assistant to be ready. `aspect` is the dialog's
+   *  Aspect ("9:16"); without it the project is Auto. */
+  async newProject(name = "sweep_qa_agent", aspect?: string): Promise<string> {
     // With a project open, the app closes it before it goes to the new one. Until then the address and the enabled
     // box are the old project's, so wait for a new address and for the old box to go (art-daddy/backlog#614).
     const from = this.page.url();
@@ -282,6 +283,8 @@ export class AgentRig {
       .first()
       .click();
     await this.page.getByPlaceholder("Project name…").fill(name);
+    // The dialog's: the start screen behind it has an Aspect box of its own.
+    if (aspect) await this.page.locator('select[aria-label="Aspect"]').selectOption(aspect);
     await this.page.getByRole("button", { name: /^Create$/ }).click();
     await this.page.waitForURL((url) => /\/p\//.test(url.href) && url.href !== from, {
       timeout: 30_000,
@@ -317,10 +320,27 @@ export class AgentRig {
     return this.page.locator(`[data-clip-id="${clipId}"]`);
   }
 
-  /** Type into the composer and press Send. */
+  /** The note at the head of each turn the app started by itself ("an image ready"). ChatView.tsx puts it in the
+   *  middle of the chat and a person's message on the right; the other thing in the middle, Restore Checkpoint, is a
+   *  button. */
+  private get ownTurnNotes(): Locator {
+    return this.pane.locator(".group > .justify-center > div");
+  }
+
+  /** Type into the composer and press Send.
+   *
+   *  When the app starts a turn of its own between the press and the release, the press is lost: Send is Stop by then,
+   *  and the text stays in the box (art-daddy/backlog#1254). As a person would, wait for that turn to end and press
+   *  again, once. Take the second press out with that bug. A press lost for any other reason stays lost: the app
+   *  empties the box at once when it takes one (ChatView.tsx, onSend), so nothing here waits to find out. */
   async send(text: string): Promise<void> {
+    const kept = async () => (await this.composer.inputValue()) === text;
     await this.composer.fill(text);
+    const notes = await this.ownTurnNotes.count();
     await this.sendButton.click();
+    if (!(await kept()) || (await this.ownTurnNotes.count()) <= notes) return;
+    await this.idle();
+    if (await kept()) await this.sendButton.click();
   }
 
   /** Attach a file with the paperclip, as a person does: the button opens the OS file dialog

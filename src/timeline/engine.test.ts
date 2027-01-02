@@ -13,6 +13,7 @@ import {
   loadTimeline,
   rearmTimelinePersist,
   replaceTimeline,
+  runGesture,
 } from "./engine";
 import { endProjectSession } from "../tools/coordinator";
 import { setOpenDocumentResolver } from "../project/openDocuments";
@@ -297,6 +298,32 @@ describe("timeline commits routed through an open document's in-memory session",
     setOpenDocumentResolver(() => undefined); // reads now go to disk
     expect((await loadTimeline(s)).tracks.map((t) => t.id)).toEqual(["a"]); // flushed before the bump
   });
+
+  // An edit finds its document by folder, and the folder can be open again by then. Every way there is to change a timeline:
+  const addTrack = (id: string, z: number) => (t: Timeline) =>
+    void t.tracks.push({ id, kind: "video", z, clips: [] });
+  it.each<[string, (before: ProjectStoreAccess) => Promise<unknown>]>([
+    ["an edit", (s) => applyOp(s, "late", addTrack("late", 9))],
+    ["a gesture", (s) => runGesture(s, "late", (apply) => void apply("late", addTrack("late", 9)))],
+    ["Undo", doUndo],
+    ["Redo", doRedo],
+    ["a restore", (s) => replaceTimeline(s, emptyTimeline())],
+  ])(
+    "%s begun before the project was closed is not for the project opened again",
+    async (_name, act) => {
+      const fs = new MemFs();
+      const before = store(fs);
+      await ensureTimeline(before);
+      endProjectSession(DIR); // the project is closed...
+      const again = store(fs); // ...and opened again
+      await applyOp(again, "a", addTrack("a", 0));
+      await applyOp(again, "b", addTrack("b", 1));
+      await doUndo(again); // something to undo, and something to redo
+      const said = await act(before);
+      expect((await loadTimeline(again)).tracks.map((t) => t.id)).toEqual(["a"]);
+      expect(JSON.stringify(said)).toMatch(/^false$|the project was closed/);
+    },
+  );
 
   it("a failed persist leaves the document dirty (Unsaved) without rolling back the edit", async () => {
     const fs = new MemFs();

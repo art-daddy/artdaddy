@@ -5,6 +5,8 @@
 import { vi } from "vitest";
 
 import type { ClientToolContext } from "../tools/context";
+import { currentProjectSession } from "../tools/coordinator";
+import type { ProjectStoreAccess } from "../tools/store";
 import { WHISPER_MODELS, whisperModelPath } from "../tools/transcribe";
 
 export const DIR = "C:/data/projects/p1";
@@ -102,8 +104,10 @@ export function speechRig(options: SpeechRigOptions = {}) {
   const programs: string[] = [];
   /** The arguments of every whisper-cli launch the runner path made. */
   const launches: string[][] = [];
+  const session = currentProjectSession(DIR);
   const store = {
     projectDir: DIR,
+    sessionLive: () => currentProjectSession(DIR) === session,
     fileIdentity: async (src: string) => `file:${src}`,
     appCache: async () => ({
       get: async (ns: string, key: string) => kept.get(`${ns}|${key}`) ?? null,
@@ -148,7 +152,9 @@ export function speechRig(options: SpeechRigOptions = {}) {
     appendBytes: async () => true,
     resolveRef: async (r: string) => r,
     offlineMedia: async () => null,
-  };
+    // Only functions the real store has, and always the one every edit asks first.
+  } satisfies Partial<Record<keyof ProjectStoreAccess, unknown>> &
+    Pick<ProjectStoreAccess, "projectDir" | "sessionLive">;
   /** The clip an audio file was extracted from. */
   const sourceOf = (wav: string): string | undefined => wavSource.get(wav);
   /** What an engine process does with its files: writes the output of each. */

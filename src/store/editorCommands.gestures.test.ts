@@ -12,10 +12,11 @@ import { _resetTimelineBus } from "../timeline/bus";
 import { findClip } from "../timeline/helpers";
 import type { Timeline } from "../timeline/model";
 import { clearDurationCache, clearHasAudioCache, clearHasVideoCache } from "../timeline/placement";
-import { __setCanvasChangeConfirmationForTests } from "../lib/confirm";
+import { openDocumentByDir } from "../project/openDocuments";
 import { registerTestDocument, resetTestDocuments } from "../test/timelineKit";
 import type { CommandRunner } from "../tools/command";
 import { type FsLike, ProjectStoreAccess } from "../tools/store";
+import { __setCanvasChangeConfirmationForTests } from "./canvasQuestionHost";
 import { setProjectStoreFactory, setRunnerFactory, useEditor } from "./editor";
 import { useProjectNotice } from "./projectNotice";
 
@@ -691,7 +692,53 @@ describe("dropping files onto a lane", () => {
     same(opened);
   });
 
-  // ffprobe calls a JPEG over about 2 KB 0.04 s long, one frame, and a one-frame GIF its one frame's
+  describe("many files at once", () => {
+    const SECONDS = { "a.mp4": 1, "b.mp4": 2, "c.mp4": 3, "d.mp4": 4, "e.mp4": 5, "f.mp4": 6 };
+    const FILES = Object.keys(SECONDS);
+    /** Open the project and drop the files. Each reading of a file's length waits in `waiting` until the test lets it go on. */
+    async function dropSlowFiles() {
+      await open(lanes(), SECONDS);
+      const probe = ffprobe(SECONDS);
+      const slow = { waiting: [] as Array<() => void>, asked: 0 };
+      setRunnerFactory(() => ({
+        run: async (program, args) => {
+          // The placing asks for the lengths again, afterwards.
+          if (args.includes("format=duration") && ++slow.asked <= FILES.length)
+            await new Promise<void>((go) => slow.waiting.push(go));
+          return probe.run(program, args);
+        },
+      }));
+      return { slow, dropped: ed().addClips(FILES, "v1", 60) };
+    }
+
+    it("each keeps its own length, whichever is read first, and no more than four are read at a time", async () => {
+      const { slow, dropped } = await dropSlowFiles();
+      for (let left = FILES.length; left > 0; left--) {
+        await vi.waitFor(() => expect(slow.waiting).toHaveLength(Math.min(4, left)));
+        slow.waiting.pop()!();
+      }
+      await dropped;
+      expect(onLane("v1")).toEqual([
+        [0, 30],
+        [60, 90],
+        [90, 150],
+        [150, 240],
+        [240, 360],
+        [360, 510],
+        [510, 690],
+      ]);
+    });
+
+    it("leaving the project ends the reading", async () => {
+      const { slow, dropped } = await dropSlowFiles();
+      await vi.waitFor(() => expect(slow.waiting).toHaveLength(4));
+      await openDocumentByDir(P1)!.close();
+      slow.waiting.forEach((go) => go());
+      await dropped;
+      await new Promise((r) => setTimeout(r));
+      expect(slow.asked).toBe(4);
+    });
+  });
   // delay; a picture is not that short. An animation is as long as it plays.
   it.each([
     ["photo.jpg", 0.04, 150],

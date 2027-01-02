@@ -10,6 +10,7 @@ import path from "node:path";
 
 import type { Locator, Page } from "@playwright/test";
 
+import { answerWhile, type PageDriver } from "../../../lib/canvasQuestion.mjs";
 import { startTimer, type Timer } from "../../../lib/timing";
 import {
   expect,
@@ -68,6 +69,13 @@ export interface Seed {
   len?: number;
 }
 
+export interface StartOptions {
+  snapping?: boolean;
+  /** The New Project dialog's Aspect ("9:16"); without it the project is Auto. */
+  aspect?: string;
+  name?: string;
+}
+
 type Modifier = "Alt" | "Shift" | "Control";
 
 /** Every clip of a saved document, with the track it sits on. */
@@ -116,14 +124,34 @@ export class TimelineRig {
     return this.qa.page;
   }
 
+  /** The page, for what the desktop lanes' scripts share with these tests (e2e/lib/canvasQuestion.mjs). */
+  readonly driver: PageDriver = { eval: (expression) => this.page.evaluate(expression) };
+
   /** Start the app, make a fresh project, import `media` through the File menu, turn snapping off and
    *  zoom so a frame is four pixels wide. */
-  async start(media: string[] = [], opts: { snapping?: boolean } = {}): Promise<void> {
-    this.projectId = await this.qa.openProject("sweep_qa_timeline");
+  async start(media: string[] = [], opts: StartOptions = {}): Promise<void> {
+    await this.qa.open();
+    await this.newProject(media, opts);
+  }
+
+  /** The same in the running app: a further project, which is the one the rig reads from then on. */
+  async newProject(media: string[] = [], opts: StartOptions = {}): Promise<void> {
+    this.projectId = await this.qa.newProject(opts.name ?? "sweep_qa_timeline", opts.aspect);
     await expect(this.page.getByText(/2 tracks · 0 clips/)).toBeVisible({ timeout: 20_000 });
     if (media.length) await this.importMedia(media);
+    await this.aim(opts.snapping);
+  }
+
+  /** Quit, start the app again and open the project `name`, which is the one the rig reads from then on. */
+  async reopen(name = "sweep_qa_timeline"): Promise<void> {
+    this.projectId = await this.qa.reopen(name);
+    await this.aim();
+  }
+
+  /** A pointer aimed at a frame lands on it: four pixels a frame, and no snapping. */
+  private async aim(snapping = false): Promise<void> {
     await this.setZoom(ZOOM);
-    await this.setSnapping(opts.snapping ?? false);
+    await this.setSnapping(snapping);
   }
 
   /** File > Import Media…, answering the OS dialog with copies of `files`, as a person picks them. */
@@ -241,14 +269,22 @@ export class TimelineRig {
     return Math.round((await this.ui()).playhead * fps);
   }
 
+  /** Place one clip through the editor's own command (setup). Settles when the editor is done with it, after the person's
+   *  answer if the app asks them something first. */
+  async place({ media, track, at }: Seed): Promise<void> {
+    const ref = this.refs[media];
+    if (!ref) throw new Error(`place: ${media} was not imported`);
+    await this.seam("addClip", [ref, track, at]);
+  }
+
   /** Place clips at exact frames through the editor's own commands, each trimmed to `len`, and wait
-   *  until they are saved and drawn. Placement overwrites, so each is trimmed before the next lands. */
+   *  until they are saved and drawn. Placement overwrites, so each is trimmed before the next lands.
+   *  The app's question about a clip that does not fit the project is answered "Keep Current". */
   async seed(specs: Seed[]): Promise<Doc> {
     let d = await this.doc();
     for (const s of specs) {
       const ref = this.refs[s.media];
-      if (!ref) throw new Error(`seed: ${s.media} was not imported`);
-      await this.seam("addClip", [ref, s.track, s.at]);
+      await answerWhile(this.driver, this.place(s), "Keep Current");
       d = await this.saved(
         (x) => onTrack(x, s.track).some((c) => c.timeline_in === s.at && c.media_ref === ref),
         `seed: ${s.media} saved on ${s.track} at ${s.at}`,
@@ -315,6 +351,17 @@ export class TimelineRig {
   async laneY(track: string): Promise<number> {
     const b = await this.box(this.lane(track));
     return b.y + b.height / 2;
+  }
+
+  /** Press on the library tile of `file`, carry it to `to` with the real mouse, and hand back before the release. */
+  async carryTile(file: string, to: { x: number; y: number }): Promise<void> {
+    const tile = this.page.getByRole("button", { name: file }).first();
+    const t = await this.box(tile);
+    const m = this.page.mouse;
+    await m.move(t.x + t.width / 2, t.y + t.height / 2);
+    await m.down();
+    await m.move(t.x + t.width / 2 + 30, t.y + t.height / 2 + 30, { steps: 4 });
+    await m.move(to.x, to.y, { steps: 12 });
   }
 
   /** Press at `from`, move to `to` in small steps, release: a person's drag. */

@@ -1,4 +1,5 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -6,6 +7,7 @@ const h = vi.hoisted(() => ({ state: {} as any }));
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 vi.mock("../store/editor", () => ({ useEditor: (sel: any) => sel(h.state) }));
 
+import { useCanvasSetting } from "../store/canvasSetting";
 import Inspector from "./Inspector";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -547,5 +549,49 @@ describe("Inspector", () => {
     });
     fireEvent.change(screen.getByLabelText("transition kind"), { target: { value: "" } });
     expect(h.state.setTransition).toHaveBeenCalledWith("c1", null);
+  });
+
+  describe("when a clip doesn't fit", () => {
+    const setting = () => useCanvasSetting.getState().setting;
+    const on = () =>
+      screen
+        .getAllByRole("radio")
+        .filter((r) => (r as HTMLInputElement).checked)
+        .map((r) => r.closest("label")?.textContent);
+    beforeEach(() => {
+      useCanvasSetting.setState({ setting: { choice: "ask", since: 0 } });
+      h.state = state([], null);
+    });
+
+    it("says what happens, in every project, follows the question's tick, and changes it", async () => {
+      const user = userEvent.setup();
+      render(<Inspector />);
+      const line = screen.getByRole("radiogroup", { name: "When a clip doesn't fit" });
+      expect(line).toHaveAccessibleDescription(/Counts for all your projects\./);
+      expect(within(line).getAllByRole("radio")).toHaveLength(3);
+      expect(on()).toEqual(["Ask me"]);
+
+      act(() => useCanvasSetting.getState().pick("keep"));
+      expect(on()).toEqual(["Keep the project"]);
+      await user.click(screen.getByRole("radio", { name: "Change the project" }));
+      expect(setting()).toEqual({ choice: "change", since: 0 });
+      expect(on()).toEqual(["Change the project"]);
+      await user.click(screen.getByRole("radio", { name: "Ask me" }));
+      expect(setting()).toMatchObject({ choice: "ask" });
+      expect(setting().since).toBeGreaterThan(0);
+    });
+
+    it("brings the question back when 'Ask me' is picked while it is on", async () => {
+      render(<Inspector />);
+      await userEvent.click(screen.getByText("Ask me"));
+      expect(setting()).toMatchObject({ choice: "ask" });
+      expect(setting().since).toBeGreaterThan(0);
+    });
+
+    it("is with the project's settings, not with a clip's", () => {
+      h.state = state([{ id: "v1", kind: "video", clips: [{ id: "c1", source: "a.mp4" }] }], "c1");
+      render(<Inspector />);
+      expect(screen.queryByRole("radiogroup")).toBeNull();
+    });
   });
 });

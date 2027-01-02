@@ -6,10 +6,14 @@
 //
 // It never touches an existing project: a fresh one per run, per the rule that a
 // test must not mutate the user's real work.
+import { answerWhile } from "../../../e2e/lib/canvasQuestion.mjs";
 import { libraryLabel, libraryPath, readDoc, readLibrary, settled, waitForChange } from "./doc.mjs";
 import { pxPerFrame } from "./driver.mjs";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** The projects that have asked about their shape: the app asks once in each. */
+const askedAlready = new Set();
 
 /** Create a project through File > New Project and return its id.
  *
@@ -81,16 +85,23 @@ export async function importMedia(d, projectId, files) {
  *
  *  Setup, not the thing under test: it calls the editor's own `addClip` through the dev
  *  seam so a scenario starts from an exact known timeline. Dragging FROM the library is
- *  covered as its own scenario, through real input. */
+ *  covered as its own scenario, through real input.
+ *
+ *  The fixture project is 9:16 and its video 16:9, so the first clip brings "Clip and project
+ *  differ": Keep Current, and the project never asks again. */
 export async function placeFromLibrary(d, projectId, filename, trackId, atFrame = 0) {
   const rel = libraryPath(projectId, filename);
   if (!rel) throw new Error(`placeFromLibrary: ${filename} is not in the library manifest`);
   const before = readDoc(projectId);
-  const r = await d.eval(
+  const placing = d.eval(
     `window.__artdaddyTest.editor.getState()
        .addClip(${JSON.stringify(rel)}, ${JSON.stringify(trackId)}, ${Number(atFrame)})
        .then(() => 'ok', e => 'threw: ' + String(e))`,
   );
+  const { result: r, asked } = await answerWhile(d, placing, "Keep Current");
+  if (asked && askedAlready.has(projectId))
+    throw new Error(`placeFromLibrary: "${asked.title}" was asked again in the same project`);
+  if (asked) askedAlready.add(projectId);
   if (r !== "ok") throw new Error(`placeFromLibrary: ${r}`);
   const after = await waitForChange(projectId, before, 25000);
   if (!after) throw new Error(`placeFromLibrary: ${filename} never reached the document`);

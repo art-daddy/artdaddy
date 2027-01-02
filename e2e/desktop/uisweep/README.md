@@ -128,14 +128,17 @@ own) and exits 2 naming it.
 A timed-out call closes the debugging connection. The sweep makes one new connection; a second loss in a row ends the run
 (the rest are listed as not run) instead of reporting each remaining scenario as a finding.
 
-## The native question
+## The question about the project's shape
 
-The app asks "Clip and project differ" in a native message box when a 16:9 clip is placed on the sweep's 9:16 project.
-The debugging port cannot see or press a native box, so `addClip` waited for it, the first scenario's evaluate timed out
-after 30 s and the connection closed for everything after it. While the sweep runs, the launcher answers that one question
-with Keep Current (the plugin's button 1001, through `e2e/desktop/attention/box.ps1`, UI Automation: nothing moves the pointer
-or takes the front), as a person does. Every answer, and every other box the app showed (not pressed), is in `report.json`
-(`boxesAnswered`, `boxesNotAnswered`).
+The sweep's project is 9:16 and its video 16:9, so the first clip brings the app's question "Clip and project differ". It is
+one of the app's own boxes, in the page: the sweep answers it with Keep Current (`placeFromLibrary` in
+`scripts/uisweep/lib/setup.mjs`), and the project stays 9:16. A project asks once, so a second question fails the scenario
+that met it.
+
+A system box is another matter: the debugging port cannot see or press one, whatever waits for it stands still, the
+scenario's evaluate times out after 30 s and the connection closes. No scenario brings one up. The launcher looks for one
+while the sweep runs (`e2e/desktop/attention/box.ps1`, UI Automation: nothing moves the pointer or takes the front), presses
+nothing, and writes what it saw in `report.json` (`systemBoxes`).
 
 ## Tests without the app
 

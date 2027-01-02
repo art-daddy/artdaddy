@@ -46,7 +46,11 @@ export type Mutate = (timeline: Timeline) => Result | void;
  *  registry publishes the document). Timeline is thus ONE client of the SAME boundary as library /
  *  settings, so every project mutation shares one serialization + close-admission + agent-origin
  *  domain. A gate rejection (project closing, or a SUPERSEDED agent origin) PROPAGATES so each caller
- *  maps it to its own outcome (applyOp -> {ok:false}, replaceTimeline -> false). */
+ *  maps it to its own outcome (applyOp -> {ok:false}, replaceTimeline -> false).
+ *
+ *  The same goes for an edit begun before the project was CLOSED. It finds its document by folder, and that
+ *  folder can be open again by the time the edit gets here (a clip that took long to measure): it is refused
+ *  then, so no edit, undo, redo or restore reaches a later opening of the project it was made for. */
 function runTimelineCommit<T>(
   store: ProjectStoreAccess,
   label: string,
@@ -54,7 +58,15 @@ function runTimelineCommit<T>(
   origin?: MutationOrigin,
   signal?: AbortSignal,
 ): Promise<T> {
-  return runProjectMutation(store.projectDir, label, op, { origin, signal });
+  return runProjectMutation(
+    store.projectDir,
+    label,
+    async (doc, ctx) => {
+      if (!store.sessionLive()) throw new ProjectClosingError("the project was closed");
+      return op(doc, ctx);
+    },
+    { origin, signal },
+  );
 }
 
 /** True for the MutationGate's submission-time rejections (project closing / superseded origin),
@@ -537,8 +549,8 @@ export async function applyOp(
   signal?: AbortSignal,
 ): Promise<Result> {
   // Serialize through the open document's MutationGate (or the coordinator lock when no document is
-  // registered — bare test stores + the open-time seed window). The in-flight write is still fenced
-  // by saveTimeline's session-liveness guard; the gate adds the mandatory close ADMISSION (a commit
+  // registered — bare test stores + the open-time seed window). runTimelineCommit refuses an edit begun
+  // before the project was closed; the gate adds the mandatory close ADMISSION (a commit
   // submitted after close begins is rejected here rather than racing to the write boundary), the
   // agent-origin fence — a commit carrying a superseded chat execution's `origin` is rejected too —
   // AND the agent-Stop fence: an edit still queued behind the gate when the turn is Stopped (its

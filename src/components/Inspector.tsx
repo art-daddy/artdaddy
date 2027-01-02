@@ -2,11 +2,13 @@
 // clip's properties by kind (transform/playback/crop for visuals, audio for
 // audio, text style for text) and writes them through the shared
 // set_clip_properties op. With nothing selected it shows canvas settings.
-import type { ReactNode } from "react";
+import { useId, type ReactNode } from "react";
 
+import { useCanvasSetting } from "../store/canvasSetting";
 import { useEditor } from "../store/editor";
 import { sampleAnim } from "../timeline/anim";
 import { MAX_EDGE, MIN_EDGE } from "../timeline/canvas";
+import type { CanvasChoice } from "../timeline/canvasQuestion";
 import { frameAtSeconds } from "../timeline/frames";
 import { findClip } from "../timeline/helpers";
 import {
@@ -179,6 +181,50 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
 const fieldCls =
   "w-full rounded bg-neutral-800 px-1.5 py-0.5 text-xs text-neutral-100 outline-none";
 
+const FIT_CHOICES: ReadonlyArray<readonly [CanvasChoice, string]> = [
+  ["ask", "Ask me"],
+  ["change", "Change the project"],
+  ["keep", "Keep the project"],
+];
+
+/** What happens when something a person adds doesn't fit the project: the one setting here that is not the project's own. */
+function FitSetting() {
+  const choice = useCanvasSetting((s) => s.setting.choice);
+  const pick = useCanvasSetting((s) => s.pick);
+  const ids = useId();
+  return (
+    <div className="mt-2">
+      <span id={`${ids}-name`} className="text-[10px] uppercase tracking-wider text-neutral-500">
+        When a clip doesn't fit
+      </span>
+      <div
+        role="radiogroup"
+        aria-labelledby={`${ids}-name`}
+        aria-describedby={`${ids}-help`}
+        className="mt-1 flex flex-col items-start gap-1 text-xs text-neutral-100"
+      >
+        {FIT_CHOICES.map(([value, label]) => (
+          <label key={value} className="inline-flex items-center gap-2">
+            <input
+              type="radio"
+              name={ids}
+              checked={choice === value}
+              onChange={() => pick(value)}
+              // "Ask me" picked again while it is on is not a change, and brings the question back all the same.
+              onClick={() => choice === value && pick(value)}
+              className="accent-accent"
+            />
+            {label}
+          </label>
+        ))}
+      </div>
+      <p id={`${ids}-help`} className="for-person mt-1">
+        Counts for all your projects. Click Ask me to be asked again in every one.
+      </p>
+    </div>
+  );
+}
+
 export default function Inspector({ onHide }: { onHide?: () => void } = {}) {
   const timeline = useEditor((s) => s.timeline);
   const selection = useEditor((s) => s.selection);
@@ -228,6 +274,7 @@ export default function Inspector({ onHide }: { onHide?: () => void } = {}) {
                 onChange={(v) => void setCanvas({ fps: Math.round(v) })}
               />
             </Row>
+            <FitSetting />
           </Section>
         ) : (
           <p className="for-person px-3 py-2">No clip selected.</p>

@@ -5,8 +5,8 @@
 import fc from "fast-check";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { __setCanvasChangeConfirmationForTests } from "../lib/confirm";
 import { __resetExportFlags, __setExportFlag } from "../api/exportFlags";
+import { __setCanvasChangeConfirmationForTests } from "../store/canvasQuestionHost";
 import { useProjectNotice } from "../store/projectNotice";
 import { makeEditorCommands } from "../store/editorCommands";
 import {
@@ -32,6 +32,7 @@ import {
   wholeFps,
   type PictureShape,
 } from "./canvasAuto";
+import type { CanvasSetting } from "./canvasQuestion";
 import { doUndo, loadTimeline } from "./engine";
 import { getTimelineTool } from "./ops";
 import {
@@ -694,6 +695,18 @@ describe("asking the person", () => {
     expect(r).toEqual({});
     expect(await canvasOf(store)).toEqual({ width: 1080, height: 1920, fps: 30 });
   });
+
+  it("'Change to Match' that could not be carried out does not count as asked: the next clip asks again", async () => {
+    const { store, ctx } = await project({});
+    const q = ask(true);
+    await resetTestDocuments(); // no open project to change
+    await prepareCanvas(ctx(), ["wide.mp4"], q.fn);
+    expect(await canvasOf(store)).toEqual({ width: 1080, height: 1920, fps: 30 });
+    registerTestDocument(ACTIVE);
+    await prepareCanvas(ctx(), ["wide.mp4"], q.fn);
+    expect(q.asked).toHaveLength(2);
+    expect(await canvasOf(store)).toEqual({ width: 1920, height: 1080, fps: 24 });
+  });
 });
 
 describe("what the agent reads", () => {
@@ -1052,19 +1065,17 @@ describe("the person's editor commands", () => {
       expect(await savedCanvas(fs)).toEqual({ width: 1920, height: 1080, fps: 30 });
     });
 
-    it("'Keep Current' changes nothing, places the pictures, leaves the project Auto, and the next empty-timeline drop asks again", async () => {
-      const asked = answeringTitled(false);
+    // REPLACED by art-daddy/backlog#1231 (owner, 1 Jan 2027): it used to end "and the next empty-timeline drop asks again".
+    it("'Keep Current' changes nothing and leaves the project Auto, and the next empty-timeline drop asks nothing more", async () => {
+      const asked: string[] = [];
       const { store, ctx } = await project({ auto: true });
-      const refs = LAND;
-      await prepareCanvas(ctx(), refs, async (m, d) => {
-        asked.push({ message: m, title: d.subject ?? "clip" });
+      const keep = async (message: string) => {
+        asked.push(message);
         return false;
-      });
-      await prepareCanvas(ctx(), refs, async (m, d) => {
-        asked.push({ message: m, title: d.subject ?? "clip" });
-        return false;
-      });
-      expect(asked).toHaveLength(2); // nothing was placed in between: the timeline is still empty
+      };
+      await prepareCanvas(ctx(), LAND, keep);
+      await prepareCanvas(ctx(), LAND, keep);
+      expect(asked).toHaveLength(1); // nothing was placed in between: the timeline is still empty
       expect(await canvasOf(store)).toEqual({ width: 1080, height: 1920, fps: 30 });
       expect((await loadTimeline(store)).canvas_auto).toBe(true);
     });
@@ -1081,7 +1092,7 @@ describe("the person's editor commands", () => {
     it("a library drag of ONE picture asks the same question once, for the picture, not twice", async () => {
       const asked = answeringTitled(false);
       const { cmds } = await commands({ auto: true });
-      await cmds.addClip("photo43.jpg", "v1", 0); // addClip asks, then calls addClipsTool, which must neither ask nor say anything again
+      await cmds.addClip("photo43.jpg", "v1", 0);
       expect(asked).toHaveLength(1);
       expect(asked[0].message).toMatch(
         /^The picture you are adding is landscape, and this project is 1080x1920/,
@@ -1138,8 +1149,10 @@ describe("the person's editor commands", () => {
 
     it("audio in the batch is ignored, and an unreadable picture shrinks the sample without deciding it", async () => {
       const asked = answeringTitled(false);
-      const { cmds } = await commands({ auto: true });
-      await cmds.addClips(["song.mp3", "broken.jpg", "land1.jpg", "song.mp3"], "v1", 0);
+      const { store, cmds } = await commands({ auto: true });
+      // No lane is named, so each goes to a lane of its own kind: on one lane a song and a picture are refused together.
+      await cmds.addClips(["song.mp3", "broken.jpg", "land1.jpg", "song.mp3"], undefined, 0);
+      expect(await placed(store)).toHaveLength(4);
       expect(asked).toHaveLength(1);
       expect(asked[0].message).toMatch(/^Most of the pictures you are adding are landscape,/); // two pictures, one unreadable: the sentence does not say "the picture"
     });
@@ -1321,21 +1334,38 @@ describe("the person's editor commands", () => {
       expect(asked[0].message).toContain("Change the project to 1080x1920");
     });
 
-    it("what was measured is not remembered: a picture replaced at the same path is measured again, and a probe that failed once is tried again", async () => {
+    it("no picture is measured when nobody can be asked or the answer is known: a big drop never waits for that", async () => {
       const { ctx } = await project({ auto: true });
+      const counted = vi.fn(probeRunner(CLIPS).run);
+      const measured = async (reached: boolean, setting?: CanvasSetting) => {
+        counted.mockClear();
+        const keep = reached ? async () => false : undefined;
+        await prepareCanvas(ctx({ runner: { run: counted } }), LAND, keep, setting);
+        return counted.mock.calls.length > 0;
+      };
+      expect(await measured(false), "nobody to ask").toBe(false);
+      expect(await measured(true, { choice: "keep", since: 0 }), "the setting answers").toBe(false);
+      expect(await measured(true), "asked").toBe(true);
+      expect(await measured(true), "asked before").toBe(false);
+    });
+
+    it("what was measured is not remembered: a picture replaced at the same path is measured again, and a probe that failed once is tried again", async () => {
       const asked: string[] = [];
       const keep = async (message: string) => {
         asked.push(message);
         return false;
       };
+      // A new project each time: one that was asked is not asked again, and so measures nothing.
+      const drop = async () =>
+        prepareCanvas((await project({ auto: true })).ctx(), ["swap1.jpg", "swap2.jpg"], keep);
       CLIPS["swap1.jpg"] = { kind: "image", w: 1920, h: 1080 };
       CLIPS["swap2.jpg"] = { kind: "image", unreadable: true };
       try {
-        await prepareCanvas(ctx(), ["swap1.jpg", "swap2.jpg"], keep);
+        await drop();
         expect(asked.at(-1)).toMatch(/^Most of the pictures you are adding are landscape,/);
         CLIPS["swap1.jpg"] = { kind: "image", w: 1000, h: 1000 }; // the file at that path is another picture now
         CLIPS["swap2.jpg"] = { kind: "image", w: 1000, h: 1000 }; // and the other one reads this time
-        await prepareCanvas(ctx(), ["swap1.jpg", "swap2.jpg"], keep);
+        await drop();
         expect(asked).toHaveLength(2);
         expect(asked.at(-1)).toMatch(/^The pictures you are adding are square,/);
       } finally {

@@ -15,7 +15,7 @@ import {
   type PendingStatus,
 } from "../tools/refState";
 import { prepareCanvas } from "./canvasAuto";
-import { ctxApplyOp, loadTimeline } from "./engine";
+import { applyTimelineTransition, ctxApplyOp, loadTimeline } from "./engine";
 import { OpError, timelineUnreadable } from "./errors";
 import { canvasFps, toFrames } from "./frames";
 import { placeableKind, type MediaKind, type MediaSpec } from "./helpers";
@@ -676,21 +676,47 @@ export async function addClipsTool(args: Args, ctx: ClientToolContext | null): P
     return { ok: false, error: "entries[] must be non-empty" };
   // First, because everything below counts frames at the canvas's frame rate.
   const prep = await prepareCanvas(ctx, refsOf(entries));
+  return withCanvasNote(await placeEntries(ctx, entries as Args[]), prep.note);
+}
+
+/** Place `entries` on the canvas as it is: whoever calls this has settled it. */
+export async function placeEntries(ctx: ClientToolContext, entries: Args[]): Promise<Result> {
   let specs: Array<MediaSpec & { note?: string }>;
   try {
-    specs = await resolveAddSpecs(ctx, entries as Args[]);
+    specs = await resolveAddSpecs(ctx, entries);
   } catch (e) {
-    if (e instanceof OpError)
-      return withCanvasNote({ ok: false, error: e.message, ...pendingFields(e) }, prep.note);
+    if (e instanceof OpError) return { ok: false, error: e.message, ...pendingFields(e) };
     throw e;
   }
-  // If the project was closed/superseded while the async preflight (resolve + ffprobe) ran, the
-  // session-liveness guard in saveTimeline abandons the write — the clip never lands in a project
-  // the user already left. No per-tool guard needed: it's enforced centrally at the commit.
-  return withCanvasNote(
-    await ctxApplyOp(ctx, "add_clips", (timeline) => placeClips(timeline, specs)),
-    prep.note,
-  );
+  // If the project was closed while the async preflight (resolve + ffprobe) ran, the engine refuses the
+  // edit (runTimelineCommit), so the clip never lands in a project the user already left. No per-tool
+  // guard needed.
+  return ctxApplyOp(ctx, "add_clips", (timeline) => placeClips(timeline, specs));
+}
+
+/** Whether `sources` would land on `trackId` right now, asked of the placement itself on a copy of the timeline: it says no to a lane of
+ *  another kind, a locked one, and media that is missing, still importing or unreadable. Nothing is written or said. Each is one frame long
+ *  here, because no lane minds a length. */
+export async function wouldLand(
+  ctx: ClientToolContext,
+  sources: readonly string[],
+  trackId: string | undefined,
+): Promise<boolean> {
+  try {
+    const specs = await resolveAddSpecs(
+      ctx,
+      sources.map((media_ref, i) => ({
+        media_ref,
+        track_id: trackId,
+        timeline_in: i,
+        timeline_out: i + 1,
+      })),
+    );
+    const now = await loadTimeline(ctx.store);
+    return applyTimelineTransition(now, "add_clips", (timeline) => placeClips(timeline, specs)).ok;
+  } catch {
+    return false;
+  }
 }
 
 /** Resolve entries to placeable specs — every probe and path lookup, and NO mutation.

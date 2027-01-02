@@ -1,6 +1,6 @@
 // UJ-087: the canvas rule (timeline/canvasAuto.ts `prepareCanvas`) is enforced at the doors that put media on an empty timeline, so a door that forgets it is the bug: the person
 // drops pictures and is never asked, or the agent places them and is never told. The doors are two tools and two editor commands; this walks the source and fails when one of them
-// stops calling it, or when a person's door stops handing it the question (`confirmCanvasChange`). The behaviour of the rule itself is tested in canvasAuto.test.ts.
+// stops calling it, or when the person's doors stop handing it the question (`confirmCanvasChange`). The behaviour of the rule itself is tested in canvasAuto.test.ts.
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -34,7 +34,9 @@ describe("every door that puts media on an empty timeline settles the canvas fir
       .filter((f) => /\.tsx?$/.test(f) && !/\.(test|e2e)\.tsx?$/.test(f))
       .filter((f) => !f.startsWith("src/test/"))
       .filter((f) =>
-        /\b(addClipsTool|insertClipsTool|resolveAddSpecs|placeClips|insertClips)\(/.test(read(f)),
+        /\b(addClipsTool|insertClipsTool|placeEntries|wouldLand|resolveAddSpecs|placeClips|insertClips)\(/.test(
+          read(f),
+        ),
       );
     expect(files.sort()).toEqual([
       "src/store/editorCommands.ts",
@@ -63,7 +65,9 @@ describe("every door that puts media on an empty timeline settles the canvas fir
   ])("%s calls prepareCanvas before it resolves or places anything", (_name, body) => {
     const at = body.indexOf("prepareCanvas(");
     expect(at).toBeGreaterThanOrEqual(0);
-    expect(at).toBeLessThan(body.search(/resolveAddSpecs|resolveInsertEntry|ctxApplyOp/));
+    expect(at).toBeLessThan(
+      body.search(/placeEntries|resolveAddSpecs|resolveInsertEntry|ctxApplyOp/),
+    );
   });
 
   it.each([
@@ -75,7 +79,17 @@ describe("every door that puts media on an empty timeline settles the canvas fir
       "the person's drop or multi-import (addClips)",
       section(commands, "addClips: async (", "processImport: async ("),
     ],
-  ])("%s asks the person: prepareCanvas gets confirmCanvasChange", (_name, body) => {
-    expect(body).toMatch(/prepareCanvas\([^;]*confirmCanvasChange\)/);
+  ])("%s settles the canvas before it counts or places anything", (_name, body) => {
+    expect(body.indexOf("settleCanvas(")).toBeGreaterThanOrEqual(0);
+    expect(body.indexOf("settleCanvas(")).toBeLessThan(
+      body.search(/canvasFps|addClipsTool|placeEntries|resolveAddSpecs/),
+    );
+  });
+
+  it("...and asks the person: prepareCanvas gets confirmCanvasChange, the setting that may answer in its place, and whether the clips would land", () => {
+    const settle = section(commands, "const settleCanvas = async (", "const refusedDelete = (");
+    expect(settle).toMatch(
+      /prepareCanvas\([^;]*confirmCanvasChange\([^;]*useCanvasSetting\b[^;]*wouldLand\(/,
+    );
   });
 });

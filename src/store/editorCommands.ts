@@ -16,7 +16,9 @@ import {
 import { findClip } from "../timeline/helpers";
 import { lengthArgs, lengthSeconds } from "../media/pictureLength";
 import { prepareCanvas } from "../timeline/canvasAuto";
-import { confirmCanvasChange } from "../lib/confirm";
+import { openDocumentByDir } from "../project/openDocuments";
+import { confirmCanvasChange } from "./canvasQuestionHost";
+import { useCanvasSetting } from "./canvasSetting";
 import { canvasFps, frameAtSeconds } from "../timeline/frames";
 import { CLIP_GONE, deleteRefusal } from "./deleteRefusal";
 import { useProjectNotice } from "./projectNotice";
@@ -31,7 +33,7 @@ import {
   setTrackTool,
   setTracksTool,
 } from "../timeline/ops";
-import { addClipsTool, resolveAddSpecs } from "../timeline/placement";
+import { placeEntries, resolveAddSpecs, wouldLand } from "../timeline/placement";
 import {
   duplicateClipsToPositions,
   moveClips,
@@ -62,19 +64,29 @@ function editCtx(store: ProjectStoreAccess): ClientToolContext {
   return { store, runner: NO_RUNNER };
 }
 
-async function probeDurationFrames(
-  runner: CommandRunner,
-  absSource: string,
-  fps: number,
-): Promise<number> {
-  try {
-    const r = await runner.run("ffprobe", lengthArgs(absSource));
-    const sec = lengthSeconds(absSource, r.stdout ?? "");
-    if (r.code === 0 && sec > 0) return Math.max(1, Math.round(sec * fps));
-  } catch {
-    /* probe failure -> default */
-  }
-  return Math.round(5 * fps); // stills / unprobeable default to 5s
+/** How long each of `sources` lasts, in seconds: 0 for one without a length (a still) and one that cannot be read. At most four
+ *  are read at once, and none any more once the call is off. */
+async function readLengths(ctx: ClientToolContext, sources: readonly string[]): Promise<number[]> {
+  const seconds = sources.map(() => 0);
+  let next = 0;
+  const worker = async (): Promise<void> => {
+    for (let i = next++; i < sources.length && !ctx.signal?.aborted; i = next++) {
+      try {
+        const abs = (await ctx.store.resolveRef(sources[i])) ?? sources[i];
+        const r = await ctx.runner.run("ffprobe", lengthArgs(abs));
+        if (r.code === 0) seconds[i] = lengthSeconds(abs, r.stdout ?? "");
+      } catch {
+        /* probe failure -> default */
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(4, sources.length) }, worker));
+  return seconds;
+}
+
+/** A length of `seconds` in frames; stills / unprobeable default to 5s. */
+function lengthFrames(seconds: number, fps: number): number {
+  return seconds > 0 ? Math.max(1, Math.round(seconds * fps)) : Math.round(5 * fps);
 }
 
 /** Where a clip goes, in frames of the canvas as it is NOW. `atFrame` was counted by the caller in the frames of
@@ -230,6 +242,37 @@ export function makeEditorCommands(
   /** Say `message` in the project's notice bar, while that project is still the open one. */
   const tell = (store: ProjectStoreAccess, message: string): void => {
     if (get().store === store) useProjectNotice.getState().notify(message);
+  };
+  /** Settle the project's shape and rate before anything a person places on `trackId` is counted in frames: the first video clip may
+   *  change them, and media that does not fit puts a question to the person, or is settled by their setting. What cannot land on that
+   *  lane does none of it. All of it is one job of the open project, so closing the project takes the question away.
+   *
+   *  Gives the length of each source in seconds, read before the shape is settled: after it nothing is left to read, so what is placed
+   *  lands on the project the shape was settled for. Null when the project closed meanwhile: nothing is placed on it then. */
+  const settleCanvas = async (
+    ctx: ClientToolContext,
+    sources: readonly string[],
+    trackId: string | undefined,
+  ): Promise<number[] | null> => {
+    const doc = openDocumentByDir(ctx.store.projectDir);
+    // Without an open project there is nobody to ask, and one that was closed takes no edit any more: the clip is refused as well.
+    if (!doc) return readLengths(ctx, sources);
+    const settle = async (closed: AbortSignal): Promise<number[] | null> => {
+      const drop = { ...ctx, signal: closed };
+      const lengths = readLengths(drop, sources);
+      const { told } = await prepareCanvas(
+        drop,
+        sources,
+        (message, difference) => confirmCanvasChange(message, difference, closed),
+        useCanvasSetting.getState().setting,
+        () => lengths.then(() => wouldLand(drop, sources, trackId)),
+      );
+      const read = await lengths;
+      if (closed.aborted) return null;
+      if (told) useProjectNotice.getState().notifyPassing(told);
+      return read;
+    };
+    return doc.jobs.run({ kind: "canvas.settle" }, settle).catch(() => null);
   };
   /** A hand delete that was refused says why in the project's notice bar, while that project is still the open one,
    *  instead of doing nothing on screen (art-daddy/backlog#748). True when it was refused. */
@@ -504,49 +547,38 @@ export function makeEditorCommands(
       const { store, timeline } = get();
       if (!store || !timeline) return;
       const runner = await getRunner();
-      // Before anything is counted in frames: the first video clip may change the frame rate, and a clip that
-      // does not fit a canvas somebody chose puts a question to the person.
-      await prepareCanvas({ store, runner }, [source], confirmCanvasChange);
+      const lengths = await settleCanvas({ store, runner }, [source], trackId);
+      if (!lengths) return;
       const fps = canvasFps(await loadTimeline(store).catch(() => timeline));
-      const abs = (await store.resolveRef(source)) ?? source;
-      const dur = await probeDurationFrames(runner, abs, fps);
       const at = placedFrame(atFrame, timeline, fps);
-      await addClipsTool(
+      // The awaits above (runner warm-up, ref resolve, ffprobe) can span a project switch. The store took
+      // the project's session when it was made, so the engine refuses an edit for a project the user has
+      // left (runTimelineCommit), and the clip never lands in it.
+      await placeEntries({ store, runner }, [
         {
-          entries: [
-            { media_ref: source, track_id: trackId, timeline_in: at, timeline_out: at + dur },
-          ],
+          media_ref: source,
+          track_id: trackId,
+          timeline_in: at,
+          timeline_out: at + lengthFrames(lengths[0], fps),
         },
-        // The awaits above (runner warm-up, ref resolve, ffprobe) can span a project switch; the
-        // session-liveness guard in saveTimeline abandons the write if the user navigated away
-        // (the store captured its session at load), so the clip never lands in the project they left.
-        { store, runner },
-      );
+      ]);
     },
     addClips: async (sources, trackId, atFrame) => {
       const { store, timeline } = get();
       if (!store || !timeline || !sources.length) return;
       const runner = await getRunner();
       const ctx = { store, runner };
-      // Before anything is counted in frames (see addClip).
-      await prepareCanvas(ctx, sources, confirmCanvasChange);
-      const fps = canvasFps(await loadTimeline(store).catch(() => timeline));
-      const at = placedFrame(atFrame, timeline, fps);
-      // Probe every file BEFORE taking the lease: `runGesture` holds it for the whole intent, and
+      // Every file is read in here, BEFORE taking the lease: `runGesture` holds it for the whole intent, and
       // holding it across N ffprobes would stall every other edit in the app.
-      let cursor = at;
-      const entries: Array<Record<string, unknown>> = [];
-      for (const source of sources) {
-        const abs = (await store.resolveRef(source)) ?? source;
-        const dur = await probeDurationFrames(runner, abs, fps);
-        entries.push({
-          media_ref: source,
-          track_id: trackId,
-          timeline_in: cursor,
-          timeline_out: cursor + dur,
-        });
-        cursor += dur;
-      }
+      const lengths = await settleCanvas(ctx, sources, trackId);
+      if (!lengths) return;
+      const fps = canvasFps(await loadTimeline(store).catch(() => timeline));
+      let cursor = placedFrame(atFrame, timeline, fps);
+      const entries = sources.map((source, i) => {
+        const timeline_in = cursor;
+        cursor += lengthFrames(lengths[i], fps);
+        return { media_ref: source, track_id: trackId, timeline_in, timeline_out: cursor };
+      });
       let specs;
       try {
         specs = await resolveAddSpecs(ctx, entries);

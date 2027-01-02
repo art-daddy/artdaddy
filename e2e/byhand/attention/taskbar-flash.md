@@ -30,17 +30,19 @@ Windows taskbar. Run it from this page, step by step, not from memory. About 15 
    - True: the menu bar says Finder. ArtDaddy's Dock icon is still, with its running dot.
 3. Drag `wide.mp4` from Finder and drop it on ArtDaddy's first video track, without clicking ArtDaddy first.
    - True: within a second ArtDaddy's Dock icon starts bouncing, and keeps bouncing while you watch for 10
-     seconds (a bounce that stops by itself after one hop is the old kind of request: a FAIL). A box "Clip and
-     project differ" asks "Change the project to match the clip?" with Change to Match and Keep Current (it may
-     be behind Finder's window). Time from the drop to the first bounce.
+     seconds (a bounce that stops by itself after one hop is the old kind of request: a FAIL). In ArtDaddy's
+     window a box "Clip and project differ" asks "Change the project to match the clip?" with Keep Current and
+     Change to Match. Time from the drop to the first bounce.
    - If ArtDaddy became the active app by itself when the file was dropped, nothing should bounce: write that
      down, and repeat this step with the ArtDaddy window minimised to the Dock (the drop then needs the
      spring-loaded Dock icon: hold the file over the icon until the window opens, then drop on the timeline).
 4. Click ArtDaddy's Dock icon.
-   - True: ArtDaddy comes to the front and the bouncing stops at once. The box is in front.
+   - True: ArtDaddy comes to the front and the bouncing stops at once. The box is still there.
 5. Click Keep Current.
    - True: the clip is on the timeline; the project is still 1080 x 1920.
-6. With ArtDaddy the active app: Edit > Undo (the clip goes), then drag `wide.mp4` onto the track again.
+6. With ArtDaddy the active app: Edit > Undo (the clip goes). A project asks once, so bring the question back: View >
+   Show Inspector, and under Project > Canvas click "Ask me" at "When a clip doesn't fit". Then drag `wide.mp4` onto the
+   track again.
    - True: the same box appears and the Dock icon does not bounce at all (the person is right there).
 7. Click Change to Match.
    - True: the project is 1920 x 1080 and the clip is on the timeline.

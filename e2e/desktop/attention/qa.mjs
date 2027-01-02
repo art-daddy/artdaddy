@@ -15,8 +15,8 @@
 //                                                             [--runaskqa finish,clock,card,min,dialog,two] [--runaskqa-ref <mp4>]
 //
 // Groups, in the order they run (--only picks some; a group that needs a clip on the timeline places one):
-//   canvas    a clip that does not fit the project's chosen canvas: the box in front (Keep Current), then behind
-//             another window (Change to Match), and the person coming back to the box by the taskbar
+//   canvas    a clip that does not fit the project's chosen canvas: the app's own box in front (Keep Current), the same clip
+//             again with nothing asked, then "Ask me" and the box behind another window (the person comes back: Change to Match)
 //   approval  the assistant's approval lands while the person is in another window; they come back
 //   twowaits  the approval lands while the person is answering one of the app's own boxes, in front
 //   continue  the assistant's Continue pause, the other wait of the assistant, while they are away
@@ -58,6 +58,7 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { answerWhile, pressInCanvasBox, waitCanvasBox } from "../../lib/canvasQuestion.mjs";
 import { record as recordTime } from "../../lib/timing.mjs";
 import { connectPage } from "../export/cdp.mjs";
 import {
@@ -86,7 +87,7 @@ const PREFIX = "sweep_qa97";
 const SETTLE_MS = 2_500;
 /** How long the stand-in takes over a round: the person turns to another window meanwhile. */
 const HOLD_MS = 6_000;
-/** How long a system box stays open with nobody answering it. */
+/** How long a box stays open with nobody answering it. */
 const BOX_OPEN_MS = 3_000;
 /** How long the shell is listened to once the person is back. */
 const AFTER_BACK_MS = 3_000;
@@ -932,16 +933,16 @@ async function main() {
     );
 
     const timelineHasClips = `(window.__artdaddyTest.editor.getState().timeline?.tracks ?? []).some((t) => (t.clips ?? []).length > 0)`;
+    /** The library's door (addClip), as a person dragging the clip in. */
+    const placeClip = () =>
+      d.eval(
+        `window.__artdaddyTest.editor.getState().addClip(${JSON.stringify(ref)}, 'v1', 0).then(() => 'ok', (e) => 'threw: ' + e)`,
+      );
     /** A clip on the timeline, for the groups that need one when the canvas group did not run. */
     const ensureClip = async () => {
       if (clipCount(savedTimeline(made.main)) > 0) return;
       await toFront();
-      const placing = d.eval(
-        `window.__artdaddyTest.editor.getState().addClip(${JSON.stringify(ref)}, 'v1', 0).then(() => 'ok', (e) => 'threw: ' + e)`,
-      );
-      const b = await waitBox("Clip and project differ", 8_000).catch(() => null);
-      if (b) answerBox(b, 1000);
-      await placing;
+      await answerWhile(d, placeClip(), "Change to Match");
       await d.waitFor(timelineHasClips, 20_000);
     };
     /** The assistant's answers in words so far: each round after a tool call ends with one more. */
@@ -975,13 +976,11 @@ async function main() {
         canvasNow()?.width === 1080 && canvasNow()?.height === 1920,
         { canvas: canvasNow() },
       );
-      // In front: the library's door (addClip), as a person dragging the clip in.
+      // In front.
       await toFront();
       let t0 = Date.now();
-      const placing = d.eval(
-        `window.__artdaddyTest.editor.getState().addClip(${JSON.stringify(ref)}, 'v1', 0).then(() => 'ok', (e) => 'threw: ' + e)`,
-      );
-      let b = await waitBox("Clip and project differ");
+      const placing = placeClip();
+      const b = await waitCanvasBox(d);
       await sleep(BOX_OPEN_MS);
       let s = await said(t0);
       att(
@@ -990,28 +989,44 @@ async function main() {
         s,
       );
       check(
-        "the box offers Change to Match and Keep Current",
-        b.buttons.includes("Change to Match") && b.buttons.includes("Keep Current"),
+        "the box offers Change to Match, Keep Current and a tick that is off",
+        b.buttons.includes("Change to Match") && b.buttons.includes("Keep Current") && !b.remember,
         { buttons: b.buttons, text: b.text },
       );
-      answerBox(b, 1001);
+      await shot("canvas-box");
+      await pressInCanvasBox(d, "Keep Current");
       check("Keep Current: the clip is placed", (await placing) === "ok");
       await d.waitFor(timelineHasClips, 20_000);
       await sleep(1500);
-      check(
-        "Keep Current: the canvas stays 1080x1920, with the clip on it",
+      const keptWithClip = () =>
         canvasNow()?.width === 1080 &&
-          canvasNow()?.height === 1920 &&
-          clipCount(savedTimeline(made.main)) >= 1, // the picture and its sound: one clip or two
-        {
-          canvas: canvasNow(),
-          clips: clipCount(savedTimeline(made.main)),
-        },
-      );
-      // Undo the placement, so the timeline is empty and the question can be asked again.
-      await d.eval(`window.__artdaddyTest.editor.getState().undo().then(() => true)`);
-      await d.waitFor(`!${timelineHasClips}`, 20_000);
+        canvasNow()?.height === 1920 &&
+        clipCount(savedTimeline(made.main)) >= 1; // the picture and its sound: one clip or two
+      check("Keep Current: the canvas stays 1080x1920, with the clip on it", keptWithClip(), {
+        canvas: canvasNow(),
+        clips: clipCount(savedTimeline(made.main)),
+      });
+      const undoPlacement = async () => {
+        await d.eval(`window.__artdaddyTest.editor.getState().undo().then(() => true)`);
+        await d.waitFor(`!${timelineHasClips}`, 20_000);
+        await sleep(1500);
+      };
+
+      // The timeline is empty again, and the project has asked its question.
+      await undoPlacement();
+      const second = await answerWhile(d, placeClip(), "Change to Match");
+      await d.waitFor(timelineHasClips, 20_000);
       await sleep(1500);
+      check(
+        "the same clip again on the emptied timeline: nothing is asked, the canvas stays 1080x1920",
+        second.result === "ok" && second.asked === null && keptWithClip(),
+        { ...second, canvas: canvasNow() },
+      );
+      await undoPlacement();
+      // What "Ask me" in the Inspector does: every project asks again.
+      await d.eval(
+        `import('/src/store/canvasSetting.ts').then((m) => { m.useCanvasSetting.getState().pick('ask'); return true; })`,
+      );
 
       // Behind another window: a clip arrives by the drop's door (addClips), as a file dropped from Explorer onto the
       // app's window in the background does.
@@ -1020,41 +1035,24 @@ async function main() {
       const dropping = d.eval(
         `window.__artdaddyTest.editor.getState().addClips([${JSON.stringify(ref)}], 'v1', 0).then(() => 'ok', (e) => 'threw: ' + e)`,
       );
-      b = await waitBox("Clip and project differ");
+      await waitCanvasBox(d);
       const boxAt = Date.now();
       await sleep(BOX_OPEN_MS);
       s = await said(t0);
       att(
-        "canvas box, window behind: asked before the box opens, and the taskbar flashes",
+        "canvas box, window behind: asked as the box opens, and the taskbar flashes",
         asked(s) && s.flashes > 0,
         s,
       );
       if (s.firstFlashMs !== null)
         recordTime(
-          "attention: a system box opens behind another window to the first taskbar flash",
+          "attention: the canvas box opens behind another window to the first taskbar flash",
           s.firstFlashMs,
         );
       note(`canvas box behind: the box was found ${boxAt - t0} ms after the clip arrived`);
-      // The person comes back by the taskbar: Windows brings the box forward (the window under it is disabled).
-      const toBox = Date.now();
-      await win.command(`give ${b.hwnd}`, "give");
-      await sleep(AFTER_BACK_MS);
-      const boxFront = win.events.find(
-        (e) => e.event === "activated" && e.hwnd === b.hwnd && e.t >= toBox - 1,
-      );
-      const whileAtBox = flashes((boxFront?.t ?? toBox) + IN_FLIGHT_MS);
-      att(
-        "canvas box: the person is back at the box, the taskbar stops flashing",
-        whileAtBox.length === 0,
-        {
-          boxActivated: !!boxFront,
-          flashesWhileAtTheBox: whileAtBox.length,
-          outcomes: await outcomesSince(toBox),
-        },
-      );
-      // They answer it there: the box goes, and the app's window has the front.
+      await comeBack("canvas box", t0);
       const answeredAt = Date.now();
-      answerBox(b, 1000);
+      await pressInCanvasBox(d, "Change to Match");
       check("Change to Match: the clip is placed", (await dropping) === "ok");
       await d.waitFor(timelineHasClips, 20_000);
       await sleep(AFTER_BACK_MS);
@@ -1069,16 +1067,10 @@ async function main() {
         },
       );
       const afterAnswer = flashes(answeredAt + IN_FLIGHT_MS);
-      const outcomes = await outcomesSince(toBox);
-      att(
-        "canvas box: answered, the window has the front, the request is taken back and nothing flashes",
-        afterAnswer.length === 0 && takenBack(outcomes),
-        {
-          focus: await focusState(),
-          outcomes,
-          flashesAfterTheAnswer: afterAnswer.length,
-        },
-      );
+      att("canvas box: answered, nothing flashes", afterAnswer.length === 0, {
+        focus: await focusState(),
+        flashesAfterTheAnswer: afterAnswer.length,
+      });
     });
 
     // ---------------------------------------------------------------------------------------------------------
@@ -2140,17 +2132,13 @@ async function main() {
       // asleep at the fast clock's pace, so the clock runs at real speed again before the window is minimised: by then
       // the export has run its four hours on the page's clock.
       if (RUNASK.has("clock")) {
-        const appended = await d.eval(`(() => {
+        const placing = d.eval(`(() => {
         const s = window.__artdaddyTest.editor.getState();
         const clips = (s.timeline?.tracks ?? []).flatMap((t) => t.clips ?? []);
         const end = Math.max(0, ...clips.map((c) => c.timeline_out ?? 0));
         return s.addClips([${Array.from({ length: 14 }, () => JSON.stringify(ref)).join(",")}], 'v1', end).then(() => end, (e) => 'threw: ' + e);
       })()`);
-        for (let i = 0; i < 3; i++) {
-          const differ = await waitBox("Clip and project differ", 6_000).catch(() => null);
-          if (!differ) break;
-          answerBox(differ, 1000);
-        }
+        const { result: appended } = await answerWhile(d, placing, "Change to Match");
         await d.waitFor(
           `(window.__artdaddyTest.editor.getState().timeline?.tracks ?? []).flatMap((t) => t.clips ?? []).length >= 15`,
           30_000,
@@ -2286,8 +2274,6 @@ async function main() {
         keepRecord,
         ensureClip,
         ref,
-        waitBox,
-        answerBox,
         shot,
         made,
       }),

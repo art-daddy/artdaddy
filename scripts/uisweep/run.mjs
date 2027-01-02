@@ -19,10 +19,9 @@
 // the app's id the moment the app opens it; the launcher removes exactly those ids. By hand, remove the project the last
 // line names when done.
 //
-// The app asks "Clip and project differ" in a NATIVE message box when a 16:9 fixture clip is placed on the sweep's 9:16
-// project; CDP cannot see or press it, so the placement (and the evaluate waiting on it, which times out after 30 s and
-// closes the connection) stays blocked until it is answered with Keep Current. By hand, a person does; the launcher
-// answers it for the run.
+// The project is 9:16 and the fixture video 16:9, so the first clip brings the app's question "Clip and project differ",
+// once. The sweep answers it with Keep Current (lib/setup.mjs), and the project stays 9:16 to the end. By hand, leave "When
+// a clip doesn't fit" (Inspector, Project > Canvas) on "Ask me": with "Change the project" it would turn 16:9.
 import { randomBytes } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";

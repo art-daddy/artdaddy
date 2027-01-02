@@ -44,6 +44,7 @@ import { existsSync, mkdirSync, rmSync } from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 
+import { answerWhile } from "../../lib/canvasQuestion.mjs";
 import { record as recordTime } from "../../lib/timing.mjs";
 import {
   dialogState,
@@ -131,8 +132,6 @@ export async function runaskQa(ctx) {
     keepRecord,
     ensureClip,
     ref,
-    waitBox,
-    answerBox,
     shot,
     made,
   } = ctx;
@@ -520,18 +519,14 @@ export async function runaskQa(ctx) {
       "(window.__artdaddyTest.editor.getState().timeline?.tracks ?? []).flatMap((t) => t.clips ?? []).length",
     );
     if (have >= count) return;
-    const appended = d.eval(`(() => {
+    const placing = d.eval(`(() => {
       const s = window.__artdaddyTest.editor.getState();
       const clips = (s.timeline?.tracks ?? []).flatMap((t) => t.clips ?? []);
       const end = Math.max(0, ...clips.map((c) => c.timeline_out ?? 0));
       return s.addClips([${Array.from({ length: count - have }, () => JSON.stringify(ref)).join(",")}], 'v1', end).then(() => end, (e) => 'threw: ' + e);
     })()`);
-    for (let i = 0; i < 3; i++) {
-      const differ = await waitBox("Clip and project differ", 6_000).catch(() => null);
-      if (!differ) break;
-      answerBox(differ, 1000);
-    }
-    note(`runaskqa: ${count - have} more copies of the clip placed from frame ${await appended}`);
+    const { result: appended } = await answerWhile(d, placing, "Change to Match");
+    note(`runaskqa: ${count - have} more copies of the clip placed from frame ${appended}`);
     await d.waitFor(
       `(window.__artdaddyTest.editor.getState().timeline?.tracks ?? []).flatMap((t) => t.clips ?? []).length >= ${count}`,
       30_000,
