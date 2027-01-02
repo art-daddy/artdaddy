@@ -339,10 +339,11 @@ describe("every wording pattern in src/eval reads the curly apostrophe as the st
         !/[\\/]language\.ts$/.test(f) &&
         /\b(writtenIn|markerScores|prose)\(/.test(readFileSync(f, "utf8")),
     );
-    // Guard the guard: the language checks of gap_languages and gap_async are the callers.
+    // Guard the guard: the language checks of gap_async, gap_languages and plans are the callers.
     expect(callers.map((f) => relative(EVAL, f)).sort()).toEqual([
       join("scenarios", "gap_async.ts"),
       join("scenarios", "gap_languages.ts"),
+      join("scenarios", "plans.ts"),
     ]);
     for (const f of callers)
       expect(

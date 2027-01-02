@@ -16,6 +16,7 @@ import { GAP_ASYNC_SCENARIOS } from "./gap_async";
 import { GAP_LANGUAGES } from "./gap_languages";
 import { IMAGE_MODEL_SCENARIOS } from "./image_models";
 import { JOURNEYS } from "./journeys";
+import { PLAN_SCENARIOS } from "./plans";
 import { REGRESSIONS } from "./regressions";
 import { STUDIO_SCENARIOS } from "./studio";
 import { VOICE_SCENARIOS } from "./voice";
@@ -50,6 +51,7 @@ const scenarios: Scenario[] = [
   ...DOCUMENT_SCENARIOS,
   ...CONTEXT_WINDOW_SCENARIOS,
   ...CREDIT_SCENARIOS,
+  ...PLAN_SCENARIOS,
   ...AGENT_LOOP_SCENARIOS,
 ];
 

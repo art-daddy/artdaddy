@@ -26,6 +26,7 @@ import { GAP_LANGUAGES } from "./scenarios/gap_languages";
 import { aclip, atrack, timeline, ttrack, vclip, vtrack } from "./scenarios/helpers";
 import { IMAGE_MODEL_SCENARIOS } from "./scenarios/image_models";
 import { JOURNEYS } from "./scenarios/journeys";
+import { PLAN_SCENARIOS } from "./scenarios/plans";
 import { REGRESSIONS } from "./scenarios/regressions";
 import { STUDIO_SCENARIOS } from "./scenarios/studio";
 import { VOICE_SCENARIOS } from "./scenarios/voice";
@@ -140,6 +141,7 @@ describe("caption-look eval graders (validated without the model)", () => {
       ...DOCUMENT_SCENARIOS,
       ...CONTEXT_WINDOW_SCENARIOS,
       ...CREDIT_SCENARIOS,
+      ...PLAN_SCENARIOS,
       ...AGENT_LOOP_SCENARIOS,
     ];
     const withdrawn = new Set(
